@@ -181,8 +181,13 @@ export function findWindowsExecutable(command: string, {
 }
 
 const npmShimHead = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", "exit /b", ":start", "setlocal", "call :find_dp0"];
-const npmShimForward = /^endlocal & goto #_undefined_# 2>nul \|\| title %comspec% & set pathext=%pathext:;\.js;=;% & /i;
-const shimInvocation = /^("%_prog%"|"%~dp0[\\/]node\.exe"|node(?:\.exe)?)\s+(?:(.*?)\s+)?"(?:%dp0%|%~dp0)[\\/]([^"%^!&|<>\r\n]+\.(?:[cm]?js))"\s+%\*$/i;
+const npmNodeDeclarations = ['if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"', ") else (", 'set "_prog=node"', ")"];
+const shimPathext = "set pathext=%pathext:;.js;=;%";
+const npmShimForward = /^endlocal & goto #_undefined_# 2>nul \|\| title %comspec% & (?:set pathext=%pathext:;\.js;=;% & )?/i;
+const shimInvocation = /^("[^"]+"|node(?:\.exe)?)\s+(?:(.*?)\s+)?"([^"]+)"\s+%\*$/i;
+const shimDirectory = /^(?:%dp0%|%~dp0)[\\/]?/i;
+const shellMetacharacters = /[%!^&|<>]/;
+const absoluteShimPath = (path: string) => isAbsolute(path) || win32.isAbsolute(path);
 const nodePathAssignment = /^set (?:"NODE_PATH=([^"]*)"|NODE_PATH=([^"]*))$/i;
 
 function shimNodePath(line: string | undefined) {
@@ -194,11 +199,21 @@ function parseShimInvocation(line: string | undefined) {
   const match = shimInvocation.exec(line ?? "");
   if (!match) return;
   const [, program, options = "", script] = match;
+  const declaredNode = program!.replace(/^"|"$/g, "");
+  const namedNode = declaredNode.toLowerCase();
+  const knownProgram = namedNode === "%_prog%" || /^%~dp0[\\/]node\.exe$/i.test(declaredNode) || /^node(?:\.exe)?$/i.test(declaredNode);
+  if (!knownProgram && (!absoluteShimPath(declaredNode) || !/^node(?:\.exe)?$/i.test(win32.basename(declaredNode)) ||
+    shellMetacharacters.test(declaredNode))) return;
+  const relative = shimDirectory.test(script!);
+  const target = relative ? script!.replace(shimDirectory, "") : script!;
+  if (!target || !relative && !absoluteShimPath(target) || shellMetacharacters.test(target)) return;
+  const extension = win32.extname(target);
+  if (extension && !/^\.[cm]?js$/i.test(extension)) return;
   const tokens = options.match(/(?:[^\s"]+|"[^"]*")+|\s+/g) ?? [];
-  if (tokens.join("") !== options || /[%!^&|<>]/.test(options)) return;
+  if (tokens.join("") !== options || shellMetacharacters.test(options)) return;
   const flags = tokens.filter(token => !/^\s/.test(token)).map(token => token.replaceAll('"', ""));
   if (flags.length && !flags[0]?.startsWith("-") || flags.some(arg => /^(?:-[ep]|--(?:eval|print))(?:$|=)/.test(arg))) return;
-  return { program: program.toLowerCase(), flags, script };
+  return { program: declaredNode, namedNode, flags, script: script!, target, relative };
 }
 
 function parseNodeShim(text: string) {
@@ -207,6 +222,8 @@ function parseNodeShim(text: string) {
   const npm = npmShimHead.every((line, index) => lower[index] === line);
   const offset = npm ? npmShimHead.length : lower[0] === "setlocal" ? 1 : 0;
   let body = lines.slice(offset);
+  const prependPath = /^set "PATH=(.+)[:;]%PATH%"$/i.exec(body[0] ?? "")?.[1];
+  if (prependPath !== undefined) body = body.slice(1);
   let nodePath = shimNodePath(body[0]);
   if (nodePath !== undefined) body = body.slice(1);
   else if (body[0]?.toLowerCase() === "if not defined node_path (") {
@@ -220,27 +237,32 @@ function parseNodeShim(text: string) {
 
   let invocation: ReturnType<typeof parseShimInvocation>;
   if (npm) {
-    const expected = ['if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"', ") else (", 'set "_prog=node"', ")"];
-    if (body.length !== 6 || !expected.every((line, index) => body[index]?.toLowerCase() === line) ||
-      !npmShimForward.test(body[5]!)) return;
-    invocation = parseShimInvocation(body[5]!.replace(npmShimForward, ""));
-    if (invocation?.program !== '"%_prog%"') return;
+    const declarations = body.slice(0, -1).map(line => line.toLowerCase()).filter(line => line !== shimPathext);
+    const forward = body.at(-1) ?? "";
+    if (declarations.length !== npmNodeDeclarations.length ||
+      !declarations.every((line, index) => line === npmNodeDeclarations[index]) || !npmShimForward.test(forward)) return;
+    invocation = parseShimInvocation(forward.replace(npmShimForward, ""));
+    if (invocation?.namedNode !== "%_prog%") return;
   } else if (body.length === 1) {
     invocation = parseShimInvocation(body[0]);
-    if (invocation?.program === '"%_prog%"') return;
+    if (invocation?.namedNode === "%_prog%") return;
   } else {
     const [exists, local, alternate, ...fallback] = body;
     if (exists?.toLowerCase() !== 'if exist "%~dp0\\node.exe" (' || alternate?.toLowerCase() !== ") else (") return;
     if (fallback[0]?.toLowerCase() === "setlocal") fallback.shift();
-    if (fallback[0]?.toLowerCase() === "set pathext=%pathext:;.js;=;%") fallback.shift();
+    if (fallback[0]?.toLowerCase() === shimPathext) fallback.shift();
     const first = parseShimInvocation(local);
     invocation = parseShimInvocation(fallback[0]);
-    if (fallback.length !== 2 || fallback[1] !== ")" || first?.program !== '"%~dp0\\node.exe"' ||
-      !invocation || !/^node(?:\.exe)?$/.test(invocation.program) ||
+    if (fallback.length !== 2 || fallback[1] !== ")" || first?.namedNode !== "%~dp0\\node.exe" ||
+      !invocation || !/^node(?:\.exe)?$/.test(invocation.namedNode) ||
       first.script !== invocation.script || JSON.stringify(first.flags) !== JSON.stringify(invocation.flags)) return;
   }
-  if (invocation) return { ...invocation, nodePath };
+  if (invocation) return { ...invocation, nodePath, prependPath };
 }
+
+const resolveShimRelative = (path: string, directory: string) => resolve(directory, path.replaceAll("\\", "/"));
+const resolveShimPath = (path: string, directory: string) =>
+  shimDirectory.test(path) ? resolveShimRelative(path.replace(shimDirectory, ""), directory) : path;
 
 /** Resolves a generated Node command shim without executing any batch lines. */
 export async function resolveWindowsCmdShim(filePath: string, { env, platform = process.platform }: {
@@ -254,23 +276,29 @@ export async function resolveWindowsCmdShim(filePath: string, { env, platform = 
   const shim = parseNodeShim(content.toString("utf8"));
   if (!shim) return;
   const directory = dirname(resolve(filePath));
-  const entry = resolve(directory, shim.script.replaceAll("\\", "/"));
+  const entry = shim.relative ? resolveShimRelative(shim.target, directory) : shim.target;
   if (!(await stat(entry).catch(() => undefined))?.isFile()) return;
-  const localNode = join(directory, "node.exe");
-  const node = await isExecutableFile(localNode) ? localNode
-    : (await findPathExecutables(["node.exe", "node"], { env })).find(path => !/\.(?:cmd|bat)$/i.test(path));
-  const command = node ?? resolveElectronNodeExecPath();
   const baseEnv = env ?? process.env;
+  const currentPath = baseEnv.PATH ?? baseEnv.Path;
   let overrides: NodeJS.ProcessEnv | undefined;
+  const prepend = shim.prependPath?.split(";").filter(Boolean).map(path => resolveShimPath(path, directory));
+  if (prepend?.some(path => shellMetacharacters.test(path))) return;
+  const pathEntries = prepend && [...prepend, currentPath].filter(Boolean);
+  if (pathEntries) overrides = { PATH: pathEntries.join(";") };
   if (shim.nodePath !== undefined) {
-    const paths = shim.nodePath.split(";").map(value => {
-      if (/^%NODE_PATH%$/i.test(value)) return baseEnv.NODE_PATH ?? "";
-      const relative = /^(?:%dp0%|%~dp0)[\\/]?(.*)$/i.exec(value);
-      return relative ? resolve(directory, relative[1]!.replaceAll("\\", "/")) : value;
-    });
-    if (paths.some(value => /[%!^&|<>]/.test(value))) return;
-    overrides = { NODE_PATH: paths.filter(Boolean).join(";") };
+    const paths = shim.nodePath.split(";").map(path => /^%NODE_PATH%$/i.test(path)
+      ? baseEnv.NODE_PATH ?? "" : resolveShimPath(path, directory));
+    if (paths.some(path => shellMetacharacters.test(path))) return;
+    overrides = { ...overrides, NODE_PATH: paths.filter(Boolean).join(";") };
   }
+  const explicitNode = absoluteShimPath(shim.program) || shimDirectory.test(shim.program)
+    ? resolveShimPath(shim.program, directory) : undefined;
+  const localNode = explicitNode ?? join(directory, "node.exe");
+  const lookupEnv = pathEntries ? { ...baseEnv, PATH: pathEntries.join(delimiter) } : baseEnv;
+  const node = await isExecutableFile(localNode) ? localNode : explicitNode ? undefined
+    : (await findPathExecutables(["node.exe", "node"], { env: lookupEnv })).find(path => !/\.(?:cmd|bat)$/i.test(path));
+  if (explicitNode && !node) return;
+  const command = node ?? resolveElectronNodeExecPath();
   if (!node && process.versions.electron) overrides = { ...overrides, ELECTRON_RUN_AS_NODE: "1" };
   return { command, argsPrefix: [...shim.flags, entry], ...(overrides && { env: { ...baseEnv, ...overrides } }) };
 }
@@ -305,6 +333,22 @@ function windowsLaunch(file: string, args: string[], env: NodeJS.ProcessEnv) {
   };
 }
 
+/** Resolves batch launchers in the host before a child or external terminal starts. */
+export async function resolveWindowsLaunch(command: string, args: string[], {
+  cwd, env, platform = process.platform,
+}: Pick<SpawnOptions, "cwd" | "env"> & { platform?: NodeJS.Platform } = {}) {
+  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(command)) return { command, args, env };
+  const file = isAbsolute(command) ? command : /[\\/]/.test(command)
+    ? resolve(cwd instanceof URL ? fileURLToPath(cwd) : cwd ?? ".", command)
+    : (await findPathExecutables([command], { env }))[0];
+  if (!file) return { command, args, env };
+  const native = join(dirname(file), basename(file, extname(file)) + ".exe");
+  if (await isExecutableFile(native)) return { command: native, args, env };
+  const shim = await resolveWindowsCmdShim(file, { env, platform });
+  return shim ? { command: shim.command, args: [...shim.argsPrefix, ...args], env: shim.env ?? env }
+    : { command: file, args, env };
+}
+
 /** Owns a POSIX process group or a Windows job when the native helper is available. */
 export async function spawnOwned(
   command: string, args: string[], { independentLifecycle = false, ...options }: SpawnOptions & { independentLifecycle?: boolean } = {},
@@ -315,21 +359,9 @@ export async function spawnOwned(
     const cwd = typeof options.cwd === "string" ? options.cwd : options.cwd && fileURLToPath(options.cwd);
     command = findWindowsExecutable(command, { cwd, env: options.env, extraDirs: [cwd ?? process.cwd()] }) ?? command;
     if (windowsBatch.test(command)) {
-      const file = isAbsolute(command) ? command : /[\\/]/.test(command)
-        ? resolve(cwd ?? ".", command)
-        : (await findPathExecutables([command], { env: spawnOptions.env }))[0];
-      if (file) {
-        const native = join(dirname(file), basename(file, extname(file)) + ".exe");
-        if (await isExecutableFile(native)) command = native;
-        else {
-          const shim = await resolveWindowsCmdShim(file, { env: spawnOptions.env });
-          command = shim?.command ?? file;
-          if (shim) {
-            args = [...shim.argsPrefix, ...args];
-            if (shim.env) spawnOptions.env = shim.env;
-          }
-        }
-      }
+      const resolved = await resolveWindowsLaunch(command, args, spawnOptions);
+      ({ command, args } = resolved);
+      spawnOptions.env = resolved.env;
       if (windowsBatch.test(command) && [command, ...args].some((arg) => /[\r\n]/.test(arg))) {
         throw new Error("Windows command scripts require single-line arguments.");
       }

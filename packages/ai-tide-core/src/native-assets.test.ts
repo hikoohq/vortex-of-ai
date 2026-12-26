@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { promises as fs } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +65,8 @@ test("W2-31 Windows uses junctions and falls back to a reference-counted frozen 
   try {
     const release = await mountHarnessSkills(directory, skills);
     assert.equal((await lstat(target)).isSymbolicLink(), true);
+    const staging = (await readdir(directory)).find(name => name.startsWith(".hikoo-mount-"))!;
+    await assert.rejects(lstat(join(directory, staging, ".hikoo-copy.json")), { code: "ENOENT" });
     await release();
     assert.deepEqual(await readdir(directory), []);
 
@@ -73,6 +75,8 @@ test("W2-31 Windows uses junctions and falls back to a reference-counted frozen 
     assert.deepEqual(types, ["junction", "junction"]);
     assert.equal((await lstat(target)).isSymbolicLink(), false);
     assert.deepEqual(await readdir(target), ["SKILL.md"]);
+    const copy = (await readdir(directory)).find(name => name.startsWith(".hikoo-mount-"))!;
+    assert.equal(await readFile(join(directory, copy, ".hikoo-copy.json"), "utf8"), JSON.stringify("fixture"));
     await first();
     assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "# Fixture");
     await second();
@@ -84,6 +88,20 @@ test("W2-31 Windows uses junctions and falls back to a reference-counted frozen 
   } finally {
     t.diagnostic("symlink modes " + JSON.stringify(types));
   }
+});
+
+test("W2-31 B4 a pre-existing native skill link to the same source stays user-owned", async t => {
+  const root = await mkdtemp(join(tmpdir(), "Users Test User 技能配置-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "skills"), source = join(root, "frozen release"), target = join(directory, "fixture");
+  await Promise.all([mkdir(source), mkdir(directory)]);
+  await writeFile(join(source, "SKILL.md"), "# Fixture");
+  await symlink(source, target, process.platform === "win32" ? "junction" : "dir");
+  const original = await readlink(target);
+  const release = await mountHarnessSkills(directory, [{ name: "fixture", dirPath: source }]);
+  await release();
+  assert.equal(await readlink(target), original);
+  assert.deepEqual(await readdir(directory), ["fixture"]);
 });
 
 test("W2-31 orphan skill copies are reclaimed only when they match their registered snapshot", async t => {

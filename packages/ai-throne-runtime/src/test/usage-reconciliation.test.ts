@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -462,6 +463,115 @@ for (const mode of ["cold-all", "cold-partial", "legacy", "restored"] as const) 
     feed.buckets = [];
     const afterReset = (await restored.summary(query)).totals;
     assert.deepEqual([afterReset.requests, afterReset.totalTokens, afterReset.estimatedCostUsd], [1, 1_100_000, 2.25]);
+  });
+}
+
+for (const scenario of [
+  { name: "B1 partial eviction with Codex response IDs", partial: true, crossHour: false, nativeIds: true },
+  { name: "B1 partial eviction with Gate UUIDs", partial: true, crossHour: false, nativeIds: false },
+  { name: "B2 evicted requests on both sides of an hour", partial: false, crossHour: true, nativeIds: true },
+  { name: "B2 same-hour control", partial: false, crossHour: false, nativeIds: true },
+]) {
+  test("W2-23 " + scenario.name, async t => {
+    const f = await codex(t), hour = new Date();
+    hour.setDate(hour.getDate() - 1);
+    hour.setHours(11, 0, 0, 0);
+    const ts = hour.getTime(), recordId = "shared-codex-record", gatewayModel = "gpt-5";
+    const feed = publishFeed(f, hour);
+    const ledgerTemplate = feed.recentLedger[0]!, bucketTemplate = feed.buckets[0]!;
+    const offsets = [scenario.crossHour ? -500 : 0, 1000, scenario.partial ? 5000 : 25_000];
+    const requests = ([[100, 20, 0.000325], [200, 30, 0.00055], [400, 40, 0.0009]] as const)
+      .map(([input, output, cost], index) => ({
+        ...ledgerTemplate, id: randomUUID(), ts: new Date(ts + offsets[index]!).toISOString(), recordId, model: gatewayModel,
+        freshInputTokens: input, visibleOutputTokens: output, totalTokens: input + output, estimatedCostUsd: cost,
+      }));
+    const groups = scenario.crossHour ? [requests.slice(0, 1), requests.slice(1)] : [requests];
+    feed.buckets = groups.map(rows => {
+      const time = new Date(rows[0]!.ts);
+      return {
+        ...bucketTemplate, date: dateKey(time), hour: time.getHours(), recordId, model: gatewayModel,
+        requests: rows.length, usageKnownRequests: rows.length,
+        inputTokens: rows.reduce((sum, row) => sum + row.freshInputTokens, 0),
+        outputTokens: rows.reduce((sum, row) => sum + row.visibleOutputTokens, 0),
+        estimatedCostUsd: rows.reduce((sum, row) => sum + row.estimatedCostUsd, 0),
+      };
+    });
+    const surviving = scenario.partial ? requests.slice(1) : [];
+    feed.recentLedger = [...surviving, ...Array.from({ length: 3000 - surviving.length }, (_, index) => ({
+      ...requests[2]!, id: "unrelated-" + index, ts: new Date(ts + 60_000 + index).toISOString(), recordId: "unrelated",
+    }))];
+    const attribution = { recordId, gatewayId, targetId: f.adapter.targetId, routeMode: "gateway" as const, identityId };
+    const ids = (indices: number[]) => indices.map(index => scenario.nativeIds ? "resp_codex_" + index : requests[index]!.id);
+    for (const [messageId, start, end, input, output, indices] of [
+      ["turn-a", ts - (scenario.crossHour ? 1000 : 0), ts + 2000, 300, 50, [0, 1]],
+      ["turn-b", ts + offsets[2]! - 500, ts + offsets[2]! + 500, 400, 40, [2]],
+    ] as const) {
+      await f.resources.turnUsage.record({
+        attribution, nativeSessionId: "shared-codex-session", startedAtMs: start, endedAtMs: end, messageId, model: gatewayModel,
+        usage: { source: "fixture", inputTokens: input, outputTokens: output, responseIds: ids([...indices]) },
+      });
+    }
+    const totals = async () => {
+      const { totals } = await f.core<UnifiedUsageSummary>("usage.unified.summary", { recordId, range: "7d" });
+      return [totals.requests, totals.totalTokens, Number(totals.estimatedCostUsd?.toFixed(9))];
+    };
+    const actual = [await totals(), await totals()];
+    t.diagnostic("first and repeated requests/tokens/USD " + JSON.stringify(actual));
+    assert.deepEqual(actual, [[3, 790, 0.001775], [3, 790, 0.001775]]);
+  });
+}
+
+test("W2-23 B6 subtracts a live legacy API row from an explicitly API bucket", async t => {
+  const f = await codex(t), time = new Date();
+  time.setHours(10, 30, 0, 0);
+  time.setDate(time.getDate() - 1);
+  const recordId = "legacy-api", feed = publishFeed(f, time);
+  await recordTurn(f, time, 10, { identityId, gatewayId, recordId, routeMode: "gateway" });
+  feed.buckets = [{ ...feed.buckets[0]!, recordId, billing: "api" }];
+  feed.recentLedger = [{ ...feed.recentLedger[0]!, recordId, billing: undefined,
+    ts: new Date(time.getTime() + 30_000).toISOString() }];
+  const { totals } = await f.core<UnifiedUsageSummary>("usage.unified.summary", { recordId, range: "7d" });
+  const actual = [totals.requests, totals.totalTokens];
+  t.diagnostic("independent local and live API requests/tokens " + JSON.stringify(actual));
+  assert.deepEqual(actual, [2, 22]);
+});
+
+for (const mixed of [false, true]) {
+  test("W2-24 B3 preserves recorded paid pricing after a gateway becomes Ollama" + (mixed ? " with mixed evidence" : ""), async t => {
+    const f = await codex(t), time = new Date(Date.now() - 60_000);
+    const recordId = "historically-paid", gatewayModel = "qwen3";
+    const ollama = { specVersion: "1", adapter: "ollama", protocol: "openai-chat", authMode: "none", upstreamUrl: "http://127.0.0.1:11434/v1" };
+    await writeResource(f.home, "gateway", gatewayId, { ...ollama, adapter: undefined, upstreamUrl: "https://example.test/v1" });
+    await f.resources.turnUsage.record({
+      attribution: { recordId, gatewayId, targetId: f.adapter.targetId, routeMode: "gateway", identityId },
+      startedAtMs: time.getTime() - 1000, endedAtMs: time.getTime(), messageId: "paid-turn", model: gatewayModel,
+      usage: { source: "fixture", inputTokens: 1_000_000, outputTokens: 0 },
+    });
+    const feed = publishFeed(f, time);
+    const ledgerTemplate = feed.recentLedger[0]!, bucketTemplate = feed.buckets[0]!;
+    const pricing = mixed ? [
+      { priceSource: "ollama-free", input: 500_000, cost: 0 },
+      { priceSource: "default", input: 500_000, cost: 0.6 },
+    ] as const : [{ priceSource: "default", input: 1_000_000, cost: 1.2 }] as const;
+    feed.recentLedger = pricing.map(({ priceSource, input, cost }, index) => ({ ...ledgerTemplate, id: "paid-" + index,
+      recordId, model: gatewayModel, priceSource, freshInputTokens: input, visibleOutputTokens: 0, totalTokens: input, estimatedCostUsd: cost }));
+    feed.buckets = pricing.map(({ priceSource, input, cost }) => ({ ...bucketTemplate, recordId, model: gatewayModel,
+      priceSource, inputTokens: input, outputTokens: 0, estimatedCostUsd: cost }));
+
+    await writeResource(f.home, "gateway", gatewayId, ollama, { replace: true });
+    const amounts = (entries: UnifiedUsageLedgerResult["entries"]) =>
+      entries.map(row => [row.priceSource, row.estimatedCostUsd]).sort();
+    const first = amounts((await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { recordId })).entries);
+    const store = new TurnUsageStore(f.privateRoot);
+    await store.recover();
+    const offline = new UnifiedUsageService(f.privateRoot, { runtime: now => store.entries(now), accounts: async () => new Map(),
+      resources: async () => (await readCatalog(f.home, ["gateway"])).resources });
+    const restored = amounts((await offline.ledger({ recordId })).entries);
+    const localFree = store.entries()[0]?.gatewayBilling?.localFree;
+    t.diagnostic("first Feed, restored local and persisted localFree " + JSON.stringify({ first, restored, localFree }));
+    assert.deepEqual(first, mixed ? [["default", 0.6], ["ollama-free", 0]] : [["default", 1.2]]);
+    assert.deepEqual(restored, [["default", 1.2]]);
+    assert.equal(localFree, false);
   });
 }
 

@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,6 +17,29 @@ import { listenLoopback, setTestEnv, temporaryDirectory } from "./daemon-fixture
 import { host, setupSessions } from "./session-fixture.js";
 
 const ok: ProcessResult = { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+
+test("W2-32 B2 external TUI hands off expanded argv and prefers a native sibling", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Users Test User 张三 terminal-"));
+  const app = { id: "windows-terminal", name: "Fixture terminal", launch: "wt", executable: "wt.exe", preferred: true } as const;
+  const launchers = join(root, "launchers");
+  const entry = join(root, "cli"), sibling = join(root, "fixture.exe"), prompt = "第一行\r\n第二行";
+  await writeFile(entry, "");
+  await writeFile(join(root, "fixture.cmd"), '@SETLOCAL\r\n@"' + process.execPath + '" "%~dp0\\cli" %*\r\n', { mode: 0o700 });
+  let input: { command: string; args: string[] } | undefined;
+  const run: typeof runProcess = async () => {
+    const dir = join(launchers, (await readdir(launchers)).find(file => file.startsWith("tui-"))!);
+    input = JSON.parse(await readFile(join(dir, "launch.json"), "utf8"));
+    await writeFile(join(dir, "ready"), "");
+    await writeFile(join(dir, "done"), "0");
+    return ok;
+  };
+  const launch = () => openExternalTui(root, app, { command: "fixture.cmd", args: [prompt], cwd: root, env: { PATH: root } }, undefined, run);
+  assert.equal(await (await launch()).done, 0);
+  assert.deepEqual([input?.command, input?.args], [process.execPath, [entry, prompt]]);
+  await writeFile(sibling, "", { mode: 0o700 });
+  assert.equal(await (await launch()).done, 0);
+  assert.deepEqual([input?.command, input?.args], [sibling, [prompt]]);
+});
 
 test("W2-34 a killed terminal launcher settles done and reaps its live CLI", { skip: process.platform === "win32" }, async t => {
   const root = await temporaryDirectory(t, "Users Test User 张三 terminal-");
@@ -47,6 +70,27 @@ test("W2-34 a killed terminal launcher settles done and reaps its live CLI", { s
   } finally {
     if (isProcessAlive(childPid)) process.kill(childPid, "SIGKILL");
     if (isProcessAlive(launcherPid)) process.kill(launcherPid, "SIGKILL");
+    await launch.stop();
+  }
+});
+
+test("W2-34 B5 an empty legacy ready file still waits for the exit status", async t => {
+  const root = await temporaryDirectory(t, "Users Test User legacy terminal-");
+  const launchers = join(root, "launchers");
+  const app = { id: "windows-terminal", name: "Fixture terminal", launch: "wt", executable: "wt.exe", preferred: true } as const;
+  let session = "";
+  const run: typeof runProcess = async () => {
+    session = join(launchers, (await readdir(launchers)).find(file => file.startsWith("tui-"))!);
+    await writeFile(join(session, "ready"), "");
+    return ok;
+  };
+  const launch = await openExternalTui(root, app, { command: "fixture.exe", cwd: root }, undefined, run);
+  try {
+    const pending = await Promise.race([launch.done, delay(4000, "pending")]);
+    assert.equal(pending, "pending");
+    await writeFile(join(session, "done"), "0");
+    assert.equal(await launch.done, 0);
+  } finally {
     await launch.stop();
   }
 });

@@ -219,20 +219,20 @@ class ImportSkip extends Error {
 }
 const unsupportedSocksTls = () => new ImportSkip("KERNEL_PROTOCOL_UNSUPPORTED", "TLS over SOCKS5 is not supported by the built-in proxy tunnel.");
 const securityEnabled = (value: unknown) => typeof value === "string" && !["", "none", "false"].includes(value.trim().toLowerCase());
+const tlsEnabled = (value: unknown) => value === true || value === 1 ||
+  typeof value === "string" && !["", "0", "false", "none"].includes(value.trim().toLowerCase());
 
 function checkSocksOptions(row: Row) {
   const { tls, security } = row;
-  if (tls === true || tls === 1 || typeof tls === "string" && !["", "0", "false", "none"].includes(tls.trim().toLowerCase()) ||
-    securityEnabled(security) || row["reality-opts"] !== undefined) throw unsupportedSocksTls();
+  if (tlsEnabled(tls) || securityEnabled(security) || row["reality-opts"] !== undefined) throw unsupportedSocksTls();
   if (tls !== null && typeof tls === "object") throw invalidArgument("Invalid SOCKS5 TLS option.");
 }
 
 function checkStandardQuery(protocol: ProxyNodeProtocol, query: URLSearchParams) {
   const params = [...query];
-  if (isSocks(protocol) && params.some(([key, value]) => key === "tls" && ["1", "true", "tls"].includes(value.trim().toLowerCase()) ||
+  if (isSocks(protocol) && params.some(([key, value]) => key === "tls" && tlsEnabled(value) ||
     key === "security" && securityEnabled(value))) throw unsupportedSocksTls();
-  if (params.some(([key, value]) => !isSocks(protocol) || key !== "security" &&
-    (key !== "tls" || !["", "0", "false", "none"].includes(value.trim().toLowerCase())))) throw new Error();
+  if (params.some(([key]) => !isSocks(protocol) || key !== "security" && key !== "tls")) throw new Error();
 }
 
 function checkProtocol(type: string): ProxyNodeProtocol {

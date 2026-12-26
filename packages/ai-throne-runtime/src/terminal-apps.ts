@@ -2,13 +2,13 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, win32 } from "node:path";
+import { join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   failedPrecondition, supportsEmbeddedTerminal, unavailable, type ExternalTerminalAppId, type TerminalAppsResult, type TerminalOpenOptions,
 } from "@hikoo-core/ai-law-contracts";
-import { findPathExecutables, isExecutableFile, isProcessAlive, resolveElectronNodeExecPath, resolveMacMainAppExecPath,
-  resolveWindowsCmdShim, runProcess, spawnOwned, stopOwnedPid } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, isProcessAlive, resolveElectronNodeExecPath, resolveMacMainAppExecPath,
+  resolveWindowsLaunch, runProcess, spawnOwned, stopOwnedPid } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 
 const terminals = [
@@ -189,12 +189,8 @@ async function stopRegisteredPid(pid: number | undefined) {
   }
 }
 
-// Prefer a native sibling and quote batch arguments as in cross-spawn v7.
+// Quote remaining batch arguments as in cross-spawn v7.
 const windowsSpawn = String.raw`function spawnLaunch(cmd, args, options) {
-  if (/\.(?:cmd|bat)$/i.test(cmd)) {
-    const exe = cmd.replace(/\.(?:cmd|bat)$/i, ".exe");
-    if (fs.existsSync(exe)) cmd = exe;
-  }
   if (cmd === process.execPath && process.versions.electron) options.env.ELECTRON_RUN_AS_NODE = "1";
   if (!/\.(?:cmd|bat)$/i.test(cmd)) return spawn(cmd, args, options);
   if ([cmd, ...args].some(arg => /[\r\n]/.test(arg))) throw new Error("Windows command scripts require single-line arguments.");
@@ -226,16 +222,10 @@ export async function openExternalTui(privateRoot: string, app: LaunchableTermin
     const runAsNode = launch.env?.ELECTRON_RUN_AS_NODE === "1" &&
       (launch.command === process.execPath || launch.command === resolveMacMainAppExecPath());
     const command = runAsNode ? resolveElectronNodeExecPath() : launch.command;
-    let file: string | undefined;
-    if (windows && command && /\.cmd$/i.test(command)) {
-      if (isAbsolute(command)) file = command;
-      else if (/[\\/]/.test(command)) file = resolve(launch.cwd ?? ".", command);
-      else [file] = await findPathExecutables([command], { env: launch.env });
-    }
-    const shim = file && !await isExecutableFile(file.replace(/\.cmd$/i, ".exe"))
-      ? await resolveWindowsCmdShim(file, { env: launch.env, platform: "win32" }) : undefined;
-    await writeFile(payload, JSON.stringify({ command: shim?.command ?? command, args: shim ? [...shim.argsPrefix, ...(launch.args ?? [])] : launch.args,
-      cwd: launch.cwd, env: shim?.env ?? launch.env }),
+    const input = windows && command
+      ? await resolveWindowsLaunch(command, launch.args ?? [], { cwd: launch.cwd, env: launch.env, platform: "win32" })
+      : { command, args: launch.args, env: launch.env };
+    await writeFile(payload, JSON.stringify({ ...input, cwd: launch.cwd }),
       { flag: "wx", mode: 0o600 });
     // The command file carries only a path to the private, one-use launch data.
     launcher = await writeLauncher(privateRoot, `const fs = require("node:fs");
@@ -324,8 +314,8 @@ end run`, "--", launcher], launchOptions)
           const mtime = (await lstat(ready).catch(absent))?.mtimeMs;
           quietPolls = mtime === previousMtime ? quietPolls + 1 : 0;
           previousMtime = mtime;
-          if (launcherPid !== undefined && !isProcessAlive(launcherPid) ||
-            quietPolls >= 24 && (childPid === undefined || !isProcessAlive(childPid))) {
+          if (launcherPid !== undefined && (!isProcessAlive(launcherPid) ||
+            quietPolls >= 24 && (childPid === undefined || !isProcessAlive(childPid)))) {
             const finalCode = await readDone();
             if (finalCode !== undefined) return finalCode;
             await stopChild();

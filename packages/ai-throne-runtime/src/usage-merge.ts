@@ -177,7 +177,7 @@ function localDate(time: Date) {
 function bucketKey(date: string, hour: number | undefined, row: GatewayBucket | UnifiedUsageLedgerEntry) {
   const { gatewayId, groupId, model, upstreamModel, billing, targetId, workspaceId, workspacePath, memberId,
     identityId, externalKeyId, secretaryId, recordId, accountId } = row;
-  return JSON.stringify([date, hour, gatewayId, groupId, model, upstreamModel, billing, targetId, workspaceId, workspacePath,
+  return JSON.stringify([date, hour, gatewayId, groupId, model, upstreamModel, billing ?? "api", targetId, workspaceId, workspacePath,
     memberId, identityId, externalKeyId, secretaryId, recordId, accountId]);
 }
 
@@ -446,8 +446,9 @@ export function mergeUsageSources(
     const uniformBilling = evidence.every(item => item.billing === first.billing && item.accountId === first.accountId);
     const billing = previous?.billing ?? (uniformBilling ? first.billing : undefined);
     const accountId = previous?.accountId ?? (uniformBilling ? first.accountId : undefined);
-    const localFree = previous?.localFree ?? (evidence.every(item => item.priceSource === "ollama-free") ? true
-      : row.gatewayId === undefined ? undefined : gatewayFree.get(row.gatewayId));
+    const known = evidence.filter(item => item.priceSource !== undefined);
+    const localFree = known.length ? known.every(item => item.priceSource === "ollama-free")
+      : previous?.localFree ?? (row.gatewayId === undefined ? undefined : gatewayFree.get(row.gatewayId));
     const requests = previous?.requests ?? matches?.map(recordedRequest);
     if (requests?.length || localFree !== undefined || billing || accountId) gatewayBilling.set(row.id, { billing, accountId, localFree, requests });
   };
@@ -497,8 +498,12 @@ export function mergeUsageSources(
     };
     const ids = new Set(turn?.responseIds ?? (row.responseId ? [row.responseId] : []));
     const identified = [...ids].flatMap(id => gatewayById.get(id) ?? []).filter(nearby);
+    // Only a matching response ID can attribute a request in the grace window.
     const live = identified.length || !row.recordId || start >= firstGatewayTime ? identified
-      : (gatewayByRecord.get(row.recordId) ?? []).filter(nearby);
+      : (gatewayByRecord.get(row.recordId) ?? []).filter(entry => {
+        const time = Date.parse(entry.ts);
+        return time >= start && time <= ended && nearby(entry);
+      });
     let input = inputTokens(row), output = outputTokens(row);
     for (const entry of live) {
       if (!hasQueriedAttribution(entry)) return;
@@ -512,6 +517,7 @@ export function mergeUsageSources(
     const sameRecord = (bucket: GatewayBucket) => Boolean(row.recordId && row.recordId === bucket.recordId);
     const specificity = (bucket: GatewayBucket) => sameRecord(bucket) ? 2 : sharedSeat(row, bucket) ? 1 : 0;
     const distance = (capacity: BucketCapacity) => Math.max(capacity.start - ended, ended - capacity.end, 0);
+    const overlapsTurn = (capacity: BucketCapacity) => capacity.start <= ended && capacity.end > start;
     const capacities: BucketCapacity[] = [];
     for (const [date, items] of gatewayBuckets) {
       if (date < earliestDay || date > latestDay) continue;
@@ -523,8 +529,12 @@ export function mergeUsageSources(
     }
     if (!live.length && !capacities.length ||
       capacities.reduce((sum, item) => sum + item.input, 0) < input || capacities.reduce((sum, item) => sum + item.output, 0) < output) return;
+    // Recorded requests use their own timestamps in verifyRecorded. Cold turns span hourly buckets in time order.
     capacities.sort((a, b) => Number(modelMatches(b.bucket)) - Number(modelMatches(a.bucket)) ||
-      specificity(b.bucket) - specificity(a.bucket) || distance(a) - distance(b));
+      specificity(b.bucket) - specificity(a.bucket) || (turn
+        ? Number(overlapsTurn(b)) - Number(overlapsTurn(a)) ||
+          Number(a.bucket.hour === undefined) - Number(b.bucket.hour === undefined) || a.start - b.start
+        : distance(a) - distance(b)));
     const evidence: GatewayEvidence[] = [...live];
     for (const item of capacities) {
       if (input === 0 && output === 0 && evidence.length) break;

@@ -166,12 +166,12 @@ async function copySkill(source: string, target: string) {
 }
 
 export async function mountSkillDirectory(sourceDir: string, targetPath: string, options: {
-  platform?: NodeJS.Platform; fsOps?: { symlink?: typeof symlink };
+  platform?: NodeJS.Platform;
 } = {}): Promise<MountMode> {
-  const { platform = process.platform, fsOps } = options;
+  const { platform = process.platform } = options;
   const source = platform === "win32" ? resolve(sourceDir) : sourceDir;
   try {
-    await (fsOps?.symlink ?? symlink)(source, targetPath, directoryLinkType(platform));
+    await symlink(source, targetPath, directoryLinkType(platform));
     return "link";
   } catch (error) {
     if (platform !== "win32" || !junctionFallback.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -277,6 +277,7 @@ export async function mountHarnessSkills(directory: string, skills: readonly Har
         const active = mountedSkills.get(path);
         let info = await lstat(path).catch(absent);
         if (!active && info && await recoverSkillMount(root, name, path, info)) info = undefined;
+        if (!active && info && await realpath(path).catch(absent) === source) return;
         if (active && await isMountedSkill(path, info, active) && await sameSkillFiles(active.snapshot, source)) {
           active.users++;
         } else if (info || active) {
@@ -286,8 +287,13 @@ export async function mountHarnessSkills(directory: string, skills: readonly Har
           const snapshot = join(staging, name);
           try {
             await copySkill(source, snapshot);
-            if (process.platform === "win32") await writeFile(join(staging, copyMarker), JSON.stringify(name), { mode: 0o600 });
             const mode = await mountSkillDirectory(snapshot, path);
+            if (mode === "copy") {
+              await writeFile(join(staging, copyMarker), JSON.stringify(name), { mode: 0o600 }).catch(async error => {
+                await removeMountedSkillDirectory(path, mode);
+                throw error;
+              });
+            }
             mountedSkills.set(path, { staging, snapshot, mode, users: 1 });
           } catch (error) {
             await rm(staging, { recursive: true, force: true });
