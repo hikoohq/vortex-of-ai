@@ -1190,24 +1190,24 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       SKY_MESSAGES,
     } = await loadModule();
 
-    // 15 bookmark slots (cli-workbench converged into written-chat) with written-templates right under identities and deferred historian/evaluation slots grouped right before feedback/settings.
+    // 15 bookmark slots (cli-workbench converged into written-chat) with usage -> gateway -> identities -> templates and deferred historian/evaluation slots grouped right before feedback/settings.
     assert.equal(SHELL_SLOTS.length, 15);
     assert.equal(SHELL_SLOTS.some((s) => s.pageId === "cli-workbench"), false);
+    const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
+    const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
     const pathIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-path-of-ai");
     const templatesIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-templates");
-    const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
     const handIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-hand-of-ai");
     const marketIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "market");
-    const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
     const historianIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-historian");
     const evalIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "evaluation");
     const feedbackIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "feedback");
+    assert.equal(gateIdx, usageIdx + 1);
+    assert.equal(pathIdx, gateIdx + 1);
     assert.equal(templatesIdx, pathIdx + 1);
-    assert.equal(gateIdx, templatesIdx + 1);
-    assert.equal(handIdx, gateIdx + 1);
+    assert.equal(handIdx, templatesIdx + 1);
     assert.equal(marketIdx, handIdx + 1);
-    assert.equal(usageIdx, marketIdx + 1);
-    assert.equal(historianIdx, usageIdx + 1);
+    assert.equal(historianIdx, marketIdx + 1);
     assert.equal(evalIdx, historianIdx + 1);
     assert.equal(feedbackIdx, evalIdx + 1);
 
