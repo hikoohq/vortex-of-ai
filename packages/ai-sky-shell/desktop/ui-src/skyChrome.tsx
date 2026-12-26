@@ -31,6 +31,7 @@ export interface SkyUpdateChromeSummary {
   totalBytes: number;
   installState: "idle" | "installing" | "error";
   canAutoInstall?: boolean;
+  manualChannelUpgradeOnly?: boolean;
 }
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
@@ -144,10 +145,11 @@ export function useSkyChrome({
       } else {
         const ver = updateSummary.version.replace(/^v/i, "");
         const isRequired = updateSummary.status === "update-required";
-        const isError = updateSummary.downloadState === "error" || updateSummary.installState === "error";
-        const isInstalling = updateSummary.installState === "installing";
-        const isReady = !isError && !isInstalling && updateSummary.downloadState === "verified";
-        const isDownloading = !isError && !isInstalling && updateSummary.downloadState === "downloading";
+        const isManualChannel = Boolean(updateSummary.manualChannelUpgradeOnly);
+        const isError = !isManualChannel && (updateSummary.downloadState === "error" || updateSummary.installState === "error");
+        const isInstalling = !isManualChannel && updateSummary.installState === "installing";
+        const isReady = !isManualChannel && !isError && !isInstalling && updateSummary.downloadState === "verified";
+        const isDownloading = !isManualChannel && !isError && !isInstalling && updateSummary.downloadState === "downloading";
         const pct = computeUpdateDownloadPercent(updateSummary.downloadedBytes, updateSummary.totalBytes);
 
         let phase: "available" | "required" | "downloading" | "ready" | "installing" | "error";
@@ -179,6 +181,17 @@ export function useSkyChrome({
             ? tr("sky.update.pillDownloadingPctShort", "下载中 {percent}%", { percent: pct })
             : tr("sky.update.pillDownloading", "下载中…");
           titleText = tr("sky.update.pillDownloadingTitle", "正在后台下载并校验 Hikoo v{version}，完成后可一键重启更新", { version: ver });
+        } else if (isManualChannel) {
+          phase = isRequired ? "required" : "available";
+          fullText = isRequired
+            ? tr("sky.update.pillManualChannelRequired", "强制更新 v{version} · 查看升级指引", { version: ver })
+            : tr("sky.update.pillManualChannel", "发现新版本 v{version} · 查看升级指引", { version: ver });
+          shortText = isRequired
+            ? tr("sky.update.pillRequiredShort", "强制更新 v{version}", { version: ver })
+            : tr("sky.update.pillAvailableShort", "更新 v{version}", { version: ver });
+          titleText = tr("sky.update.pillManualChannelTitle", "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）", {
+            version: ver,
+          });
         } else {
           phase = isRequired ? "required" : "available";
           fullText = isRequired

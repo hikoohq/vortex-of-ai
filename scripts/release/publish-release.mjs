@@ -196,16 +196,16 @@ export function buildReleasePayloads(verifiedList, options) {
   }
 
   return verifiedList.map((entry) => {
-    const filename = encodeURIComponent(entry.primary.filename);
     const releaseBase = repo && releaseTag ? `https://github.com/${releaseRepoForApp(repo, entry.appCode)}/releases` : "";
-    const verifiedDownloadUrl = useVerifiedUrls === true ? entry.primary.downloadUrl : undefined;
     const verifiedReleaseUrl = useVerifiedUrls === true ? entry.releaseUrl : undefined;
-    const downloadUrl = normalizedBase
-      ? `${normalizedBase}/${filename}`
-      : (verifiedDownloadUrl ?? (releaseBase ? `${releaseBase}/download/${encodedTag}/${filename}` : ""));
-    if (!downloadUrl) {
-      throw new Error("Supply either --download-base-url or --github-repo + --tag to construct artifact download URLs.");
-    }
+    const artifactUrl = (artifact) => {
+      const filename = encodeURIComponent(artifact.filename);
+      const verifiedUrl = useVerifiedUrls === true ? artifact.downloadUrl : undefined;
+      const url = normalizedBase ? `${normalizedBase}/${filename}`
+        : (verifiedUrl ?? (releaseBase ? `${releaseBase}/download/${encodedTag}/${filename}` : ""));
+      if (!url) throw new Error("Supply either --download-base-url or --github-repo + --tag to construct artifact download URLs.");
+      return url;
+    };
     const effectiveMin = minSupportedVersion || entry.minSupportedVersion || "";
     if (effectiveMin && !isStrictSemver(effectiveMin)) throw new Error("min_supported_version must be strict SemVer.");
     if (effectiveMin && compareSemver(effectiveMin, entry.version) > 0) {
@@ -217,7 +217,8 @@ export function buildReleasePayloads(verifiedList, options) {
       version: entry.version,
       os: entry.os,
       arch: entry.arch,
-      download_url: downloadUrl,
+      format: entry.primary.format,
+      download_url: artifactUrl(entry.primary),
       github_release_url: verifiedReleaseUrl ?? (releaseBase ? `${releaseBase}/tag/${encodedTag}` : ""),
       sha256: entry.primary.sha256,
       file_size: entry.primary.bytes,
@@ -228,6 +229,14 @@ export function buildReleasePayloads(verifiedList, options) {
     if (privPem) {
       payload.signature = signReleasePayload(payload, privPem, pubPem);
     }
+    payload.artifacts = (entry.artifacts ?? [entry.primary]).map((artifact) => ({
+      format: artifact.format,
+      filename: artifact.filename,
+      download_url: artifactUrl(artifact),
+      sha256: artifact.sha256,
+      file_size: artifact.bytes,
+      ...(privPem ? { signature: signReleasePayload({ ...payload, sha256: artifact.sha256 }, privPem, pubPem) } : {}),
+    }));
     return payload;
   });
 }
@@ -303,12 +312,17 @@ async function registerReleases(payloads, { origin, internalSecret }) {
       arch: payload.arch,
     });
     const verify = await httpJson(`${origin}/api/releases/latest?${query.toString()}`);
+    const remoteArtifacts = verify.body?.artifacts;
+    const artifactsMatch = !Array.isArray(remoteArtifacts) || !Array.isArray(payload.artifacts) ||
+      (remoteArtifacts.length === payload.artifacts.length && payload.artifacts.every(artifact => remoteArtifacts.some(remote =>
+        remote?.format === artifact.format && remote.sha256 === artifact.sha256 && (!artifact.signature || remote.signature === artifact.signature))));
     if (
       verify.status !== 200 ||
       !verify.body ||
       verify.body.sha256 !== payload.sha256 ||
       verify.body.version !== payload.version ||
-      (payload.signature && verify.body.signature !== payload.signature)
+      (payload.signature && verify.body.signature !== payload.signature) ||
+      !artifactsMatch
     ) {
       throw new Error(
         `Post-publish verification failed for ${target}: HTTP ${verify.status} ${JSON.stringify(verify.body)}`,

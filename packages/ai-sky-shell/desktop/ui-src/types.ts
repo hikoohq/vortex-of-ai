@@ -20,6 +20,44 @@ import { tr } from "@hikoo-core/ai-weaver-ui";
 export type { QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
 export type MainAppSection = ShellMainSection;
 
+export type DesktopUpdateInstallFormat = "deb" | "tar.gz" | "appimage" | (string & {});
+
+export interface DesktopUpdateRelease {
+  version: string;
+  downloadUrl: string;
+  githubReleaseUrl?: string;
+  sha256: string;
+  fileSize?: number;
+  minSupportedVersion?: string;
+  notesMd?: string;
+  format?: DesktopUpdateInstallFormat;
+}
+
+export interface DesktopUpdateStatus {
+  currentVersion: string;
+  channel: "stable" | "beta";
+  os: string;
+  arch: string;
+  downloadPageUrl: string;
+  status: "idle" | "checking" | "up-to-date" | "update-available" | "update-required" | "unavailable" | "error";
+  latest?: DesktopUpdateRelease;
+  minSupportedVersion?: string;
+  checkedAt?: string;
+  error?: string;
+  downloadState: "idle" | "downloading" | "verified" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath?: string;
+  verifiedSha256?: string;
+  downloadError?: string;
+  installState?: "idle" | "installing" | "error";
+  installError?: string;
+  canAutoInstall?: boolean;
+  installFormat?: DesktopUpdateInstallFormat;
+  availableFormat?: DesktopUpdateInstallFormat;
+  manualChannelUpgradeOnly?: boolean;
+}
+
 export interface ToolEntry {
   id: string;
   title: string;

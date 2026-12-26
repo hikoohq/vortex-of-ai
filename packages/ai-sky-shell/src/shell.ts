@@ -97,7 +97,7 @@ import {
 } from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
-import { defaultClientKeyPath, DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
@@ -680,6 +680,8 @@ export async function launchSkyShell(
         updateService = new DesktopUpdateService({
           currentVersion: resolvedVersion,
           standalonePlugin: options.standalonePlugin,
+          linuxInstallFormat: process.platform === "linux"
+            ? detectLinuxInstallFormat({ execPath: app.getPath("exe"), env: process.env, isPackaged }) : undefined,
           downloadsDir: app.getPath("downloads"),
           clientKeyPath: defaultClientKeyPath(hikooHome),
           egressEndpoint: async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},

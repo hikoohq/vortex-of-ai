@@ -29,6 +29,7 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
+  isSafeHttpsUrl,
   useDefaultWorkspacesDirDraft,
   usePageDraftState,
   usePaperToast,
@@ -42,6 +43,7 @@ import {
   type PaperTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
+  type DesktopUpdateStatus,
   type QuickSwitchShortcut,
   type SendShortcut,
   type StartupLanding,
@@ -134,38 +136,6 @@ interface BackgroundServicesRemoveResult {
 interface NetworkRoutingDoc {
   marketMirrorUrl?: string;
   [key: string]: unknown;
-}
-
-interface DesktopUpdateRelease {
-  version: string;
-  downloadUrl: string;
-  githubReleaseUrl?: string;
-  sha256: string;
-  fileSize?: number;
-  minSupportedVersion?: string;
-  notesMd?: string;
-}
-
-interface DesktopUpdateStatus {
-  currentVersion: string;
-  channel: "stable" | "beta";
-  os: string;
-  arch: string;
-  downloadPageUrl: string;
-  status: "idle" | "checking" | "up-to-date" | "update-available" | "update-required" | "unavailable" | "error";
-  latest?: DesktopUpdateRelease;
-  minSupportedVersion?: string;
-  checkedAt?: string;
-  error?: string;
-  downloadState: "idle" | "downloading" | "verified" | "error";
-  downloadedBytes: number;
-  totalBytes: number;
-  downloadedPath?: string;
-  verifiedSha256?: string;
-  downloadError?: string;
-  installState?: "idle" | "installing" | "error";
-  installError?: string;
-  canAutoInstall?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -1598,16 +1568,67 @@ function SystemUpdatesSettingsTab({
             {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
               updateInfo.latest && (() => {
                 const latest = updateInfo.latest;
+                const isManualChannel = Boolean(updateInfo.manualChannelUpgradeOnly);
+                const upgradeUrl =
+                  (latest.githubReleaseUrl && isSafeHttpsUrl(latest.githubReleaseUrl)
+                    ? latest.githubReleaseUrl.trim()
+                    : undefined) ??
+                  (updateInfo.downloadPageUrl && isSafeHttpsUrl(updateInfo.downloadPageUrl)
+                    ? updateInfo.downloadPageUrl.trim()
+                    : undefined);
                 const hasDownloadError =
-                  updateInfo.downloadState === "error" ||
-                  (updateInfo.downloadState !== "verified" && Boolean(updateInfo.downloadError));
+                  !isManualChannel &&
+                  (updateInfo.downloadState === "error" ||
+                    (updateInfo.downloadState !== "verified" && Boolean(updateInfo.downloadError)));
                 const hasInstallError =
+                  !isManualChannel &&
                   updateInfo.downloadState === "verified" &&
                   (updateInfo.installState === "error" || Boolean(updateInfo.installError));
                 const noteBlocks = latest.notesMd ? parseReleaseNotesBlocks(latest.notesMd) : [];
+                const manualNoticeText =
+                  updateInfo.installFormat === "tar.gz"
+                    ? updateInfo.status === "update-required"
+                      ? tr(
+                          "sky.settings.updateManualChannelRequiredTarGz",
+                          "当前版本低于服务端最低兼容版本（v{min}）。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级至 v{version}。",
+                          {
+                            min: updateInfo.minSupportedVersion ?? latest.version,
+                            version: latest.version,
+                          },
+                        )
+                      : tr(
+                          "sky.settings.updateManualChannelNoticeTarGz",
+                          "发现新版本 v{version}。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级，避免安装 .deb 导致原快捷方式仍启动旧版。",
+                          {
+                            version: latest.version,
+                          },
+                        )
+                    : updateInfo.status === "update-required"
+                      ? tr(
+                          "sky.settings.updateManualChannelRequiredGeneric",
+                          "当前版本低于服务端最低兼容版本（v{min}），且未匹配到本机安装格式（{format}）的直下包，请前往下载页按原安装渠道升级至 v{version}。",
+                          {
+                            min: updateInfo.minSupportedVersion ?? latest.version,
+                            format: updateInfo.installFormat ?? updateInfo.os,
+                            version: latest.version,
+                          },
+                        )
+                      : tr(
+                          "sky.settings.updateManualChannelNoticeGeneric",
+                          "发现新版本 v{version}。当前发布未提供与本机安装格式（{format}）一致的直下包，请前往下载页按原安装渠道升级。",
+                          {
+                            version: latest.version,
+                            format: updateInfo.installFormat ?? updateInfo.os,
+                          },
+                        );
                 return (
                 <>
-                  {hasDownloadError ? (
+                  {isManualChannel ? (
+                    <Notice
+                      tone={updateInfo.status === "update-required" ? "error" : "warn"}
+                      text={manualNoticeText}
+                    />
+                  ) : hasDownloadError ? (
                     <Notice
                       tone="error"
                       text={
@@ -1675,10 +1696,12 @@ function SystemUpdatesSettingsTab({
                       }
                     />
                   )}
-                  <div className="sky-update-meta">
-                    <span>SHA-256: {latest.sha256.slice(0, 16)}…</span>
-                    {latest.fileSize ? <span>{formatBytes(latest.fileSize)}</span> : null}
-                  </div>
+                  {!isManualChannel && latest.sha256 && (
+                    <div className="sky-update-meta">
+                      <span>SHA-256: {latest.sha256.slice(0, 16)}…</span>
+                      {latest.fileSize ? <span>{formatBytes(latest.fileSize)}</span> : null}
+                    </div>
+                  )}
                   {noteBlocks.length > 0 && (
                     <div className="sky-update-notes">
                       {noteBlocks.map((block, idx) =>
@@ -1701,7 +1724,18 @@ function SystemUpdatesSettingsTab({
                     </div>
                   )}
                   <div className="sky-update-toolbar">
-                    {updateInfo.downloadState !== "verified" ? (
+                    {isManualChannel ? (
+                      upgradeUrl ? (
+                        <Button
+                          size="small"
+                          variant="primary"
+                          data-action="update-open-download-page"
+                          onClick={() => void bridge?.openExternal?.(upgradeUrl)}
+                        >
+                          {tr("sky.settings.updateOpenDownloadPageUpgrade", "前往下载页升级")}
+                        </Button>
+                      ) : null
+                    ) : updateInfo.downloadState !== "verified" ? (
                       <Button
                         size="small"
                         variant="primary"
@@ -1758,7 +1792,7 @@ function SystemUpdatesSettingsTab({
                       </>
                     )}
                   </div>
-                  {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
+                  {!isManualChannel && updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
                     <p className="paper-settings-status">
                       {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
                         path: updateInfo.downloadedPath,

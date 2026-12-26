@@ -18,6 +18,13 @@ import { FakeElement, flushMicrotasks, withFakeDom } from "./test/feedback-ui-fi
 
 interface LoadedUpdateUiModule {
   BookShellApp: ComponentType<{ views: ShellViewsBridge | null }>;
+  SettingsView: ComponentType<{
+    active?: boolean;
+    activeTab: string;
+    onTabChange: (tab: string) => void;
+    pathInstalled: boolean;
+    onOpenPath: () => void;
+  }>;
   SHELL_SLOTS: readonly { pageId: string }[];
   formatUpdateFailureReason: (kind: "download" | "install", rawMessage?: string) => string;
   parseReleaseNotesBlocks: (notesMd: string) => Array<{ kind: string; text?: string; items?: string[] }>;
@@ -36,6 +43,7 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
       stdin: {
         contents: [
           'export { BookShellApp } from "./BookShellApp.tsx";',
+          'export { SettingsView } from "./SettingsView.tsx";',
           'export { SHELL_SLOTS } from "./types.ts";',
           'export { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
           'export * from "./i18n.ts";',
@@ -297,6 +305,7 @@ async function mountUpdateShell(
   );
   const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
   const invoked: Array<{ method: string; params: unknown }> = [];
+  const openedExternalUrls: string[] = [];
   const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
   let initialUpdateStatus: Record<string, unknown> = options?.initialUpdateStatus ?? makeUpdatePayload();
 
@@ -342,7 +351,9 @@ async function mountUpdateShell(
     onPreferencesChange: () => () => undefined,
     chooseDirectory: async () => null,
     chooseFile: async () => null,
-    openExternal: async () => undefined,
+    openExternal: async (url: string) => {
+      openedExternalUrls.push(url);
+    },
   };
 
   const emit = (topic: string, payload: unknown) => {
@@ -384,6 +395,7 @@ async function mountUpdateShell(
   return {
     dom,
     invoked,
+    openedExternalUrls,
     emit,
     unmount: async () => {
       try {
@@ -1026,6 +1038,229 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     assert.ok(props.length > 0);
     for (const prop of props) {
       assert.ok(["opacity", "transform"].includes(prop), `infinite animation property must be compositor-only, got ${prop}`);
+    }
+  });
+
+  it("W4-15: guides Linux tar.gz users to original-channel upgrade in pill, banner, and SettingsView without triggering mismatched .deb download", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const manualPayload = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          availableFormat: "deb",
+          manualChannelUpgradeOnly: true,
+          downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "",
+            githubReleaseUrl: "https://github.com/hikoo/releases/tag/v0.1.12",
+            sha256: "",
+            notesMd: "## Highlights\n- Linux channel safeguard",
+          },
+        });
+
+        const { dom, invoked, openedExternalUrls, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: manualPayload,
+        });
+        try {
+          await act(async () => {
+            emit("shell.update.changed", manualPayload);
+            await flushMicrotasks(4);
+          });
+
+          // 1) Topbar capsule displays upgrade-guide label and opens Settings instead of invoking shell.update.download
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
+          assert.match(dom.updateLabelFull.textContent, /查看升级指引/);
+
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks(4);
+          });
+          assert.equal(
+            invoked.some((c) => c.method === "shell.update.download"),
+            false,
+            "clicking pill in manualChannelUpgradeOnly mode must never trigger shell.update.download",
+          );
+
+          // 2) Banner renders tar.gz install.sh guidance, hides update-download-now, and opens release URL
+          const banner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+          assert.ok(banner, "expected update banner");
+          assert.match(banner.textContent, /tar\.gz/);
+          assert.match(banner.textContent, /install\.sh/);
+          assert.equal(
+            banner.findAll((el) => el.getAttribute("data-action") === "update-download-now").length,
+            0,
+            "banner must not show direct download button for mismatched format",
+          );
+          const openDownloadBtn = banner.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
+          assert.ok(openDownloadBtn, "banner should render open-download-page primary CTA");
+          await act(async () => {
+            clickReactElement(openDownloadBtn);
+            await flushMicrotasks();
+          });
+          assert.deepEqual(openedExternalUrls, ["https://github.com/hikoo/releases/tag/v0.1.12"]);
+
+          // 3) English locale verification for manual-channel capsule + banner
+          await act(async () => {
+            i18n.set("en");
+            emit("shell.update.changed", {
+              ...manualPayload,
+              status: "update-required",
+              minSupportedVersion: "0.1.12",
+            });
+            await flushMicrotasks(4);
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "required");
+          assert.match(dom.updateLabelFull.textContent, /Upgrade Guide/);
+          const reqBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+          assert.ok(reqBanner);
+          assert.match(reqBanner.textContent, /original install channel/i);
+        } finally {
+          await unmount();
+        }
+      });
+
+      // 4) SettingsView System tab: hides direct download button and mismatched .deb SHA-256, shows tar.gz install.sh guide + CTA
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ container }) => {
+        const openedUrls: string[] = [];
+        const invoked: string[] = [];
+        const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+        const emitSettingsEvent = (topic: string, payload: unknown) => {
+          for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
+        };
+        const updateStatus: Record<string, unknown> = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          availableFormat: "deb",
+          manualChannelUpgradeOnly: true,
+          downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "",
+            githubReleaseUrl: "https://github.com/hikoo/releases/tag/v0.1.12",
+            sha256: "",
+            notesMd: "- Fix Linux tar.gz upgrade flow",
+          },
+        });
+        const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN" };
+        const bridge: UiBridge = {
+          platform: "linux",
+          invoke: async <T,>(method: string) => {
+            invoked.push(method);
+            if (method === "shell.update.status") return updateStatus as T;
+            if (method === "shell.autostart.get") return { supported: true, enabled: false } as T;
+            if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+            if (method === "shell.macosPermissions.status") {
+              return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
+            }
+            return {} as T;
+          },
+          onEvent: (topic, cb) => {
+            let set = eventHandlers.get(topic);
+            if (!set) {
+              set = new Set();
+              eventHandlers.set(topic, set);
+            }
+            set.add(cb);
+            return () => {
+              set?.delete(cb);
+            };
+          },
+          getPreferences: async () => prefs,
+          setPreferences: async () => prefs,
+          onPreferencesChange: () => () => undefined,
+          chooseDirectory: async () => null,
+          chooseFile: async () => null,
+          openExternal: async (url: string) => {
+            openedUrls.push(url);
+          },
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(mod.SettingsView, {
+                    active: true,
+                    activeTab: "system",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+
+          const appUpdatesRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0];
+          assert.ok(appUpdatesRow, "expected appUpdates row");
+          assert.match(appUpdatesRow.textContent, /tar\.gz/);
+          assert.match(appUpdatesRow.textContent, /install\.sh/);
+          assert.doesNotMatch(appUpdatesRow.textContent, /下载并校验安装包/);
+          assert.equal(
+            appUpdatesRow.findAll((el) => el.className.includes("sky-update-meta")).length,
+            0,
+            "must not display mismatched .deb SHA-256 metadata in manualChannelUpgradeOnly mode",
+          );
+          const upgradeBtn = appUpdatesRow.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
+          assert.ok(upgradeBtn, "expected primary open-download-page upgrade button");
+          assert.match(upgradeBtn.textContent, /前往下载页升级/);
+
+          await act(async () => {
+            clickReactElement(upgradeBtn);
+            await flushMicrotasks();
+          });
+          assert.deepEqual(openedUrls, ["https://github.com/hikoo/releases/tag/v0.1.12"]);
+          assert.equal(invoked.includes("shell.update.download"), false);
+
+          // Control case: matched tar.gz artifact arrives via live event -> shows download CTA and SHA-256
+          await act(async () => {
+            emitSettingsEvent(
+              "shell.update.changed",
+              makeUpdatePayload({
+                os: "linux",
+                arch: "x64",
+                status: "update-available",
+                currentVersion: "0.1.11",
+                installFormat: "tar.gz",
+                availableFormat: "tar.gz",
+                manualChannelUpgradeOnly: false,
+                latest: {
+                  version: "0.1.12",
+                  downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+                  sha256: "e".repeat(64),
+                  fileSize: 80 * 1024 * 1024,
+                  format: "tar.gz",
+                },
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          const refreshedRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0]!;
+          assert.match(refreshedRow.textContent, /下载并校验安装包/);
+          assert.equal(refreshedRow.findAll((el) => el.className.includes("sky-update-meta")).length, 1);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });

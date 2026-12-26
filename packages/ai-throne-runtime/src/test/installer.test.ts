@@ -494,6 +494,41 @@ test("cold startup verifies bundles and respects disable and uninstall across re
   assert.deepEqual(JSON.parse(await readFile(join(f.home, "bundled-dismissed.json"), "utf8")), []);
 });
 
+test("W4-13 a rolled-back bundled release stays dismissed across enable and restart", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.test-bundled-rollback";
+  await mkdir(bundle);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  let control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+
+  const declined = await packRelease(bundle, id, "1.1.0", f.official.privateKey);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  await control.setPluginEnabled({ id, enabled: false });
+  await control.setPluginEnabled({ id, enabled: true });
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+
+  await control.installPlugin(declined);
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+  const registry = JSON.parse(await readFile(join(f.home, "registry.json"), "utf8"));
+  assert.equal(registry[id].dismissedReleases, undefined);
+
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  const repaired = await packRelease(bundle, id, "1.1.0", f.official.privateKey, undefined,
+    `() => ({ methods: { probe: () => "1.1.0 repaired" } })`);
+  assert.notEqual(repaired.signature.sha256, declined.signature.sha256);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.1.0 repaired");
+
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  await packRelease(bundle, id, "1.2.0", f.official.privateKey);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.2.0");
+});
+
 test("shipped channel plugins show inventory metadata and only install on request", async t => {
   const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-discord";
   await mkdir(bundle);

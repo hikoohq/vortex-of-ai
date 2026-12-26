@@ -126,6 +126,7 @@ interface ShellUpdateState {
   sha256?: string;
   minSupportedVersion?: string;
   downloadPageUrl?: string;
+  githubReleaseUrl?: string;
   downloadState: "idle" | "downloading" | "verified" | "error";
   downloadedBytes: number;
   totalBytes: number;
@@ -133,13 +134,16 @@ interface ShellUpdateState {
   installState: "idle" | "installing" | "error";
   installError?: string;
   canAutoInstall?: boolean;
+  installFormat?: string;
+  availableFormat?: string;
+  manualChannelUpgradeOnly?: boolean;
 }
 
 interface ShellUpdateEventPayload {
   currentVersion?: string;
   channel?: string;
   status?: string;
-  latest?: { version?: string; minSupportedVersion?: string; sha256?: string };
+  latest?: { version?: string; minSupportedVersion?: string; sha256?: string; githubReleaseUrl?: string; format?: string };
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   downloadState?: string;
@@ -149,6 +153,9 @@ interface ShellUpdateEventPayload {
   installState?: string;
   installError?: string;
   canAutoInstall?: boolean;
+  installFormat?: string;
+  availableFormat?: string;
+  manualChannelUpgradeOnly?: boolean;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -176,6 +183,7 @@ function buildShellUpdateState(
     sha256: sha256 ?? fallback?.sha256,
     minSupportedVersion: next.minSupportedVersion ?? next.latest?.minSupportedVersion ?? fallback?.minSupportedVersion,
     downloadPageUrl: next.downloadPageUrl ?? fallback?.downloadPageUrl,
+    githubReleaseUrl: next.latest?.githubReleaseUrl ?? fallback?.githubReleaseUrl,
     downloadState: normalizeUpdateDownloadState(next.downloadState),
     downloadedBytes:
       typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes)
@@ -189,6 +197,13 @@ function buildShellUpdateState(
     installState: normalizeUpdateInstallState(next.installState),
     installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
     canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : fallback?.canAutoInstall,
+    installFormat: typeof next.installFormat === "string" && next.installFormat ? next.installFormat : fallback?.installFormat,
+    availableFormat:
+      typeof next.availableFormat === "string" && next.availableFormat ? next.availableFormat : fallback?.availableFormat,
+    manualChannelUpgradeOnly:
+      typeof next.manualChannelUpgradeOnly === "boolean"
+        ? next.manualChannelUpgradeOnly
+        : fallback?.manualChannelUpgradeOnly,
   };
 }
 
@@ -849,10 +864,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         const version = normalizeUpdateVersion(next.latest?.version);
         const sha256 = normalizeUpdateSha256(next.latest?.sha256);
         const required = next.status === "update-required";
+        const isManualChannel = Boolean(next.manualChannelUpgradeOnly);
         lastUpdateVersionRef.current = version ?? null;
-        syncArtifactKey(`${nextChannel ?? ""}:${version ?? ""}:${sha256 ?? ""}`);
+        syncArtifactKey(`${nextChannel ?? ""}:${version ?? ""}:${sha256 ?? ""}:${isManualChannel ? "manual" : "auto"}`);
         setUpdateState(buildShellUpdateState(next.status, nextChannel, version, sha256, next));
-        const notifKey = `${next.status}:${version ?? ""}:${next.minSupportedVersion ?? ""}`;
+        const notifKey = `${next.status}:${version ?? ""}:${next.minSupportedVersion ?? ""}:${isManualChannel ? "manual" : "auto"}`;
         if (lastUpdateNotifKeyRef.current !== notifKey) {
           lastUpdateNotifKeyRef.current = notifKey;
           const actions: Array<
@@ -861,25 +877,46 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           > = [
             {
               kind: "navigate",
-              label: tr("sky.update.bannerGoSettings", "前往更新"),
+              label: isManualChannel
+                ? tr("sky.update.bannerManualChannelBtn", "查看升级指引")
+                : tr("sky.update.bannerGoSettings", "前往更新"),
               payload: { pageId: "settings", tab: "system" },
             },
           ];
-          if (next.downloadPageUrl && isSafeHttpsUrl(next.downloadPageUrl)) {
+          const externalUrl =
+            (isManualChannel && next.latest?.githubReleaseUrl && isSafeHttpsUrl(next.latest.githubReleaseUrl)
+              ? next.latest.githubReleaseUrl.trim()
+              : undefined) ??
+            (next.downloadPageUrl && isSafeHttpsUrl(next.downloadPageUrl) ? next.downloadPageUrl.trim() : undefined);
+          if (externalUrl) {
             actions.push({
               kind: "open-external",
               label: tr("sky.update.bannerDownloadPage", "下载页"),
-              url: next.downloadPageUrl.trim(),
+              url: externalUrl,
             });
           }
-          const copy = required
-            ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
-                min: next.minSupportedVersion ?? version ?? "",
-                version: version ?? "",
-              })
-            : tr("sky.update.bannerAvailable", "发现 Hikoo 新版本 v{version}，可一键下载并自动校验后安装。", {
-                version: version ?? "",
-              });
+          const copy = isManualChannel
+            ? required
+              ? tr("sky.update.bannerManualChannelRequired", "当前客户端低于最低兼容版本（v{min}），请按原安装渠道前往下载页升级至 v{version}。", {
+                  min: next.minSupportedVersion ?? version ?? "",
+                  version: version ?? "",
+                })
+              : next.installFormat === "tar.gz"
+                ? tr("sky.update.bannerManualChannelTarGz", "发现新版本 v{version}，当前为 Linux tar.gz 安装，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级。", {
+                    version: version ?? "",
+                  })
+                : tr("sky.update.bannerManualChannelAvailable", "发现新版本 v{version}，请按原安装渠道（{format}）前往下载页原地升级。", {
+                    version: version ?? "",
+                    format: next.installFormat ?? "",
+                  })
+            : required
+              ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+                  min: next.minSupportedVersion ?? version ?? "",
+                  version: version ?? "",
+                })
+              : tr("sky.update.bannerAvailable", "发现 Hikoo 新版本 v{version}，可一键下载并自动校验后安装。", {
+                  version: version ?? "",
+                });
           void bridge
             .invoke("notifications.upsert", {
               dedupKey,
@@ -1004,7 +1041,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const handleUpdatePillAction = useCallback(() => {
     const cur = updateStateRef.current;
     if (!cur) return;
-    if (cur.downloadState === "error" || cur.installState === "error") {
+    if (cur.manualChannelUpgradeOnly || cur.downloadState === "error" || cur.installState === "error") {
       handleOpenSettingsUpdates();
       return;
     }
@@ -1039,6 +1076,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       totalBytes: updateState.totalBytes,
       installState: updateState.installState,
       canAutoInstall: updateState.canAutoInstall,
+      manualChannelUpgradeOnly: updateState.manualChannelUpgradeOnly,
     };
   }, [updateState]);
 
@@ -2324,42 +2362,64 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         updateState &&
         (() => {
           const required = updateState.status === "update-required";
+          const isManualChannel = Boolean(updateState.manualChannelUpgradeOnly);
+          const manualUpgradeUrl =
+            (updateState.githubReleaseUrl && isSafeHttpsUrl(updateState.githubReleaseUrl)
+              ? updateState.githubReleaseUrl.trim()
+              : undefined) ??
+            (updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl)
+              ? updateState.downloadPageUrl.trim()
+              : undefined);
           const version = updateState.version ?? updateState.minSupportedVersion ?? "";
           const pct = computeUpdateDownloadPercent(updateState.downloadedBytes, updateState.totalBytes);
-          const isDownloadError = updateState.downloadState === "error";
-          const isInstallError = !isDownloadError && updateState.installState === "error";
+          const isDownloadError = !isManualChannel && updateState.downloadState === "error";
+          const isInstallError = !isManualChannel && !isDownloadError && updateState.installState === "error";
           const isError = isDownloadError || isInstallError;
-          const isInstalling = updateState.installState === "installing";
-          const isReady = !isError && !isInstalling && updateState.downloadState === "verified";
-          const isDownloading = !isError && !isInstalling && updateState.downloadState === "downloading";
+          const isInstalling = !isManualChannel && updateState.installState === "installing";
+          const isReady = !isManualChannel && !isError && !isInstalling && updateState.downloadState === "verified";
+          const isDownloading = !isManualChannel && !isError && !isInstalling && updateState.downloadState === "downloading";
           const errorReason = isError
             ? formatUpdateFailureReason(
                 isInstallError ? "install" : "download",
                 isInstallError ? updateState.installError : updateState.downloadError,
               )
             : "";
-          const copy = isError
-            ? tr("sky.update.bannerFailed", "Hikoo v{version} 更新失败：{reason}", {
-                version,
-                reason: errorReason,
-              })
-            : required
-              ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+          const copy = isManualChannel
+            ? required
+              ? tr("sky.update.bannerManualChannelRequired", "当前客户端低于最低兼容版本（v{min}），请按原安装渠道前往下载页升级至 v{version}。", {
                   min: updateState.minSupportedVersion ?? version,
                   version,
                 })
-              : isReady
-                ? tr("sky.update.bannerReady", "Hikoo v{version} 已准备就绪，点击立即重启更新。", {
+              : updateState.installFormat === "tar.gz"
+                ? tr("sky.update.bannerManualChannelTarGz", "发现新版本 v{version}，当前为 Linux tar.gz 安装，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级。", {
                     version,
                   })
-                : isDownloading
-                  ? tr("sky.update.bannerDownloading", "正在下载 Hikoo v{version}{progress}…", {
+                : tr("sky.update.bannerManualChannelAvailable", "发现新版本 v{version}，请按原安装渠道（{format}）前往下载页原地升级。", {
+                    version,
+                    format: updateState.installFormat ?? "",
+                  })
+            : isError
+              ? tr("sky.update.bannerFailed", "Hikoo v{version} 更新失败：{reason}", {
+                  version,
+                  reason: errorReason,
+                })
+              : required
+                ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+                    min: updateState.minSupportedVersion ?? version,
+                    version,
+                  })
+                : isReady
+                  ? tr("sky.update.bannerReady", "Hikoo v{version} 已准备就绪，点击立即重启更新。", {
                       version,
-                      progress: pct !== null ? ` (${pct}%)` : "",
                     })
-                  : tr("sky.update.bannerAvailableCompact", "发现新版本 v{version}，点击立即下载并自动校验更新。", {
-                      version,
-                    });
+                  : isDownloading
+                    ? tr("sky.update.bannerDownloading", "正在下载 Hikoo v{version}{progress}…", {
+                        version,
+                        progress: pct !== null ? ` (${pct}%)` : "",
+                      })
+                    : tr("sky.update.bannerAvailableCompact", "发现新版本 v{version}，点击立即下载并自动校验更新。", {
+                        version,
+                      });
           const bannerClasses = [
             "sky-update-banner",
             required ? "is-required" : "is-available",
@@ -2377,7 +2437,27 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             >
               <span className="sky-update-banner-copy">{copy}</span>
               <div className="sky-update-banner-actions">
-                {isError ? (
+                {isManualChannel ? (
+                  manualUpgradeUrl ? (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="update-open-download-page"
+                      onClick={() => void bridge?.openExternal?.(manualUpgradeUrl)}
+                    >
+                      {tr("sky.settings.updateOpenDownloadPageUpgrade", "前往下载页升级")}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="update-open-settings"
+                      onClick={handleOpenSettingsUpdates}
+                    >
+                      {tr("sky.update.bannerManualChannelBtn", "查看升级指引")}
+                    </Button>
+                  )
+                ) : isError ? (
                   <Button
                     size="small"
                     variant="primary"
@@ -2415,17 +2495,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                       : tr("sky.update.bannerUpdateNow", "立即更新")}
                   </Button>
                 )}
-                {!isError && (
+                {!isError && !(isManualChannel && !manualUpgradeUrl) && (
                   <Button
                     size="small"
                     variant="quiet"
                     data-action="update-open-settings"
                     onClick={handleOpenSettingsUpdates}
                   >
-                    {tr("sky.update.bannerNotesSettings", "更新说明")}
+                    {isManualChannel
+                      ? tr("sky.update.bannerManualChannelBtn", "查看升级指引")
+                      : tr("sky.update.bannerNotesSettings", "更新说明")}
                   </Button>
                 )}
-                {required && updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl) && (
+                {!isManualChannel && required && updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl) && (
                   <Button
                     size="small"
                     variant="quiet"

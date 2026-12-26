@@ -580,6 +580,26 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "发现新版本 v{version}，可一键下载并自动校验后安装。",
     en: "Version v{version} is available. Download and verify it automatically before installing.",
   },
+  "sky.settings.updateManualChannelNoticeTarGz": {
+    "zh-CN": "发现新版本 v{version}。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级，避免安装 .deb 导致原快捷方式仍启动旧版。",
+    en: "Version v{version} is available. This app was installed via the Linux tar.gz script and no matching tar.gz package was returned. Download the -installer.tar.gz archive from the download page and run install.sh to upgrade in place (installing .deb separately will leave your existing shortcut launching the old version).",
+  },
+  "sky.settings.updateManualChannelRequiredTarGz": {
+    "zh-CN": "当前版本低于服务端最低兼容版本（v{min}）。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}). Because it was installed via the Linux tar.gz script and no matching tar.gz package was returned, download -installer.tar.gz from the download page and run install.sh to upgrade in place to v{version}.",
+  },
+  "sky.settings.updateManualChannelNoticeGeneric": {
+    "zh-CN": "发现新版本 v{version}。当前发布未提供与本机安装格式（{format}）一致的直下包，请前往下载页按原安装渠道升级。",
+    en: "Version v{version} is available, but no direct package matching your install format ({format}) was provided. Use the download page to upgrade via your original install channel.",
+  },
+  "sky.settings.updateManualChannelRequiredGeneric": {
+    "zh-CN": "当前版本低于服务端最低兼容版本（v{min}），且未匹配到本机安装格式（{format}）的直下包，请前往下载页按原安装渠道升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}), and no direct package matching your install format ({format}) was provided. Use the download page to upgrade to v{version} via your original install channel.",
+  },
+  "sky.settings.updateOpenDownloadPageUpgrade": {
+    "zh-CN": "前往下载页升级",
+    en: "Open Download Page to Upgrade",
+  },
   "sky.settings.updateAvailableDownloadFailed": {
     "zh-CN": "更新至 v{version} 失败：{reason}",
     en: "Updating to v{version} failed: {reason}",
@@ -622,6 +642,22 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.bannerAvailableCompact": {
     "zh-CN": "发现新版本 v{version}，点击立即下载并自动校验更新。",
     en: "Hikoo v{version} is available. Click to download and verify automatically.",
+  },
+  "sky.update.bannerManualChannelAvailable": {
+    "zh-CN": "发现新版本 v{version}，请按原安装渠道（{format}）前往下载页原地升级。",
+    en: "Hikoo v{version} is available. Upgrade via the download page using your original install channel ({format}).",
+  },
+  "sky.update.bannerManualChannelTarGz": {
+    "zh-CN": "发现新版本 v{version}，当前为 Linux tar.gz 安装，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级。",
+    en: "Hikoo v{version} is available. Download -installer.tar.gz from the download page and run install.sh to upgrade your tar.gz install in place.",
+  },
+  "sky.update.bannerManualChannelRequired": {
+    "zh-CN": "当前客户端低于最低兼容版本（v{min}），请按原安装渠道前往下载页升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}). Upgrade to v{version} via the download page using your original install channel.",
+  },
+  "sky.update.bannerManualChannelBtn": {
+    "zh-CN": "查看升级指引",
+    en: "Upgrade Guide",
   },
   "sky.update.bannerDownloading": {
     "zh-CN": "正在下载 Hikoo v{version}{progress}…",
@@ -694,6 +730,18 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.pillErrorTitle": {
     "zh-CN": "更新失败，点击前往「设置 → 系统与更新」查看详情并重试",
     en: "Update failed; open Settings → System & Updates for details and retry",
+  },
+  "sky.update.pillManualChannel": {
+    "zh-CN": "发现新版本 v{version} · 查看升级指引",
+    en: "New v{version} · Upgrade Guide",
+  },
+  "sky.update.pillManualChannelRequired": {
+    "zh-CN": "强制更新 v{version} · 查看升级指引",
+    en: "Required v{version} · Upgrade Guide",
+  },
+  "sky.update.pillManualChannelTitle": {
+    "zh-CN": "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）",
+    en: "Open Settings → System & Updates for original-channel upgrade instructions (v{version})",
   },
   "sky.settings.tabHarnessFallback": { "zh-CN": "本机引擎兜底", en: "Local Engines Fallback" },
   "sky.settings.harnessFallbackTitle": { "zh-CN": "本机 AI 引擎", en: "Local AI Engines" },

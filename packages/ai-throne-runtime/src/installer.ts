@@ -81,7 +81,17 @@ interface RecordOfPlugin {
   activeVersion: string;
   activeTarget: string;
   versions: InstalledRelease[];
+  dismissedReleases?: ReleaseIdentity[];
 }
+
+type ReleaseIdentity = Pick<InstalledRelease, "version" | "target" | "sha256">;
+type ReleaseSelection = "explicit" | ReleaseIdentity;
+type ActivationOptions = {
+  bundled?: boolean;
+  runtimeTarget?: string;
+  onCommitted?: () => void;
+  selection?: ReleaseSelection;
+};
 
 export type MarketExecutableType = "channel" | "harness_adapter";
 type ActivePlugin = { version: string; target?: string; sha256?: string } | null;
@@ -731,13 +741,20 @@ export class PluginInstaller {
         : undefined;
       let refreshBundledOfficial = recoverBundled && !!prior && prev?.activeVersion === version && prev.activeTarget === target;
       if (bundled && !recoverBundled) {
+        const dismissed = prev?.dismissedReleases;
+        if (dismissed?.some(row => isDeepStrictEqual(row, releaseIdentity(signed)))) return;
         if (activeVersion && semver.gte(activeVersion, version)) {
           if (!this.isOfficial(id) || !prior || prev?.activeVersion !== version || prev.activeTarget !== target) return;
           if ((await readJsonFile<string[]>(this.dismissedFile, [])).includes(id)) return;
           const metadata = join(this.directory(id, prior), releaseMetadata);
           if (await recordedSignatureStatus(metadata, id, prior, pem) === "verified") return;
           refreshBundledOfficial = true;
-        } else if ((await readJsonFile<string[]>(this.dismissedFile, [])).includes(id)) return;
+        } else {
+          if ((await readJsonFile<string[]>(this.dismissedFile, [])).includes(id)) return;
+          // A fixed archive for a previously declined version may replace its retained copy.
+          refreshBundledOfficial = this.isOfficial(id) && !!prior &&
+            !!dismissed?.some(row => isDeepStrictEqual(row, releaseIdentity(prior)));
+        }
       }
       if (activeVersion && semver.lt(version, activeVersion))
         throw failedPrecondition("Use explicit rollback for older versions.", { code: "PLUGIN_DOWNGRADE_BLOCKED" });
@@ -764,7 +781,12 @@ export class PluginInstaller {
           }
         }
         if (!refreshBundledOfficial && prior && prev?.activeVersion === version && prev.activeTarget === target) {
-          if (!bundled) await this.writer.run(() => this.markDismissed(id, false));
+          if (!bundled) await this.writer.run(async () => {
+            if (prev.dismissedReleases?.some(row => semver.lte(row.version, version))) {
+              await this.recordRelease(id, prior, enabled, "explicit");
+            }
+            await this.markDismissed(id, false);
+          });
           if (id === telegramPluginId) await this.resumeTelegram();
           await this.pruneOldVersions(id);
           return release;
@@ -786,7 +808,8 @@ export class PluginInstaller {
         await writeJsonAtomic(join(stage, releaseMetadata), { ...signed, ...(community ? { signerSpkiSha256: community.signerSpkiSha256 } : {}) });
         await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
         if (refreshBundledOfficial) {
-          await this.replaceBundledRelease(m, release, stage, dest, join(temp, "backup"), enabled, () => { preserveBackup = true; });
+          await this.replaceBundledRelease(m, release, stage, dest, join(temp, "backup"), enabled,
+            () => { preserveBackup = true; }, recoverBundled ? "explicit" : undefined);
           return release;
         }
         const existing = await readJsonFile<ReleaseSignature>(join(dest, releaseMetadata));
@@ -794,7 +817,10 @@ export class PluginInstaller {
           if (existing.sha256 !== sha256 || existing.signature !== signed.signature)
             throw conflict("Immutable plugin directory exists.");
         } else await publishDirectory(stage, dest);
-        await this.activate(m, release, enabled, bundled, community?.community.release.target_id ?? market?.runtimeTarget);
+        await this.activate(m, release, enabled, {
+          bundled, runtimeTarget: community?.community.release.target_id ?? market?.runtimeTarget,
+          selection: !bundled || recoverBundled ? "explicit" : undefined,
+        });
         await this.pruneOldVersions(id);
         if (!bundled) await this.writer.run(() => this.markDismissed(id, false));
         return release;
@@ -805,7 +831,7 @@ export class PluginInstaller {
   }
   private async replaceBundledRelease(
     m: PluginManifest, release: InstalledRelease, stage: string, dest: string, backup: string,
-    enabled: boolean, preserveBackup: () => void,
+    enabled: boolean, preserveBackup: () => void, selection?: ReleaseSelection,
   ) {
     const id = m.id;
     const resolvedDest = resolve(dest);
@@ -835,7 +861,9 @@ export class PluginInstaller {
       }
       await publishDirectory(stage, dest);
       published = true;
-      await this.activate(m, release, enabled, true, undefined, () => { registryCommitted = true; });
+      await this.activate(m, release, enabled, {
+        bundled: true, selection, onCommitted: () => { registryCommitted = true; },
+      });
     } catch (error) {
       if (!registryCommitted) {
         try {
@@ -913,11 +941,22 @@ export class PluginInstaller {
     await writeJsonAtomic(this.registry, next);
     this.state = next;
   }
-  private async recordRelease(id: string, v: InstalledRelease, enabled: boolean) {
-    const versions = this.installedRecord(id)?.versions ?? [];
+  private async recordRelease(id: string, v: InstalledRelease, enabled: boolean, selection?: ReleaseSelection) {
+    const record = this.installedRecord(id);
+    const versions = record?.versions ?? [];
+    let dismissedReleases = record?.dismissedReleases ?? [];
+    if (selection === "explicit") {
+      dismissedReleases = dismissedReleases.filter(row => semver.gt(row.version, v.version));
+    } else if (selection) {
+      dismissedReleases = dismissedReleases.filter(row => !isDeepStrictEqual(row, selection));
+      dismissedReleases.push(selection);
+      dismissedReleases = dismissedReleases.filter(row => semver.gt(row.version, v.version) ||
+        (semver.eq(row.version, v.version) && row.sha256 !== v.sha256));
+    }
     const sameRelease = (row: InstalledRelease) => row.version === v.version && row.target === v.target;
     await this.writeRegistry({ ...this.state, [id]: {
       activeVersion: v.version, activeTarget: v.target, enabled,
+      ...(dismissedReleases.length ? { dismissedReleases } : {}),
       versions: versions.some(sameRelease)
         ? versions.map(row => sameRelease(row) && row.sha256 !== v.sha256 ? { ...row, sha256: v.sha256 } : row)
         : [...versions, v],
@@ -925,12 +964,12 @@ export class PluginInstaller {
     this.loadErrors.delete(id);
   }
   private async activate(
-    m: PluginManifest, v: InstalledRelease, enabled = true, bundled = false,
-    runtimeTarget?: string, onCommitted?: () => void,
+    m: PluginManifest, v: InstalledRelease, enabled = true,
+    { bundled, runtimeTarget, onCommitted, selection }: ActivationOptions = {},
   ) {
     if (bundled || !enabled) {
       await this.writer.run(async () => {
-        await this.recordRelease(m.id, v, enabled);
+        await this.recordRelease(m.id, v, enabled, selection);
         onCommitted?.();
       });
       if (enabled) {
@@ -949,7 +988,7 @@ export class PluginInstaller {
         (instance) =>
           this.writer.run(async () => {
             const activate = await this.prepare?.(m, instance, runtimeTarget);
-            await this.recordRelease(m.id, v, true);
+            await this.recordRelease(m.id, v, true, selection);
             onCommitted?.();
             return activate;
           }),
@@ -970,8 +1009,11 @@ export class PluginInstaller {
         if (!installedCommunity(v)) throw forbidden("Historical release is missing its approved community origin.");
         await this.requireRunnableCommunity(v);
       }
-      if (!isDeepStrictEqual(this.activeRelease(id), releaseIdentity(v))) {
-        await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, false, v.community?.release.target_id);
+      const previous = this.installedActive(id);
+      if (!previous || !isDeepStrictEqual(releaseIdentity(previous), releaseIdentity(v))) {
+        await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, {
+          runtimeTarget: v.community?.release.target_id, selection: previous && releaseIdentity(previous),
+        });
       } else if (id === telegramPluginId) await this.resumeTelegram();
       return v;
     });

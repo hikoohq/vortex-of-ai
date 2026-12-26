@@ -4,17 +4,17 @@ import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type ClientRequest, type IncomingMessage, type RequestOptions as HttpRequestOptions, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type RequestOptions } from "node:https";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { connect as connectTcp, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { unavailable } from "@hikoo-core/ai-law-contracts";
 import { probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { configureProcessLogFile, PlatformAccountGateway, SecretVault } from "@hikoo-core/ai-throne-runtime";
-import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
+import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, detectLinuxInstallFormat, installMacosDmgUpdate, isValidFullSemver,
   loadOrCreateClientKey, sweepMacosUpdateStaging, verifyNativeInstallerSignature, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 
 function isolateHikooHome(t: TestContext, homeDir: string): void {
@@ -410,13 +410,23 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
 async function localUpdates(
   t: TestContext,
   respond: (url: URL, req: IncomingMessage, res: ServerResponse) => void,
+  useLocalSocket = false,
 ): Promise<DesktopUpdateServiceOptions & { origin: string }> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-update-race-")));
+  const root = await mkdtemp(join(tmpdir(), "hikoo-update-race-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const downloadsDir = join(root, "Test User", "下载");
   const server = createServer((req, res) => respond(new URL(req.url ?? "/", origin), req, res));
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  if (useLocalSocket) {
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(root)}` : join(root, "http.sock");
+    const http = createRequire(import.meta.url)("node:http") as typeof import("node:http");
+    const original = http.request;
+    const routed = t.mock.method(http, "request", (url: URL, options: HttpRequestOptions, callback: (res: IncomingMessage) => void) =>
+      original(url, { ...options, socketPath, agent: false }, callback));
+    syncBuiltinESMExports();
+    t.after(() => { routed.mock.restore(); syncBuiltinESMExports(); });
+    await once(server.listen(socketPath), "listening");
+  } else await once(server.listen(0, "127.0.0.1"), "listening");
+  const origin = useLocalSocket ? "http://127.0.0.1" : `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
   return {
     currentVersion: "0.1.6", origin, channel: "stable", platform: "darwin", arch: "arm64",
@@ -436,6 +446,122 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test("W4-15 Linux package detection follows the XDG installer layout and launcher symlinks", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-linux-install-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const data = join(root, "data"), userShare = join(root, "home", ".local", "share");
+  const install = async (path: string, marker = false) => {
+    await mkdir(join(path, "app"), { recursive: true });
+    const exe = join(path, "app", "Hikoo");
+    await writeFile(exe, "fixture executable");
+    if (marker) await writeFile(join(path, "install.sh"), "#!/bin/sh\n");
+    return exe;
+  };
+  const launcher = join(root, "Hikoo"), dataAlias = join(root, "xdg-data");
+  await symlink(await install(join(data, "hikoo", "hikoo"), true), launcher);
+  await symlink(data, dataAlias, "dir");
+  const env = { HOME: join(root, "home"), XDG_DATA_HOME: dataAlias };
+  assert.equal(detectLinuxInstallFormat({ execPath: launcher, env, isPackaged: true }), "tar.gz");
+  assert.equal(detectLinuxInstallFormat({ execPath: await install(join(data, "com.hikoohq.desktop")), env, isPackaged: true }), "tar.gz");
+  assert.equal(detectLinuxInstallFormat({ execPath: await install(join(userShare, "hikoo", "hikoo")),
+    env: { ...env, XDG_DATA_HOME: "relative" }, isPackaged: true }), "tar.gz");
+  assert.equal(detectLinuxInstallFormat({ execPath: await install(join(root, "custom"), true), env, isPackaged: true }), "tar.gz");
+  assert.equal(detectLinuxInstallFormat({ execPath: "/opt/Hikoo/hikoo", env, isPackaged: true }), "deb");
+  assert.equal(detectLinuxInstallFormat({ execPath: "/usr/bin/node", env, isPackaged: false }), undefined);
+  assert.equal(detectLinuxInstallFormat({ execPath: launcher, env: { ...env, APPIMAGE: "/media/Hikoo.AppImage" }, isPackaged: true }), "appimage");
+});
+
+test("W4-15 a tar.gz install selects and verifies the matching Linux artifact", async t => {
+  const bytes = Buffer.from("tar.gz installer");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const version = "0.1.7";
+  const unsigned = { appCode: "desktop-main", channel: "stable" as const, version, os: "linux", arch: "x64" };
+  const artifact = (origin: string, filename: string, content: Buffer) => {
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    return { download_url: `${origin}/${filename}`, file_size: content.length, sha256,
+      signature: cryptoSign(null, buildReleaseSignaturePayload(unsigned, sha256), privateKey).toString("base64") };
+  };
+  const requests: string[] = [];
+  let tampered = true;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/api/releases/latest") {
+      requests.push(url.searchParams.get("format") ?? "");
+      const deb = artifact(url.origin, "Hikoo.deb", Buffer.from("deb installer"));
+      const tar = artifact(url.origin, "Hikoo-installer.tar.gz", bytes);
+      res.end(JSON.stringify({ version, format: "deb", ...deb, artifacts: [{
+        format: "tar.gz", ...tar, signature: tampered ? deb.signature : tar.signature,
+      }] }));
+      return;
+    }
+    requests.push(url.pathname);
+    res.end(url.pathname.endsWith(".tar.gz") ? bytes : Buffer.from("deb installer"));
+  }, true);
+  const service = new DesktopUpdateService({ ...options, linuxInstallFormat: "tar.gz", platform: "linux", arch: "x64",
+    releasePublicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString() });
+  const checked = await service.checkForUpdates();
+  assert.equal(checked.latest?.downloadUrl, `${options.origin}/Hikoo-installer.tar.gz`);
+  assert.equal(checked.latest?.fileSize, bytes.length);
+  await assert.rejects(service.downloadVerifiedUpdate(), /Ed25519 release signature/);
+  tampered = false;
+  const current = await service.checkForUpdates();
+  assert.equal(current.downloadState, "idle");
+  const downloaded = await service.downloadVerifiedUpdate();
+  assert.equal(downloaded.downloadState, "verified");
+  assert.deepEqual(await readFile(downloaded.downloadedPath!), bytes);
+  assert.deepEqual(requests, ["tar.gz", "/Hikoo-installer.tar.gz", "tar.gz", "/Hikoo-installer.tar.gz"]);
+});
+
+test("W4-15 a deb-only response keeps release notes and rejects download for a tar.gz install", async t => {
+  const requests: string[] = [];
+  const options = await localUpdates(t, (url, _req, res) => {
+    requests.push(url.pathname);
+    const bytes = Buffer.from("installer");
+    res.end(JSON.stringify({ ...fixtureRelease(url.origin, "0.1.7", bytes),
+      download_url: `${url.origin}/Hikoo.deb`, github_release_url: `${url.origin}/releases/0.1.7`, notes_md: "Release notes",
+    }));
+  }, true);
+  const service = new DesktopUpdateService({ ...options, linuxInstallFormat: "tar.gz", platform: "linux" });
+  const state = await service.checkForUpdates();
+  assert.equal(state.status, "update-available");
+  assert.equal(state.manualChannelUpgradeOnly, true);
+  assert.equal(state.installFormat, "tar.gz");
+  assert.equal(state.availableFormat, "deb");
+  assert.equal(state.latest?.version, "0.1.7");
+  assert.equal(state.latest?.githubReleaseUrl, `${options.origin}/releases/0.1.7`);
+  assert.equal(state.latest?.notesMd, "Release notes");
+  assert.equal(state.latest?.downloadUrl, "");
+  await assert.rejects(service.downloadVerifiedUpdate(), { code: "FAILED_PRECONDITION" });
+  assert.deepEqual(requests, ["/api/releases/latest"]);
+});
+
+test("W4-15 withdrawing the matching artifact cancels a download already in progress", { timeout: 10_000 }, async t => {
+  const started = deferred<void>();
+  const bytes = Buffer.from("installer");
+  let hasArchive = true;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/api/releases/latest") {
+      const release = fixtureRelease(url.origin, "0.1.7", bytes);
+      res.end(JSON.stringify({ ...release, download_url: `${url.origin}/Hikoo.deb`, artifacts: hasArchive ? [{
+        ...release, format: "tar.gz", download_url: `${url.origin}/Hikoo.tar.gz`,
+      }] : [] }));
+    } else {
+      res.writeHead(200).write(bytes.subarray(0, 1));
+      started.resolve();
+    }
+  }, true);
+  const service = new DesktopUpdateService({ ...options, platform: "linux", linuxInstallFormat: "tar.gz" });
+  await service.checkForUpdates();
+  const pending = assert.rejects(service.downloadVerifiedUpdate(), { code: "FAILED_PRECONDITION" });
+  await started.promise;
+  hasArchive = false;
+  const state = await service.checkForUpdates();
+  await pending;
+  assert.equal(state.manualChannelUpgradeOnly, true);
+  assert.equal(state.downloadState, "idle");
+  assert.equal(service.getState().downloadedPath, undefined);
+  await assert.rejects(service.installAndRestart(), { code: "FAILED_PRECONDITION" });
+});
 
 test("update errors log the failing stage and status without signed URLs or proxy credentials", async t => {
   const bytes = Buffer.from("fixture installer");
