@@ -1,4 +1,6 @@
 import * as assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
@@ -6,14 +8,108 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessAuthStartOptions, HarnessAuthStartResult, HarnessSubscriptionProfile, RpcCallContext, TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
-import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
+import { isProcessAlive, runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
 import { isExternalOpenDisabled, openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "../launchers.js";
 import { PlatformAccountGateway } from "../platform-auth.js";
 import { PtyManager } from "../pty-manager.js";
+import { openExternalTui } from "../terminal-apps.js";
 import { listenLoopback, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, setupSessions } from "./session-fixture.js";
 
 const ok: ProcessResult = { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+
+test("W2-34 a killed terminal launcher settles done and reaps its live CLI", { skip: process.platform === "win32" }, async t => {
+  const root = await temporaryDirectory(t, "Users Test User 张三 terminal-");
+  const pidFile = join(root, "cli pid"), launchers = join(root, "launchers");
+  const app = { id: "windows-terminal", name: "Fixture terminal", launch: "wt", executable: "wt.exe", preferred: true } as const;
+  let launcherPid = 0, childPid = 0;
+  const run: typeof runProcess = async () => {
+    const runner = (await readdir(launchers)).find(file => file.endsWith(".cjs"))!;
+    const child = spawn(process.execPath, [join(launchers, runner)], { stdio: "ignore" });
+    await once(child, "spawn");
+    launcherPid = child.pid!;
+    return ok;
+  };
+  const launch = await openExternalTui(root, app, { command: "/bin/sh", cwd: root,
+    args: ["-c", 'printf "%s" "$$" > "$1" && exec /bin/sleep 60', "fixture-cli", pidFile] }, undefined, run);
+  try {
+    for (let i = 0; i < 40 && !childPid; i++) {
+      childPid = Number(await readFile(pidFile, "utf8").catch(() => ""));
+      if (!childPid) await delay(25);
+    }
+    assert.ok(childPid && isProcessAlive(childPid));
+    process.kill(launcherPid, "SIGKILL");
+    const result = await Promise.race([launch.done, delay(1000, "pending", { ref: false })]);
+    t.diagnostic("after launcher SIGKILL: done=" + result + ", child alive=" + isProcessAlive(childPid));
+    assert.equal(result, 1);
+    assert.equal(isProcessAlive(childPid), false);
+    assert.deepEqual(await readdir(launchers), []);
+  } finally {
+    if (isProcessAlive(childPid)) process.kill(childPid, "SIGKILL");
+    if (isProcessAlive(launcherPid)) process.kill(launcherPid, "SIGKILL");
+    await launch.stop();
+  }
+});
+
+test("W2-34 a force-closed external window releases the same record for reopening", { skip: process.platform === "win32" }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "fake-cli");
+  const cwd = join(f.workspace, "Test User 中文"), apps = join(f.root, "test-terminals");
+  await Promise.all([mkdir(cwd), mkdir(apps)]);
+  await writeFile(join(apps, "x-terminal-emulator"), '#!/bin/sh\nexec "$2"\n', { mode: 0o755 });
+  await writeFile(f.entryPath, `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
+  await f.confirm();
+  f.adapter.prepareTuiLaunch = async ({ options }) => ({ args: [], env: { ...options.environment?.env }, mode: "resume",
+    nativeSessionId: options.nativeSessionId ?? "external-session" });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "linux" });
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  setTestEnv(t, "PATH", apps + delimiter + (process.env.PATH ?? ""));
+  const launchers = join(f.privateRoot, "launchers"), target = { terminalApp: "terminal", workspaceIsolation: false };
+  const open = (params: Record<string, unknown>) => f.core<{ recordId: string }>("sessions.openTuiExternal", { ...target, ...params });
+  const { recordId } = await open({ harness: "local", cwd });
+  await assert.rejects(open({ recordId }), { code: "BUSY" });
+  const sessionDir = (await readdir(launchers)).find(file => file.startsWith("tui-"))!;
+  const ready = join(launchers, sessionDir, "ready");
+  const { pid, childPid } = JSON.parse(await readFile(ready, "utf8")) as { pid: number; childPid: number };
+  assert.ok(isProcessAlive(pid) && isProcessAlive(childPid));
+  const mtime = (await lstat(ready)).mtimeMs;
+  for (let i = 0; i < 24 && (await lstat(ready)).mtimeMs === mtime; i++) await delay(50);
+  assert.ok((await lstat(ready)).mtimeMs > mtime, "The launcher refreshes ready while the CLI runs.");
+  const start = performance.now();
+  process.kill(pid, "SIGKILL");
+  process.kill(childPid, "SIGKILL");
+  for (let i = 0; i < 40 && (await readdir(launchers)).includes(sessionDir); i++) await delay(25);
+  assert.ok(performance.now() - start < 1000);
+  await assert.rejects(lstat(join(launchers, sessionDir)), { code: "ENOENT" });
+  assert.equal((await open({ recordId })).recordId, recordId);
+});
+
+test("W2-34 stop recovers the registered CLI when the launcher cannot read cancellation", { skip: process.platform === "win32" }, async t => {
+  const root = await temporaryDirectory(t, "Test User 中文 stopped launcher-");
+  const launchers = join(root, "launchers");
+  const app = { id: "windows-terminal", name: "Fixture terminal", launch: "wt", executable: "wt.exe", preferred: true } as const;
+  const run: typeof runProcess = async () => {
+    const runner = (await readdir(launchers)).find(file => file.endsWith(".cjs"))!;
+    await once(spawn(process.execPath, [join(launchers, runner)], { stdio: "ignore" }), "spawn");
+    return ok;
+  };
+  const launch = await openExternalTui(root, app, { command: process.execPath, cwd: root,
+    args: ["-e", "setInterval(() => {}, 1000)"] }, undefined, run);
+  const sessionDir = (await readdir(launchers)).find(file => file.startsWith("tui-"))!;
+  const { pid, childPid } = JSON.parse(await readFile(join(launchers, sessionDir, "ready"), "utf8")) as { pid: number; childPid: number };
+  try {
+    process.kill(pid, "SIGSTOP");
+    await Promise.all([launch.stop(), launch.stop()]);
+    const actual = [await launch.done, isProcessAlive(pid), isProcessAlive(childPid)];
+    t.diagnostic("after timed-out cancellation " + JSON.stringify(actual));
+    assert.deepEqual(actual, [1, false, false]);
+    assert.deepEqual(await readdir(launchers), []);
+  } finally {
+    if (isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+    if (isProcessAlive(childPid)) process.kill(childPid, "SIGKILL");
+    await launch.stop();
+  }
+});
 
 test("Linux launchers use sh and xdg-open returns while the browser command is still running", {
   skip: process.platform === "win32", timeout: 10_000,

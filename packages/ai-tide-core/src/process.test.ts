@@ -3,9 +3,9 @@ import type { ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildIsolatedEnv, ensureMacLoginShellPath, findPathExecutables, planWindowsProcess, stopOwned, stopOwnedPid } from "./process.js";
+import { buildIsolatedEnv, ensureMacLoginShellPath, findPathExecutables, planWindowsProcess, resolveWindowsCmdShim, runProcess, stopOwned, stopOwnedPid } from "./process.js";
 
 test("Windows launch resolves PATHEXT and prefers a native sibling to a CLI script", () => {
   const directory = "C:\\Users\\测试 用户\\O'Neil's (Repo)";
@@ -215,4 +215,52 @@ test("stopOwned waits for disappearance after an EPERM from a group probe", { sk
   });
   strictEqual(await stopOwned({ pid } as ChildProcess), true);
   deepStrictEqual(signals, ["SIGTERM", 0, 0]);
+});
+
+test("W2-32 npm qwen.cmd forwards Windows multiline argv directly to Node", async t => {
+  const root = await mkdtemp(join(tmpdir(), "Users Test User 张三 npm-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = join(root, "node_modules", "@qwen-code", "qwen-code", "cli.cjs");
+  await mkdir(dirname(cli), { recursive: true });
+  await writeFile(cli, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+  const shim = join(root, "qwen.cmd");
+  await writeFile(shim, ["@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"', ')', "",
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\node_modules\\@qwen-code\\qwen-code\\cli.cjs" %*', ""].join("\r\n"));
+  const actualPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  t.after(() => Object.defineProperty(process, "platform", actualPlatform));
+  const prompt = '第一行\r\n第二行 "quoted" %PATH% & | ^\nLast';
+  const options = { cwd: root, env: { ...process.env, PATH: dirname(process.execPath) } };
+  const result = await runProcess(shim, ["--append-system-prompt", prompt], options);
+  t.diagnostic(JSON.stringify({ code: result.code, argv: result.stdout, error: result.error }));
+  strictEqual(result.code, 0, result.error ?? result.stderr);
+  deepStrictEqual(JSON.parse(result.stdout), ["--append-system-prompt", prompt]);
+  const custom = join(root, "custom.bat");
+  await writeFile(custom, "@ECHO fixture\r\n");
+  strictEqual((await runProcess(custom, [prompt], options)).error, "Windows command scripts require single-line arguments.");
+});
+
+test("W2-32 parses pnpm and Yarn shims, and checks their structure and entry file", async t => {
+  const root = await mkdtemp(join(tmpdir(), "users 工具-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "node_modules", "tool.js"), file = join(root, "tool.cmd"), nodeModules = dirname(entry);
+  await mkdir(nodeModules);
+  await writeFile(entry, "");
+  const run = 'node --preserve-symlinks "%~dp0\\node_modules\\tool.js" %*';
+  const junction = '"%~dp0\\node.exe" --preserve-symlinks "%~dp0\\node_modules\\tool.js" %*';
+  const lines = ['@IF EXIST "%~dp0\\node.exe" (', junction, ') ELSE (', '@SET PATHEXT=%PATHEXT:;.JS;=;%', run, ')'];
+  const pnpm = ['@SETLOCAL', '@IF NOT DEFINED NODE_PATH (', '@SET "NODE_PATH=%~dp0\\node_modules"', ') ELSE (',
+    '@SET "NODE_PATH=%~dp0\\node_modules;%NODE_PATH%"', ')', ...lines].join("\r\n");
+  const resolveShim = () => resolveWindowsCmdShim(file, { platform: "win32", env: { PATH: dirname(process.execPath), NODE_PATH: "existing" } });
+  for (const text of [pnpm, lines.join("\r\n"), "@" + run]) {
+    await writeFile(file, text);
+    deepStrictEqual((await resolveShim())?.argsPrefix, ["--preserve-symlinks", entry]);
+  }
+  await writeFile(file, pnpm);
+  strictEqual((await resolveShim())?.env?.NODE_PATH, nodeModules + ";existing");
+  for (const invalid of [pnpm + "\r\n@echo additional command", pnpm.replaceAll("tool.js", "missing.js")]) {
+    await writeFile(file, invalid);
+    strictEqual(await resolveShim(), undefined);
+  }
 });

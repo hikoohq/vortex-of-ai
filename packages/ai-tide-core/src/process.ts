@@ -4,9 +4,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
 import { constants as fsConstants, statSync } from "node:fs";
-import { access, readdir, realpath, stat } from "node:fs/promises";
+import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { delimiter, join, resolve, win32 } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, win32 } from "node:path";
+import { resolveElectronNodeExecPath } from "./macos-bundle.js";
 
 export interface ProcessResult {
   code: number | null;
@@ -179,6 +180,101 @@ export function findWindowsExecutable(command: string, {
   }
 }
 
+const npmShimHead = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", "exit /b", ":start", "setlocal", "call :find_dp0"];
+const npmShimForward = /^endlocal & goto #_undefined_# 2>nul \|\| title %comspec% & set pathext=%pathext:;\.js;=;% & /i;
+const shimInvocation = /^("%_prog%"|"%~dp0[\\/]node\.exe"|node(?:\.exe)?)\s+(?:(.*?)\s+)?"(?:%dp0%|%~dp0)[\\/]([^"%^!&|<>\r\n]+\.(?:[cm]?js))"\s+%\*$/i;
+const nodePathAssignment = /^set (?:"NODE_PATH=([^"]*)"|NODE_PATH=([^"]*))$/i;
+
+function shimNodePath(line: string | undefined) {
+  const match = nodePathAssignment.exec(line ?? "");
+  return match?.[1] ?? match?.[2];
+}
+
+function parseShimInvocation(line: string | undefined) {
+  const match = shimInvocation.exec(line ?? "");
+  if (!match) return;
+  const [, program, options = "", script] = match;
+  const tokens = options.match(/(?:[^\s"]+|"[^"]*")+|\s+/g) ?? [];
+  if (tokens.join("") !== options || /[%!^&|<>]/.test(options)) return;
+  const flags = tokens.filter(token => !/^\s/.test(token)).map(token => token.replaceAll('"', ""));
+  if (flags.length && !flags[0]?.startsWith("-") || flags.some(arg => /^(?:-[ep]|--(?:eval|print))(?:$|=)/.test(arg))) return;
+  return { program: program.toLowerCase(), flags, script };
+}
+
+function parseNodeShim(text: string) {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map(line => line.trim().replace(/^@/, "")).filter(Boolean);
+  const lower = lines.map(line => line.toLowerCase());
+  const npm = npmShimHead.every((line, index) => lower[index] === line);
+  const offset = npm ? npmShimHead.length : lower[0] === "setlocal" ? 1 : 0;
+  let body = lines.slice(offset);
+  let nodePath = shimNodePath(body[0]);
+  if (nodePath !== undefined) body = body.slice(1);
+  else if (body[0]?.toLowerCase() === "if not defined node_path (") {
+    const [, empty, alternate, populated, close] = body;
+    nodePath = shimNodePath(empty);
+    if (nodePath === undefined || alternate?.toLowerCase() !== ") else (" || close !== ")" ||
+      shimNodePath(populated) !== nodePath + ";%NODE_PATH%") return;
+    nodePath += ";%NODE_PATH%";
+    body = body.slice(5);
+  }
+
+  let invocation: ReturnType<typeof parseShimInvocation>;
+  if (npm) {
+    const expected = ['if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"', ") else (", 'set "_prog=node"', ")"];
+    if (body.length !== 6 || !expected.every((line, index) => body[index]?.toLowerCase() === line) ||
+      !npmShimForward.test(body[5]!)) return;
+    invocation = parseShimInvocation(body[5]!.replace(npmShimForward, ""));
+    if (invocation?.program !== '"%_prog%"') return;
+  } else if (body.length === 1) {
+    invocation = parseShimInvocation(body[0]);
+    if (invocation?.program === '"%_prog%"') return;
+  } else {
+    const [exists, local, alternate, ...fallback] = body;
+    if (exists?.toLowerCase() !== 'if exist "%~dp0\\node.exe" (' || alternate?.toLowerCase() !== ") else (") return;
+    if (fallback[0]?.toLowerCase() === "setlocal") fallback.shift();
+    if (fallback[0]?.toLowerCase() === "set pathext=%pathext:;.js;=;%") fallback.shift();
+    const first = parseShimInvocation(local);
+    invocation = parseShimInvocation(fallback[0]);
+    if (fallback.length !== 2 || fallback[1] !== ")" || first?.program !== '"%~dp0\\node.exe"' ||
+      !invocation || !/^node(?:\.exe)?$/.test(invocation.program) ||
+      first.script !== invocation.script || JSON.stringify(first.flags) !== JSON.stringify(invocation.flags)) return;
+  }
+  if (invocation) return { ...invocation, nodePath };
+}
+
+/** Resolves a generated Node command shim without executing any batch lines. */
+export async function resolveWindowsCmdShim(filePath: string, { env, platform = process.platform }: {
+  env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform;
+} = {}): Promise<{ command: string; argsPrefix: string[]; env?: NodeJS.ProcessEnv } | undefined> {
+  if (platform !== "win32" || !/\.cmd$/i.test(filePath)) return;
+  const info = await stat(filePath).catch(() => undefined);
+  if (!info?.isFile() || info.size > 64 * 1024) return;
+  const content = await readFile(filePath).catch(() => undefined);
+  if (!content || content.length > 64 * 1024 || content.includes(0)) return;
+  const shim = parseNodeShim(content.toString("utf8"));
+  if (!shim) return;
+  const directory = dirname(resolve(filePath));
+  const entry = resolve(directory, shim.script.replaceAll("\\", "/"));
+  if (!(await stat(entry).catch(() => undefined))?.isFile()) return;
+  const localNode = join(directory, "node.exe");
+  const node = await isExecutableFile(localNode) ? localNode
+    : (await findPathExecutables(["node.exe", "node"], { env })).find(path => !/\.(?:cmd|bat)$/i.test(path));
+  const command = node ?? resolveElectronNodeExecPath();
+  const baseEnv = env ?? process.env;
+  let overrides: NodeJS.ProcessEnv | undefined;
+  if (shim.nodePath !== undefined) {
+    const paths = shim.nodePath.split(";").map(value => {
+      if (/^%NODE_PATH%$/i.test(value)) return baseEnv.NODE_PATH ?? "";
+      const relative = /^(?:%dp0%|%~dp0)[\\/]?(.*)$/i.exec(value);
+      return relative ? resolve(directory, relative[1]!.replaceAll("\\", "/")) : value;
+    });
+    if (paths.some(value => /[%!^&|<>]/.test(value))) return;
+    overrides = { NODE_PATH: paths.filter(Boolean).join(";") };
+  }
+  if (!node && process.versions.electron) overrides = { ...overrides, ELECTRON_RUN_AS_NODE: "1" };
+  return { command, argsPrefix: [...shim.flags, entry], ...(overrides && { env: { ...baseEnv, ...overrides } }) };
+}
+
 function quoteWindowsBatchArg(arg: string): string {
   let quoted = '"', backslashes = 0;
   for (const char of arg) {
@@ -218,9 +314,29 @@ export async function spawnOwned(
   if (windows) {
     const cwd = typeof options.cwd === "string" ? options.cwd : options.cwd && fileURLToPath(options.cwd);
     command = findWindowsExecutable(command, { cwd, env: options.env, extraDirs: [cwd ?? process.cwd()] }) ?? command;
+    if (windowsBatch.test(command)) {
+      const file = isAbsolute(command) ? command : /[\\/]/.test(command)
+        ? resolve(cwd ?? ".", command)
+        : (await findPathExecutables([command], { env: spawnOptions.env }))[0];
+      if (file) {
+        const native = join(dirname(file), basename(file, extname(file)) + ".exe");
+        if (await isExecutableFile(native)) command = native;
+        else {
+          const shim = await resolveWindowsCmdShim(file, { env: spawnOptions.env });
+          command = shim?.command ?? file;
+          if (shim) {
+            args = [...shim.argsPrefix, ...args];
+            if (shim.env) spawnOptions.env = shim.env;
+          }
+        }
+      }
+      if (windowsBatch.test(command) && [command, ...args].some((arg) => /[\r\n]/.test(arg))) {
+        throw new Error("Windows command scripts require single-line arguments.");
+      }
+    }
     const helper = process.env[windowsJobHelperEnv];
     if (!independentLifecycle && options.detached !== true && helper && win32.isAbsolute(helper) && windowsFile(helper)) {
-      const launch = windowsLaunch(command, args, options.env ?? process.env);
+      const launch = windowsLaunch(command, args, spawnOptions.env ?? process.env);
       const child = spawn(helper, ["--job", String(process.pid), ...(launch.verbatim ? ["--verbatim"] : []),
         "--", launch.command, ...launch.args], { ...spawnOptions, argv0: undefined, windowsVerbatimArguments: false });
       await once(child, "spawn");

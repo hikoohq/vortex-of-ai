@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { promises as fs } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -34,4 +36,73 @@ test("identical frozen skills share a mount until the last session releases it",
   assert.equal(await readFile(join(directory, name, "support.txt"), "utf8"), "Good");
   await second();
   await assert.rejects(readFile(join(directory, name, "SKILL.md")), { code: "ENOENT" });
+});
+
+test("W2-31 Windows uses junctions and falls back to a reference-counted frozen copy", async t => {
+  const root = await mkdtemp(join(tmpdir(), "native skill 张三-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "Users", "Test User", "配置", ".qwen", "skills");
+  const source = join(root, "frozen release"), target = join(directory, "fixture");
+  await mkdir(source);
+  await writeFile(join(source, "SKILL.md"), "# Fixture");
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const symlink = fs.symlink;
+  let denyJunction = false;
+  const types: Array<string | undefined> = [];
+  t.mock.method(fs, "symlink", async (link: string, path: string, type?: "dir" | "junction") => {
+    types.push(type);
+    if (type !== "junction" || denyJunction) throw Object.assign(new Error("Fixture filesystem denied link"), { code: "EPERM" });
+    await symlink(originalPlatform.value === "win32" ? link : link + "/", path, originalPlatform.value === "win32" ? "junction" : "dir");
+  });
+  syncBuiltinESMExports();
+  Object.defineProperty(process, "platform", { value: "win32" });
+  t.after(() => {
+    Object.defineProperty(process, "platform", originalPlatform);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const skills = [{ name: "fixture", dirPath: source }];
+  try {
+    const release = await mountHarnessSkills(directory, skills);
+    assert.equal((await lstat(target)).isSymbolicLink(), true);
+    await release();
+    assert.deepEqual(await readdir(directory), []);
+
+    denyJunction = true;
+    const [first, second] = await Promise.all([mountHarnessSkills(directory, skills), mountHarnessSkills(directory, skills)]);
+    assert.deepEqual(types, ["junction", "junction"]);
+    assert.equal((await lstat(target)).isSymbolicLink(), false);
+    assert.deepEqual(await readdir(target), ["SKILL.md"]);
+    await first();
+    assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "# Fixture");
+    await second();
+    assert.deepEqual(await readdir(directory), []);
+    assert.equal(await readFile(join(source, "SKILL.md"), "utf8"), "# Fixture");
+    await writeFile(target, "user-owned");
+    await assert.rejects(mountHarnessSkills(directory, skills), { code: "FAILED_PRECONDITION" });
+    assert.equal(await readFile(target, "utf8"), "user-owned");
+  } finally {
+    t.diagnostic("symlink modes " + JSON.stringify(types));
+  }
+});
+
+test("W2-31 orphan skill copies are reclaimed only when they match their registered snapshot", async t => {
+  const root = await mkdtemp(join(tmpdir(), "native skill 张三-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const name = "fixture", directory = join(root, "skills"), target = join(directory, name), source = join(root, "new skill");
+  await mkdir(directory);
+  const staging = await mkdtemp(join(directory, ".hikoo-mount-")), snapshot = join(staging, name);
+  for (const dir of [target, snapshot, source]) await mkdir(dir);
+  await writeFile(join(staging, ".hikoo-copy.json"), JSON.stringify(name));
+  await writeFile(join(snapshot, "SKILL.md"), "old snapshot");
+  await writeFile(join(source, "SKILL.md"), "new snapshot");
+  await writeFile(join(target, "SKILL.md"), "user-owned");
+  const skills = [{ name, dirPath: source }];
+  await assert.rejects(mountHarnessSkills(directory, skills), { code: "FAILED_PRECONDITION" });
+  assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "user-owned");
+  await writeFile(join(target, "SKILL.md"), "old snapshot");
+  const release = await mountHarnessSkills(directory, skills);
+  assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "new snapshot");
+  await release();
+  assert.deepEqual(await readdir(directory), []);
 });

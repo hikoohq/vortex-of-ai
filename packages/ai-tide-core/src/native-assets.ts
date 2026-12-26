@@ -1,9 +1,12 @@
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { failedPrecondition, invalidArgument, type HarnessNativeAssets, type HarnessSkillMaterial, type NativeMcpAsset, type NativePluginAsset, type NativeSkillAsset } from "@hikoo-core/ai-law-contracts";
 import { KeyedSerialQueue } from "./storage.js";
 
-const absent = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
+const absent = (error: NodeJS.ErrnoException): undefined => {
+  if (error.code !== "ENOENT") throw error;
+  return undefined;
+};
 const entries = (root: string) => readdir(root, { withFileTypes: true }).catch(error => {
   if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
   throw error;
@@ -145,13 +148,58 @@ export async function syncNativeExtensionLinks(
       if (link && resolve(dirname(target), link) === resolve(source)) await unlink(target).catch(absent);
     } else if (!existing) {
       const info = await stat(source).catch(absent);
-      if (info) await symlink(source, target, info.isDirectory() ? "dir" : "file");
+      if (info) await symlink(source, target, info.isDirectory() ? directoryLinkType(process.platform) : "file");
     }
   }
 }
 
-const mountedSkills = new Map<string, { snapshot: string; staging: string; users: number }>();
+type MountMode = "link" | "copy";
+const directoryLinkType = (platform: NodeJS.Platform) => platform === "win32" ? "junction" : "dir";
+const junctionFallback = new Set(["EPERM", "EACCES", "ENOSYS", "EXDEV", "EINVAL", "ENOTSUP", "UNKNOWN"]);
+
+async function copySkill(source: string, target: string) {
+  await cp(source, target, { recursive: true, force: false, errorOnExist: true, filter: async path => {
+    const info = await lstat(path);
+    if (!info.isFile() && !info.isDirectory()) throw invalidArgument("Native Harness skill contains an unsupported file.");
+    return true;
+  } });
+}
+
+export async function mountSkillDirectory(sourceDir: string, targetPath: string, options: {
+  platform?: NodeJS.Platform; fsOps?: { symlink?: typeof symlink };
+} = {}): Promise<MountMode> {
+  const { platform = process.platform, fsOps } = options;
+  const source = platform === "win32" ? resolve(sourceDir) : sourceDir;
+  try {
+    await (fsOps?.symlink ?? symlink)(source, targetPath, directoryLinkType(platform));
+    return "link";
+  } catch (error) {
+    if (platform !== "win32" || !junctionFallback.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+  await mkdir(targetPath, { mode: 0o700 });
+  try {
+    if (!(await lstat(source)).isDirectory()) throw invalidArgument("Expected a frozen Harness skill directory.");
+    for (const name of await readdir(source)) await copySkill(join(source, name), join(targetPath, name));
+    return "copy";
+  } catch (error) {
+    await removeMountedSkillDirectory(targetPath, "copy");
+    throw error;
+  }
+}
+
+export async function removeMountedSkillDirectory(targetPath: string, mode?: MountMode): Promise<void> {
+  const info = await lstat(targetPath).catch(absent);
+  if (info?.isSymbolicLink()) await unlink(targetPath).catch(absent);
+  else if (mode === "copy" && info?.isDirectory()) await rm(targetPath, { recursive: true, force: true });
+}
+
+const mountedSkills = new Map<string, { snapshot: string; staging: string; mode: MountMode; users: number }>();
 const skillQueue = new KeyedSerialQueue();
+const stagingPrefix = ".hikoo-mount-", copyMarker = ".hikoo-copy.json";
+const linkDestination = async (path: string) => {
+  const link = await readlink(path).catch(absent);
+  return link && resolve(dirname(path), link);
+};
 
 async function sameSkillFiles(left: string, right: string): Promise<boolean> {
   const [a, b] = await Promise.all([readdir(left), readdir(right)]);
@@ -171,21 +219,49 @@ async function sameSkillFiles(left: string, right: string): Promise<boolean> {
   return true;
 }
 
+async function recoverSkillMount(root: string, name: string, path: string, info: Awaited<ReturnType<typeof lstat>>) {
+  if (info.isSymbolicLink()) {
+    const destination = await linkDestination(path);
+    if (!destination || basename(destination) !== name) return false;
+    const staging = dirname(destination);
+    if (dirname(staging) !== root || !basename(staging).startsWith(stagingPrefix) ||
+      !(await lstat(staging).catch(absent))?.isDirectory()) return false;
+    await removeMountedSkillDirectory(path);
+    await rm(staging, { recursive: true, force: true });
+    return true;
+  }
+  if (!info.isDirectory()) return false;
+  for (const entry of await entries(root)) {
+    if (!entry.isDirectory() || !entry.name.startsWith(stagingPrefix)) continue;
+    const staging = join(root, entry.name);
+    const marker = await readFile(join(staging, copyMarker), "utf8").catch(absent);
+    if (marker !== JSON.stringify(name) || !await sameSkillFiles(path, join(staging, name)).catch(absent)) continue;
+    await removeMountedSkillDirectory(path, "copy");
+    await rm(staging, { recursive: true, force: true });
+    return true;
+  }
+  return false;
+}
+
+async function isMountedSkill(path: string, info: Awaited<ReturnType<typeof lstat>> | undefined, active: {
+  snapshot: string; mode: MountMode;
+}) {
+  if (active.mode === "link") return info?.isSymbolicLink() && await linkDestination(path) === resolve(active.snapshot);
+  return info?.isDirectory() && await sameSkillFiles(path, active.snapshot).catch(absent);
+}
+
 /** Exposes session skills through a stable native mount shared by equivalent frozen inputs. */
 export async function mountHarnessSkills(directory: string, skills: readonly HarnessSkillMaterial[] = []) {
   const acquired: string[] = [];
   const cleanup = async () => {
-    for (const path of acquired.splice(0)) {
-      await skillQueue.run(path, async () => {
-        const active = mountedSkills.get(path);
-        if (!active || --active.users > 0) return;
-        mountedSkills.delete(path);
-        const info = await lstat(path).catch(absent);
-        if (info?.isSymbolicLink() && await readlink(path).catch(absent) === active.snapshot)
-          await unlink(path).catch(absent);
-        await rm(active.staging, { recursive: true, force: true });
-      });
-    }
+    await Promise.all(acquired.splice(0).map(path => skillQueue.run(path, async () => {
+      const active = mountedSkills.get(path);
+      if (!active || --active.users > 0) return;
+      mountedSkills.delete(path);
+      const info = await lstat(path).catch(absent);
+      if (await isMountedSkill(path, info, active)) await removeMountedSkillDirectory(path, active.mode);
+      await rm(active.staging, { recursive: true, force: true });
+    })));
   };
   try {
     if (!skills.length) return cleanup;
@@ -200,44 +276,23 @@ export async function mountHarnessSkills(directory: string, skills: readonly Har
       await skillQueue.run(path, async () => {
         const active = mountedSkills.get(path);
         let info = await lstat(path).catch(absent);
-        // Clean up orphaned `.hikoo-mount-*` symlinks left behind by a previous crashed process.
-        if (!active && info?.isSymbolicLink()) {
-          const linkTarget = await readlink(path).catch(absent);
-          const resolvedTarget = linkTarget ? resolve(dirname(path), linkTarget) : undefined;
-          const stalePrefix = join(root, ".hikoo-mount-");
-          if (resolvedTarget && resolvedTarget.startsWith(stalePrefix)) {
-            await unlink(path).catch(absent);
-            const staleStaging = dirname(resolvedTarget);
-            if (staleStaging.startsWith(stalePrefix)) await rm(staleStaging, { recursive: true, force: true }).catch(() => undefined);
-            info = undefined;
-          }
-        }
-        const existing = info ? await realpath(path).catch(absent) : undefined;
-        if (active && existing === active.snapshot && await sameSkillFiles(active.snapshot, source)) {
+        if (!active && info && await recoverSkillMount(root, name, path, info)) info = undefined;
+        if (active && await isMountedSkill(path, info, active) && await sameSkillFiles(active.snapshot, source)) {
           active.users++;
-        } else if (existing === source && !active) {
-          return;
         } else if (info || active) {
           throw failedPrecondition("A native Harness skill already uses the requested name.", { name });
         } else {
-          const staging = await mkdtemp(join(root, ".hikoo-mount-"));
+          const staging = await mkdtemp(join(root, stagingPrefix));
           const snapshot = join(staging, name);
           try {
-            await cp(source, snapshot, {
-              recursive: true,
-              filter: async path => {
-                const info = await lstat(path);
-                if (!info.isFile() && !info.isDirectory())
-                  throw invalidArgument("Native Harness skill contains an unsupported file.", { name });
-                return true;
-              },
-            });
-            await symlink(snapshot, path, "dir");
+            await copySkill(source, snapshot);
+            if (process.platform === "win32") await writeFile(join(staging, copyMarker), JSON.stringify(name), { mode: 0o600 });
+            const mode = await mountSkillDirectory(snapshot, path);
+            mountedSkills.set(path, { staging, snapshot, mode, users: 1 });
           } catch (error) {
             await rm(staging, { recursive: true, force: true });
             throw error;
           }
-          mountedSkills.set(path, { staging, snapshot, users: 1 });
         }
         acquired.push(path);
       });
