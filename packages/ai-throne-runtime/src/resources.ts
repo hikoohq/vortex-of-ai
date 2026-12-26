@@ -20,6 +20,7 @@ import {
   notSupported,
   quotaScopeKey,
   resolveModelQuotaBucketsFromCatalog,
+  assertLocalMediaConnection,
   runtimeQuotaCooldownEndsAt,
   type BuiltinMcpListResult,
   type DesktopRestartTarget,
@@ -87,6 +88,7 @@ import { PlatformAccountGateway } from "./platform-auth.js";
 import { HostTextService } from "./host-text.js";
 import { Locations } from "./locations.js";
 import { WorkspaceLocations, type WorkspaceDesktopServices } from "./workspace-locations.js";
+import { LocalMediaServer } from "./local-media-server.js";
 import { checkRunRoot } from "./material-root.js";
 import { Harnesses } from "./harnesses.js";
 import { canRestartDesktop, invalidateHarnessCapabilities, readHarnessInstallation } from "./harness-capabilities.js";
@@ -228,6 +230,7 @@ export class OpenResources {
   private readonly sessions: SessionPlanner;
   private readonly locations: Locations;
   private readonly workspaceLocations: WorkspaceLocations;
+  private readonly localMedia = new LocalMediaServer();
   private readonly workspaceServices: WorkspaceServiceSupervisor;
   private readonly terminals?: TerminalService;
   readonly harnessAccounts: HarnessAccountManager;
@@ -515,7 +518,7 @@ export class OpenResources {
     });
     this.locations = new Locations(home, privateRoot, services.adapterFor,
       (harness) => this.confirmSession(harness, [], false), this.harnessAccounts, services.chase, services.terminals);
-    this.workspaceLocations = new WorkspaceLocations(home, services.workspaceDesktop);
+    this.workspaceLocations = new WorkspaceLocations(home, services.workspaceDesktop, privateRoot);
     if (services.terminals)
       this.terminals = new TerminalService({ ...services.terminals, shellSandbox: {
         home, network: this.network, runtimeDir: services.runtimeDir, listWorkspacePorts: workspaceId => this.workspaceServices.listPorts(workspaceId),
@@ -621,6 +624,7 @@ export class OpenResources {
 
   async dispose() {
     this.closing = true;
+    await this.localMedia.dispose();
     this.setQuotaAutoRefresh(false);
     this.quotaAutoPending.clear();
     this.quotaAutoBackoff.clear();
@@ -1582,6 +1586,14 @@ export class OpenResources {
   }
 
   plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>): PluginModule {
+    const localFileOnly = (handler: (p: Record<string, unknown>, caller: RpcCallContext) => unknown,
+      code?: Parameters<typeof assertLocalMediaConnection>[1]): RpcHandler =>
+      (p, caller) => {
+        assertLocalMediaConnection(caller, code);
+        if (caller?.callerKind === "host" && caller.callerId === "secretary-delegate")
+          throw forbidden("Local file actions are unavailable for secretary delegation.");
+        return handler(p, caller!);
+      };
     const baseHandlers = {
       ...this.network.methods(),
       ...this.tags.methods(),
@@ -1734,7 +1746,14 @@ export class OpenResources {
       "locations.openDesktop": (p, c) => this.locations.openDesktop(p, c!),
       "locations.recover": (p) => this.locations.recover(p),
       "locations.trashItem": (p, c) => this.workspaceLocations.trash(p, c!),
-      "locations.revealInFileManager": (p) => this.workspaceLocations.reveal(p),
+      "locations.revealInFileManager": localFileOnly(p => this.workspaceLocations.reveal(p), DETAIL_CODES.REVEAL_UNAVAILABLE),
+      "locations.openWorkspaceFile": localFileOnly(p => this.workspaceLocations.openWorkspace(p)),
+      "locations.openLocalFile": localFileOnly(p => this.workspaceLocations.openLocal(p)),
+      "locations.revealLocalFile": localFileOnly(p => this.workspaceLocations.revealLocal(p), DETAIL_CODES.REVEAL_UNAVAILABLE),
+      "media.issueWorkspaceStream": localFileOnly((p, c) => this.localMedia.issueWorkspace(rpcString(p.workspaceId, "workspaceId"),
+        () => this.workspaceLocations.workspaceMedia(p, c.callerId))),
+      "media.issueLocalFileStream": localFileOnly(async (p, c) =>
+        this.localMedia.issue(await this.workspaceLocations.localMedia(p, c.callerId))),
       "browsers.open": (p) => this.locations.openBrowser(p),
       "mcp.preview": (p) => this.preview(p.mcpId, p.harnessId),
       "mcp.confirm": async (p) => {
@@ -1836,7 +1855,19 @@ export class OpenResources {
         kind: "capability",
         capabilities: [{ name: "hikoo.core", version: 1, methods: Object.keys(guarded) }],
       },
-      activate: () => ({ methods: guarded }),
+      activate: context => {
+        const offLibrary = context.host.onEvent("hikoo.library-of-ai.changed", payload => {
+          const event = payload as { workspaceId?: unknown; removed?: boolean; archived?: boolean } | undefined;
+          if (typeof event?.workspaceId === "string" && (event.removed === true || event.archived === true) &&
+              this.authority.isOfficial("hikoo.library-of-ai")) this.localMedia.revokeWorkspace(event.workspaceId);
+        });
+        const offWritten = context.host.onEvent("hikoo.as-ai-has-written.workspaceArchived", payload => {
+          const event = payload as { workspaceId?: unknown } | undefined;
+          if (typeof event?.workspaceId === "string" && this.authority.hasPrivilege("hikoo.as-ai-has-written", "groups"))
+            this.localMedia.revokeWorkspace(event.workspaceId);
+        });
+        return { methods: guarded, dispose: () => { offLibrary(); offWritten(); } };
+      },
     };
   }
 }

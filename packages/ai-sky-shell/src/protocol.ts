@@ -41,7 +41,7 @@ export interface StaticProtocolRegistry {
 }
 
 const DEFAULT_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: vortex://avatars https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*;";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: vortex://avatars https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; media-src 'self' http://127.0.0.1:*;";
 const AVATAR_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
 const prepared = new WeakSet<Protocol>();

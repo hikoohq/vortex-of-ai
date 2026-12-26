@@ -83,3 +83,4 @@ export * from "./tag-bookmark-bar.js";
 export * from "./asset-origin.js";
 export * from "./usage/index.js";
 export * from "./workspace-services/index.js";
+export * from "./local-media-player.js";

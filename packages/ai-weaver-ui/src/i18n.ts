@@ -1,4 +1,5 @@
 import { hasOwn, isBrowser } from "./html.js";
+import { LOCAL_MEDIA_MESSAGES } from "./local-media-messages.js";
 import { QUOTA_COMPONENTS_MESSAGES } from "./quota-components-messages.js";
 import { USAGE_MESSAGES } from "./usage-messages.js";
 import { WORKSPACE_SERVICES_MESSAGES } from "./workspace-services-messages.js";
@@ -2043,6 +2044,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   ...QUOTA_COMPONENTS_MESSAGES,
   ...USAGE_MESSAGES,
   ...WORKSPACE_SERVICES_MESSAGES,
+  ...LOCAL_MEDIA_MESSAGES,
 };
 
 const I18N_ATTRIBUTES = ["placeholder", "title", "aria-label"] as const;

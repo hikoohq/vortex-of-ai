@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
-import { access, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, forbidden, invalidArgument, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -83,6 +83,17 @@ async function desktopWorkspaceTarget(params: Record<string, unknown>, allowRoot
   if (target.path !== path) throw invalidArgument("Workspace path mismatch.");
   return target;
 }
+
+async function desktopLocalFileTarget(params: Record<string, unknown>): Promise<string> {
+  const { path, dev, ino } = params;
+  if (typeof path !== "string" || !isAbsolute(path) || typeof dev !== "string" || typeof ino !== "string")
+    throw invalidArgument("Invalid local file location request.");
+  const stat = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (!stat?.isFile() || stat.isSymbolicLink() || String(stat.dev) !== dev || String(stat.ino) !== ino)
+    throw forbidden("The local file changed before the desktop action.");
+  return path;
+}
+
 export function resolveDesktopTarget(requested: unknown, defaultTool?: string): string {
   const fallback = defaultTool ? toolId(defaultTool) : "app";
   return requested == null ? fallback : toolId(requested);
@@ -283,9 +294,32 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     });
     const offReveal = throne.onRequest?.("shell.revealInFileManager", async params => {
       const { path, relativePath } = await desktopWorkspaceTarget(params, true);
+      if (params.suppressOpen === true) return { revealed: true };
       if (relativePath) electron.shell.showItemInFolder(path);
       else if (await electron.shell.openPath(path))
         throw notSupported("Could not open the workspace directory.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
+      return { revealed: true };
+    });
+    const openPath = async (path: string, suppressOpen: unknown) => {
+      if (suppressOpen !== true) {
+        const error = await electron.shell.openPath(path).catch(() => "openPath failed");
+        if (error) throw notSupported("Could not open the file with its default application.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+      }
+      return { opened: true };
+    };
+    const offOpenWorkspaceFile = throne.onRequest?.("shell.openWorkspaceFile", async params => {
+      const target = await desktopWorkspaceTarget(params, false);
+      if (!target.info.isFile()) throw forbidden("Only regular workspace files are supported.");
+      return openPath(target.path, params.suppressOpen);
+    });
+    const offOpenLocalFile = throne.onRequest?.("shell.openLocalFile", async params =>
+      openPath(await desktopLocalFileTarget(params), params.suppressOpen));
+    const offRevealLocalFile = throne.onRequest?.("shell.revealLocalFile", async params => {
+      const path = await desktopLocalFileTarget(params);
+      if (params.suppressOpen !== true) {
+        try { electron.shell.showItemInFolder(path); }
+        catch { throw notSupported("Could not reveal the local file.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE }); }
+      }
       return { revealed: true };
     });
     const offFeedback = options.defaultTool ? undefined : throne.onRequest?.("shell.feedback.submit", params => {
@@ -301,6 +335,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     });
     app.once("before-quit", () => {
       unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); offOpenExternal?.();
+      offOpenWorkspaceFile?.(); offOpenLocalFile?.(); offRevealLocalFile?.();
       nativeNotifications.dispose();
     });
     await syncHostPreferences();

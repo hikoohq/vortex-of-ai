@@ -421,6 +421,10 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       ? `复制工作区文件失败（${detail}）。请检查源目录与目标存放目录是否完整可访问后重试。`
       : "复制工作区文件失败。请检查源目录与目标存放目录是否完整可访问后重试。";
   },
+  OPEN_PATH_UNAVAILABLE:
+    "当前环境暂不支持调用系统默认应用打开该文件，请在文件管理器中手动查看。",
+  UNSAFE_OPEN_BLOCKED:
+    "出于安全保护，禁止直接用系统默认应用打开可执行程序、脚本或无后缀文件，请在文件管理器中查看。",
 };
 
 const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
@@ -667,6 +671,10 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       ? `Failed to copy workspace files (${detail}). Verify that the source and destination folders are intact and accessible, then try again.`
       : "Failed to copy workspace files. Verify that the source and destination folders are intact and accessible, then try again.";
   },
+  OPEN_PATH_UNAVAILABLE:
+    "Opening files with the system default app is unavailable in this environment. Reveal the file in your file manager instead.",
+  UNSAFE_OPEN_BLOCKED:
+    "For safety, executables, scripts, and extensionless files cannot be opened directly with the system default app. Reveal the file in your file manager instead.",
 };
 
 const ZH_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {

@@ -1,7 +1,9 @@
-import { lstat, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import type { BigIntStats } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import {
-  DETAIL_CODES, forbidden, invalidArgument, isVortexError, notFound, notSupported, timeoutError, type RpcCallContext,
+  DETAIL_CODES, LOCAL_MEDIA_HEADER_BYTES, detectLocalMediaFormat, forbidden, invalidArgument, isUnsafeSystemOpenTarget,
+  isVortexError, notFound, notSupported, timeoutError, type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
 import {
   canonicalSandboxPath, checkId, inspectWorkspacePath, isWorkspaceVolumeRoot, otherWorkspaceLocations, readWorkspaceFile, verifyWorkspacePath,
@@ -9,6 +11,8 @@ import {
 } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, runProcess, type JsonRpcPeer } from "@hikoo-core/ai-tide-core";
 import { registeredWorkspace } from "./session-records.js";
+import { isExternalOpenDisabled } from "./launchers.js";
+import { LOCAL_FILE_OPEN_FLAGS } from "./local-media-server.js";
 
 export interface WorkspaceDesktopServices {
   shellPeers?(): ReadonlyArray<Pick<JsonRpcPeer, "call">>;
@@ -18,8 +22,49 @@ export interface WorkspaceDesktopServices {
 const overlap = (a: string, b: string) => isPathWithin(a, b) || isPathWithin(b, a);
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
+function localFileError(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" || code === "ENOTDIR") throw notFound("File not found.");
+  if (code === "ELOOP" || code === "EMLINK" || code === "EACCES" || code === "EPERM")
+    throw forbidden("The local file cannot be accessed.");
+  throw error;
+}
+
+async function inspectFile(path: string, expected: BigIntStats, headerBytes: number) {
+  if (!expected.isFile()) throw forbidden("Only regular local files are supported.");
+  const file = await open(path, LOCAL_FILE_OPEN_FLAGS).catch(localFileError);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino ||
+        await realpath(path).catch(localFileError) !== path) throw forbidden("The local file changed.");
+    const header = Buffer.alloc(headerBytes);
+    let length = 0;
+    while (length < headerBytes) {
+      const { bytesRead } = await file.read(header, length, headerBytes - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return { info, header: header.subarray(0, length) };
+  } finally {
+    await file.close();
+  }
+}
+
+function assertSafeSystemOpen(path: string, header: Uint8Array) {
+  if (isUnsafeSystemOpenTarget(path, header))
+    throw forbidden("出于安全保护，禁止直接打开可执行程序或脚本文件，请在文件管理器中查看。",
+      { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
+}
+
+function mediaTarget(canonicalPath: string, ownerPluginId: string, info: BigIntStats, header: Uint8Array) {
+  const media = detectLocalMediaFormat(canonicalPath, header);
+  if (!media || info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw notSupported("Unsupported local media file.");
+  return { ...media, canonicalPath, ownerPluginId, dev: info.dev, ino: info.ino, size: Number(info.size) };
+}
+
 export class WorkspaceLocations {
-  constructor(private readonly home: string, private readonly desktop: WorkspaceDesktopServices = {}) {}
+  constructor(private readonly home: string, private readonly desktop: WorkspaceDesktopServices = {},
+    private readonly privateRoot = join(home, "private")) {}
 
   private async target(params: Record<string, unknown>, reveal: boolean) {
     if (Object.keys(params).some(key => key !== "workspaceId" && key !== "relativePath"))
@@ -50,6 +95,68 @@ export class WorkspaceLocations {
     if (await realpath(current.rootPath) !== root) throw forbidden("Workspace registration changed.");
     await verifyWorkspacePath(root, manifest.relativePath, manifest.identity);
     return target;
+  }
+
+  private async workspaceFile(params: Record<string, unknown>, headerBytes: number) {
+    const target = await this.target(params, false);
+    if (target.relativePath.split("/").some(part => [".hikoo", ".git"].includes(part.toLowerCase())))
+      throw forbidden("Workspace or Git internal paths are protected.");
+    const expected = await lstat(target.path, { bigint: true }).catch(localFileError);
+    const file = await inspectFile(target.path, expected, headerBytes);
+    await verifyWorkspacePath(target.root, target.relativePath, target.identity);
+    return { ...target, ...file };
+  }
+
+  private async localFile(params: Record<string, unknown>, headerBytes: number) {
+    const input = params.path;
+    if (Object.keys(params).some(key => key !== "path") || typeof input !== "string" || !isAbsolute(input) ||
+        /[\x00-\x1f\x7f-\x9f]/u.test(input) || normalize(input) !== input || resolve(input) !== input) {
+      throw invalidArgument("Expected a normalized absolute local file path.");
+    }
+    const original = await lstat(input, { bigint: true }).catch(localFileError);
+    if (original.isSymbolicLink()) throw forbidden("Local file links are protected.");
+    const path = await realpath(input).catch(localFileError);
+    const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(this.home), this.privateRoot].map(canonicalSandboxPath));
+    if (protectedPaths.some(parent => isPathWithin(parent, path))) throw forbidden("The local file is in a protected location.");
+    return { path, ...await inspectFile(path, original, headerBytes) };
+  }
+
+  async workspaceMedia(params: Record<string, unknown>, ownerPluginId: string) {
+    const target = await this.workspaceFile(params, LOCAL_MEDIA_HEADER_BYTES);
+    return mediaTarget(target.path, ownerPluginId, target.info, target.header);
+  }
+
+  async localMedia(params: Record<string, unknown>, ownerPluginId: string) {
+    const { path, info, header } = await this.localFile(params, LOCAL_MEDIA_HEADER_BYTES);
+    return mediaTarget(path, ownerPluginId, info, header);
+  }
+
+  private async desktopFileAction<K extends "opened" | "revealed">(method: string, params: Record<string, unknown>, key: K) {
+    const shell = this.desktop.shellPeers?.()[0];
+    const suppressOpen = isExternalOpenDisabled();
+    if (!shell && suppressOpen) return { [key]: true } as Record<K, true>;
+    const result = await shell?.call<Record<K, true>>(method, { ...params, ...(suppressOpen && { suppressOpen }) }, 10_000);
+    if (result?.[key] === true) return result;
+    throw key === "opened"
+      ? notSupported("Opening files in the desktop is unavailable.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE })
+      : notSupported("Revealing files in the desktop is unavailable.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
+  }
+
+  async openWorkspace(params: Record<string, unknown>) {
+    const { path, root, relativePath, identity, header } = await this.workspaceFile(params, 16);
+    assertSafeSystemOpen(path, header);
+    return this.desktopFileAction("shell.openWorkspaceFile", { path, root, relativePath, identity }, "opened");
+  }
+
+  async openLocal(params: Record<string, unknown>) {
+    const { path, info, header } = await this.localFile(params, 16);
+    assertSafeSystemOpen(path, header);
+    return this.desktopFileAction("shell.openLocalFile", { path, dev: String(info.dev), ino: String(info.ino) }, "opened");
+  }
+
+  async revealLocal(params: Record<string, unknown>) {
+    const { path, info } = await this.localFile(params, 0);
+    return this.desktopFileAction("shell.revealLocalFile", { path, dev: String(info.dev), ino: String(info.ino) }, "revealed");
   }
 
   async trash(params: Record<string, unknown>, caller: RpcCallContext) {
@@ -91,6 +198,8 @@ export class WorkspaceLocations {
   async reveal(params: Record<string, unknown>) {
     const { path, root, relativePath, identity } = await this.target(params, true);
     await verifyWorkspacePath(root, relativePath, identity);
+    if (isExternalOpenDisabled()) return this.desktopFileAction("shell.revealInFileManager",
+      { path, root, relativePath, identity }, "revealed");
     const shell = this.desktop.shellPeers?.()[0];
     try {
       if (shell) {

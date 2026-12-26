@@ -20,9 +20,10 @@ test("secretary delegation cannot forward workspace file mutations or desktop ac
   });
   const caller = { callerKind: "plugin", callerId: "hikoo.as-ai-has-written" } as const;
   for (const method of ["workspaces.files.write", "workspaces.files.trash", "workspaces.cleanup.execute", "workspaces.cleanup",
-    "workspaces.artifacts.clean", "workspaces.files.reveal"])
+    "workspaces.artifacts.clean", "workspaces.files.reveal", "workspaces.files.open"])
     await assert.rejects(delegate({ target: "plugin", method, pluginId: "hikoo.library-of-ai" }, caller), { code: "FORBIDDEN" });
-  for (const method of ["locations.trashItem", "locations.revealInFileManager"])
+  for (const method of ["locations.trashItem", "locations.revealInFileManager", "locations.openWorkspaceFile",
+    "locations.openLocalFile", "locations.revealLocalFile", "media.issueWorkspaceStream", "media.issueLocalFileStream"])
     await assert.rejects(delegate({ target: "core", method }, caller), { code: "FORBIDDEN" });
   assert.equal(call.mock.callCount(), 0);
   await mkdir(join(home, "gateways"), { recursive: true });

@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,17 +8,19 @@ import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
 import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
-  callerKey, CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
+  callerKey, CHANNEL_PROVIDER_CAPABILITY, DETAIL_CODES, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
   type EmbeddedViewBounds, type FeedbackDiagnostics, type FeedbackExportResult, type FeedbackPrefillPayload,
   type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
+import { inspectWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { SKY_IPC } from "./channels.js";
 import { launchSkyDesktop, VERSION_HANDOFF_FLAG } from "./desktop.js";
 import { FeedbackService } from "./feedback-service.js";
 import { MACOS_PRIVACY_PANE_URLS, type MacosPermissionsOpenResult, type MacosPermissionsStatus } from "./macos-permissions.js";
 import type { ShellOverlayState } from "./overlay-views.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
+import { registerStaticProtocol } from "./protocol.js";
 import { PreferencesStore } from "./preferences.js";
 import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
 import { launchSkyShell } from "./shell.js";
@@ -718,6 +720,66 @@ test("first-launch system locale and secretary feedback use the main desktop con
       assert.equal(handlers.has("shell.feedback.submit"), false);
     });
   }
+});
+
+test("file actions in Electron recheck the daemon's identity before invoking the operating system", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const handlers = new Map<string, RpcHandler>();
+  f.throne.onRequest = (method, handler) => {
+    handlers.set(method, handler);
+    return () => { handlers.delete(method); };
+  };
+  let failure = "";
+  const open = t.mock.fn(async (_path: string) => failure);
+  const reveal = t.mock.fn((_path: string) => {});
+  Object.assign(f.electron.shell, { openPath: open, showItemInFolder: reveal });
+  const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"),
+    electron: f.electron, throne: f.throne, argv: ["Hikoo", "--background"] });
+  assert.ok(desktop);
+  t.after(() => { f.electron.app.emit("before-quit"); });
+  const invoke = (method: string, params: Record<string, unknown>) => handlers.get("shell." + method)!(params);
+  const relativePath = "本地 # %.mp4";
+  const path = join(f.root, relativePath);
+  await writeFile(path, "fixture");
+  const { dev, ino } = await lstat(path, { bigint: true });
+  const local = { path, dev: String(dev), ino: String(ino) };
+  const target = await inspectWorkspacePath(f.root, relativePath);
+  const workspace = { path, root: f.root, relativePath, identity: target.identity };
+
+  assert.deepEqual(await invoke("openLocalFile", local), { opened: true });
+  assert.deepEqual(await invoke("openWorkspaceFile", workspace), { opened: true });
+  assert.deepEqual(await invoke("revealLocalFile", local), { revealed: true });
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[path], [path]]);
+  assert.deepEqual(reveal.mock.calls.map(call => call.arguments), [[path]]);
+  failure = "system returned an error";
+  await assert.rejects(async () => invoke("openLocalFile", local),
+    { code: "NOT_SUPPORTED", details: { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE } });
+  assert.deepEqual(await invoke("openLocalFile", { ...local, suppressOpen: true }), { opened: true });
+  assert.deepEqual(await invoke("revealLocalFile", { ...local, suppressOpen: true }), { revealed: true });
+  assert.equal(open.mock.callCount(), 3);
+  assert.equal(reveal.mock.callCount(), 1);
+  await rename(path, path + ".prior");
+  await writeFile(path, "replacement");
+  await assert.rejects(async () => invoke("openLocalFile", local), { code: "FORBIDDEN" });
+  await assert.rejects(async () => invoke("openWorkspaceFile", workspace), { code: "FAILED_PRECONDITION" });
+  await unlink(path);
+  await symlink(path + ".prior", path, "file");
+  await assert.rejects(async () => invoke("revealLocalFile", { ...local, suppressOpen: true }), { code: "FORBIDDEN" });
+  await assert.rejects(async () => invoke("openWorkspaceFile", workspace), { code: "FORBIDDEN" });
+  assert.equal(open.mock.callCount(), 3);
+  assert.equal(reveal.mock.callCount(), 1);
+});
+
+test("the static desktop protocol permits media from IPv4 loopback", async t => {
+  const f = await fixture(t);
+  let serve: ((request: Request) => Promise<Response>) | undefined;
+  const protocol = { handle: (_scheme: string, handler: typeof serve) => { serve = handler; } };
+  registerStaticProtocol(protocol as unknown as Electron.Protocol, { rootDir: join(f.root, "ui") });
+  const response = await serve!(new Request("vortex://app/"));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-security-policy") ?? "", /(?:^|; )media-src 'self' http:\/\/127\.0\.0\.1:\*;/);
 });
 
 test("secretary openExternal only opens validated HTTP URLs in the background desktop", async t => {

@@ -18,7 +18,7 @@ export const DELEGATE_PLUGIN_DENYLIST: readonly string[] = Object.freeze([
   "gateway.revokeEndpoint", "ui.mcp.secrets.read", "channels.secret.reveal",
   "core.tool.get", "core.tool.save",
   "workspaces.files.write", "workspaces.files.trash", "workspaces.cleanup.execute", "workspaces.cleanup",
-  "workspaces.artifacts.clean", "workspaces.files.reveal",
+  "workspaces.artifacts.clean", "workspaces.files.reveal", "workspaces.files.open",
 ]);
 export const DELEGATE_CORE_DENYLIST: readonly string[] = Object.freeze([
   "secretary.delegate", "secrets.readOwn", "mcp.secrets.read", "network.nodes.revealSecret",
@@ -30,6 +30,8 @@ export const DELEGATE_CORE_DENYLIST: readonly string[] = Object.freeze([
   "harnessAccounts.reorder", "harnessAccounts.setPrimary", "harnessAccounts.pool.refresh",
   "harnessAccounts.auth.start", "harnessAccounts.auth.cancel", "harnessAccounts.auth.logout",
   "locations.trashItem", "locations.revealInFileManager",
+  "locations.openWorkspaceFile", "locations.openLocalFile", "locations.revealLocalFile",
+  "media.issueWorkspaceStream", "media.issueLocalFileStream",
 ]);
 
 const secretaryPluginId = "hikoo.as-ai-has-written";
