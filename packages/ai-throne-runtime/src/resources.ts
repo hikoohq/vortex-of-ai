@@ -108,6 +108,8 @@ import { UnifiedUsageService } from "./unified-usage.js";
 import { usageAccountBindings } from "./usage-merge.js";
 import type { NativeUsageReader } from "./usage-native-scanner.js";
 import { Notifications } from "./notifications.js";
+import type { RemoteNodeGateway } from "./remote-node-gateway.js";
+import type { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { WorkspaceServiceSupervisor } from "./workspace-service-supervisor.js";
 
 const quotaScope = z.enum([...storedQuotaScope.options, "gateway"]);
@@ -295,6 +297,7 @@ export class OpenResources {
       openDataChanged?(event: { kind: string; id?: string }): void;
       runtimeDir?: string;
       workspaceServicesChanged?(event: WorkspaceServicesChangedEvent): void;
+      workspaceActivityChanged?(): void;
       gatewayProvider?(): string;
       toolingProvider?(): string | undefined;
       leasePlugin?(pluginId: string): Promise<PluginLease>;
@@ -321,7 +324,7 @@ export class OpenResources {
       services.openDataChanged?.(event);
     };
     this.workspaceServices = new WorkspaceServiceSupervisor(home, services.runtimeDir ?? join(home, "runtime"), {
-      emit: services.workspaceServicesChanged, openDataChanged: changed,
+      emit: services.workspaceServicesChanged, activityChanged: services.workspaceActivityChanged, openDataChanged: changed,
     });
     const MAX_QUOTA_TURNS = 512;
     const quotaTurns = new Map<string, {
@@ -1581,8 +1584,38 @@ export class OpenResources {
     }
   }
 
-  plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>): PluginModule {
+  activeWorkspaceServiceCount(): number { return this.workspaceServices.activeServiceCount(); }
+
+  plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>,
+    remote?: RemoteNodeGateway, activity?: RuntimeActivityMonitor): PluginModule {
+    const gateway = () => {
+      if (!remote) throw notSupported("Remote access requires the Hikoo daemon and readable private settings.");
+      return remote;
+    };
     const baseHandlers = {
+      "remote.config.get": () => gateway().configGet(),
+      "remote.config.update": p => gateway().configUpdate(p),
+      "remote.pairing.create": (p, c) => {
+        if (p.allowMutual === true && (c?.windowKind === "standalone" ||
+            (c?.callerId !== "host" && c?.callerId !== "cli-control")))
+          throw forbidden("Mutual pairing must be offered from the local runtime.");
+        return gateway().createPairing(p);
+      },
+      "remote.pairing.cancel": () => gateway().cancelPairing(),
+      "remote.pairing.prepareMutual": p => gateway().prepareMutual(p),
+      "remote.pairing.commitMutual": p => gateway().commitMutual(p),
+      "remote.client.ensureKey": async ({ key }) => {
+        if (key !== undefined && (typeof key !== "string" || key.length > 256))
+          throw invalidArgument("Invalid mobile client signing key.");
+        const client = await this.vault.ensureMobileClientSigningKey(key);
+        const bytes = client.export({ type: "pkcs8", format: "der" });
+        try { return { key: bytes.toString("base64") }; }
+        finally { bytes.fill(0); }
+      },
+      "remote.client.drainMutualNodes": p => gateway().drainMutualNodes(p),
+      "remote.devices.list": () => gateway().listDevices(),
+      "remote.devices.revoke": p => gateway().revokeDevice(p),
+      "activity.status": () => activity?.status() ?? { hasActiveWork: false, activeSessions: 0, updatedAt: new Date().toISOString() },
       ...this.network.methods(),
       ...this.tags.methods(),
       ...this.hostMcp,

@@ -77,8 +77,8 @@
   }
 }
 
-/* Mobile tier (< 640px): single-pane list/detail, zero desktop min-width overflow. */
-@media (max-width: 639px) {
+/* Mobile / narrow split tier (<= 768px): single-pane list/detail, touch-friendly >= 36px controls, zero overflow. */
+@media (max-width: 768px) {
   .sld-root .sld-list-inner,
   .sld-root .sld-detail-inner {
     min-width: 0;
@@ -96,6 +96,15 @@
   .sld-root[data-sld-mode="list"] .sld-detail-panel,
   .sld-root[data-sld-mode="detail"] .sld-list-panel {
     display: none;
+  }
+
+  .sp-bar .sp-bar-back.sp-button.sp-button--small {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .sp-bar .sp-bar-actions .sp-button.sp-button--small {
+    min-height: 36px;
   }
 
   .sp-responsive-aside {

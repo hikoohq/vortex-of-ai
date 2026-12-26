@@ -23,6 +23,7 @@ export interface ExternalGatewayKeyStatusState {
 }
 
 export interface ExternalGatewayKeysSectionProps {
+  scopeKey?: string;
   gateways: readonly ExternalGatewayCredentialItem[];
   statusByGatewayId: Readonly<Record<string, ExternalGatewayKeyStatusState>>;
   loading: boolean;
@@ -33,6 +34,7 @@ export interface ExternalGatewayKeysSectionProps {
 }
 
 export function ExternalGatewayKeysSection({
+  scopeKey,
   gateways,
   statusByGatewayId,
   loading,
@@ -49,6 +51,22 @@ export function ExternalGatewayKeysSection({
   const [confirmClearId, setConfirmClearId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const lastConsumedFocusSeqRef = useRef(0);
+  const prevScopeRef = useRef<{ scopeKey: string | undefined; onSaveKey: typeof onSaveKey }>({
+    scopeKey,
+    onSaveKey,
+  });
+
+  // W3-B05: Reset secret drafts and confirmations whenever the owning node scope or write target changes.
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    if (prev.scopeKey === scopeKey && prev.onSaveKey === onSaveKey) return;
+    prevScopeRef.current = { scopeKey, onSaveKey };
+    setEditingId(null);
+    setDraftValue("");
+    setShowPlain(false);
+    setConfirmClearId(null);
+    setBusyId(null);
+  }, [scopeKey, onSaveKey]);
 
   // D1-14: Consume each deep-link focusSeq at most once so ordinary opendata.changed refreshes
   // never wipe an in-progress draft or reopen/reset editing state.

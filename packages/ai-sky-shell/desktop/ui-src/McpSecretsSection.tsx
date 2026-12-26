@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
@@ -11,6 +11,7 @@ import {
 import type { McpSecretGroup } from "./credentials-model.js";
 
 export interface McpSecretsSectionProps {
+  scopeKey?: string;
   groups: readonly McpSecretGroup[];
   configuredByRef: Readonly<Record<string, boolean>>;
   loading: boolean;
@@ -20,6 +21,7 @@ export interface McpSecretsSectionProps {
 }
 
 export function McpSecretsSection({
+  scopeKey,
   groups,
   configuredByRef,
   loading,
@@ -35,6 +37,22 @@ export function McpSecretsSection({
   const [showPlain, setShowPlain] = useState(false);
   const [confirmClearRef, setConfirmClearRef] = useState<string | null>(null);
   const [busyRef, setBusyRef] = useState<string | null>(null);
+  const prevScopeRef = useRef<{ scopeKey: string | undefined; onSaveSecret: typeof onSaveSecret }>({
+    scopeKey,
+    onSaveSecret,
+  });
+
+  // W3-B05: Reset secret drafts and confirmations whenever the owning node scope or write target changes.
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    if (prev.scopeKey === scopeKey && prev.onSaveSecret === onSaveSecret) return;
+    prevScopeRef.current = { scopeKey, onSaveSecret };
+    setEditingRef(null);
+    setDraftValue("");
+    setShowPlain(false);
+    setConfirmClearRef(null);
+    setBusyRef(null);
+  }, [scopeKey, onSaveSecret]);
 
   const beginEdit = (secretRef: string) => {
     setEditingRef(secretRef);

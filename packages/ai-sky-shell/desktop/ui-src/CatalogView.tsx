@@ -6,6 +6,8 @@ import {
   Notice,
   PopoverPortal,
   useDialogStackEntry,
+  usePaperToast,
+  useShellCapabilities,
   useUiBridge,
   useUiLocale,
   type HarnessAdapterSummary,
@@ -117,6 +119,8 @@ export function CatalogView({
   onOpenTool,
 }: CatalogViewProps) {
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
+  const toast = usePaperToast();
   const locale = useUiLocale();
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -233,12 +237,16 @@ export function CatalogView({
     : harnessResourceCount;
   const onboardingDataLoaded = harnessOverview.loaded && resourcesLoaded;
 
-  const autoOpen = shouldAutoOpenOnboarding({
-    loaded: onboardingDataLoaded,
-    trustedHarnessCount,
-    gatewayCount,
-    stored: storedOnboarding,
-  });
+  const isLocalElectron =
+    capabilities.container === "electron" && capabilities.runtimeLocation === "local";
+  const autoOpen =
+    isLocalElectron &&
+    shouldAutoOpenOnboarding({
+      loaded: onboardingDataLoaded,
+      trustedHarnessCount,
+      gatewayCount,
+      stored: storedOnboarding,
+    });
 
   // Once auto-open triggers on the active catalog page, keep the wizard open in this session
   // so completing Step 1 trust transitions smoothly into Step 2 instead of closing early.
@@ -333,17 +341,27 @@ export function CatalogView({
 
   const handleOpenPlugins = useCallback(() => {
     setManualOpen(false);
-    onOpenMarketInstalled();
-  }, [onOpenMarketInstalled]);
+    if (installedPageIds.has("market")) {
+      onOpenMarketInstalled();
+    } else {
+      toast.push({
+        tone: "info",
+        text: tr(
+          "sky.catalog.marketUnavailableToast",
+          "当前运行环境尚未安装「插件与市场」，请先在运行环境本机安装所需插件。",
+        ),
+      });
+    }
+  }, [installedPageIds, onOpenMarketInstalled, toast]);
 
   const handleOpenGate = useCallback(() => {
     setManualOpen(false);
     if (installedPageIds.has("plugin-hikoo-gate-of-ai")) {
       onGotoPage("plugin-hikoo-gate-of-ai");
     } else {
-      onOpenMarketInstalled();
+      handleOpenPlugins();
     }
-  }, [installedPageIds, onGotoPage, onOpenMarketInstalled]);
+  }, [handleOpenPlugins, installedPageIds, onGotoPage]);
 
   const catalogLoading = !toolsLoaded;
   const totalVolumes = SHELL_SLOTS.length;
@@ -362,7 +380,9 @@ export function CatalogView({
         <header className="hikoo-catalog-header">
           <div className="hikoo-catalog-heading">
             <div className="hikoo-catalog-heading-top">
-              <span className="hikoo-catalog-eyebrow">HIKOO CATALOG</span>
+              <span className="hikoo-catalog-eyebrow">
+                {tr("sky.catalog.eyebrow", "书阁总目")}
+              </span>
               <span ref={setGuideTriggerWrap} className="hikoo-catalog-guide-trigger-wrap">
                 <GuideTriggerButton
                   open={wizardOpen}

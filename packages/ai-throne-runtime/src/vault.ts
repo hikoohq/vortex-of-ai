@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createPrivateKey, randomBytes, type KeyObject } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import {
   failedPrecondition,
@@ -7,7 +7,7 @@ import {
   type ProxyNodeSecret,
   type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
-import { parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { generateMobileSigningKey, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import type { ProxyAuthCredentials } from "@hikoo-core/ai-tide-core/net";
 import { checkId, configDigest } from "@hikoo-core/ai-scroll-spec";
 import type { BinaryCodeSignature } from "./harness-signature.js";
@@ -165,6 +165,41 @@ export class SecretVault {
     const data = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]).toString("base64");
     return { data, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64") };
   }
+  private mobileSigningKey?: Promise<KeyObject>;
+  private readonly mobileClientKeyQueue = new SerialQueue();
+
+  getMobileSigningKey(): Promise<KeyObject> {
+    return this.mobileSigningKey ??= this.loadMobileSigningKey("mobile/host-signing-key").catch(error => {
+      this.mobileSigningKey = undefined;
+      throw error;
+    });
+  }
+
+  ensureMobileClientSigningKey(existingPkcs8B64?: string): Promise<KeyObject> {
+    return this.mobileClientKeyQueue.run(() => this.loadMobileSigningKey("mobile/client-signing-key", existingPkcs8B64));
+  }
+
+  private async loadMobileSigningKey(path: string, existingPkcs8B64?: string): Promise<KeyObject> {
+    const saved = Object.hasOwn(this.state.secrets, path) ? this.decrypt(path) : undefined;
+    // A saved client key may already be registered with other runtimes.
+    const encoded = saved ?? existingPkcs8B64;
+    if (encoded !== undefined) {
+      const der = Buffer.from(encoded, "base64");
+      try {
+        const key = createPrivateKey({ key: der, type: "pkcs8", format: "der" });
+        if (key.asymmetricKeyType !== "ed25519") throw failedPrecondition("Invalid mobile signing key.");
+        if (saved !== encoded) await this.storeSecret(path, encoded);
+        return key;
+      } finally { der.fill(0); }
+    }
+    const key = generateMobileSigningKey();
+    const der = key.export({ type: "pkcs8", format: "der" });
+    try {
+      await this.storeSecret(path, der.toString("base64"));
+      return key;
+    } finally { der.fill(0); }
+  }
+
   private storeSecret(path: string, value: unknown) {
     const sealed = this.seal(path, value);
     return this.mutate((s) => {

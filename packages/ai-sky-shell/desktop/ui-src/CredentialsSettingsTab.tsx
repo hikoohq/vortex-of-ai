@@ -36,6 +36,7 @@ export interface CredentialsFocusRequest {
 
 export interface CredentialsSettingsTabProps {
   active: boolean;
+  nodeId?: string;
   focusRequest?: CredentialsFocusRequest | null;
   onChanged?: () => void;
 }
@@ -55,10 +56,13 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-export function CredentialsSettingsTab({ active, focusRequest, onChanged }: CredentialsSettingsTabProps) {
+export function CredentialsSettingsTab({ active, nodeId, focusRequest, onChanged }: CredentialsSettingsTabProps) {
   useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
+  const activeNodeId = nodeId ?? bridge?.nodeId ?? "local";
+  const activeNodeIdRef = useRef(activeNodeId);
+  activeNodeIdRef.current = activeNodeId;
 
   const [summary, setSummary] = useState<CredentialsCatalogSummary>(EMPTY_SUMMARY);
   const hasLoadedRef = useRef(false);
@@ -199,6 +203,20 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
   }, [bridge, toast]);
 
   useEffect(() => {
+    // W3-B05: Switching configuration node resets cached catalog/errors and fences in-flight fetches.
+    reqSeqRef.current += 1;
+    hasLoadedRef.current = false;
+    setSummary(EMPTY_SUMMARY);
+    setPreviews({});
+    setMcpSecretConfigured({});
+    setExtGwStatusById({});
+    setLoadError("");
+    setLoadedOnce(false);
+    setLoading(true);
+    setHighlightedTarget(null);
+  }, [activeNodeId]);
+
+  useEffect(() => {
     if (!active) return;
     if (!bridge) {
       setLoading(false);
@@ -206,7 +224,7 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
       return;
     }
     void refresh();
-  }, [active, bridge, refresh]);
+  }, [active, activeNodeId, bridge, refresh]);
 
   useUiEvent("opendata.changed", () => {
     if (!active || !bridge) return;
@@ -250,15 +268,26 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
     return () => window.clearTimeout(timer);
   }, [active, focusRequest, loading, summary]);
 
+  const assertNodeReadyForWrite = useCallback(
+    (expectedNodeId: string) => {
+      if (!loadedOnce || Boolean(loadError) || activeNodeIdRef.current !== expectedNodeId) {
+        throw new Error(tr("sky.settings.credNodeNotReadyErr", "当前节点凭据尚未加载完成，请稍后重试。"));
+      }
+    },
+    [loadError, loadedOnce],
+  );
+
   const handleConfirmMcp = useCallback(
     async (binding: ReferencedMcpBinding, digest: string, values: Record<string, string>) => {
       if (!bridge) return;
+      assertNodeReadyForWrite(activeNodeId);
       await coreCall(bridge, "mcp.confirm", {
         mcpId: binding.mcpId,
         harnessId: binding.harnessId,
         digest,
         ...(Object.keys(values).length > 0 ? { values } : {}),
       });
+      if (!mountedRef.current || activeNodeIdRef.current !== activeNodeId) return;
       setFeedback(
         tr("sky.settings.credMcpConfirmedToast", "已确认 MCP「{mcp}」与引擎「{harness}」的当前绑定摘要。", {
           mcp: binding.mcpName,
@@ -268,59 +297,67 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
       await refresh();
       onChanged?.();
     },
-    [bridge, onChanged, refresh],
+    [activeNodeId, assertNodeReadyForWrite, bridge, onChanged, refresh, setFeedback],
   );
 
   const handleSaveMcpSecret = useCallback(
     async (mcpId: string, key: string, value: string) => {
       if (!bridge) return;
+      assertNodeReadyForWrite(activeNodeId);
       await coreCall(bridge, "mcp.secrets.set", { mcpId, key, value });
+      if (!mountedRef.current || activeNodeIdRef.current !== activeNodeId) return;
       setFeedback(
         tr("sky.settings.credSecretSavedToast", "已加密保存「{key}」至核心保险库。", { key }),
       );
       await refresh();
       onChanged?.();
     },
-    [bridge, onChanged, refresh],
+    [activeNodeId, assertNodeReadyForWrite, bridge, onChanged, refresh, setFeedback],
   );
 
   const handleDeleteMcpSecret = useCallback(
     async (mcpId: string, key: string) => {
       if (!bridge) return;
+      assertNodeReadyForWrite(activeNodeId);
       await coreCall(bridge, "mcp.secrets.delete", { mcpId, key });
+      if (!mountedRef.current || activeNodeIdRef.current !== activeNodeId) return;
       setFeedback(
         tr("sky.settings.credSecretClearedToast", "已从核心保险库清除「{key}」。", { key }),
       );
       await refresh();
       onChanged?.();
     },
-    [bridge, onChanged, refresh],
+    [activeNodeId, assertNodeReadyForWrite, bridge, onChanged, refresh, setFeedback],
   );
 
   const handleSaveExternalGatewayKey = useCallback(
     async (gatewayId: string, value: string) => {
       if (!bridge) return;
+      assertNodeReadyForWrite(activeNodeId);
       await coreCall(bridge, "gateway.external.secrets.set", { gatewayId, value });
+      if (!mountedRef.current || activeNodeIdRef.current !== activeNodeId) return;
       setFeedback(
         tr("sky.settings.credExtGwSavedToast", "已加密保存外部网关「{id}」的 API 密钥。", { id: gatewayId }),
       );
       await refresh();
       onChanged?.();
     },
-    [bridge, onChanged, refresh],
+    [activeNodeId, assertNodeReadyForWrite, bridge, onChanged, refresh, setFeedback],
   );
 
   const handleDeleteExternalGatewayKey = useCallback(
     async (gatewayId: string) => {
       if (!bridge) return;
+      assertNodeReadyForWrite(activeNodeId);
       await coreCall(bridge, "gateway.external.secrets.delete", { gatewayId });
+      if (!mountedRef.current || activeNodeIdRef.current !== activeNodeId) return;
       setFeedback(
         tr("sky.settings.credExtGwClearedToast", "已清除外部网关「{id}」的 API 密钥。", { id: gatewayId }),
       );
       await refresh();
       onChanged?.();
     },
-    [bridge, onChanged, refresh],
+    [activeNodeId, assertNodeReadyForWrite, bridge, onChanged, refresh, setFeedback],
   );
 
   const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
@@ -350,6 +387,8 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
         {loadError && <Notice tone="error" text={loadError} />}
 
         <PendingMcpSection
+          key={`pending:${activeNodeId}`}
+          scopeKey={activeNodeId}
           bindings={summary.referencedBindings}
           previews={previews}
           mcpSecretConfigured={mcpSecretConfigured}
@@ -360,6 +399,8 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
         />
 
         <McpSecretsSection
+          key={`mcp:${activeNodeId}`}
+          scopeKey={activeNodeId}
           groups={summary.mcpSecretGroups}
           configuredByRef={mcpSecretConfigured}
           loading={effectiveLoading}
@@ -369,6 +410,8 @@ export function CredentialsSettingsTab({ active, focusRequest, onChanged }: Cred
         />
 
         <ExternalGatewayKeysSection
+          key={`extgw:${activeNodeId}`}
+          scopeKey={activeNodeId}
           gateways={summary.externalGateways}
           statusByGatewayId={extGwStatusById}
           loading={effectiveLoading}

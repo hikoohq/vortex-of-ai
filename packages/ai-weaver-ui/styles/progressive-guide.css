@@ -308,8 +308,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: var(--sp-control-height-small, 26px);
-  padding: 0 10px;
+  min-height: 32px;
+  padding: 4px 12px;
   border: 1px solid var(--sp-line-strong);
   border-radius: 99px;
   background: var(--sp-paper-raised);

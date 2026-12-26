@@ -135,6 +135,19 @@ test("desktop merges duplicate cold requests and reopens a fresh pinned preview 
   assert.deepEqual(shell.errors, []);
 });
 
+test("the packaged desktop skips protocol registration when launched with the isolation flag", async t => {
+  const key = "HIKOO_DISABLE_PROTOCOL_REGISTRATION";
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  process.env[key] = "1";
+  const shell = await launchFixture(t, ["Hikoo", "--background"]);
+  await shell.ready();
+  assert.deepEqual(shell.registrations, []);
+});
+
 test("installed market links focus the optional item on cold and warm desktop launches", async t => {
   const cold = "hikoo://plugins/installed?id=hikoo.channel-telegram";
   const shell = await launchFixture(t, ["Hikoo", cold]);

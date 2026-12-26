@@ -156,6 +156,36 @@
   --sp-codex-pager-border: #dfbe85;
   --sp-codex-pager-ink: #fff6e5;
 
+  /* Multi-node machine color slots (0=local anchor, 1..5=remote nodes; WCAG AA >= 4.5:1 on warm paper). */
+  --sp-node-0-dot: #a16b36;
+  --sp-node-0-bg: #a16b361a;
+  --sp-node-0-border: #a16b3659;
+  --sp-node-0-ink: #6b4218;
+  --sp-node-1-dot: #1f7a7c;
+  --sp-node-1-bg: #1f7a7c1a;
+  --sp-node-1-border: #1f7a7c57;
+  --sp-node-1-ink: #135456;
+  --sp-node-2-dot: #2e5cb8;
+  --sp-node-2-bg: #2e5cb81a;
+  --sp-node-2-border: #2e5cb857;
+  --sp-node-2-ink: #1d3f86;
+  --sp-node-3-dot: #7c4287;
+  --sp-node-3-bg: #7c42871a;
+  --sp-node-3-border: #7c428757;
+  --sp-node-3-ink: #5a2963;
+  --sp-node-4-dot: #2a7a4b;
+  --sp-node-4-bg: #2a7a4b1a;
+  --sp-node-4-border: #2a7a4b57;
+  --sp-node-4-ink: #1b5733;
+  --sp-node-5-dot: #b05336;
+  --sp-node-5-bg: #b053361a;
+  --sp-node-5-border: #b0533657;
+  --sp-node-5-ink: #82351d;
+  --sp-node-dot: var(--sp-node-0-dot);
+  --sp-node-bg: var(--sp-node-0-bg);
+  --sp-node-border: var(--sp-node-0-border);
+  --sp-node-ink: var(--sp-node-0-ink);
+
   /* 1.2 density. Book pages are compact unless the document root carries
      data-sp-density="comfortable", which keeps the 1.1 spacing. Only the
      spacing inside the book page changes; the frame, bookmarks and paper
@@ -326,6 +356,69 @@
   --sp-codex-pager-bg: linear-gradient(180deg, #273775, #1b2859);
   --sp-codex-pager-border: rgba(216, 189, 134, 0.72);
   --sp-codex-pager-ink: #f3e4c3;
+
+  /* Multi-node machine color slots (night mode; WCAG AA >= 4.5:1 on deep blue paper). */
+  --sp-node-0-dot: #e2bd7e;
+  --sp-node-0-bg: rgba(226, 189, 126, .16);
+  --sp-node-0-border: rgba(226, 189, 126, .46);
+  --sp-node-0-ink: #f2daa8;
+  --sp-node-1-dot: #57ccd0;
+  --sp-node-1-bg: rgba(87, 204, 208, .16);
+  --sp-node-1-border: rgba(87, 204, 208, .44);
+  --sp-node-1-ink: #8ee6ea;
+  --sp-node-2-dot: #7fa8ff;
+  --sp-node-2-bg: rgba(127, 168, 255, .18);
+  --sp-node-2-border: rgba(127, 168, 255, .46);
+  --sp-node-2-ink: #aecbff;
+  --sp-node-3-dot: #d096e0;
+  --sp-node-3-bg: rgba(208, 150, 224, .18);
+  --sp-node-3-border: rgba(208, 150, 224, .46);
+  --sp-node-3-ink: #e7bff2;
+  --sp-node-4-dot: #6fd49a;
+  --sp-node-4-bg: rgba(111, 212, 154, .16);
+  --sp-node-4-border: rgba(111, 212, 154, .44);
+  --sp-node-4-ink: #9be8bb;
+  --sp-node-5-dot: #f09c7e;
+  --sp-node-5-bg: rgba(240, 156, 126, .17);
+  --sp-node-5-border: rgba(240, 156, 126, .46);
+  --sp-node-5-ink: #f8bea8;
+}
+
+[data-node-slot="0"] {
+  --sp-node-dot: var(--sp-node-0-dot);
+  --sp-node-bg: var(--sp-node-0-bg);
+  --sp-node-border: var(--sp-node-0-border);
+  --sp-node-ink: var(--sp-node-0-ink);
+}
+[data-node-slot="1"] {
+  --sp-node-dot: var(--sp-node-1-dot);
+  --sp-node-bg: var(--sp-node-1-bg);
+  --sp-node-border: var(--sp-node-1-border);
+  --sp-node-ink: var(--sp-node-1-ink);
+}
+[data-node-slot="2"] {
+  --sp-node-dot: var(--sp-node-2-dot);
+  --sp-node-bg: var(--sp-node-2-bg);
+  --sp-node-border: var(--sp-node-2-border);
+  --sp-node-ink: var(--sp-node-2-ink);
+}
+[data-node-slot="3"] {
+  --sp-node-dot: var(--sp-node-3-dot);
+  --sp-node-bg: var(--sp-node-3-bg);
+  --sp-node-border: var(--sp-node-3-border);
+  --sp-node-ink: var(--sp-node-3-ink);
+}
+[data-node-slot="4"] {
+  --sp-node-dot: var(--sp-node-4-dot);
+  --sp-node-bg: var(--sp-node-4-bg);
+  --sp-node-border: var(--sp-node-4-border);
+  --sp-node-ink: var(--sp-node-4-ink);
+}
+[data-node-slot="5"] {
+  --sp-node-dot: var(--sp-node-5-dot);
+  --sp-node-bg: var(--sp-node-5-bg);
+  --sp-node-border: var(--sp-node-5-border);
+  --sp-node-ink: var(--sp-node-5-ink);
 }
 
 :root:lang(en),

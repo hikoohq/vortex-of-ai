@@ -27,6 +27,7 @@ import {
   focusFormField,
   formatVortexError,
   usePaperToast,
+  useShellCapabilities,
   useUiBridge,
   useUiLocale,
   type SelectOptionItem,
@@ -213,6 +214,8 @@ export function FeedbackView({
 }: FeedbackViewProps) {
   const isModal = variant === "modal";
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
+  const canUseNativeFileDialog = capabilities.nativeFileDialog;
   const locale = useUiLocale();
   const toast = usePaperToast();
   const descId = useId();
@@ -777,7 +780,7 @@ export function FeedbackView({
   });
 
   const handlePickLocalImages = async () => {
-    if (!bridge) return;
+    if (!bridge || !canUseNativeFileDialog) return;
     if (attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS) {
       setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
       return;
@@ -899,7 +902,7 @@ export function FeedbackView({
   };
 
   const handleExport = async () => {
-    if (!bridge || exporting || !validateBeforeSend()) return;
+    if (!bridge || !canUseNativeFileDialog || exporting || !validateBeforeSend()) return;
     const exportedAttachments = attachmentsRef.current;
     const attachmentCount = exportedAttachments.length;
     const hasUnredacted = exportedAttachments.some((item) => !item.redacted);
@@ -939,7 +942,7 @@ export function FeedbackView({
   };
 
   const handleRevealExport = () => {
-    if (!bridge || !exportSuccess?.filePath) return;
+    if (!bridge || !canUseNativeFileDialog || !exportSuccess?.filePath) return;
     void bridge.invoke("shell.feedback.revealExport", { filePath: exportSuccess.filePath }).catch(() => undefined);
   };
 
@@ -1127,17 +1130,28 @@ export function FeedbackView({
 
   const footerActionButtons = (
     <div className="hikoo-fb-footer-actions">
-      <Button
-        size={isModal ? "small" : undefined}
-        variant={isOnline ? "default" : "primary"}
-        busy={exporting}
-        disabled={submitting}
-        onClick={() => void handleExport()}
-      >
-        {exporting
-          ? tr("sky.feedback.exportingBtn", "正在导出…")
-          : tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)")}
-      </Button>
+      {canUseNativeFileDialog && (
+        <Button
+          size={isModal ? "small" : undefined}
+          variant={isOnline ? "default" : "primary"}
+          busy={exporting}
+          disabled={submitting}
+          onClick={() => void handleExport()}
+        >
+          {exporting
+            ? tr("sky.feedback.exportingBtn", "正在导出…")
+            : tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)")}
+        </Button>
+      )}
+      {!canUseNativeFileDialog && !isOnline && (
+        <Notice
+          tone="info"
+          text={tr(
+            "sky.feedback.remoteExportLocalOnly",
+            "远程访问模式下不支持导出本地压缩包或调用宿主机文件框；您可以直接在线提交反馈或粘贴截图。",
+          )}
+        />
+      )}
       {isOnline && (
         <Button
           size={isModal ? "small" : undefined}
@@ -1265,9 +1279,11 @@ export function FeedbackView({
                 title={tr("sky.feedback.exportSuccessTitle", "本地反馈包已导出")}
                 actions={
                   <div className="hikoo-fb-notice-actions">
-                    <Button size="small" onClick={handleRevealExport}>
-                      {tr("sky.feedback.revealBtn", "在访达中显示")}
-                    </Button>
+                    {canUseNativeFileDialog && (
+                      <Button size="small" onClick={handleRevealExport}>
+                        {tr("sky.feedback.revealBtn", "在访达中显示")}
+                      </Button>
+                    )}
                     <Button size="small" variant="quiet" onClick={() => setExportSuccess(null)}>
                       {tr("shared.action.close", "关闭")}
                     </Button>
@@ -1503,13 +1519,15 @@ export function FeedbackView({
                       ? tr("sky.feedback.appendCaptureBtn", "追加截取上一页")
                       : tr("sky.feedback.capturePrevBtn", "截取上一页")}
               </Button>
-              <Button
-                size="small"
-                disabled={shotsAtLimit}
-                onClick={() => void handlePickLocalImages()}
-              >
-                + {tr("sky.feedback.addLocalBtn", "添加本地图片")}
-              </Button>
+              {canUseNativeFileDialog && (
+                <Button
+                  size="small"
+                  disabled={shotsAtLimit}
+                  onClick={() => void handlePickLocalImages()}
+                >
+                  + {tr("sky.feedback.addLocalBtn", "添加本地图片")}
+                </Button>
+              )}
             </div>
           }
         >
@@ -1527,15 +1545,17 @@ export function FeedbackView({
           {attachments.length === 0 ? (
             <div className="hikoo-fb-shots-empty">
               <p>
-                {isModal
-                  ? tr(
-                      "sky.feedback.shotsEmptyModal",
-                      "尚未附带截图。可点击上方「重新截当前页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
-                    )
-                  : tr(
-                      "sky.feedback.shotsEmpty",
-                      "尚未附带截图。可点击上方「截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
-                    )}
+                {!canUseNativeFileDialog
+                  ? tr("sky.feedback.shotsEmptyRemote", "尚未附带截图。可直接按 ⌘V / Ctrl+V 粘贴截图。")
+                  : isModal
+                    ? tr(
+                        "sky.feedback.shotsEmptyModal",
+                        "尚未附带截图。可点击上方「重新截当前页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
+                      )
+                    : tr(
+                        "sky.feedback.shotsEmpty",
+                        "尚未附带截图。可点击上方「截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
+                      )}
               </p>
             </div>
           ) : (

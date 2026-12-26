@@ -1,25 +1,12 @@
 import { realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { conflict, invalidArgument, isValidPluginId } from "@hikoo-core/ai-law-contracts";
+import { conflict, invalidArgument, isValidPluginId, MOBILE_HOST_ID } from "@hikoo-core/ai-law-contracts";
 import { extname, join, resolve } from "node:path";
 import type { Protocol } from "electron";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
+import { assetMimeType } from "@hikoo-core/ai-throne-runtime";
 
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-  ".woff": "font/woff",
-  ".ico": "image/x-icon",
-};
+type AvatarResolver = (file: string, nodeId?: string) => Promise<{ bytes: Uint8Array; mimeType: string } | undefined> | undefined;
 
 export interface StaticProtocolOptions {
   scheme?: string;
@@ -29,6 +16,7 @@ export interface StaticProtocolOptions {
   mounts?: Record<string, string>;
   defaultFile?: string;
   csp?: string;
+  resolveAvatar?: AvatarResolver;
 }
 
 export interface StaticProtocolRegistry {
@@ -37,6 +25,7 @@ export interface StaticProtocolRegistry {
   mountVersion(host: string, version: string, rootDir: string): string;
   useSession(protocol: Protocol): void;
   unmount(host: string): void;
+  setAvatarResolver(resolve: AvatarResolver): void;
   urlFor(host: string, entryPath?: string): string;
 }
 
@@ -63,6 +52,7 @@ export function registerStaticProtocol(
   const existing = sessions.get(protocol)?.get(scheme);
   const registry = existing ?? createRegistry(scheme, options);
   if (!existing) registry.useSession(protocol);
+  if (options.resolveAvatar) registry.setAvatarResolver(options.resolveAvatar);
   if (options.rootDir) registry.mount("app", options.rootDir);
   for (const [host, dir] of Object.entries(options.mounts ?? {})) registry.mount(host, dir);
   return registry;
@@ -72,6 +62,7 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
   const roots = new Map<string, string>();
   const defaultFile = options.defaultFile ?? "index.html";
   const csp = options.csp ?? DEFAULT_CSP;
+  let resolveAvatar = options.resolveAvatar;
 
   function mount(key: string, dir: string): string {
     const root = realpathSync(dir);
@@ -94,8 +85,26 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
     if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
     const host = url.hostname.toLowerCase();
     const avatar = host === "avatars";
+    const nodeId = avatar ? url.searchParams.get("nodeId") : null;
+    const remoteNode = nodeId !== null && nodeId !== "local";
+    if (remoteNode && (!MOBILE_HOST_ID.test(nodeId) || segments.length !== 1))
+      return new Response("Bad Request", { status: 400 });
+    const avatarCache = nodeId === null && resolveAvatar ? "private, no-store" : "private, max-age=31536000, immutable";
     if (avatar && !AVATAR_EXTENSIONS.has(extname(segments.at(-1) ?? "").toLowerCase()))
       return new Response("Forbidden", { status: 403 });
+    if (avatar && segments.length === 1 && nodeId !== "local") {
+      const remote = resolveAvatar?.(segments[0], nodeId ?? undefined);
+      if (remote || remoteNode) {
+        try {
+          const asset = await remote;
+          if (!asset) return new Response("Not Found", { status: 404 });
+          return new Response(request.method === "HEAD" ? null : new Uint8Array(asset.bytes), { headers: {
+            "content-type": asset.mimeType, "content-security-policy": csp,
+            "x-content-type-options": "nosniff", "cache-control": avatarCache,
+          } });
+        } catch { return new Response("Not Found", { status: 404 }); }
+      }
+    }
     const versionKey = host + "/" + segments[0];
     const versionRoot = avatar ? undefined : roots.get(versionKey);
     const root = versionRoot ?? roots.get(host);
@@ -111,9 +120,9 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
       if (!isPathWithin(root, file)) return new Response("Forbidden", { status: 403 });
       return new Response(request.method === "HEAD" ? null : new Uint8Array(await readFile(file)), {
         headers: {
-          "content-type": MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream",
+          "content-type": assetMimeType(file),
           "content-security-policy": csp, "x-content-type-options": "nosniff",
-          ...(avatar ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
+          ...(avatar ? { "cache-control": avatarCache } : {}),
         },
       });
     } catch { return new Response("Not Found", { status: 404 }); }
@@ -144,6 +153,7 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
     unmount(host) {
       for (const key of roots.keys()) if (key === host || key.startsWith(host + "/")) roots.delete(key);
     },
+    setAvatarResolver(resolve) { resolveAvatar = resolve; },
     urlFor(host, path = "") {
       return scheme + "://" + host.trim().toLowerCase() + "/" + path.replace(/^\/+/, "");
     },

@@ -13,3 +13,7 @@ export * from "./market-community.js";
 export * from "./config-edit.js";
 export * from "./git-worktree.js";
 export { BaseHarnessAdapter } from "./adapter-base.js";
+export * from "./mobile-crypto.js";
+export * from "./mobile-discovery.js";
+export * from "./mobile-qr.js";
+export * from "./mobile-ws.js";

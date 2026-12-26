@@ -35,6 +35,7 @@ export class PreferencesStore {
   private pending?: Partial<UiPreferences>;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private retryAttempt = 0;
+  private disposed = false;
 
   constructor(options: {
     filePath?: string;
@@ -98,10 +99,17 @@ export class PreferencesStore {
     return this.queue.run(() => this.persist(patch));
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.clearPending();
+    this.listeners.clear();
+  }
+
   private async persist(patch: Partial<UiPreferences>): Promise<UiPreferences> {
     if (this.validatePatch) patch = await this.validatePatch(patch);
     await this.readOnce();
     if (this.writeThrough) {
+      if (this.disposed) return this.get();
       const request = { ...this.pending, ...patch };
       if (!Object.keys(request).length) return this.get();
       let committed: Partial<UiPreferences>;
@@ -109,6 +117,7 @@ export class PreferencesStore {
         committed = await settleWithin(this.writeThrough(request), this.writeTimeoutMs,
           () => timeoutError("Host preferences did not answer in time."));
       } catch (error) {
+        if (this.disposed) return this.get();
         if (!isVortexError(error) || (error.code !== "TIMEOUT" && error.code !== "UNAVAILABLE")) {
           if (this.pending) {
             this.clearPending();

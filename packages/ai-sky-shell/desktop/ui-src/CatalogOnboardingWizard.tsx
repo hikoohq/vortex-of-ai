@@ -11,6 +11,7 @@ import {
   formatVortexError,
   readRememberedLaunchCwd,
   usePaperToast,
+  useShellCapabilities,
   useUiBridge,
   useUiLocale,
   useUiPreferences,
@@ -120,6 +121,7 @@ export function CatalogOnboardingWizard({
   onOpenGate,
 }: CatalogOnboardingWizardProps) {
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
   const locale = useUiLocale();
   const { preferences, setPreferences } = useUiPreferences();
   const toast = usePaperToast();
@@ -338,7 +340,10 @@ export function CatalogOnboardingWizard({
 
   if (!open) return null;
 
-  const isMac = bridge?.platform === "darwin";
+  const isRemote = capabilities.runtimeLocation === "remote";
+  const isMac = bridge?.platform === "darwin" && !isRemote;
+  const marketInstalled = installedPageIds.has("market");
+  const pathInstalled = installedPageIds.has("plugin-hikoo-path-of-ai");
   const gateInstalled = installedPageIds.has("plugin-hikoo-gate-of-ai");
   const writtenChatInstalled = installedPageIds.has("written-chat");
   const writtenTemplatesInstalled = installedPageIds.has("written-templates");
@@ -461,7 +466,9 @@ export function CatalogOnboardingWizard({
           <div className="hikoo-onboard-pane-head">
             <div>
               <h3 className="hikoo-onboard-pane-title">
-                {tr("sky.onboarding.step1Title", "连上你电脑里已装的 AI 工具")}
+                {isRemote
+                  ? tr("sky.onboarding.step1TitleRemote", "连上当前运行环境已装的 AI 工具")
+                  : tr("sky.onboarding.step1Title", "连上你电脑里已装的 AI 工具")}
               </h3>
               {candidates.length > 0 && (
                 <p className="hikoo-onboard-pane-desc">
@@ -478,7 +485,9 @@ export function CatalogOnboardingWizard({
                   {tr("sky.onboarding.rescan", "重新扫描")}
                 </Button>
                 <Button size="small" variant="quiet" onClick={onOpenPathManager}>
-                  {tr("sky.onboarding.openPath", "在「身份」里管理")}
+                  {pathInstalled
+                    ? tr("sky.onboarding.openPath", "在「身份」里管理")
+                    : tr("sky.onboarding.openEngineSettings", "在设置里管理")}
                 </Button>
               </div>
             )}
@@ -661,19 +670,39 @@ export function CatalogOnboardingWizard({
             <div className="hikoo-onboard-empty-grid" data-onboarding-empty="">
               <div className="hikoo-onboard-empty-box">
                 <h4>{tr("sky.onboarding.noAdaptersTitle", "还没有可用的「适配器」插件")}</h4>
-                <p>{tr("sky.onboarding.noAdaptersDesc", "Hikoo 靠「适配器」插件认出你电脑上的 AI 工具（每种工具对应一个）。请到「插件与市场 → 已安装」安装或启用适配器，再回来扫描。")}</p>
-                <div className="hikoo-onboard-empty-actions">
-                  <Button size="small" variant="primary" onClick={() => onOpenPlugins()}>
-                    {tr("sky.onboarding.openPlugins", "前往插件与市场")}
-                  </Button>
-                </div>
+                <p>
+                  {isRemote || !marketInstalled
+                    ? tr(
+                        "sky.onboarding.noAdaptersDescRemote",
+                        "当前运行环境尚未安装或启用 AI 工具适配器插件，请先在运行环境本机安装并启用适配器后再回来扫描。",
+                      )
+                    : tr(
+                        "sky.onboarding.noAdaptersDesc",
+                        "Hikoo 靠「适配器」插件认出你电脑上的 AI 工具（每种工具对应一个）。请到「插件与市场 → 已安装」安装或启用适配器，再回来扫描。",
+                      )}
+                </p>
+                {marketInstalled ? (
+                  <div className="hikoo-onboard-empty-actions">
+                    <Button size="small" variant="primary" onClick={() => onOpenPlugins()}>
+                      {tr("sky.onboarding.openPlugins", "前往插件与市场")}
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : (
             <div className="hikoo-onboard-empty-wrap" data-onboarding-empty="">
               <div className="hikoo-onboard-empty-lead">
-                <strong>{tr("sky.onboarding.emptyTitle", "还没在你电脑上找到 AI 工具")}</strong>
-                <span>{tr("sky.onboarding.emptyDesc", "Hikoo 本身不带 AI 模型，干活靠你电脑上装的 AI 工具。先装一个吧：")}</span>
+                <strong>
+                  {isRemote
+                    ? tr("sky.onboarding.emptyTitleRemote", "还没在当前运行环境找到 AI 工具")
+                    : tr("sky.onboarding.emptyTitle", "还没在你电脑上找到 AI 工具")}
+                </strong>
+                <span>
+                  {isRemote
+                    ? tr("sky.onboarding.emptyDescRemote", "Hikoo 通过运行环境里安装的 AI 工具完成任务，请先在运行环境安装并登录一个工具：")
+                    : tr("sky.onboarding.emptyDesc", "Hikoo 本身不带 AI 模型，干活靠你电脑上装的 AI 工具。先装一个吧：")}
+                </span>
               </div>
 
               <div className="hikoo-onboard-empty-grid">

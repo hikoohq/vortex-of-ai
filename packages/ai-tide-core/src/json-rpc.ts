@@ -11,6 +11,8 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import type { LineTransport } from "./transport.js";
 
+type JsonRpcTransport = Pick<LineTransport, "isClosed" | "send" | "onMessage" | "onClose" | "close">;
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -24,7 +26,7 @@ export interface JsonRpcPeerOptions {
 }
 
 export class JsonRpcPeer implements RpcInvoker {
-  private readonly transport: LineTransport;
+  private readonly transport: JsonRpcTransport;
   private readonly defaultTimeoutMs: number;
   private readonly includeJsonRpcHeader: boolean;
   private nextId = 1;
@@ -38,7 +40,7 @@ export class JsonRpcPeer implements RpcInvoker {
     (method: string, params: Record<string, unknown>) => void
   >();
 
-  constructor(transport: LineTransport, options: JsonRpcPeerOptions = {}) {
+  constructor(transport: JsonRpcTransport, options: JsonRpcPeerOptions = {}) {
     this.transport = transport;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     this.includeJsonRpcHeader = options.includeJsonRpcHeader ?? true;

@@ -274,6 +274,8 @@ export class ChaseRuntime {
   private readonly listeners = new Set<(id: string, event: HarnessTurnEvent, owner: string) => void>();
   private readonly quotaListeners = new Set<(id: string, quota: HarnessQuotaUpdate) => void>();
   private readonly quotaScopeEpochs = new Map<string, number>();
+  private readonly activityListeners = new Set<() => void>();
+  private pendingActivity = false;
   private readonly opening = new Set<Promise<HarnessSession>>();
   private readonly pendingHandoffs = new Set<(reason: unknown) => void>();
   private closing = false;
@@ -396,10 +398,12 @@ export class ChaseRuntime {
   }
   private async trackOpen(pending: Promise<HarnessSession>) {
     this.opening.add(pending);
+    this.activityChanged();
     try {
       return await pending;
     } finally {
       this.opening.delete(pending);
+      this.activityChanged();
     }
   }
   private nativeKey(targetId: string, nativeSessionId: string): string {
@@ -915,6 +919,7 @@ export class ChaseRuntime {
       messageId, nativeSessionId: s.nativeSessionId ?? "", accepted: false, complete: false, error: "The turn was interrupted before dispatch.",
     });
     entry.sending = turn;
+    this.activityChanged();
     try {
       if (entry.prepareNextTurn) {
         const quotaScope = entry.quotaScope;
@@ -1027,6 +1032,7 @@ export class ChaseRuntime {
       if (turn.usageRecording) await turn.usageRecording;
       if (entry.binding && entry.bindNative) await entry.binding.done.catch(() => undefined);
       if (entry.sending === turn) entry.sending = undefined;
+      this.activityChanged();
     }
   }
   private settleTurnUsage(entry: SessionEntry, turn: SendingTurn, outcome?: HarnessTurnResult) {
@@ -1151,6 +1157,28 @@ export class ChaseRuntime {
       if (failure) throw failure.error;
     });
   }
+  activeSessionCount(): number {
+    let count = this.opening.size;
+    for (const entry of this.sessions.values()) if (entry.sending && !entry.sending.finished) count++;
+    return count;
+  }
+
+  onActivityChanged(listener: () => void): () => void {
+    this.activityListeners.add(listener);
+    return () => { this.activityListeners.delete(listener); };
+  }
+
+  private activityChanged() {
+    if (this.pendingActivity || this.activityListeners.size === 0) return;
+    this.pendingActivity = true;
+    queueMicrotask(() => {
+      this.pendingActivity = false;
+      for (const listener of this.activityListeners) {
+        try { listener(); } catch { /* isolate observers */ }
+      }
+    });
+  }
+
   onSessionEvent(fn: (id: string, event: HarnessTurnEvent, owner: string) => void) {
     this.listeners.add(fn);
     return () => {
@@ -1163,6 +1191,7 @@ export class ChaseRuntime {
   }
 
   private emit(id: string, event: HarnessTurnEvent, owner: string) {
+    if (event.type === "turn-completed" || event.type === "turn-failed" || event.type === "session-closed") this.activityChanged();
     for (const listener of this.listeners) {
       try { listener(id, event, owner); } catch {}
     }

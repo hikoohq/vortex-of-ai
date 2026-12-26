@@ -246,6 +246,8 @@ try {
   if (isolatedHome) {
     lsEnv.HIKOO_HOME = isolatedHome;
     lsEnv.HIKOO_DISABLE_AUTOSTART = "1";
+    lsEnv.HIKOO_DISABLE_PROTOCOL_REGISTRATION = "1";
+    lsEnv.HIKOO_SKIP_APP_RELOCATE = "1";
   }
   if (isolatedPrivateHome) lsEnv.HIKOO_PRIVATE_HOME = isolatedPrivateHome;
   if (marketRepo) lsEnv.HIKOO_MARKET_REPO = marketRepo;
@@ -267,7 +269,7 @@ try {
     derefSymlinks: false,
     overwrite: values.overwrite,
     ...(usesPlist ? { extendInfo: {
-      ...(!standalonePlugin ? { CFBundleURLTypes: [
+      ...(!standalonePlugin && !isolatedHome ? { CFBundleURLTypes: [
         {
           CFBundleURLName: "Hikoo Deep Link",
           CFBundleURLSchemes: ["hikoo"],

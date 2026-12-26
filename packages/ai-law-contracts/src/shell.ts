@@ -1,6 +1,7 @@
 import { invalidArgument } from "./errors.js";
 import { isValidPluginId } from "./plugin.js";
 import type { ScenarioRef } from "./platform.js";
+import type { BoundHostProfile, ConnectionTier, MutualPairingResult } from "./remote-node.js";
 import { EXTERNAL_TERMINAL_APP_IDS, type DefaultTerminalApp } from "./terminal.js";
 
 export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
@@ -29,6 +30,76 @@ export type SendShortcut = "enter" | "mod-enter";
 export type QuickSwitchShortcut = "default" | "alt" | "ctrl" | "off";
 export type TabTransitionMode = "partition" | "focusEdge" | "none";
 export type WindowFrameMode = "book" | "borderless";
+
+export type RuntimeLocation = "local" | "remote";
+export type ShellContainerKind = "electron" | "web" | "capacitor";
+
+export interface RuntimeTargetSnapshot {
+  readonly kind: RuntimeLocation;
+  readonly hostId: string;
+  readonly hostAlias: string;
+  readonly platform: string;
+  readonly homeDir?: string;
+  readonly hikooHome?: string;
+  readonly status: "connected" | "probing" | "offline" | "revoked";
+  readonly tier?: ConnectionTier;
+  readonly lastOnlineAt?: string;
+  readonly errorCode?: string;
+}
+
+export interface ShellCapabilities {
+  readonly container: ShellContainerKind;
+  readonly runtimeLocation: RuntimeLocation;
+  readonly nativeFileDialog: boolean;
+  readonly nativeDirectoryTarget: boolean;
+  readonly nativeWindowControls: boolean;
+  readonly nativePreviewView: boolean;
+  readonly powerSaveBlocker: boolean;
+}
+
+export const SHELL_RUNTIME_CHANGED_EVENT = "shell.runtime.changed";
+export const SHELL_NODE_EVENT = "shell.node.event";
+export const MAX_SELECTED_RUNTIME_NODES = 8;
+
+export type MultiNodeViewMode = "merged" | "overview";
+
+export interface ShellNodeEvent {
+  nodeId: string;
+  topic: string;
+  payload: unknown;
+}
+
+export interface ShellRuntimeChanged {
+  activeTarget: RuntimeTargetSnapshot;
+  capabilities: ShellCapabilities;
+  selectedNodeIds?: string[];
+  selectedTargets?: RuntimeTargetSnapshot[];
+  multiViewMode?: MultiNodeViewMode;
+}
+
+export interface ShellRuntimeState extends ShellRuntimeChanged {
+  boundNodes: BoundHostProfile[];
+  selectedNodeIds: string[];
+  selectedTargets: RuntimeTargetSnapshot[];
+  multiViewMode: MultiNodeViewMode;
+}
+
+export interface ShellRuntimePairResult extends ShellRuntimeState {
+  mutualResult: MutualPairingResult;
+}
+
+export function resolveNodeColorSlot(nodeId: string, boundNodes?: readonly BoundHostProfile[]): number {
+  if (nodeId === "local") return 0;
+  if (boundNodes) {
+    const ordered = [...boundNodes].sort((a, b) =>
+      a.pairedAt.localeCompare(b.pairedAt) || a.hostId.localeCompare(b.hostId));
+    const index = ordered.findIndex(node => node.hostId === nodeId);
+    if (index >= 0) return 1 + index % 5;
+  }
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(nodeId)) hash = Math.imul(hash ^ byte, 0x01000193);
+  return 1 + (hash >>> 0) % 5;
+}
 
 export type ShellMainSection = "chat" | "secretary" | "groups" | "templates" | "historian" | "usage";
 export const SHELL_BOOKMARK_PAGE_IDS = [
@@ -168,6 +239,7 @@ export interface UiPreferences {
   showEvalDistillActions?: boolean;
   showCommunityExecutablePlugins?: boolean;
   externalMcpEnabled?: boolean;
+  preventSleepWhileRunning?: boolean;
   quotaAutoRefresh?: boolean;
   /**
    * Whether installing market content sends the anonymous install count (the item ID only). On unless
@@ -205,6 +277,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   showEvalDistillActions: false,
   showCommunityExecutablePlugins: false,
   externalMcpEnabled: false,
+  preventSleepWhileRunning: false,
   quotaAutoRefresh: true,
   marketInstallPing: true,
   confirmBeforeSave: false,
@@ -293,6 +366,9 @@ export function sanitizeUiPreferences(
   const externalMcpEnabled = typeof input?.externalMcpEnabled === "boolean"
     ? input.externalMcpEnabled
     : base.externalMcpEnabled === true;
+  const preventSleepWhileRunning = typeof input?.preventSleepWhileRunning === "boolean"
+    ? input.preventSleepWhileRunning
+    : base.preventSleepWhileRunning === true;
   const quotaAutoRefresh = typeof input?.quotaAutoRefresh === "boolean"
     ? input.quotaAutoRefresh
     : base.quotaAutoRefresh !== false;
@@ -323,7 +399,7 @@ export function sanitizeUiPreferences(
     locale, theme, density, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
+    externalMcpEnabled, preventSleepWhileRunning, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
     ...(lastPageId ? { lastPageId } : {}),
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
@@ -345,6 +421,7 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.showEvalDistillActions === b.showEvalDistillActions &&
     a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
     a.externalMcpEnabled === b.externalMcpEnabled &&
+    (a.preventSleepWhileRunning === true) === (b.preventSleepWhileRunning === true) &&
     a.quotaAutoRefresh === b.quotaAutoRefresh &&
     a.marketInstallPing === b.marketInstallPing &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
@@ -429,6 +506,8 @@ export interface UiBridge {
   readonly homeDir?: string;
   readonly hikooHome?: string;
   readonly nodeId?: string;
+  getShellCapabilities?(): Promise<ShellCapabilities>;
+  resolveAssetUrl?(url: string): string;
   invoke<TResult = unknown>(
     method: string,
     params?: Record<string, unknown>,

@@ -1,9 +1,32 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import {
-  VortexError, alreadyExists, failedPrecondition, invalidArgument, notFound, type ShellHostBridge, type UiPreferences,
+  SHELL_NODE_EVENT,
+  SHELL_RUNTIME_CHANGED_EVENT,
+  VortexError,
+  alreadyExists,
+  failedPrecondition,
+  forbidden,
+  invalidArgument,
+  notFound,
+  type RuntimeTargetSnapshot,
+  type ShellHostBridge,
+  type UiBridge,
+  type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import { createShellUiBridge, formatHikooHomeDisplay, resolveViewportTier } from "./bridge.js";
+import {
+  createNodeScopedBridge,
+  createShellUiBridge,
+  formatHikooHomeDisplay,
+  NodeScopedBridgeProvider,
+  resolveViewportTier,
+  UiBridgeProvider,
+  useShellCapabilities,
+  useUiBridge,
+  useUiEvent,
+} from "./bridge.js";
 import {
   expandDirectoryTilde,
   normalizePastedDirectoryPath,
@@ -80,8 +103,8 @@ test("createShellUiBridge degrades cleanly when absent and strips Electron views
 
 test("resolveViewportTier maps mobile/tablet/desktop breakpoints", () => {
   assert.equal(resolveViewportTier(375), "mobile");
-  assert.equal(resolveViewportTier(639), "mobile");
-  assert.equal(resolveViewportTier(640), "tablet");
+  assert.equal(resolveViewportTier(768), "mobile");
+  assert.equal(resolveViewportTier(769), "tablet");
   assert.equal(resolveViewportTier(1023), "tablet");
   assert.equal(resolveViewportTier(1024), "desktop");
 });
@@ -466,4 +489,486 @@ test("createShellUiBridge forwards optional homeDir and DirectoryPickerField hel
   assert.ok(validateDirectoryPathFormat("relative/path", "/Users/alice"));
   assert.ok(validateDirectoryPathFormat("/tmp/bad\0path", "/Users/alice"));
   assert.ok(validateDirectoryPathFormat("/tmp/line1\nline2", "/Users/alice"));
+});
+
+test("createShellUiBridge forwards getShellCapabilities & resolveAssetUrl and cross-platform Linux remote path validation works", async () => {
+  const raw: ShellHostBridge = {
+    platform: "linux",
+    homeDir: "/home/ubuntu",
+    hikooHome: "/home/ubuntu/.hikoo",
+    nodeId: "hk_host_0123456789abcdef0123456789abcdef",
+    getShellCapabilities: async () => ({
+      container: "web",
+      runtimeLocation: "remote",
+      nativeFileDialog: false,
+      nativeDirectoryTarget: false,
+      nativeWindowControls: false,
+      nativePreviewView: false,
+      powerSaveBlocker: false,
+    }),
+    resolveAssetUrl: (url) =>
+      url.startsWith("vortex://avatars/")
+        ? `/__vortex__/hk_host_1/avatars/${url.slice("vortex://avatars/".length)}`
+        : url,
+    invoke: async <T,>() => ({}) as T,
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+  };
+
+  const bridge = createShellUiBridge(raw)!;
+  const caps = await bridge.getShellCapabilities?.();
+  assert.equal(caps?.runtimeLocation, "remote");
+  assert.equal(caps?.nativeFileDialog, false);
+  assert.equal(
+    bridge.resolveAssetUrl?.("vortex://avatars/cat.png"),
+    "/__vortex__/hk_host_1/avatars/cat.png",
+  );
+  // Remote Linux node on macOS client: ~ expands to /home/ubuntu and Windows paths are rejected
+  assert.equal(expandDirectoryTilde("~/workspaces/app", bridge.homeDir, false, bridge.platform), "/home/ubuntu/workspaces/app");
+  assert.equal(validateDirectoryPathFormat("~/workspaces/app", bridge.homeDir, bridge.platform), null);
+  assert.ok(validateDirectoryPathFormat("C:\\work\\repo", bridge.homeDir, bridge.platform));
+  assert.match(
+    formatVortexError(failedPrecondition("Blocked", { code: "REMOTE_SECRET_REVEAL_DISABLED" })),
+    /远程读取明文密钥/,
+  );
+  // UX-6: localize missing engine adapter error in zh-CN & en
+  const missingAdapterErr = invalidArgument("No registered adapter for claude-code-cli");
+  assert.match(formatVortexError(missingAdapterErr), /未安装或未启用对应引擎适配器（claude-code-cli）/);
+  i18n.set("en");
+  try {
+    assert.match(
+      formatVortexError(missingAdapterErr),
+      /No adapter plugin is installed or enabled for claude-code-cli/,
+    );
+  } finally {
+    i18n.set("zh-CN");
+  }
+});
+
+async function withMiniReactDom(
+  run: (ctx: {
+    document: {
+      body: { appendChild: <T>(el: T) => T };
+      createElement: (tag: string) => unknown;
+    };
+  }) => Promise<void>,
+): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const savedKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
+  const saved = new Map<string, unknown>();
+  for (const k of savedKeys) if (k in g) saved.set(k, g[k]);
+
+  class MiniNode {
+    nodeType: number;
+    nodeName: string;
+    ownerDocument: MiniDoc | null;
+    parentNode: MiniNode | null = null;
+    childNodes: MiniNode[] = [];
+    nodeValue = "";
+    constructor(t: number, n: string, d: MiniDoc | null, v = "") {
+      this.nodeType = t;
+      this.nodeName = n;
+      this.ownerDocument = d;
+      this.nodeValue = v;
+    }
+    get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
+    get lastChild(): MiniNode | null { return this.childNodes.at(-1) ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+    }
+    appendChild<T extends MiniNode>(c: T): T {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore<T extends MiniNode>(c: T, ref: MiniNode | null): T {
+      if (!ref) return this.appendChild(c);
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const i = this.childNodes.indexOf(ref);
+      c.parentNode = this;
+      if (i < 0) this.childNodes.push(c);
+      else this.childNodes.splice(i, 0, c);
+      return c;
+    }
+    removeChild<T extends MiniNode>(c: T): T {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    }
+  }
+  class MiniEl extends MiniNode {
+    tagName: string;
+    namespaceURI = "http://www.w3.org/1999/xhtml";
+    dataset: Record<string, string> = {};
+    style: Record<string, unknown> = { setProperty() {}, removeProperty() {}, getPropertyValue() { return ""; } };
+    constructor(tag: string, d: MiniDoc) { super(1, tag.toUpperCase(), d); this.tagName = tag.toUpperCase(); }
+    setAttribute() {}
+    removeAttribute() {}
+    getAttribute() { return null; }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class MiniDoc extends MiniNode {
+    documentElement: MiniEl;
+    body: MiniEl;
+    defaultView: Record<string, unknown> | null = null;
+    constructor() {
+      super(9, "#document", null);
+      this.documentElement = new MiniEl("html", this);
+      this.body = new MiniEl("body", this);
+      this.documentElement.appendChild(this.body);
+      this.appendChild(this.documentElement);
+    }
+    createElement(tag: string) { return new MiniEl(tag, this); }
+    createTextNode(t: string) { return new MiniNode(3, "#text", this, t); }
+    createComment(t: string) { return new MiniNode(8, "#comment", this, t); }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class MiniIFrameEl extends MiniEl {}
+
+  const doc = new MiniDoc();
+  const win: Record<string, unknown> = {
+    document: doc,
+    Node: MiniNode,
+    Element: MiniEl,
+    HTMLElement: MiniEl,
+    HTMLIFrameElement: MiniIFrameEl,
+  };
+  doc.defaultView = win;
+  g.window = win;
+  g.document = doc;
+  g.Node = MiniNode;
+  g.Element = MiniEl;
+  g.HTMLElement = MiniEl;
+  g.HTMLIFrameElement = MiniIFrameEl;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await run({
+      document: doc as unknown as {
+        body: { appendChild: <T>(el: T) => T };
+        createElement: (tag: string) => unknown;
+      },
+    });
+  } finally {
+    for (const k of savedKeys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
+    }
+  }
+}
+
+test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non-identity runtime status updates", async () => {
+  await withMiniReactDom(async ({ document: doc }) => {
+    const listeners = new Map<string, Set<(p: unknown) => void>>();
+    const baseBridge: UiBridge = {
+      platform: "darwin",
+      nodeId: "local",
+      homeDir: "/Users/local",
+      hikooHome: "/Users/local/.hikoo",
+      invoke: async <T,>() => ({}) as T,
+      onEvent: (topic, fn) => {
+        const set = listeners.get(topic) ?? new Set();
+        set.add(fn);
+        listeners.set(topic, set);
+        return () => set.delete(fn);
+      },
+      getPreferences: async () => prefs,
+      setPreferences: async (patch) => ({ ...prefs, ...patch }),
+      onPreferencesChange: () => () => undefined,
+      getShellCapabilities: async () => ({
+        container: "electron",
+        runtimeLocation: "local",
+        nativeFileDialog: true,
+        nativeDirectoryTarget: true,
+        nativeWindowControls: true,
+        nativePreviewView: true,
+        powerSaveBlocker: true,
+      }),
+      chooseDirectory: async () => "/tmp",
+    };
+
+    const observedBridges: Array<UiBridge | null> = [];
+    function Probe() {
+      const b = useUiBridge();
+      observedBridges.push(b);
+      return null;
+    }
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge: baseBridge,
+          scrollbars: "native",
+          children: createElement(Probe),
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    const emitRuntime = (payload: unknown) => {
+      for (const fn of listeners.get(SHELL_RUNTIME_CHANGED_EVENT) ?? []) fn(payload);
+    };
+
+    // Switch to remote host A -> bridge adapts once
+    await act(async () => {
+      emitRuntime({
+        activeTarget: {
+          kind: "remote",
+          hostId: "hk_host_A",
+          hostAlias: "Node A",
+          platform: "linux",
+          homeDir: "/home/a",
+          hikooHome: "/home/a/.hikoo",
+          status: "connected",
+          tier: "relay",
+          lastOnlineAt: "2026-12-25T10:00:00.000Z",
+        },
+        capabilities: {
+          container: "electron",
+          runtimeLocation: "remote",
+          nativeFileDialog: false,
+          nativeDirectoryTarget: false,
+          nativeWindowControls: true,
+          nativePreviewView: false,
+          powerSaveBlocker: true,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const bridgeAfterRemoteA = observedBridges.at(-1)!;
+    assert.equal(bridgeAfterRemoteA.nodeId, "hk_host_A");
+    assert.equal(bridgeAfterRemoteA.platform, "linux");
+    assert.equal(bridgeAfterRemoteA.chooseDirectory, undefined);
+    const countAfterA = observedBridges.length;
+
+    // Emit tier / lastOnlineAt / status micro-updates for SAME host A -> ZERO bridge identity churn & ZERO re-render!
+    await act(async () => {
+      emitRuntime({
+        activeTarget: {
+          kind: "remote",
+          hostId: "hk_host_A",
+          hostAlias: "Node A",
+          platform: "linux",
+          homeDir: "/home/a",
+          hikooHome: "/home/a/.hikoo",
+          status: "connected",
+          tier: "lan",
+          lastOnlineAt: "2026-12-25T10:05:00.000Z",
+        },
+        capabilities: {
+          container: "electron",
+          runtimeLocation: "remote",
+          nativeFileDialog: false,
+          nativeDirectoryTarget: false,
+          nativeWindowControls: true,
+          nativePreviewView: false,
+          powerSaveBlocker: true,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    assert.equal(observedBridges.length, countAfterA, "Micro-update with identical host identity must not re-render consumers");
+    assert.equal(observedBridges.at(-1), bridgeAfterRemoteA);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write routing, event isolation, avatar scoping, and remote capability degradation", async () => {
+  const invoked: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const emit = (topic: string, payload: unknown) => {
+    for (const fn of listeners.get(topic) ?? []) fn(payload);
+  };
+
+  const baseBridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    homeDir: "/Users/local",
+    hikooHome: "/Users/local/.hikoo",
+    invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+      invoked.push({ method, params });
+      return { ok: true } as T;
+    },
+    onEvent: (topic, fn) => {
+      let set = listeners.get(topic);
+      if (!set) {
+        set = new Set();
+        listeners.set(topic, set);
+      }
+      set.add(fn);
+      return () => set?.delete(fn);
+    },
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    resolveAssetUrl: (url) => `resolved:${url}`,
+    chooseDirectory: async () => "/Users/local/project",
+    chooseDirectoryTarget: async () => ({
+      path: "/Users/local/project",
+      dev: "1",
+      ino: "2",
+      parentDev: "1",
+      parentIno: "1",
+    }),
+    chooseFile: async () => ["/Users/local/a.png"],
+  };
+
+  const nodeA: RuntimeTargetSnapshot = {
+    kind: "remote",
+    hostId: "hk_host_0000000000000000000000000000000a",
+    hostAlias: "Studio A",
+    platform: "linux",
+    homeDir: "/home/studio",
+    hikooHome: "/home/studio/.hikoo",
+    status: "connected",
+    tier: "lan",
+  };
+  const nodeB: RuntimeTargetSnapshot = {
+    kind: "remote",
+    hostId: "hk_host_0000000000000000000000000000000b",
+    hostAlias: "Cloud B",
+    platform: "linux",
+    homeDir: "/home/cloud",
+    hikooHome: "/home/cloud/.hikoo",
+    status: "connected",
+    tier: "relay",
+  };
+
+  const scopedA = createNodeScopedBridge(baseBridge, nodeA, {
+    container: "electron",
+    runtimeLocation: "local",
+    nativeFileDialog: true,
+    nativeDirectoryTarget: true,
+    nativeWindowControls: true,
+    nativePreviewView: true,
+    powerSaveBlocker: true,
+  });
+
+  assert.equal(scopedA.bridge.nodeId, nodeA.hostId);
+  assert.equal(scopedA.bridge.platform, "linux");
+  assert.equal(scopedA.bridge.homeDir, "/home/studio");
+  assert.equal(scopedA.bridge.hikooHome, "/home/studio/.hikoo");
+  assert.equal(scopedA.capabilities.runtimeLocation, "remote");
+  assert.equal(scopedA.capabilities.nativeFileDialog, false);
+  assert.equal(scopedA.capabilities.nativePreviewView, false);
+  assert.equal(scopedA.bridge.chooseDirectory, undefined);
+  assert.equal(scopedA.bridge.chooseDirectoryTarget, undefined);
+  assert.equal(scopedA.bridge.chooseFile, undefined);
+
+  // Business RPC is wrapped in shell.node.invoke with explicit nodeId; shell.runtime.* / shell.navigate pass through directly.
+  await scopedA.bridge.invoke("chat.send", { workspaceId: "same-ws", text: "to A" });
+  await scopedA.bridge.invoke("shell.navigate", { pageId: "written-chat" });
+  await scopedA.bridge.invoke("shell.runtime.setViewMode", { multiViewMode: "overview" });
+  assert.deepEqual(invoked, [
+    {
+      method: "shell.node.invoke",
+      params: { nodeId: nodeA.hostId, method: "chat.send", params: { workspaceId: "same-ws", text: "to A" } },
+    },
+    { method: "shell.navigate", params: { pageId: "written-chat" } },
+    { method: "shell.runtime.setViewMode", params: { multiViewMode: "overview" } },
+  ]);
+
+  // Avatar resolution scopes to ?nodeId=<hostId> and passes through baseBridge.resolveAssetUrl.
+  assert.equal(
+    scopedA.bridge.resolveAssetUrl?.("avatar://cat.png"),
+    `resolved:vortex://avatars/cat.png?nodeId=${encodeURIComponent(nodeA.hostId)}`,
+  );
+  assert.equal(
+    scopedA.bridge.resolveAssetUrl?.("vortex://avatars/dog.webp"),
+    `resolved:vortex://avatars/dog.webp?nodeId=${encodeURIComponent(nodeA.hostId)}`,
+  );
+  assert.equal(scopedA.bridge.resolveAssetUrl?.("avatar://../escape.png"), "resolved:avatar://../escape.png");
+
+  // Event isolation: Node B events never leak into Node A listener; direct single-node topic events do not cross-leak either.
+  const receivedA: unknown[] = [];
+  const offA = scopedA.bridge.onEvent("hikoo.as-ai-has-written.changed", (payload) => receivedA.push(payload));
+  emit("hikoo.as-ai-has-written.changed", { workspaceId: "same-ws", from: "unscoped" });
+  emit(SHELL_NODE_EVENT, {
+    nodeId: nodeB.hostId,
+    topic: "hikoo.as-ai-has-written.changed",
+    payload: { workspaceId: "same-ws", from: "B" },
+  });
+  emit(SHELL_NODE_EVENT, {
+    nodeId: nodeA.hostId,
+    topic: "hikoo.as-ai-has-written.changed",
+    payload: { workspaceId: "same-ws", from: "A" },
+  });
+  assert.deepEqual(receivedA, [{ workspaceId: "same-ws", from: "A" }]);
+  offA();
+
+  // Provider integration check with React DOM (reusing shared withMiniReactDom helper).
+  await withMiniReactDom(async ({ document: fakeDoc }) => {
+    let observedNodeId: string | undefined;
+    let observedNativePreview: boolean | undefined;
+    const seenInReact: unknown[] = [];
+    function Consumer() {
+      const b = useUiBridge();
+      const caps = useShellCapabilities();
+      observedNodeId = b?.nodeId;
+      observedNativePreview = caps.nativePreviewView;
+      useUiEvent("chat.ping", (p) => seenInReact.push(p));
+      return null;
+    }
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge: baseBridge,
+          scrollbars: "native",
+          children: createElement(NodeScopedBridgeProvider, {
+            target: nodeA,
+            children: createElement(Consumer),
+          }),
+        }),
+      );
+      await Promise.resolve();
+    });
+    assert.equal(observedNodeId, nodeA.hostId);
+    assert.equal(observedNativePreview, false);
+    await act(async () => {
+      emit(SHELL_NODE_EVENT, { nodeId: nodeB.hostId, topic: "chat.ping", payload: "from-B" });
+      emit(SHELL_NODE_EVENT, { nodeId: nodeA.hostId, topic: "chat.ping", payload: "from-A" });
+      await Promise.resolve();
+    });
+    assert.deepEqual(seenInReact, ["from-A"]);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // Bilingual error messages for mutual pairing error codes (MB-1060 / MB-1110 / MB-1120).
+  const prevLocale = i18n.get();
+  try {
+    i18n.set("zh-CN");
+    assert.match(formatVortexError(failedPrecondition("off", { code: "MOBILE_GATEWAY_DISABLED" })), /未开启远程接入/);
+    assert.match(formatVortexError(forbidden("no", { code: "REMOTE_MUTUAL_NOT_OFFERED" })), /单向访问/);
+    assert.match(formatVortexError(invalidArgument("self", { code: "REMOTE_MUTUAL_SELF_PAIR" })), /自我配对/);
+    i18n.set("en");
+    assert.match(formatVortexError(failedPrecondition("off", { code: "MOBILE_GATEWAY_DISABLED" })), /Remote access is disabled/i);
+    assert.match(formatVortexError(forbidden("no", { code: "REMOTE_MUTUAL_NOT_OFFERED" })), /one-way access/i);
+    assert.match(formatVortexError(invalidArgument("self", { code: "REMOTE_MUTUAL_SELF_PAIR" })), /Cannot pair a runtime node with itself/i);
+  } finally {
+    i18n.set(prevLocale);
+  }
 });

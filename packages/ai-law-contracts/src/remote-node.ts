@@ -1,0 +1,267 @@
+export const REMOTE_PROTOCOL_VERSION = 1;
+export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const MAX_PEER_INFLIGHT_RPCS = 64;
+export const REMOTE_ASSET_CHUNK_BYTES = 256 * 1024;
+
+// These identifiers are shared with clients using the original wire protocol.
+export const MOBILE_PAIRING_TTL_MS = 180_000;
+export const MOBILE_DIRECT_PATH = "/hikoo/v1";
+export const MOBILE_DEVICE_REVOKED_CLOSE = 4403;
+export const MOBILE_WAKE_TOPIC = "hikoo.as-ai-has-written.mobile.wake";
+export const MOBILE_HOST_ID = /^hk_host_[0-9a-f]{32}$/;
+export const MOBILE_DEVICE_ID = /^hk_dev_[0-9a-f]{32}$/;
+export const MOBILE_SESSION_ID = /^[0-9a-f]{32}$/;
+
+export type ConnectionTier = "lan" | "private" | "relay";
+
+export interface HostEndpointCandidates {
+  lan: string[];
+  privateNet: string[];
+  relayUrl?: string;
+}
+
+export interface BoundHostProfile {
+  hostId: string;
+  hostAlias: string;
+  hostSigningPublicKey: string;
+  deviceId: string;
+  endpoints: HostEndpointCandidates;
+  pairedAt: string;
+  lastOnlineAt?: string;
+  lastActiveTier?: ConnectionTier;
+}
+
+export interface MobilePairingPayloadV1 {
+  v: 1;
+  hid: string;
+  alias: string;
+  hpub: string;
+  pid: string;
+  tok: string;
+  exp: number;
+  lan: string[];
+  vpn: string[];
+  relay?: string;
+  mutual?: boolean;
+}
+
+export interface MutualPairingOffer {
+  hostId: string;
+  hostAlias: string;
+  hostPub: string;
+  endpoints: HostEndpointCandidates;
+  nonce: string;
+  ts: number;
+  hostSig: string;
+}
+
+export interface MutualPairingAccept {
+  deviceId: string;
+  devicePub: string;
+  deviceName: string;
+  ts: number;
+  hostSig: string;
+  deviceSig: string;
+}
+
+export interface MutualPairingResult {
+  requested: boolean;
+  completed: boolean;
+  errorCode?: string;
+}
+
+export const REMOTE_MUTUAL_PAIRED_EVENT = "remote.mutual.paired";
+
+export function isLocalRemotePairingMethod(method: string): boolean {
+  return method.startsWith("remote.client.") ||
+    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual";
+}
+
+export interface RemotePairingResult {
+  code: string;
+  qrSvg: string;
+  expiresAt: number;
+}
+
+export interface RemoteGatewayConfig {
+  enabled: boolean;
+  hostAlias: string;
+  listenHost: "0.0.0.0" | "127.0.0.1";
+  port?: number;
+  privateNet: string[];
+  relayUrl?: string;
+  allowSecretReveal: boolean;
+}
+
+export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl">> & {
+  port?: number | null;
+  relayUrl?: string | null;
+};
+
+export interface RemoteGatewayStatus extends RemoteGatewayConfig {
+  hostId: string;
+  hostSigningPublicKey: string;
+  endpoints: HostEndpointCandidates;
+  relayState: "unconfigured" | "disabled" | "reconnecting" | "connected";
+  mdnsActive: boolean;
+}
+
+export interface RemoteDeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  deviceSigningPublicKey: string;
+  pairedAt: string;
+  lastSeenAt: string;
+}
+
+export interface RemoteDeviceStatus extends RemoteDeviceRecord {
+  activeTier?: ConnectionTier;
+}
+
+export interface MobileClientHello {
+  t: "client_hello";
+  v: 1;
+  mode: "pair" | "session";
+  hostId: string;
+  deviceId: string;
+  deviceName?: string;
+  devicePub: string;
+  ephPub: string;
+  nonce: string;
+  ts: number;
+  pairingId?: string;
+  pairProof?: string;
+  sig: string;
+}
+
+export interface MobileServerHello {
+  t: "server_hello";
+  v: 1;
+  ephPub: string;
+  nonce: string;
+  hostAlias: string;
+  sig: string;
+}
+
+export interface MobileEncryptedFrame {
+  t: "enc";
+  seq: number;
+  ct: string;
+}
+
+export function mobileClientTranscript(hello: Omit<MobileClientHello, "sig">): string {
+  return ["hikoo-mobile-v1:client_hello", hello.mode, hello.hostId, hello.deviceId,
+    hello.devicePub, hello.ephPub, hello.nonce, hello.ts, hello.pairingId ?? ""].join("\n");
+}
+
+export function mobileServerTranscript(client: MobileClientHello, server: Omit<MobileServerHello, "sig">): string {
+  return ["hikoo-mobile-v1:server_hello", client.hostId, client.deviceId, client.ephPub,
+    server.ephPub, client.nonce, server.nonce].join("\n");
+}
+
+export interface RemoteSessionInfo {
+  protocolVersion: typeof REMOTE_PROTOCOL_VERSION;
+  hostId: string;
+  hostAlias: string;
+  version: string;
+  platform: string;
+  homeDir: string;
+  hikooHome: string;
+  tier: ConnectionTier;
+  endpoints: HostEndpointCandidates;
+  allowSecretReveal: boolean;
+  eventSeq: number;
+  serverTime: string;
+  shellUiMountKey: string | null;
+}
+
+export interface RemoteEvent {
+  seq: number;
+  topic: string;
+  payload: unknown;
+  owner?: string;
+  terminalWebContentsId?: number;
+}
+
+export type RemoteAssetManifestRequest = { scope: "app" } | { scope: "plugin"; pluginId: string };
+
+export interface RemoteAssetFile {
+  path: string;
+  size: number;
+  sha256: string;
+  mimeType: string;
+}
+
+export type RemoteAssetManifest = RemoteAssetManifestRequest & {
+  mountKey: string;
+  entryPath: string;
+  files: RemoteAssetFile[];
+};
+
+export type RemoteAssetEncoding = "gzip" | "identity";
+
+export type RemoteAssetReadChunkRequest = (RemoteAssetManifestRequest | { scope: "avatars" }) & {
+  mountKey?: string;
+  path: string;
+  offset: number;
+  maxBytes?: number;
+  acceptEncoding?: RemoteAssetEncoding;
+};
+
+export interface RemoteAssetChunk {
+  dataB64: string;
+  encoding: RemoteAssetEncoding;
+  mimeType: string;
+  offset: number;
+  byteLength: number;
+  totalBytes: number;
+  sha256: string;
+  eof: boolean;
+}
+
+export const PUSH_EVENT_KINDS = ["approval.pending", "group.escalated", "secretary.replied"] as const;
+export type PushEventKind = (typeof PUSH_EVENT_KINDS)[number];
+
+export interface MobileWakeEvent {
+  eventKind: PushEventKind;
+  rawDedupId: string;
+  urgency: "high" | "normal";
+}
+
+export interface RedactedPushWakePayload {
+  v: 1;
+  eventKind: PushEventKind;
+  hostId: string;
+  hostAlias: string;
+  dedupKey: string;
+  occurredAt: string;
+  urgency: "high" | "normal";
+}
+
+export interface RemotePushRegistration {
+  platform: "ios" | "android" | "web";
+  pushToken: string;
+  locale: "zh-CN" | "en";
+}
+
+export const RUNTIME_ACTIVITY_CHANGED_EVENT = "core.activity.changed";
+
+export interface RuntimeActivityStatus {
+  hasActiveWork: boolean;
+  activeSessions: number;
+  updatedAt: string;
+}
+
+export const PLAINTEXT_SECRET_READ_METHODS: ReadonlySet<string> = new Set([
+  "secrets.readOwn",
+  "mcp.secrets.read",
+  "ui.mcp.secrets.read",
+  "network.nodes.revealSecret",
+  "gateway.network.nodes.revealSecret",
+  "gateway.readAuthorized",
+]);
+
+export function isPlaintextSecretReadMethod(method: string): boolean {
+  return PLAINTEXT_SECRET_READ_METHODS.has(method) ||
+    method.endsWith(".secret.reveal") || method.endsWith(".revealSecret");
+}

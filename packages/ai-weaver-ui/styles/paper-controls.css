@@ -764,6 +764,22 @@
   }
 }
 
+@media (max-width: 1320px) {
+  :root:lang(en) .paper-tablist {
+    gap: 1px;
+  }
+
+  :root:lang(en) .paper-tablist > .paper-tab:has(+ .paper-tab--end-group-start) {
+    margin-inline-end: 8px;
+  }
+
+  :root:lang(en) .paper-tab {
+    gap: .22rem;
+    padding-inline: 6px;
+    font-size: var(--sp-text-caption, .75rem);
+  }
+}
+
 @media (max-width: 820px) {
   .paper-tablist {
     gap: 2px;

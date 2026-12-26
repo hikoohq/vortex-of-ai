@@ -8,6 +8,7 @@ import {
   type BusySendMode,
   type EvaluationFeatureMode,
   type ShellBookmarkPageId,
+  type ShellRuntimeState,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { sound, tr } from "@hikoo-core/ai-weaver-ui";
@@ -32,6 +33,7 @@ import {
   useDefaultWorkspacesDirDraft,
   usePageDraftState,
   usePaperToast,
+  useShellCapabilities,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -52,6 +54,8 @@ import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
+import { RemoteSettingsTab } from "./RemoteSettingsTab.js";
+import { SingleNodeScopeBar } from "./RuntimeSwitcherControl.js";
 import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
 
 export type { CredentialsFocusRequest };
@@ -167,7 +171,7 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
+export type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "remote" | "system" | "harness";
 
 /**
  * Normalizes canonical and legacy/alias focus tab identifiers for the Settings page.
@@ -196,6 +200,14 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
     case "network-market":
     case "mirror":
       return "network";
+    case "remote":
+    case "remoteAccess":
+    case "remote-access":
+    case "runtime":
+    case "mobile":
+    case "mobileApp":
+    case "pairing":
+      return "remote";
     case "system":
     case "update":
     case "updates":
@@ -253,6 +265,7 @@ export interface SettingsViewProps {
   systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
+  runtimeState?: ShellRuntimeState | null;
 }
 
 function GeneralSettingsTab({
@@ -270,6 +283,7 @@ function GeneralSettingsTab({
 }) {
   useUiLocale();
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
   const { preferences, setPreferences } = useUiPreferences();
   const wsDirDraft = useDefaultWorkspacesDirDraft();
   const isMac = bridge?.platform
@@ -640,7 +654,7 @@ function GeneralSettingsTab({
 
         <DefaultTerminalSettingRow />
 
-        <ExternalMcpSettingsRow active={active} />
+        {capabilities.nativeWindowControls ? <ExternalMcpSettingsRow active={active} /> : null}
 
         {!pathInstalled && (
           <div className="paper-settings-row" data-setting-row="harnessFallback">
@@ -1035,6 +1049,7 @@ function SystemUpdatesSettingsTab({
 }) {
   useUiLocale();
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
   const toast = usePaperToast();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const settingsContentRef = useRef<HTMLDivElement | null>(null);
@@ -1100,7 +1115,7 @@ function SystemUpdatesSettingsTab({
   });
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || !capabilities.nativeWindowControls) return;
     let alive = true;
     void bridge
       .invoke<DesktopUpdateStatus>("shell.update.status", {})
@@ -1119,10 +1134,10 @@ function SystemUpdatesSettingsTab({
     return () => {
       alive = false;
     };
-  }, [bridge]);
+  }, [bridge, capabilities.nativeWindowControls]);
 
   useEffect(() => {
-    if (!active || !bridge) return;
+    if (!active || !bridge || !capabilities.nativeWindowControls) return;
     let alive = true;
     void loadBackgroundServices();
     void bridge
@@ -1134,7 +1149,7 @@ function SystemUpdatesSettingsTab({
     return () => {
       alive = false;
     };
-  }, [active, bridge, loadBackgroundServices]);
+  }, [active, bridge, capabilities.nativeWindowControls, loadBackgroundServices]);
 
   useEffect(() => {
     if (!active || focusRequest?.section !== "appUpdates") return;
@@ -1336,6 +1351,22 @@ function SystemUpdatesSettingsTab({
         version: stripVersionPrefix(updateInfo.currentVersion),
       })
     : tr("sky.settings.updateCurrentLoading", "当前版本：—");
+
+  if (!capabilities.nativeWindowControls) {
+    return (
+      <div className="paper-scroll-body" ref={scrollContainerRef}>
+        <div className="paper-settings sp-standalone-settings" ref={settingsContentRef}>
+          <Notice
+            tone="info"
+            text={tr(
+              "sky.settings.systemLocalOnlyNotice",
+              "当前连接的是远程运行环境或网页外壳，开机自启、macOS 权限检测与本机安装包更新仅在桌面本机环境可用。",
+            )}
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="paper-scroll-body" ref={scrollContainerRef}>
@@ -1779,8 +1810,10 @@ export function SettingsView({
   systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
+  runtimeState = null,
 }: SettingsViewProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const [networkHasError, setNetworkHasError] = useState(false);
 
   const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
@@ -1819,6 +1852,8 @@ export function SettingsView({
       label: tr("sky.settings.tabCredentials", "凭据与授权"),
       content: (
         <CredentialsSettingsTab
+          key={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
+          nodeId={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
           active={active && effectiveActiveTab === "credentials"}
           focusRequest={credentialsFocusRequest}
           onChanged={onCredentialsChanged}
@@ -1834,6 +1869,16 @@ export function SettingsView({
           onHasErrorChange={setNetworkHasError}
           gateInstalled={gateInstalled}
           onOpenGateProxy={onOpenGateProxy}
+        />
+      ),
+    },
+    {
+      id: "remote",
+      label: tr("sky.settings.tabRemote", "远程接入"),
+      content: (
+        <RemoteSettingsTab
+          key={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
+          active={active && effectiveActiveTab === "remote"}
         />
       ),
     },
@@ -1866,13 +1911,16 @@ export function SettingsView({
   ];
 
   return (
-    <PaperTabs
-      className="hikoo-page-tabs"
-      surface="embedded"
-      tabs={tabs}
-      activeId={effectiveActiveTab}
-      onChange={(id) => onTabChange(id as SettingsTabId)}
-      ariaLabel={tr("sky.settings.tabsAria", "设置分区")}
-    />
+    <>
+      <SingleNodeScopeBar runtimeState={runtimeState} />
+      <PaperTabs
+        className="hikoo-page-tabs"
+        surface="embedded"
+        tabs={tabs}
+        activeId={effectiveActiveTab}
+        onChange={(id) => onTabChange(id as SettingsTabId)}
+        ariaLabel={tr("sky.settings.tabsAria", "设置分区")}
+      />
+    </>
   );
 }

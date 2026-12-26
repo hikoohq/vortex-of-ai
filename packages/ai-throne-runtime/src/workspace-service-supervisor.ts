@@ -91,6 +91,7 @@ interface ServiceRun extends ServiceRef {
 
 interface SupervisorOptions {
   emit?(event: WorkspaceServicesChangedEvent): void;
+  activityChanged?(): void;
   openDataChanged?(event: { kind: "workspace"; id: string }): void;
   healthTimeoutMs?: number;
   slowStartMs?: number;
@@ -223,6 +224,12 @@ export class WorkspaceServiceSupervisor {
     this.ports = new PortRegistry(runtimeDir, {
       onCollected: ({ workspaceId, serviceId }) => this.emit(workspaceId, "port-changed", serviceId),
     });
+  }
+
+  activeServiceCount(): number {
+    let count = 0;
+    for (const run of this.runs.values()) if (running(run) || run.child) count++;
+    return count;
   }
 
   recover(): Promise<void> {
@@ -445,6 +452,7 @@ export class WorkspaceServiceSupervisor {
       cleanupPending: true, observedExit: false, settled: new Promise(resolve => { settle = resolve; }), settle,
     };
     this.runs.set(key, run);
+    this.options.activityChanged?.();
     try {
       const latest = await this.readWorkspace(workspaceId);
       if (latest.rootIdentity !== rootIdentity) throw workspaceNotFound(workspaceId);
@@ -570,6 +578,7 @@ export class WorkspaceServiceSupervisor {
         ...(run.child && { pgid, pid, url, port }) };
       run.logs.append("system", termination.lastError ?? `Service ${termination.status}.`);
       run.settle();
+      this.options.activityChanged?.();
       this.emit(run.workspaceId, "service-state", run.serviceId);
     }
   }

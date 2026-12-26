@@ -12,10 +12,16 @@ import {
 import {
   DEFAULT_CHAT_IMAGE_LIMIT,
   normalizeAiContextBadgeIcon,
+  SHELL_NODE_EVENT,
+  SHELL_RUNTIME_CHANGED_EVENT,
   uiPreferencesEqual,
   VORTEX_BRIDGE_GLOBAL,
+  type RuntimeTargetSnapshot,
+  type ShellCapabilities,
   type ShellHostBridge,
   type ShellInvokeEnvelope,
+  type ShellNodeEvent,
+  type ShellRuntimeChanged,
   type UiBridge,
   type UiPreferences,
   type ViewportTier,
@@ -60,9 +66,77 @@ interface UiPreferencesContextValue {
   setPreferences(patch: Partial<UiPreferences>): Promise<UiPreferences>;
 }
 
-// Two contexts so components that only need the bridge (every `useUiEvent`) do not re-render
+export const DEFAULT_SHELL_CAPABILITIES: ShellCapabilities = Object.freeze({
+  container: "electron",
+  runtimeLocation: "local",
+  nativeFileDialog: true,
+  nativeDirectoryTarget: true,
+  nativeWindowControls: true,
+  nativePreviewView: true,
+  powerSaveBlocker: true,
+});
+
+function inferFallbackCapabilities(bridge: UiBridge | null): ShellCapabilities {
+  if (!bridge) {
+    return Object.freeze({
+      container: "web",
+      runtimeLocation: "remote",
+      nativeFileDialog: false,
+      nativeDirectoryTarget: false,
+      nativeWindowControls: false,
+      nativePreviewView: false,
+      powerSaveBlocker: false,
+    });
+  }
+  const isRemote = Boolean(bridge.nodeId && bridge.nodeId !== "local");
+  return Object.freeze({
+    container: isRemote ? "web" : "electron",
+    runtimeLocation: isRemote ? "remote" : "local",
+    nativeFileDialog: !isRemote,
+    nativeDirectoryTarget: !isRemote && typeof bridge.chooseDirectoryTarget === "function",
+    nativeWindowControls: !isRemote,
+    nativePreviewView: !isRemote,
+    powerSaveBlocker: !isRemote,
+  });
+}
+
+function shellCapabilitiesEqual(a: ShellCapabilities, b: ShellCapabilities): boolean {
+  return (
+    a.container === b.container &&
+    a.runtimeLocation === b.runtimeLocation &&
+    a.nativeFileDialog === b.nativeFileDialog &&
+    a.nativeDirectoryTarget === b.nativeDirectoryTarget &&
+    a.nativeWindowControls === b.nativeWindowControls &&
+    a.nativePreviewView === b.nativePreviewView &&
+    a.powerSaveBlocker === b.powerSaveBlocker
+  );
+}
+
+interface RuntimeBridgeIdentity {
+  readonly hostId?: string;
+  readonly platform?: string;
+  readonly homeDir?: string;
+  readonly hikooHome?: string;
+}
+
+function runtimeIdentityEqual(
+  a: RuntimeBridgeIdentity | null,
+  b: RuntimeBridgeIdentity | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.hostId === b.hostId &&
+    a.platform === b.platform &&
+    a.homeDir === b.homeDir &&
+    a.hikooHome === b.hikooHome
+  );
+}
+
+// Separate contexts so components that only need the bridge or capabilities do not re-render
 // when a preference changes.
 const UiBridgeContext = createContext<UiBridge | null>(null);
+const ShellCapabilitiesContext = createContext<ShellCapabilities>(DEFAULT_SHELL_CAPABILITIES);
 const UiPreferencesContext = createContext<UiPreferencesContextValue>({
   preferences: readInitialPreferences(),
   preferencesReady: true,
@@ -150,6 +224,12 @@ export function createShellUiBridge(source?: ShellHostBridge | null): UiBridge |
       return raw.setPreferences(patch);
     },
     onPreferencesChange: (listener) => raw.onPreferencesChange(listener),
+    ...(typeof raw.getShellCapabilities === "function"
+      ? { getShellCapabilities: () => raw.getShellCapabilities!() }
+      : {}),
+    ...(typeof raw.resolveAssetUrl === "function"
+      ? { resolveAssetUrl: (url: string) => raw.resolveAssetUrl!(url) }
+      : {}),
     ...(typeof raw.chooseDirectory === "function"
       ? { chooseDirectory: (options) => raw.chooseDirectory(options) }
       : {}),
@@ -207,6 +287,10 @@ export function UiBridgeProvider({
     readInitialPreferences,
   );
   const [preferencesReady, setPreferencesReady] = useState<boolean>(() => !bridge);
+  const [capabilities, setCapabilities] = useState<ShellCapabilities>(() =>
+    inferFallbackCapabilities(bridge),
+  );
+  const [runtimeIdentity, setRuntimeIdentity] = useState<RuntimeBridgeIdentity | null>(null);
   const prefsRef = useRef(preferences);
   prefsRef.current = preferences;
   const appliedRef = useRef(false);
@@ -220,6 +304,9 @@ export function UiBridgeProvider({
   }, []);
 
   useEffect(() => {
+    const fallbackCaps = inferFallbackCapabilities(bridge);
+    setCapabilities((prev) => (shellCapabilitiesEqual(prev, fallbackCaps) ? prev : fallbackCaps));
+    setRuntimeIdentity((prev) => (prev === null ? prev : null));
     if (!bridge) {
       setPreferencesReady(true);
       return;
@@ -237,6 +324,33 @@ export function UiBridgeProvider({
       .finally(() => {
         if (active) setPreferencesReady(true);
       });
+    if (typeof bridge.getShellCapabilities === "function") {
+      void bridge
+        .getShellCapabilities()
+        .then((caps) => {
+          if (active && caps && typeof caps === "object") {
+            setCapabilities((prev) => (shellCapabilitiesEqual(prev, caps) ? prev : caps));
+          }
+        })
+        .catch(() => undefined);
+    }
+    const unsubscribeRuntime = bridge.onEvent(SHELL_RUNTIME_CHANGED_EVENT, (payload) => {
+      if (!active || !payload || typeof payload !== "object") return;
+      const ev = payload as Partial<ShellRuntimeChanged>;
+      if (ev.capabilities && typeof ev.capabilities === "object") {
+        const nextCaps = ev.capabilities;
+        setCapabilities((prev) => (shellCapabilitiesEqual(prev, nextCaps) ? prev : nextCaps));
+      }
+      if (ev.activeTarget && typeof ev.activeTarget === "object") {
+        const nextIdentity: RuntimeBridgeIdentity = {
+          hostId: ev.activeTarget.hostId,
+          platform: ev.activeTarget.platform,
+          homeDir: ev.activeTarget.homeDir,
+          hikooHome: ev.activeTarget.hikooHome,
+        };
+        setRuntimeIdentity((prev) => (runtimeIdentityEqual(prev, nextIdentity) ? prev : nextIdentity));
+      }
+    });
     const unsubscribe = bridge.onPreferencesChange(sync);
     // Embedded pages hear when the shell hides them; theme.css pauses animations while hidden.
     const unsubscribeVisibility = bridge.onEvent("shell.visibility", (payload) => {
@@ -287,12 +401,59 @@ export function UiBridgeProvider({
     return () => {
       active = false;
       unsubscribe();
+      unsubscribeRuntime();
       unsubscribeVisibility();
       unsubscribeKeepAlive();
       unsubscribeDialog();
       releaseModal?.();
     };
   }, [bridge, commit]);
+
+  const stripDialogs = Boolean(
+    bridge &&
+      !capabilities.nativeFileDialog &&
+      (bridge.chooseDirectory !== undefined || bridge.chooseFile !== undefined),
+  );
+  const stripDirTarget = Boolean(
+    bridge &&
+      (!capabilities.nativeFileDialog || !capabilities.nativeDirectoryTarget) &&
+      bridge.chooseDirectoryTarget !== undefined,
+  );
+  const targetPlatform = runtimeIdentity?.platform ?? bridge?.platform;
+  const targetHomeDir = runtimeIdentity ? runtimeIdentity.homeDir : bridge?.homeDir;
+  const targetHikooHome = runtimeIdentity ? runtimeIdentity.hikooHome : bridge?.hikooHome;
+  const targetNodeId = runtimeIdentity?.hostId ?? bridge?.nodeId;
+
+  const effectiveBridge = useMemo<UiBridge | null>(() => {
+    if (!bridge) return null;
+    const unchanged =
+      !stripDialogs &&
+      !stripDirTarget &&
+      targetPlatform === bridge.platform &&
+      targetHomeDir === bridge.homeDir &&
+      targetHikooHome === bridge.hikooHome &&
+      targetNodeId === bridge.nodeId;
+    if (unchanged) return bridge;
+
+    const adapted: UiBridge = {
+      ...bridge,
+      ...(targetPlatform ? { platform: targetPlatform } : {}),
+      ...(targetHomeDir ? { homeDir: targetHomeDir } : { homeDir: undefined }),
+      ...(targetHikooHome ? { hikooHome: targetHikooHome } : { hikooHome: undefined }),
+      ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+      ...(stripDialogs ? { chooseDirectory: undefined, chooseFile: undefined } : {}),
+      ...(stripDirTarget ? { chooseDirectoryTarget: undefined } : {}),
+    };
+    return Object.freeze(adapted);
+  }, [
+    bridge,
+    stripDialogs,
+    stripDirTarget,
+    targetPlatform,
+    targetHomeDir,
+    targetHikooHome,
+    targetNodeId,
+  ]);
 
   const setPreferences = useCallback(
     async (patch: Partial<UiPreferences>): Promise<UiPreferences> => {
@@ -309,10 +470,12 @@ export function UiBridgeProvider({
   );
 
   return (
-    <UiBridgeContext.Provider value={bridge}>
-      <UiPreferencesContext.Provider value={preferencesValue}>
-        {!bridge && fallback !== undefined ? fallback : children}
-      </UiPreferencesContext.Provider>
+    <UiBridgeContext.Provider value={effectiveBridge}>
+      <ShellCapabilitiesContext.Provider value={capabilities}>
+        <UiPreferencesContext.Provider value={preferencesValue}>
+          {!bridge && fallback !== undefined ? fallback : children}
+        </UiPreferencesContext.Provider>
+      </ShellCapabilitiesContext.Provider>
     </UiBridgeContext.Provider>
   );
 }
@@ -326,6 +489,10 @@ export function useUiLocale(): string {
 
 export function useUiBridge(): UiBridge | null {
   return useContext(UiBridgeContext);
+}
+
+export function useShellCapabilities(): ShellCapabilities {
+  return useContext(ShellCapabilitiesContext);
 }
 
 export function useUiPreferences(): {
@@ -353,8 +520,156 @@ export function useUiEvent<T = unknown>(
   }, [bridge, topic]);
 }
 
+function isShellHostPassthroughMethod(method: string): boolean {
+  return (
+    method === "shell.navigate" ||
+    method === "shell.focusTerminal" ||
+    method === "shell.node.invoke" ||
+    method === "shell.setBookmarkPage" ||
+    method === "shell.setMainSection" ||
+    method === "shell.dispatchFocus" ||
+    method === "shell.syncHostContext" ||
+    method.startsWith("shell.runtime.") ||
+    method.startsWith("shell.overlay.") ||
+    method.startsWith("shell.feedback.")
+  );
+}
+
+function isShellHostPassthroughTopic(topic: string): boolean {
+  return (
+    topic === SHELL_RUNTIME_CHANGED_EVENT ||
+    topic === SHELL_NODE_EVENT ||
+    topic === "shell.visibility" ||
+    topic === "shell.focus" ||
+    topic === "shell.section" ||
+    topic === "shell.navigate" ||
+    topic === "shell.overlay.state"
+  );
+}
+
+function resolveScopedAssetUrl(baseBridge: UiBridge, nodeId: string, rawUrl: string): string {
+  if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
+  const trimmed = rawUrl.trim();
+  let avatarFile: string | null = null;
+  if (trimmed.startsWith("avatar://")) {
+    avatarFile = trimmed.slice("avatar://".length);
+  } else if (trimmed.startsWith("vortex://avatars/")) {
+    try {
+      const parsed = new URL(trimmed);
+      avatarFile = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
+    } catch {
+      avatarFile = null;
+    }
+  }
+  if (avatarFile && !avatarFile.includes("..") && !/[\\/\x00]/.test(avatarFile)) {
+    const tagged = `vortex://avatars/${encodeURIComponent(avatarFile)}?nodeId=${encodeURIComponent(nodeId)}`;
+    return typeof baseBridge.resolveAssetUrl === "function" ? baseBridge.resolveAssetUrl(tagged) : tagged;
+  }
+  return typeof baseBridge.resolveAssetUrl === "function" ? baseBridge.resolveAssetUrl(rawUrl) : rawUrl;
+}
+
+export function createNodeScopedBridge(
+  baseBridge: UiBridge,
+  target: RuntimeTargetSnapshot,
+  baseCapabilities?: ShellCapabilities,
+): { bridge: UiBridge; capabilities: ShellCapabilities } {
+  const parentCaps = baseCapabilities ?? inferFallbackCapabilities(baseBridge);
+  const isRemote = target.kind === "remote";
+  const capabilities: ShellCapabilities = Object.freeze({
+    ...parentCaps,
+    runtimeLocation: isRemote ? "remote" : "local",
+    nativeFileDialog: isRemote ? false : parentCaps.nativeFileDialog,
+    nativeDirectoryTarget: isRemote ? false : parentCaps.nativeDirectoryTarget,
+    nativePreviewView: isRemote ? false : parentCaps.nativePreviewView,
+    powerSaveBlocker: isRemote ? false : parentCaps.powerSaveBlocker,
+  });
+
+  const scoped: UiBridge = {
+    ...baseBridge,
+    platform: target.platform || baseBridge.platform,
+    nodeId: target.hostId,
+    homeDir: target.homeDir,
+    hikooHome: target.hikooHome,
+    getShellCapabilities: async () => capabilities,
+    resolveAssetUrl: (url: string) => resolveScopedAssetUrl(baseBridge, target.hostId, url),
+    invoke: <TResult = unknown>(method: string, params?: Record<string, unknown>) => {
+      if (isShellHostPassthroughMethod(method)) {
+        return baseBridge.invoke<TResult>(method, params);
+      }
+      return baseBridge.invoke<TResult>("shell.node.invoke", {
+        nodeId: target.hostId,
+        method,
+        params: params ?? {},
+      });
+    },
+    onEvent: (topic, listener) => {
+      if (isShellHostPassthroughTopic(topic)) {
+        return baseBridge.onEvent(topic, listener);
+      }
+      return baseBridge.onEvent(SHELL_NODE_EVENT, (raw) => {
+        if (!raw || typeof raw !== "object") return;
+        const ev = raw as Partial<ShellNodeEvent>;
+        if (ev.nodeId !== target.hostId || ev.topic !== topic) return;
+        listener(ev.payload);
+      });
+    },
+    ...(!capabilities.nativeFileDialog ? { chooseDirectory: undefined, chooseFile: undefined } : {}),
+    ...(!capabilities.nativeFileDialog || !capabilities.nativeDirectoryTarget
+      ? { chooseDirectoryTarget: undefined }
+      : {}),
+  };
+
+  return { bridge: Object.freeze(scoped), capabilities };
+}
+
+export interface NodeScopedBridgeProviderProps {
+  baseBridge?: UiBridge | null;
+  target: RuntimeTargetSnapshot;
+  children: ReactNode;
+}
+
+/**
+ * Isolates a multi-node detail subtree to a single runtime node:
+ * routes all business RPCs through `shell.node.invoke`, filters events strictly
+ * from `shell.node.event` by `target.hostId`, scopes avatar URLs with `?nodeId=`,
+ * and degrades local-only desktop capabilities when targeting a remote node.
+ */
+export function NodeScopedBridgeProvider({
+  baseBridge,
+  target,
+  children,
+}: NodeScopedBridgeProviderProps) {
+  const parentBridge = useUiBridge();
+  const parentCaps = useShellCapabilities();
+  const effectiveBase = baseBridge ?? parentBridge;
+
+  const scoped = useMemo(() => {
+    if (!effectiveBase) return null;
+    return createNodeScopedBridge(effectiveBase, target, parentCaps);
+  }, [
+    effectiveBase,
+    target.hostId,
+    target.kind,
+    target.hostAlias,
+    target.platform,
+    target.homeDir,
+    target.hikooHome,
+    parentCaps,
+  ]);
+
+  if (!scoped) return <>{children}</>;
+
+  return (
+    <UiBridgeContext.Provider value={scoped.bridge}>
+      <ShellCapabilitiesContext.Provider value={scoped.capabilities}>
+        {children}
+      </ShellCapabilitiesContext.Provider>
+    </UiBridgeContext.Provider>
+  );
+}
+
 export function resolveViewportTier(width: number): ViewportTier {
-  if (width < 640) return "mobile";
+  if (width <= 768) return "mobile";
   if (width < 1024) return "tablet";
   return "desktop";
 }
@@ -369,7 +684,7 @@ export function useViewportTier(): ViewportTier {
 
   useEffect(() => {
     if (!isBrowser() || typeof window.matchMedia !== "function") return;
-    const mobileQuery = window.matchMedia("(max-width: 639px)");
+    const mobileQuery = window.matchMedia("(max-width: 768px)");
     const tabletQuery = window.matchMedia("(max-width: 1023px)");
     const update = () => {
       setTier(

@@ -255,6 +255,79 @@ test("standalone daemon scopes terminal events and resyncs slow peers on ACK or 
   }
 });
 
+test("ordinary remote terminals stream independently, resync after ACK and detach on disconnect", { skip: !supported, timeout: 12_000 }, async t => {
+  const root = await temporaryDirectory(t, "Open Data PTY ");
+  const helper = join(root, "pipe-helper");
+  await writeFile(helper, '#!/bin/sh\nshift 4\nexec "$@"\n', { mode: 0o700 });
+  const pty = new PtyManager(helper);
+  t.after(() => pty.disposeAll());
+  const { "terminal.open": open, "terminal.attach": attach, "terminal.ack": ack, "terminal.write": write } = new TerminalService({
+    pty, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail("Unexpected session plan"),
+    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
+  root, () => assert.fail("Unexpected adapter lookup"), () => true).methods();
+  const local = { callerKind: "host", callerId: "host" } as const;
+  const remote = { ...local, terminalPeer: { connectionId: "remote:ordinary", webContentsId: 7 } };
+  const { session: { terminalId } } = await open({ cwd: root, command: process.execPath, args: ["-e", [
+    'require("node:fs").createReadStream("", { fd: 3 }).once("end", () => process.exit(0)).resume();',
+    'process.stdin.on("data", data => {',
+    '  if (String(data) === "burst") process.stdout.write("F".repeat(320 * 1024));',
+    '  process.stdout.write("echo:" + data);',
+    '});',
+    "process.stderr.end();",
+  ].join("\n")] }, local);
+  const localData: TerminalDataEvent[] = [], remoteData: TerminalDataEvent[] = [];
+  t.after(pty.onData((event, _owner, peer) => {
+    if (peer) remoteData.push(event);
+    else {
+      localData.push(event);
+      ack({ terminalId, bytes: Buffer.byteLength(event.data) }, local);
+    }
+  }));
+  assert.equal(attach({ terminalId }, local).attachId, undefined);
+  const initial = attach({ terminalId }, remote);
+  assert.ok(initial.attachId);
+  const localText = () => localData.map(event => event.data).join("");
+  const remoteText = () => remoteData.map(event => event.data).join("");
+  await write({ terminalId, data: "hello", attachId: initial.attachId }, remote);
+  await until(() => localText().includes("echo:hello"));
+  assert.equal(remoteText(), "echo:hello", "the ordinary remote attachment must receive the child output");
+  assert.ok(remoteData.every(event => event.attachId === initial.attachId));
+  assert.ok(localData.every(event => event.attachId === undefined));
+  // The ordinary dock acknowledges its attachment using only the terminal ID.
+  ack({ terminalId, bytes: Buffer.byteLength(remoteText()) }, remote);
+  remoteData.length = 0;
+
+  await write({ terminalId, data: "burst", attachId: initial.attachId }, remote);
+  await until(() => localText().includes("echo:burst"));
+  const remoteBytes = Buffer.byteLength(remoteText());
+  assert.ok(remoteBytes >= 256 * 1024 && remoteBytes <= 272 * 1024);
+  assert.ok(!remoteText().includes("echo:burst"));
+  const latest = localData.at(-1)!.seq;
+  ack({ terminalId, attachId: initial.attachId, bytes: remoteBytes }, remote);
+  assert.deepEqual(remoteData.filter(event => event.resync), [{ terminalId, attachId: initial.attachId, seq: latest, data: "", resync: true }]);
+  ack({ terminalId, bytes: 1 }, remote);
+  assert.equal(remoteData.filter(event => event.resync).length, 1);
+  const fresh = attach({ terminalId }, remote);
+  assert.equal(fresh.seq, latest);
+  assert.match(fresh.replay, /echo:burst$/);
+  assert.ok(fresh.attachId && fresh.attachId !== initial.attachId);
+  assert.throws(() => ack({ terminalId, attachId: initial.attachId, release: true }, remote), { code: "FORBIDDEN" });
+  await write({ terminalId, data: "again", attachId: fresh.attachId }, remote);
+  await until(() => localText().includes("echo:again"));
+  assert.equal(remoteData.at(-1)?.data, "echo:again");
+  assert.equal(remoteData.at(-1)?.attachId, fresh.attachId);
+
+  pty.detachPeer(remote.terminalPeer);
+  assert.equal(pty.ownsAttachment(terminalId, fresh.attachId, remote.terminalPeer), false);
+  assert.equal(pty.isAttached(terminalId), true);
+  const outputCount = remoteData.length;
+  await write({ terminalId, data: "local" }, local);
+  await until(() => localText().includes("echo:local"));
+  assert.equal(remoteData.length, outputCount);
+});
+
 test("workbench activity settles silently, clears stale prompts on input and stops at exit", { skip: !supported, timeout: 12_000 }, async t => {
   const pipeHelper = join(await temporaryDirectory(t, "pty-activity-"), "pipe-helper");
   await writeFile(pipeHelper, '#!/bin/sh\nshift 4\nexec "$@"\n', { mode: 0o700 });

@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { avatarGlyph } from "../avatar.js";
+import { useUiBridge } from "./bridge.js";
 
 const SAFE_AVATAR_FILE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.(?:png|jpg|jpeg|webp)$/;
 const SAFE_DATA_IMAGE_PREFIX = /^data:image\/(?:png|jpeg|webp);base64,/;
@@ -81,7 +82,9 @@ export function AvatarBadge({
   label,
   className = "",
 }: AvatarBadgeProps) {
-  const resolvedSrc = resolveAvatarSrc(src);
+  const bridge = useUiBridge();
+  const rawResolvedSrc = resolveAvatarSrc(src);
+  const resolvedSrc = rawResolvedSrc ? (bridge?.resolveAssetUrl?.(rawResolvedSrc) ?? rawResolvedSrc) : null;
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   useEffect(() => {
     setFailedSrc(null);
@@ -200,7 +203,9 @@ export interface AvatarValuePreviewProps {
 
 /** Renders an avatar/image field value directly as a clickable preview thumbnail instead of raw Base64 text. */
 export function AvatarValuePreview({ value, name, en = false }: AvatarValuePreviewProps) {
-  const resolvedSrc = resolveAvatarSrc(value);
+  const bridge = useUiBridge();
+  const rawResolvedSrc = resolveAvatarSrc(value);
+  const resolvedSrc = rawResolvedSrc ? (bridge?.resolveAssetUrl?.(rawResolvedSrc) ?? rawResolvedSrc) : null;
   const [expanded, setExpanded] = useState(false);
   const summary = describeAvatarValue(value, en);
 

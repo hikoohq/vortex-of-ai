@@ -215,21 +215,28 @@ export function PaperTabs({
     (targetId: string, instant = false) => {
       const list = listRef.current;
       const button = buttonRefs.current.get(targetId);
-      if (list && button && list.scrollWidth > list.clientWidth) {
-        const left = button.offsetLeft;
-        const right = left + button.offsetWidth;
-        const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
-        const edgeClearance = 32;
-        let nextLeft: number | null = null;
-        if (left < list.scrollLeft + 28) nextLeft = Math.max(0, left - edgeClearance);
-        else if (right > list.scrollLeft + list.clientWidth - 28) {
-          nextLeft = Math.min(maxScroll, right - list.clientWidth + edgeClearance);
-        }
-        if (nextLeft !== null && Math.abs(nextLeft - list.scrollLeft) > 1) {
-          if (instant && typeof list.scrollTo === "function") {
-            list.scrollTo({ left: nextLeft, behavior: "instant" as ScrollBehavior });
-          } else {
-            list.scrollLeft = nextLeft;
+      if (list && list.clientWidth > 0) {
+        if (list.scrollWidth <= list.clientWidth + 1) {
+          if (list.scrollLeft !== 0) list.scrollLeft = 0;
+        } else if (button) {
+          const left = button.offsetLeft;
+          const right = left + button.offsetWidth;
+          const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
+          const edgeClearance = 32;
+          let nextLeft: number | null = null;
+          if (left < list.scrollLeft + 28) nextLeft = Math.max(0, left - edgeClearance);
+          else if (right > list.scrollLeft + list.clientWidth - 28) {
+            nextLeft = Math.min(maxScroll, right - list.clientWidth + edgeClearance);
+          }
+          if (nextLeft !== null && Math.abs(nextLeft - list.scrollLeft) > 1) {
+            if (instant) {
+              const prevBehavior = list.style.scrollBehavior;
+              list.style.scrollBehavior = "auto";
+              list.scrollLeft = nextLeft;
+              list.style.scrollBehavior = prevBehavior;
+            } else {
+              list.scrollLeft = nextLeft;
+            }
           }
         }
       }
@@ -240,16 +247,26 @@ export function PaperTabs({
 
   // Keep the selected tab in view on narrow pages without scrolling ancestors.
   useLayoutEffect(() => {
-    ensureTabVisible(currentId);
-  }, [currentId, visible, ensureTabVisible]);
+    ensureTabVisible(currentId, true);
+  }, [currentId, visible, preferences.locale, ensureTabVisible]);
 
   useEffect(() => {
     const list = listRef.current;
     if (!list || typeof ResizeObserver !== "function") return;
-    const observer = new ResizeObserver(measure);
+    let prevWidth = list.clientWidth;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = list.clientWidth;
+      if (nextWidth > 0 && (prevWidth === 0 || Math.abs(nextWidth - prevWidth) > 2)) {
+        prevWidth = nextWidth;
+        ensureTabVisible(currentIdRef.current, true);
+        return;
+      }
+      prevWidth = nextWidth;
+      measure();
+    });
     observer.observe(list);
     return () => observer.disconnect();
-  }, [measure]);
+  }, [ensureTabVisible, measure]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, id: string) => {
     const enabled = visible.filter((tab) => !tab.disabled);
