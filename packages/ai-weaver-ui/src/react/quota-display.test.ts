@@ -1,8 +1,12 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import {
+  AccountQuotaSlot,
+  CompactQuotaStrip,
   buildQuotaTooltipWindows,
   formatBurnRateHint,
   formatCompactResetSlot,
@@ -419,5 +423,48 @@ describe("#1 quota-display projection & upstream 429 message preservation", () =
     assert.equal(notExpanded.expanded, false);
     assert.deepEqual(notExpanded.rows.map((row) => row.key), ["3p-5h", "3p-weekly"]);
     assert.deepEqual(notExpanded.rows.map((row) => row.active), [false, false]);
+  });
+
+  it("exposes group route count message on CompactQuotaStrip hover title within 2-row cap and renders message alongside windows in AccountQuotaSlot", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const now = Date.now();
+      const groupMsg = "1/2 条路线额度正常（1 条已耗尽）";
+      const multiRouteGroup: QuotaSnapshotDisplay = {
+        scope: "gateway",
+        scopeId: "group-0yfo",
+        state: "ok",
+        source: "adapter-query",
+        checkedAt: new Date(now - 10_000).toISOString(),
+        message: groupMsg,
+        windows: [
+          { key: "5h", label: "5h", usedPercent: 20, resetsAt: new Date(now + 2 * 3_600_000).toISOString() },
+          { key: "7d", label: "7d", usedPercent: 35, resetsAt: new Date(now + 4 * 86_400_000).toISOString() },
+          { key: "30d", label: "30d", usedPercent: 50, resetsAt: new Date(now + 20 * 86_400_000).toISOString() },
+        ],
+      };
+
+      const stripHtml = renderToStaticMarkup(createElement(CompactQuotaStrip, { quota: multiRouteGroup }));
+      assert.equal((stripHtml.match(/class="sp-qstrip-row\b/g) ?? []).length, 2, "must preserve 2-row height cap");
+      assert.match(stripHtml, /\+1 窗/);
+      assert.match(stripHtml, new RegExp(`class="sp-qstrip"[^>]*title="${groupMsg}"`));
+      assert.match(stripHtml, new RegExp(`class="sp-qstrip-label"[^>]*title="5h · ${groupMsg}"`));
+      assert.match(stripHtml, new RegExp(`class="sp-qstrip-val sp-mono"[^>]*title="5h · ${groupMsg}"`));
+
+      // Anti-case: snapshot without message omits root title and keeps bare window tooltip
+      const noMsgStrip = renderToStaticMarkup(
+        createElement(CompactQuotaStrip, { quota: { ...multiRouteGroup, message: undefined } }),
+      );
+      assert.doesNotMatch(noMsgStrip, /class="sp-qstrip"[^>]*title=/);
+      assert.match(noMsgStrip, /class="sp-qstrip-label"[^>]*title="5h"/);
+
+      // AccountQuotaSlot renders all 3 windows plus the route count paragraph
+      const slotHtml = renderToStaticMarkup(createElement(AccountQuotaSlot, { quota: multiRouteGroup }));
+      assert.equal((slotHtml.match(/class="sp-ha-quota-row\b/g) ?? []).length, 3);
+      assert.match(slotHtml, new RegExp(`<p class="sp-ha-quota-msg">${groupMsg}</p>`));
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

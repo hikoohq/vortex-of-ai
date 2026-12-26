@@ -1,5 +1,7 @@
 import * as assert from "node:assert/strict";
+import { register } from "node:module";
 import { describe, it } from "node:test";
+import type { QuickSwitchShortcut } from "@hikoo-core/ai-law-contracts";
 import {
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
@@ -342,5 +344,143 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
       assert.equal(isTerminalWorkbenchQuickSwitchShortcut(ignored, "MacIntel"), false);
     }
     assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), "Win32"), false);
+  });
+
+  it("respects quickSwitchShortcut preference (default, off, alt, ctrl) with strict single-modifier matching", () => {
+    const mkKey = (patch: Partial<Parameters<typeof isTerminalWorkbenchQuickSwitchShortcut>[0]> = {}) => ({
+      type: "keydown",
+      code: "Digit2",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 50,
+      ...patch,
+    });
+
+    // "off": disables all quick-switch modifiers on both macOS and Win/Linux
+    for (const platform of ["MacIntel", "Win32", "Linux x86_64"]) {
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true }), platform, "off"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true }), platform, "off"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true }), platform, "off"), null);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), platform, "off"), false);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true }), platform, "off"), false);
+    }
+
+    // "alt": Option/Alt+Digit1..9 matches on all platforms; old default Cmd/Ctrl and combo modifiers rejected
+    for (const platform of ["MacIntel", "Win32", "Linux x86_64"]) {
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, code: "Digit5" }), platform, "alt"), 5);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ altKey: true, code: "Digit5" }), platform, "alt"), true);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, shiftKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, metaKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, ctrlKey: true }), platform, "alt"), null);
+    }
+
+    // "ctrl": Ctrl+Digit1..9 matches even on macOS; Cmd+Digit rejected on macOS
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit3" }), "MacIntel", "ctrl"), 3);
+    assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true, code: "Digit3" }), "MacIntel", "ctrl"), true);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit3" }), "MacIntel", "ctrl"), null);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, altKey: true, code: "Digit3" }), "MacIntel", "ctrl"), null);
+
+    // "default": matches platform primary modifier only
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "MacIntel", "default"), 9);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "MacIntel", "default"), null);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "Win32", "default"), 9);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "Win32", "default"), null);
+  });
+
+  it("createXtermInstance custom key handler tracks dynamic quickSwitchShortcut without leaking into PTY", async () => {
+    const xtermStub = `
+      export class Terminal {
+        cols = 80;
+        rows = 24;
+        options = {};
+        loadAddon() {}
+        open() {}
+        attachCustomKeyEventHandler(fn) { this._customKeyHandler = fn; }
+        onData(fn) { this._onData = fn; }
+        hasSelection() { return false; }
+        getSelection() { return ""; }
+        clearSelection() {}
+        clear() {}
+        dispose() {}
+      }
+    `;
+    const fitStub = `export class FitAddon { dispose() {} proposeDimensions() { return { cols: 80, rows: 24 }; } }`;
+    const linksStub = `export class WebLinksAddon { dispose() {} }`;
+    const resolvedMap: Record<string, string> = {
+      "@xterm/xterm": `data:text/javascript;base64,${Buffer.from(xtermStub).toString("base64")}`,
+      "@xterm/addon-fit": `data:text/javascript;base64,${Buffer.from(fitStub).toString("base64")}`,
+      "@xterm/addon-web-links": `data:text/javascript;base64,${Buffer.from(linksStub).toString("base64")}`,
+    };
+    const loaderSource = `
+      const resolvedMap = ${JSON.stringify(resolvedMap)};
+      export async function resolve(specifier, context, nextResolve) {
+        if (Object.prototype.hasOwnProperty.call(resolvedMap, specifier)) {
+          return { url: resolvedMap[specifier], shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      }
+    `;
+    register(`data:text/javascript;base64,${Buffer.from(loaderSource).toString("base64")}`);
+
+    const { createXtermInstance } = await import("../terminal/xterm-instance.js");
+    let currentPref: QuickSwitchShortcut | undefined = "default";
+    const mounted = createXtermInstance({
+      host: {} as HTMLDivElement,
+      fontSize: 13,
+      theme: {},
+      getFontSize: () => 13,
+      getQuickSwitchShortcut: () => currentPref,
+      onFontSizeChange: () => {},
+      onData: () => {},
+    });
+    const handler = (mounted.term as unknown as { _customKeyHandler: (ev: KeyboardEvent) => boolean })._customKeyHandler;
+    assert.equal(typeof handler, "function");
+
+    const isMac = isMacShortcutPlatform();
+    const mkEv = (patch: Partial<KeyboardEvent> = {}) =>
+      ({
+        type: "keydown",
+        key: "1",
+        code: "Digit1",
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 49,
+        preventDefault() {},
+        ...patch,
+      }) as unknown as KeyboardEvent;
+
+    const primaryEv = mkEv(isMac ? { metaKey: true } : { ctrlKey: true });
+    const altEv = mkEv({ altKey: true });
+    const ctrlEv = mkEv({ ctrlKey: true });
+
+    // default: intercepts platform primary modifier (returns false), passes Alt+1 through to terminal (returns true)
+    assert.equal(handler(primaryEv), false);
+    assert.equal(handler(altEv), true);
+
+    // off: does NOT swallow primary or Alt/Ctrl quick-switch keys
+    currentPref = "off";
+    assert.equal(handler(primaryEv), true);
+    assert.equal(handler(altEv), true);
+    assert.equal(handler(ctrlEv), true);
+
+    // alt: intercepts Alt+1 (returns false so xterm does not inject ESC+1 into PTY), releases primary modifier
+    currentPref = "alt";
+    assert.equal(handler(altEv), false);
+    assert.equal(handler(primaryEv), true);
+
+    // ctrl: intercepts Ctrl+1 on macOS (returns false), releases Cmd+1
+    currentPref = "ctrl";
+    assert.equal(handler(ctrlEv), false);
+    if (isMac) {
+      assert.equal(handler(primaryEv), true);
+    }
   });
 });

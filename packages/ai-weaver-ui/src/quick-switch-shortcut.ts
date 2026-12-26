@@ -1,3 +1,5 @@
+import { resolveQuickSwitchModifier, type QuickSwitchShortcut } from "@hikoo-core/ai-law-contracts";
+
 const WORKBENCH_QUICK_SWITCH_DIGIT_CODE_RE = /^Digit([1-9])$/;
 
 export function isMacShortcutPlatform(platform?: string): boolean {
@@ -15,13 +17,18 @@ export function matchWorkbenchQuickSwitchDigit(
     keyCode?: number;
   },
   platform?: string,
+  preference?: QuickSwitchShortcut,
 ): number | null {
   if (event.type !== undefined && event.type !== "keydown") return null;
   if (event.isComposing || event.keyCode === 229) return null;
-  if (event.altKey || event.shiftKey) return null;
-  const mac = isMacShortcutPlatform(platform);
-  const primaryOnly = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-  if (!primaryOnly) return null;
+  if (event.shiftKey) return null;
+  const modifier = resolveQuickSwitchModifier(preference, isMacShortcutPlatform(platform));
+  if (!modifier) return null;
+  const modifierMatched =
+    event.metaKey === (modifier === "meta") &&
+    event.ctrlKey === (modifier === "ctrl") &&
+    event.altKey === (modifier === "alt");
+  if (!modifierMatched) return null;
   const match = WORKBENCH_QUICK_SWITCH_DIGIT_CODE_RE.exec(event.code);
   return match ? Number(match[1]) : null;
 }
@@ -32,6 +39,7 @@ export function isTerminalWorkbenchQuickSwitchShortcut(
     keyCode?: number;
   },
   platform?: string,
+  preference?: QuickSwitchShortcut,
 ): boolean {
-  return matchWorkbenchQuickSwitchDigit(event, platform) !== null;
+  return matchWorkbenchQuickSwitchDigit(event, platform, preference) !== null;
 }

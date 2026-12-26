@@ -1423,4 +1423,135 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
       rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it("resets targetMode to isolated-copy and preserves storageParentDir when removing last in-place target before pasting a new directory", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "ws-target-reset-"));
+    const realBase = realpathSync(tmpBase);
+    const dirA = join(realBase, "repo-a");
+    const dirB = join(realBase, "repo-b");
+    const customStorage = join(realBase, "managed-storage");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const created: WorkspaceQuickCreateInput[] = [];
+        const inspectCalls: Array<{ paths: string[]; mode: string; storageParentDir?: string }> = [];
+        const { bridge } = makeBridge({
+          homeDir: realBase,
+          platform: process.platform,
+          onChooseDirectory: () => customStorage,
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <WorkspaceSelect
+                    options={EXISTING}
+                    allWorkspaces={EXISTING}
+                    value=""
+                    onChange={() => {}}
+                    onInspectTargets={async (input) => {
+                      inspectCalls.push({ ...input, paths: [...input.paths] });
+                      return {
+                        normalizedTargets: input.paths.map((p) => ({
+                          sourcePath: p,
+                          suggestedName: p.split("/").pop() || "repo",
+                          isGitRepo: true,
+                          relation: "standalone" as const,
+                        })),
+                        warnings: [],
+                        errors: [],
+                      };
+                    }}
+                    onCreateWorkspace={async (input) => {
+                      created.push(input);
+                      return { id: input.id ?? "ws-reset-test", name: input.name };
+                    }}
+                  />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          // Open quick-create, set custom storageParentDir, add dirA, and switch to in-place
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const changeStorageBtn = container.findAll((el) => el.getAttribute("data-action") === "change-workspace-storage")[0]!;
+          await act(async () => {
+            clickElement(changeStorageBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
+
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(targetInput, dirA); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+          const inPlaceBtn = container.findAll((el) => el.getAttribute("data-ws-target-mode") === "in-place")[0]!;
+          await act(async () => {
+            clickElement(inPlaceBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "in-place").length, 1);
+
+          // Remove the last target dirA -> mode must reset to isolated-copy while keeping customStorage
+          const removeBtn = container.findAll((el) => el.className.includes("sp-wstargets-remove"))[0]!;
+          await act(async () => {
+            clickElement(removeBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
+
+          // Paste dirB without pressing Enter and submit directly -> must NOT inherit stale in-place mode
+          await act(async () => { pasteReactInput(targetInput, dirB); });
+          const nameInput = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          await act(async () => { setReactInputValue(nameInput, "Repo B Isolated"); });
+          const submitBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn);
+            await flushMicrotasks();
+          });
+
+          assert.equal(inspectCalls.at(-1)?.mode, "isolated-copy");
+          assert.equal(inspectCalls.at(-1)?.storageParentDir, customStorage);
+          assert.equal(created.length, 1);
+          assert.equal(created[0]?.targetMode, "isolated-copy");
+          assert.equal(created[0]?.storageParentDir, customStorage);
+          assert.deepEqual(created[0]?.targets, [{ sourcePath: dirB }]);
+
+          // Explicit add of dirB followed by explicit selection of in-place still submits in-place
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput2 = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn2 = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(targetInput2, dirB); });
+          await act(async () => {
+            clickElement(addBtn2);
+            await flushMicrotasks();
+          });
+          const inPlaceBtn2 = container.findAll((el) => el.getAttribute("data-ws-target-mode") === "in-place")[0]!;
+          await act(async () => {
+            clickElement(inPlaceBtn2);
+            await flushMicrotasks();
+          });
+          const submitBtn2 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn2);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 2);
+          assert.equal(created[1]?.targetMode, "in-place");
+          assert.equal(created[1]?.storageParentDir, undefined);
+          assert.deepEqual(created[1]?.targets, [{ sourcePath: dirB }]);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

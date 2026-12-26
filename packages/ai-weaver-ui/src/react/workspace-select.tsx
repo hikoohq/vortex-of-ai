@@ -673,6 +673,9 @@ export function WorkspaceSelect({
 
   const handleTargetPathsChange = (nextPaths: string[]) => {
     setDraftTargetPaths(nextPaths);
+    if (nextPaths.length === 0) {
+      setDraftTargetMode("isolated-copy");
+    }
   };
 
   const handleSuggestedTargetName = (suggestedName: string) => {
