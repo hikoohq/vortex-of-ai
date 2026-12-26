@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, posix, win32 } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
   SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
   validateWorkspaceRelativeMemberCwd,
   type ExecutionPermissionMode, type SandboxPolicy, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
@@ -73,6 +73,7 @@ export function resolveWorkspaceArchived(
 }
 export interface GroupMember extends Document {
   id: string; name: string; identity?: string; harness?: string; role: string; cwd?: string;
+  nodeId?: string;
   instructions?: string; tools?: Selection[];
   permissionMode?: ExecutionPermissionMode;
   overrideName?: string; overrideAvatar?: string;
@@ -83,7 +84,7 @@ export interface Group extends Document {
 }
 export interface SessionRecord extends Document {
   id: string; identity?: string; harness?: string; harnessId: string; targetId: string;
-  harnessDir: string; nativeSessionId: string; createdAt: string;
+  harnessDir: string; nativeSessionId: string; createdAt: string; nodeId?: string;
 }
 export interface SessionIndex extends Document { specVersion: string; current: string; records: SessionRecord[] }
 export type Cursors = Record<string, number>;
@@ -386,6 +387,8 @@ export function validateGroup(value: unknown): Group {
   const members = array(doc.members, "members").map((value) => {
     const row = object(value, "member"); checkId(row.id); string(row.name, "member.name");
     reference(row);
+    if (row.nodeId !== undefined && (typeof row.nodeId !== "string" || !MOBILE_HOST_ID.test(row.nodeId)))
+      throw invalidArgument("Invalid member.nodeId.");
     if (typeof row.role !== "string") throw invalidArgument("role must be a string");
     if (row.instructions !== undefined && typeof row.instructions !== "string")
       throw invalidArgument("member.instructions must be a string");
@@ -408,7 +411,13 @@ export function validateSessionIndex(value: unknown): SessionIndex {
   const records = array(doc.records, "records").map((value) => {
     const row = object(value, "record");
     string(row.id, "record.id"); reference(row); checkId(row.harnessId); checkId(row.targetId);
-    absolute(row.harnessDir, "harnessDir"); string(row.nativeSessionId, "nativeSessionId");
+    if (row.nodeId !== undefined) {
+      if (typeof row.nodeId !== "string" || !MOBILE_HOST_ID.test(row.nodeId)) throw invalidArgument("Invalid record.nodeId.");
+      const path = string(row.harnessDir, "harnessDir");
+      if (!posix.isAbsolute(path) && (!win32.isAbsolute(path) || win32.parse(path).root.length <= 1))
+        throw invalidArgument("harnessDir must be absolute on the record's node");
+    } else absolute(row.harnessDir, "harnessDir");
+    string(row.nativeSessionId, "nativeSessionId");
     timestamp(row.createdAt, "createdAt");
     return row;
   });

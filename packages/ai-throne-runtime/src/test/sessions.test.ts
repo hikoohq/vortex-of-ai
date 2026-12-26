@@ -215,6 +215,16 @@ test("secretary rotation uses the turn deadline shared by slash handoff and seed
   assert.equal(isTurnRpc("secretary.session.reset", { secretaryId: "assistant" }), false);
 });
 
+test("the remote member envelope uses the deadline of its inner operation and parameters", () => {
+  for (const [method, params, timeout] of [
+    ["harness.send", { messageId: "long-turn" }, 0], ["harness.command", {}, 0],
+    ["sessions.openMember", {}, 240_000], ["sessions.openMember", { handoff: {} }, 0],
+    ["sessions.history", {}, 120_000],
+  ] as const) {
+    assert.equal(hostCallTimeoutMs("remote.member.call", { method, params }), timeout, method);
+  }
+});
+
 test("session opens use 240 seconds through worker, plugin, capability, and direct calls", async t => {
   const methods = ["sessions.open", "sessions.openMember", "sessions.resume", "members.start", "members.restart", "relay.start", "secretary.session.start"];
   for (const method of methods) assert.equal(hostCallTimeoutMs(method, {}), 240_000, method);

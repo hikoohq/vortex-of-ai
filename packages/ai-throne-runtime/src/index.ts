@@ -4,6 +4,7 @@ export * from "./process-plugin.js";
 export * from "./runtime.js";
 export * from "./client.js";
 export * from "./remote-throne-client.js";
+export { readRemoteClientKey } from "./remote-node-pool.js";
 export { assetMimeType } from "./remote-assets.js";
 export * from "./daemon.js";
 export * from "./installer.js";

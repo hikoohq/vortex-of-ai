@@ -125,6 +125,10 @@ test("shared workspace layout persists project settings, group, session and curs
   const member = { ...group.members[0], overrideName: "Coordinator", overrideAvatar: "avatar://portrait.png", permissionMode: "inherit" as const };
   await writeGroup(root, { ...group, members: [member] });
   assert.deepEqual((await readGroup(root))?.members, [member]);
+  const remote = { ...member, nodeId: "hk_host_" + "a".repeat(32) };
+  await writeGroup(root, { ...group, members: [remote] });
+  assert.deepEqual((await readGroup(root))?.members, [remote]);
+  await assert.rejects(writeGroup(root, { ...group, members: [{ ...member, nodeId: "local" }] }), { code: "INVALID_ARGUMENT" });
   for (const invalid of [{ overrideName: "a\nb" }, { overrideAvatar: "file:///portrait.png" }])
     await assert.rejects(writeGroup(root, { ...group, members: [{ ...member, ...invalid }] }), { code: "INVALID_ARGUMENT" });
   for (const permissionMode of ["unknown", null])
@@ -133,6 +137,16 @@ test("shared workspace layout persists project settings, group, session and curs
     harnessDir: harnessPath(root, "lead", "codex"), nativeSessionId: "native-1", createdAt: "2026-11-26T12:00:00Z" }] };
   await writeSessionIndex(root, "lead", index);
   assert.deepEqual(await readSessionIndex(root, "lead"), index);
+  const windowsDir = "C:\\Work Space\\Worker\\Harness";
+  const windowsIndex = { ...index, records: index.records.map(row => ({ ...row, nodeId: remote.nodeId, harnessDir: windowsDir })) };
+  await writeSessionIndex(root, "lead", windowsIndex);
+  assert.deepEqual(await readSessionIndex(root, "lead"), windowsIndex);
+  await assert.rejects(writeSessionIndex(root, "lead", {
+    ...windowsIndex, records: [{ ...windowsIndex.records[0], harnessDir: "C:relative" }],
+  }), { code: "INVALID_ARGUMENT" });
+  if (process.platform !== "win32") await assert.rejects(writeSessionIndex(root, "lead", {
+    ...windowsIndex, records: [{ ...windowsIndex.records[0], nodeId: undefined }],
+  }), { code: "INVALID_ARGUMENT" });
   await writeCursors(root, { lead: 3 });
   await assert.rejects(writeCursors(root, { lead: -1 }));
   assert.deepEqual(await readCursors(root), { lead: 3 });

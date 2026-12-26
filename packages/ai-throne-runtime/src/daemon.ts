@@ -25,6 +25,8 @@ import {
   NOTIFICATIONS_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   MOBILE_WAKE_TOPIC,
+  MOBILE_HOST_ID,
+  REMOTE_NODES_CHANGED_EVENT,
   RUNTIME_ACTIVITY_CHANGED_EVENT,
   MARKET_PLUGIN_ID,
   type HostMcpStaleStatus,
@@ -41,11 +43,11 @@ import {
   type TerminalOpenedEvent,
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
-import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { checkId, directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
+import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, KeyedSerialQueue, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
-import { SessionRecords } from "./session-records.js";
+import { SessionRecords, workspaceMember } from "./session-records.js";
 import { isExternalMcpMethod, ThroneRuntime, WRITTEN_PLUGIN_ID } from "./runtime.js";
 import { servicePaths } from "./local-security.js";
 import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
@@ -65,6 +67,9 @@ import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
 import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./plugin-logger.js";
 import { RemoteNodeGateway } from "./remote-node-gateway.js";
+import { RemoteNodePool } from "./remote-node-pool.js";
+import { RemoteMemberHost, remoteMemberCallerPrefix, remoteMemberEvent, remoteMemberOwner } from "./remote-member-host.js";
+import { RemoteWorkspaceSync } from "./remote-workspace-sync.js";
 import { RemoteAssetStore } from "./remote-assets.js";
 import { RuntimeActivityMonitor } from "./runtime-activity.js";
 
@@ -75,7 +80,8 @@ const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"])
 const isPlatformAccountEvent = (topic: string) =>
   topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
 const isOfficialEvent = (topic: string) =>
-  topic === CORE_QUOTA_CHANGED_EVENT || topic === NOTIFICATIONS_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT;
+  topic === CORE_QUOTA_CHANGED_EVENT || topic === NOTIFICATIONS_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT ||
+  topic === REMOTE_NODES_CHANGED_EVENT || topic === remoteMemberEvent;
 
 function isDroppableStreamEvent(topic: string, payload: unknown): boolean {
   if (topic === "terminal.data") return (payload as TerminalDataEvent | undefined)?.resync !== true;
@@ -204,6 +210,9 @@ export async function startThroneDaemon(
   let refreshRegisteredHostMcp: (() => void) | undefined;
   let resources: OpenResources | undefined;
   let remote: RemoteNodeGateway | undefined;
+  let remotePool: RemoteNodePool | undefined;
+  let remoteMembers: RemoteMemberHost | undefined;
+  let offRemoteMembers: (() => void) | undefined;
   let activity: RuntimeActivityMonitor | undefined;
   let offActivity: (() => void) | undefined;
   const downloadProxy = async (target: URL) => resources?.downloadProxy(target);
@@ -326,6 +335,9 @@ export async function startThroneDaemon(
     (stopping ??= (async () => {
       options.onStopping?.();
       offActivity?.();
+      offRemoteMembers?.();
+      remoteMembers?.close();
+      remotePool?.close();
       await remote?.stop().catch(error => rpcLogger.warn("Could not stop the remote gateway.", { error }));
       resources?.setQuotaAutoRefresh(false);
       unwatch?.();
@@ -532,6 +544,7 @@ export async function startThroneDaemon(
         leasePlugin: (pluginId) => runtime.lease(pluginId),
         memberOwner: (c) => {
           if (c.callerKind === "plugin") return c.callerId;
+          if (c.callerId.startsWith(remoteMemberCallerPrefix)) return remoteMemberOwner;
           const owners = runtime.capabilities.listProviders("groups").filter((p) => isGroups(p.pluginId));
           if (owners.length !== 1) throw failedPrecondition("An official project-group provider is required for host MCP.");
           return owners[0].pluginId;
@@ -652,8 +665,12 @@ export async function startThroneDaemon(
       "throne.plugins.uninstall": pluginHost.uninstall,
       "throne.plugins.installBundled": pluginHost.installBundled,
     };
-    async function remoteInvoke(method: string, p: Record<string, unknown>, connectionId: string) {
+    async function remoteInvoke(method: string, p: Record<string, unknown>, connectionId: string, deviceId: string) {
       const caller = (params: Record<string, unknown>) => shellCaller(params, connectionId);
+      if (method.startsWith("remote.workspace.") || method.startsWith("remote.member.")) {
+        if (!remoteMembers) throw unavailable("Remote member host is starting.");
+        return remoteMembers.invoke(deviceId, method, p);
+      }
       switch (method) {
         case "throne.listPlugins":
           return pluginHost.list();
@@ -713,15 +730,64 @@ export async function startThroneDaemon(
       rpcLogger.warn("Private remote settings could not be loaded.", { error });
       return undefined;
     });
-    async function withRemoteLogging(method: string, params: Record<string, unknown>, connectionId: string) {
+    const remoteCapabilities = openResources.remoteCapabilities(() => remote?.customTags ?? []);
+    const remoteSync = new RemoteWorkspaceSync(), remoteSyncQueue = new KeyedSerialQueue();
+    remoteMembers = new RemoteMemberHost({
+      home: paths.home,
+      call: (plugin, method, params, caller) => runtime.call(plugin, method, params, caller),
+      reverse: (deviceId, method, params) => {
+        if (!remote) throw unavailable("Remote gateway is unavailable.");
+        return remote.callPeer(deviceId, method, params);
+      },
+      event: (deviceId, topic, params) => remote?.observePeer(deviceId, topic, params),
+      revokeWorkspaceKeys: workspaceId => memberKeys!.revokeWorkspace(workspaceId),
+    });
+    offRemoteMembers = chase.onSessionEvent((sessionId, event, owner) => remoteMembers?.observe(owner, sessionId, event));
+    remotePool = await RemoteNodePool.open({
+      privateRoot: paths.privateRoot,
+      local: force => remoteCapabilities.read(force),
+      changed: hostId => runtime.emitEvent(REMOTE_NODES_CHANGED_EVENT, { hostId }),
+      event: (hostId, topic, payload) => {
+        if (topic === remoteMemberEvent) runtime.emitEvent(topic, { ...object(payload, "remote member event"), hostId });
+      },
+      hostMcp: (hostId, input) => {
+        if (!isGroups(WRITTEN_PLUGIN_ID)) throw forbidden("Remote group tools require the official project-group plugin.");
+        return runtime.call(WRITTEN_PLUGIN_ID, "remote.hostMcp.invoke", { ...input, hostId }, { callerKind: "host", callerId: "vortex.core" });
+      },
+      warn: (message, error) => rpcLogger.warn(message, { error }),
+    }).catch(error => {
+      rpcLogger.warn("Private remote node bindings could not be loaded.", { error });
+      return undefined;
+    });
+    async function invokeRemoteTeam(method: string, p: Record<string, unknown>) {
+      if (!remotePool) throw unavailable("Remote node pool is unavailable.");
+      const hostId = nonEmptyString(p.hostId, "hostId"), workspaceId = checkId(p.workspaceId), memberId = checkId(p.memberId);
+      if (!MOBILE_HOST_ID.test(hostId)) throw invalidArgument("Invalid remote node ID.");
+      const { root, workspace, member } = await workspaceMember(paths.home, workspaceId, memberId);
+      const retiring = method === "remote.member.call" && (p.method === "harness.closeSession" || p.method === "harness.listSessions");
+      if (member.nodeId !== hostId && !retiring) throw forbidden("The remote node is not assigned to this seat.");
+      const call = <T>(name: string, params: Record<string, unknown>) => remotePool!.request<T>(hostId, name, params);
+      if (method === "remote.member.call") return call(method, { workspaceId, memberId, method: p.method, params: p.params });
+      return remoteSyncQueue.run(workspaceId + ":" + memberId, async () => {
+        if (method === "remote.workspace.prepareContext") {
+          const context = object(p.context, "context");
+          return call(method, { ...context, workspaceId, member: { ...object(context.member, "member"), id: memberId } });
+        }
+        if (method === "remote.workspace.sync") return remoteSync.sync(root, workspace, memberId, checkId(p.dispatchId), call);
+        if (method === "remote.workspace.collect")
+          return member.permissionMode === "read-only" ? [] : remoteSync.collect(root, workspace, memberId, call);
+        throw notSupported("Unknown remote group operation.");
+      });
+    }
+    async function withRemoteLogging(method: string, params: Record<string, unknown>, connectionId: string, deviceId: string) {
       return withRpcInternalLogging(rpcLogger, p => ({
         method, targetPlugin: p.id, targetCapability: p.capability, targetMethod: p.method, callerRole: "remote",
-      }), p => remoteInvoke(method, p, connectionId))(params);
+      }), p => remoteInvoke(method, p, connectionId, deviceId))(params);
     }
     if (remote) {
       handlers.add((topic, payload, owner, terminalPeer) => {
         if (topic === "throne.registry.changed") remoteAssets.invalidatePlugins();
-        remote?.observe(topic, payload, owner, terminalPeer);
+        if (!owner?.startsWith("host:" + remoteMemberCallerPrefix)) remote?.observe(topic, payload, owner, terminalPeer);
       });
       const writtenOwner = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
       runtime.onEvent(MOBILE_WAKE_TOPIC, (payload, owner) => {
@@ -741,7 +807,7 @@ export async function startThroneDaemon(
         launcherPath,
         ...buildExternalMcpSnippets(launcherPath),
       };
-    }, remote, activity));
+    }, remote, activity, { pool: remotePool, capabilities: remoteCapabilities, invoke: invokeRemoteTeam }));
     runtime.registerModule(
       createChasePlugin(
         chase,
@@ -974,7 +1040,9 @@ export async function startThroneDaemon(
       handle("plugins.describe", (p) => runtime.getPluginDescriptor(nonEmptyString(p.id, "id")) ?? null, true);
       handle("plugins.manifest", (p) => runtime.getPluginManifest(nonEmptyString(p.id, "id")) ?? null);
       handle("plugins.directory", (p) => runtime.getPluginBaseDir(nonEmptyString(p.id, "id")) ?? null, true);
-      handle("plugins.call", p => callPlugin(p, caller, externalMcpSignal));
+      handle("plugins.call", p => member?.remoteBridge
+        ? remoteMembers!.hostMcp(member, nonEmptyString(p.method, "method"), object(p.params, "params"))
+        : callPlugin(p, caller, externalMcpSignal));
       handle("capabilities.call", p => callCapability(p, caller, externalMcpSignal));
       handle("plugins.inventory", pluginHost.inventory, true);
       handle("plugins.verify", (p) => installer.verify({

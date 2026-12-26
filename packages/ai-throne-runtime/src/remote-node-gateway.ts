@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, type KeyObject } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { lstat } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,7 +14,7 @@ import {
   type MobilePairingPayloadV1, type RemotePairingResult, type RemoteSessionInfo, type RedactedPushWakePayload,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  acceptMobileWebSocket, advertiseMobileGateway, connectMobileWebSocket, generateMobileEphemeralKey,
+  acceptMobileWebSocket, advertiseMobileGateway, connectMobileWebSocket, generateMobileEphemeralKey, JsonRpcPeer,
   isMobileLanAddress, mobileBytes, mobileEndpoints, mobileIdentityId, mobilePairingProofMatches, mobilePublicKey,
   mobileRelayRegisterTranscript, mobileRelayRevokeTranscript, mobileSessionCipher, mobileSign, mobileVerify,
   parseWithSchema, readJsonFile, renderMobileQr, SerialQueue, signMobileServerHello, writeJsonAtomic, z,
@@ -50,6 +51,7 @@ const configSchema = z.strictObject({
   privateNet: z.array(urlInput(false)).max(16),
   relayUrl: urlInput(true).optional(),
   allowSecretReveal: z.boolean(),
+  customTags: z.array(z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)).max(32).optional(),
 });
 const configPatch = configSchema.partial().extend({
   port: configSchema.shape.port.nullable(),
@@ -81,6 +83,10 @@ const requestSchema = z.strictObject({
   method: z.string(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
+const responseSchema = requestSchema.pick({ jsonrpc: true, id: true }).extend({
+  result: z.unknown().optional(),
+  error: z.object({ code: z.number(), message: z.string(), data: z.unknown().optional() }).optional(),
+}).refine(value => Object.hasOwn(value, "result") !== Object.hasOwn(value, "error"));
 const appAsset = z.strictObject({ scope: z.literal("app") });
 const pluginAsset = z.strictObject({ scope: z.literal("plugin"), pluginId: z.string().refine(isValidPluginId) });
 const assetManifestRequest = z.discriminatedUnion("scope", [appAsset, pluginAsset]);
@@ -111,6 +117,10 @@ type LogicalPeer = {
   timeout?: NodeJS.Timeout;
   send(text: string): boolean;
   close(code: number): void;
+  reverse: JsonRpcPeer;
+  receiveResponse(response: unknown): void;
+  closeRpc(): void;
+  reverseReady?: boolean;
 };
 
 export interface RemoteNodeGatewayOptions {
@@ -119,7 +129,7 @@ export interface RemoteNodeGatewayOptions {
   assets: RemoteAssetStore;
   signingKey(): Promise<KeyObject>;
   version?: string;
-  invoke(method: string, params: Record<string, unknown>, connectionId: string): Promise<unknown>;
+  invoke(method: string, params: Record<string, unknown>, connectionId: string, deviceId: string): Promise<unknown>;
   detachPeer?(peer: TerminalPeer): void;
   now?: () => number;
   warn?(message: string, error: unknown): void;
@@ -147,6 +157,7 @@ export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: st
   if (method === "preferences.update" && Object.hasOwn(params, "externalMcpEnabled")) {
     throw forbidden("Change external MCP access on the runtime node.");
   }
+  if (method === "remote.nodes.importLegacy") throw forbidden("Import legacy node credentials from the local desktop.");
 }
 
 function json(text: string): unknown {
@@ -182,7 +193,8 @@ export class RemoteNodeGateway {
   private readonly peers = new Set<LogicalPeer>();
   private readonly nonces = new Map<string, number>();
   private readonly relayPeers = new Map<string, LogicalPeer>();
-  private readonly events: RemoteEvent[] = [];
+  private readonly reverseLinks = new EventEmitter().setMaxListeners(0);
+  private readonly events: Array<{ event: RemoteEvent; deviceId?: string }> = [];
   private eventSeq = 0;
   private listener?: Listener;
   private discovery?: ReturnType<typeof advertiseMobileGateway>;
@@ -327,8 +339,34 @@ export class RemoteNodeGateway {
   }
 
   hasSubscribedPeers(): boolean {
-    for (const peer of this.peers) if (peer.subscribed) return true;
+    for (const peer of this.peers) if (peer.subscribed && !peer.reverseReady) return true;
     return false;
+  }
+
+  get customTags(): string[] { return this.state.config.customTags ?? []; }
+
+  async callPeer<T>(id: string, method: string, params: Record<string, unknown>): Promise<T> {
+    const request = { ...params, requestId: randomUUID() };
+    let deadline: number | undefined;
+    for (;;) {
+      if (this.stopped || !this.state.devices.some(device => device.deviceId === id)) throw revoked();
+      const peer = [...this.peers].reverse().find(candidate => candidate.deviceId === id && candidate.reverseReady);
+      if (peer) {
+        try { return await peer.reverse.call<T>(method, request); }
+        catch (error) {
+          if (!peer.reverse.isClosed) throw error;
+          deadline ??= Date.now() + 15_000;
+        }
+      } else {
+        deadline ??= Date.now() + 15_000;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
+        await once(this.reverseLinks, id, { signal: AbortSignal.timeout(remaining) }).catch(() => {
+          throw unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
+        });
+      }
+      if (deadline <= Date.now()) throw unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
+    }
   }
 
   revokeDevice(params: Record<string, unknown>): Promise<boolean> {
@@ -345,6 +383,7 @@ export class RemoteNodeGateway {
           sig: mobileSign(identity.key, mobileRelayRevokeTranscript(identity.hostId, id, ts)) });
       }
       for (const peer of this.peers) if (peer.deviceId === id) this.disconnect(peer, MOBILE_DEVICE_REVOKED_CLOSE);
+      this.reverseLinks.emit(id);
       return true;
     });
   }
@@ -358,12 +397,20 @@ export class RemoteNodeGateway {
     const event: RemoteEvent = { topic, payload: payload ?? null, owner,
       seq: stream ? 0 : ++this.eventSeq, terminalWebContentsId: terminalPeer?.webContentsId };
     if (!stream) {
-      this.events.push(event);
+      this.events.push({ event });
       if (this.events.length > maxReplayEvents) this.events.shift();
     }
     for (const peer of this.peers) {
       if (peer.subscribed && (!terminalPeer || terminalPeer.connectionId === peer.connectionId)) this.sendEvent(peer, event);
     }
+  }
+
+  observePeer(deviceId: string, topic: string, payload: unknown) {
+    if (this.stopped) return;
+    const event: RemoteEvent = { seq: ++this.eventSeq, topic, payload };
+    this.events.push({ event, deviceId });
+    if (this.events.length > maxReplayEvents) this.events.shift();
+    for (const peer of this.peers) if (peer.reverseReady && peer.deviceId === deviceId) this.sendEvent(peer, event);
   }
 
   async wake(raw: unknown) {
@@ -386,6 +433,7 @@ export class RemoteNodeGateway {
   stop(): Promise<void> {
     return this.queue.run(async () => {
       this.stopped = true;
+      for (const device of this.state.devices) this.reverseLinks.emit(device.deviceId);
       this.pairing = undefined;
       this.discovery?.stop();
       this.stopRelay();
@@ -434,8 +482,19 @@ export class RemoteNodeGateway {
   }
 
   private newPeer(tier: ConnectionTier, send: LogicalPeer["send"], close: LogicalPeer["close"], expectedDeviceId?: string) {
-    const peer: LogicalPeer = { connectionId: "remote:" + randomUUID(), tier, expectedDeviceId,
-      handshaking: false, inFlight: 0, send, close };
+    let receiveResponse: (response: unknown) => void = () => {};
+    let closeRpc: () => void = () => {};
+    const gateway = this;
+    let peer: LogicalPeer;
+    const reverse = new JsonRpcPeer({
+      get isClosed() { return !gateway.peers.has(peer); },
+      send: message => gateway.send(peer, message, true),
+      onMessage: listener => { receiveResponse = listener; return () => {}; },
+      onClose: listener => { closeRpc = listener; return () => {}; },
+      close: () => gateway.disconnect(peer, 1011),
+    }, { defaultTimeoutMs: 120_000 });
+    peer = { connectionId: "remote:" + randomUUID(), tier, expectedDeviceId,
+      handshaking: false, inFlight: 0, send, close, reverse, receiveResponse, closeRpc };
     peer.timeout = setTimeout(() => this.disconnect(peer, 1008), 8_000);
     peer.timeout.unref();
     this.peers.add(peer);
@@ -444,6 +503,7 @@ export class RemoteNodeGateway {
 
   private disconnect(peer: LogicalPeer, code?: number) {
     if (!this.peers.delete(peer)) return;
+    peer.closeRpc();
     clearTimeout(peer.timeout);
     peer.cipher?.destroy();
     peer.cipher = undefined;
@@ -467,7 +527,12 @@ export class RemoteNodeGateway {
     let plaintext: string;
     try { plaintext = peer.cipher.open(json(text) as MobileEncryptedFrame); }
     catch { this.disconnect(peer, 1008); return; }
-    const parsed = requestSchema.safeParse(json(plaintext));
+    const message = json(plaintext);
+    if (peer.reverseReady && !Object.hasOwn(object(message), "method")) {
+      const response = responseSchema.safeParse(message);
+      if (response.success) { peer.receiveResponse(response.data); return; }
+    }
+    const parsed = requestSchema.safeParse(message);
     if (!parsed.success) { this.disconnect(peer, 1008); return; }
     const { id, method, params = {} } = parsed.data;
     if (peer.inFlight >= MAX_PEER_INFLIGHT_RPCS) {
@@ -557,20 +622,26 @@ export class RemoteNodeGateway {
         const shellUiMountKey = await Promise.resolve().then(() => this.options.assets.manifest({ scope: "app" }))
           .then(manifest => manifest.mountKey).catch(() => null);
         return { protocolVersion: REMOTE_PROTOCOL_VERSION, hostId, hostAlias: this.state.config.hostAlias,
-          version: this.options.version ?? "0", platform: process.platform, homeDir: homedir(),
+          version: this.options.version ?? "0", platform: process.platform, arch: process.arch, duplex: true, homeDir: homedir(),
           hikooHome: this.options.hikooHome, tier: peer.tier, endpoints: this.endpoints(),
           allowSecretReveal: this.state.config.allowSecretReveal, eventSeq: this.eventSeq,
           serverTime: new Date(this.now()).toISOString(), shellUiMountKey } satisfies RemoteSessionInfo;
       }
       case "remote.events.subscribe": {
-        const { afterEventSeq } = parseWithSchema(z.strictObject({ afterEventSeq: z.number().int().nonnegative().safe().optional() }), params);
+        const { afterEventSeq, duplex } = parseWithSchema(z.strictObject({ afterEventSeq: z.number().int().nonnegative().safe().optional(), duplex: z.literal(true).optional() }), params);
         peer.subscribed = true;
+        if (duplex) {
+          peer.reverseReady = true;
+          this.reverseLinks.emit(peer.deviceId!);
+        }
         if (afterEventSeq !== undefined) {
-          const first = this.events[0]?.seq ?? this.eventSeq + 1;
+          const first = this.events[0]?.event.seq ?? this.eventSeq + 1;
           if (afterEventSeq < first - 1 || afterEventSeq > this.eventSeq) {
             this.sendEvent(peer, { topic: "throne.reconnected", payload: {}, seq: this.eventSeq });
           } else {
-            for (const event of this.events) if (event.seq > afterEventSeq) this.sendEvent(peer, event);
+            for (const { event, deviceId } of this.events) {
+              if (event.seq > afterEventSeq && (!deviceId || (peer.reverseReady && peer.deviceId === deviceId))) this.sendEvent(peer, event);
+            }
           }
         }
         return { eventSeq: this.eventSeq };
@@ -595,7 +666,9 @@ export class RemoteNodeGateway {
       case "remote.assets.readChunk":
         return this.options.assets.readChunk(parseWithSchema(assetChunkRequest, params));
       default:
-        return this.options.invoke(method, params, peer.connectionId);
+        if ((method.startsWith("remote.workspace.") || method.startsWith("remote.member.")) && !peer.reverseReady)
+          throw forbidden("Remote execution requires a connected hub.");
+        return this.options.invoke(method, params, peer.connectionId, peer.deviceId!);
     }
   }
 

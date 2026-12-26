@@ -2,7 +2,7 @@ import type { KeyObject } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  failedPrecondition, forbidden, isValidPluginId, REMOTE_PROTOCOL_VERSION, unavailable,
+  busy, failedPrecondition, forbidden, invalidArgument, isValidPluginId, MAX_PEER_INFLIGHT_RPCS, REMOTE_PROTOCOL_VERSION, unavailable,
   type BoundHostProfile, type CapabilityDeclaration, type ConnectionTier, type MobilePairingPayloadV1,
   type PluginManifest, type PluginStatus, type RemoteAssetChunk, type RemoteAssetManifest,
   type RemoteEvent, type RemoteSessionInfo, type RpcCallContext, type RuntimeTargetSnapshot,
@@ -24,6 +24,7 @@ export interface RemoteThroneClientOptions {
   cacheRoot: string;
   deviceName?: string;
   signal?: AbortSignal;
+  onHostMcp?(params: Record<string, unknown>): Promise<unknown>;
 }
 
 export class RemoteThroneClient {
@@ -34,6 +35,8 @@ export class RemoteThroneClient {
   private readonly states = new Set<StateListener>();
   private readonly links = new Set<RemoteLink>();
   private readonly assets: RemoteAssetCache;
+  private readonly reverseCalls = new Map<string, { result: Promise<unknown>; expiresAt?: number }>();
+  private reverseInFlight = 0;
   private readonly deviceName: string;
   private link?: RemoteLink;
   private opening?: Promise<void>;
@@ -64,12 +67,14 @@ export class RemoteThroneClient {
     return this.open(profile, options);
   }
 
+  static track(profile: BoundHostProfile, options: RemoteThroneClientOptions): RemoteThroneClient {
+    const client = this.create(profile, options);
+    void client.retry().catch(() => client.keepReconnecting());
+    return client;
+  }
+
   private static async open(profile: BoundHostProfile, options: RemoteThroneClientOptions, pairing?: MobilePairingPayloadV1) {
-    if (profile.hostId !== mobileIdentityId("host", profile.hostSigningPublicKey) ||
-        profile.deviceId !== mobileIdentityId("dev", mobilePublicKey(options.identity))) {
-      throw forbidden("Remote device identity does not match its saved binding.");
-    }
-    const client = new RemoteThroneClient(profile, options);
+    const client = this.create(profile, options);
     try {
       await client.openLink({ pairing, signal: options.signal });
       return client;
@@ -77,6 +82,14 @@ export class RemoteThroneClient {
       client.close();
       throw error;
     }
+  }
+
+  private static create(profile: BoundHostProfile, options: RemoteThroneClientOptions) {
+    if (profile.hostId !== mobileIdentityId("host", profile.hostSigningPublicKey) ||
+        profile.deviceId !== mobileIdentityId("dev", mobilePublicKey(options.identity))) {
+      throw forbidden("Remote device identity does not match its saved binding.");
+    }
+    return new RemoteThroneClient(profile, options);
   }
 
   get profile(): BoundHostProfile { return this.profileValue; }
@@ -117,11 +130,29 @@ export class RemoteThroneClient {
     if (!link || link.peer.isClosed) {
       return Promise.reject(this.snapshot.status === "revoked"
         ? forbidden("This device is no longer paired.", { code: "MOBILE_DEVICE_REVOKED" })
-        : unavailable("Remote runtime is offline."));
+        : unavailable("Remote runtime is offline.", { code: "NODE_OFFLINE" }));
     }
     const result = link.peer.call<TResult>(method, params, timeout);
     link.outstanding.add(result);
     const done = () => { link.outstanding.delete(result); };
+    void result.then(done, done);
+    return result;
+  }
+
+  private handleHostMcp(params: Record<string, unknown>): Promise<unknown> {
+    const { requestId, ...input } = params;
+    if (typeof requestId !== "string" || requestId.length !== 36 || !this.options.onHostMcp)
+      throw invalidArgument("Invalid remote host MCP request.");
+    const now = Date.now();
+    for (const [id, call] of this.reverseCalls) if (call.expiresAt !== undefined && call.expiresAt <= now) this.reverseCalls.delete(id);
+    const existing = this.reverseCalls.get(requestId);
+    if (existing) return existing.result;
+    if (this.reverseInFlight >= MAX_PEER_INFLIGHT_RPCS) throw busy("Remote RPC concurrency limit reached.");
+    this.reverseInFlight++;
+    const result = Promise.resolve().then(() => this.options.onHostMcp!(input));
+    const call: { result: Promise<unknown>; expiresAt?: number } = { result };
+    this.reverseCalls.set(requestId, call);
+    const done = () => { this.reverseInFlight--; call.expiresAt = Date.now() + 15_000; };
     void result.then(done, done);
     return result;
   }
@@ -183,6 +214,7 @@ export class RemoteThroneClient {
       pairing: options.pairing, signal, betterThan: options.upgrade?.tier,
     });
     const link: RemoteLink = { ...connection, outstanding: new Set() };
+    if (this.options.onHostMcp) link.peer.onRequest("remote.hostMcp.invoke", p => this.handleHostMcp(p));
     this.links.add(link);
     const staged: RemoteEvent[] = [];
     let committed = false;
@@ -209,7 +241,7 @@ export class RemoteThroneClient {
       }
       const previousCursor = this.eventSeq;
       const { eventSeq } = await link.peer.call<{ eventSeq: number }>(
-        "remote.events.subscribe", { afterEventSeq: previousCursor }, 10_000,
+        "remote.events.subscribe", { afterEventSeq: previousCursor, ...(info.duplex && this.options.onHostMcp && { duplex: true }) }, 10_000,
       );
       signal.throwIfAborted();
       if (link.peer.isClosed || (options.upgrade && this.link !== options.upgrade)) {

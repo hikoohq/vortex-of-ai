@@ -1,14 +1,13 @@
-import { createPrivateKey, type KeyObject } from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { lstat, rename } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
-  failedPrecondition, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, MOBILE_DEVICE_ID, MOBILE_HOST_ID,
-  notFound, SHELL_RUNTIME_CHANGED_EVENT, unavailable, type BoundHostProfile, type ShellRuntimeState,
+  failedPrecondition, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, REMOTE_NODES_CHANGED_EVENT,
+  notFound, SHELL_RUNTIME_CHANGED_EVENT, unavailable, type BoundHostProfile, type PairedRemoteNodeSnapshot, type ShellRuntimeState,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import { RemoteThroneClient } from "@hikoo-core/ai-throne-runtime";
-import { generateMobileSigningKey, readJsonFile, SerialQueue, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { readRemoteClientKey, RemoteThroneClient, servicePaths } from "@hikoo-core/ai-throne-runtime";
+import { readJsonFile, SerialQueue } from "@hikoo-core/ai-tide-core";
 import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
 import { PreferencesStore } from "./preferences.js";
 
@@ -65,13 +64,6 @@ export class SwitchableSkyThrone implements SkyThrone {
   get uninstallCommunityPlugin() { return this.current.uninstallCommunityPlugin?.bind(this.current); }
 }
 
-const boundNodes = z.array(z.object({
-  hostId: z.string().regex(MOBILE_HOST_ID), hostAlias: z.string(), hostSigningPublicKey: z.string(),
-  deviceId: z.string().regex(MOBILE_DEVICE_ID),
-  endpoints: z.object({ lan: z.array(z.string()), privateNet: z.array(z.string()), relayUrl: z.string().optional() }),
-  pairedAt: z.string(), lastOnlineAt: z.string().optional(), lastActiveTier: z.enum(["lan", "private", "relay"]).optional(),
-}));
-
 export function electronShellCapabilities(remote = false, powerSaveBlocker = true) {
   return {
     container: "electron",
@@ -89,14 +81,13 @@ export class RuntimeSwitcher {
   private readonly queue = new SerialQueue();
   private readonly prefsListeners = new Set<(prefs: UiPreferences) => void>();
   private readonly file: string;
-  private readonly loaded: Promise<void>;
+  private loaded?: Promise<void>;
   private readonly localTarget: ShellRuntimeState["activeTarget"];
-  private nodes: BoundHostProfile[] = [];
   private remoteThrone?: RemoteThroneClient;
   private offRemoteState?: () => void;
   private offPrefs?: () => void;
   private prefs: PreferencesStore;
-  private identity?: Promise<KeyObject>;
+  private readonly offNodes?: () => void;
   private abort?: AbortController;
   private attemptId = 0;
 
@@ -109,14 +100,20 @@ export class RuntimeSwitcher {
     beforeSwitch(): void;
   }) {
     this.file = join(options.userDataDir, "remote-nodes.json");
-    this.loaded = readJsonFile(this.file).then(value => {
-      if (value !== undefined) this.nodes = boundNodes.parse(value);
-    });
-    void this.loaded.catch(() => {});
+    void this.loadLegacy().catch(() => {});
     this.prefs = options.localPreferences;
     this.localTarget = { kind: "local", hostId: "local", hostAlias: hostname(), platform: process.platform,
       homeDir: homedir(), hikooHome: options.hikooHome, status: "connected" };
     this.throne = new SwitchableSkyThrone(options.local);
+    this.offNodes = options.local.onEvent?.(topic => {
+      if (topic !== REMOTE_NODES_CHANGED_EVENT) return;
+      const active = this.remote;
+      if (!active) { this.broadcast(); return; }
+      void this.bindings().then(nodes => {
+        if (this.remote === active && !nodes.some(node => node.hostId === active.profile.hostId)) this.commit();
+        else this.broadcast();
+      }).catch(() => {});
+    });
     this.watchPreferences();
   }
 
@@ -133,7 +130,6 @@ export class RuntimeSwitcher {
   async invoke(method: string, params: Record<string, unknown>): Promise<ShellRuntimeState> {
     switch (method) {
       case "shell.runtime.getState":
-        await this.loaded;
         break;
       case "shell.runtime.pair":
         if (typeof params.code !== "string") throw invalidArgument("A pairing code is required.");
@@ -152,13 +148,14 @@ export class RuntimeSwitcher {
         break;
       default: throw notFound("Unknown runtime method.");
     }
-    return { activeTarget: this.target, capabilities: this.capabilities, boundNodes: [...this.nodes] };
+    return { activeTarget: this.target, capabilities: this.capabilities, boundNodes: await this.bindings() };
   }
 
   dispose() {
     this.begin();
     this.offRemoteState?.();
     this.offPrefs?.();
+    this.offNodes?.();
     this.remote?.close();
     if (this.prefs !== this.options.localPreferences) this.prefs.dispose();
     this.throne.dispose();
@@ -180,14 +177,17 @@ export class RuntimeSwitcher {
       return;
     }
     if (!pairing && this.remote?.profile.hostId === target && this.remote.target.status === "connected") return;
-    await this.loaded;
+    await this.loadLegacy();
     attempt.check();
-    const profile = pairing ? undefined : this.nodes.find(node => node.hostId === target);
-    if (!pairing && !profile) throw notFound("Unknown runtime node.");
-    const identity = await this.loadKey();
+    const id = pairing ? (await this.core<{ node: PairedRemoteNodeSnapshot }>("remote.nodes.pair", { code: target })).node.hostId : target;
+    attempt.check();
+    const profile = (await this.bindings()).find(node => node.hostId === id);
+    if (!profile) throw notFound("Unknown runtime node.");
+    const { privateRoot } = await servicePaths(this.options.hikooHome, { create: false });
+    const identity = await readRemoteClientKey(privateRoot, profile.deviceId);
     attempt.check();
     const options = { identity, cacheRoot: join(this.options.userDataDir, "remote-asset-cache"), signal: attempt.signal };
-    const client = profile ? await RemoteThroneClient.connect(profile, options) : await RemoteThroneClient.pair(target, options);
+    const client = await RemoteThroneClient.connect(profile, options);
     let committed = false;
     try {
       attempt.check();
@@ -199,22 +199,13 @@ export class RuntimeSwitcher {
       });
       await preferences.load();
       await this.queue.run(async () => {
+        const nodes = await this.bindings();
         attempt.check();
-        const old = this.nodes;
-        if (!pairing && !old.some(node => node.hostId === client.profile.hostId)) {
+        if (!nodes.some(node => node.hostId === client.profile.hostId && node.deviceId === client.profile.deviceId)) {
           throw notFound("Runtime node was removed during connection.");
         }
-        const next = [...old.filter(node => node.hostId !== client.profile.hostId), client.profile];
-        await writeJsonAtomic(this.file, next, { mode: 0o600 });
-        try {
-          attempt.check();
-          if (client.target.status !== "connected") throw unavailable("Remote runtime disconnected during switch.");
-          this.commit(client, preferences);
-        } catch (error) {
-          await writeJsonAtomic(this.file, old, { mode: 0o600 });
-          throw error;
-        }
-        this.nodes = next;
+        if (client.target.status !== "connected") throw unavailable("Remote runtime disconnected during switch.");
+        this.commit(client, preferences);
         committed = true;
         this.broadcast(true);
       });
@@ -225,13 +216,11 @@ export class RuntimeSwitcher {
 
   private async remove(hostId: string) {
     const attempt = this.begin();
-    await this.loaded;
+    await this.loadLegacy();
     await this.queue.run(async () => {
       attempt.check();
-      const next = this.nodes.filter(node => node.hostId !== hostId);
-      if (next.length === this.nodes.length) return;
-      await writeJsonAtomic(this.file, next, { mode: 0o600 });
-      this.nodes = next;
+      const { removed } = await this.core<{ removed: boolean }>("remote.nodes.remove", { hostId });
+      if (!removed) return;
       if (this.remote?.profile.hostId === hostId) this.commit();
       else this.broadcast();
     });
@@ -282,28 +271,34 @@ export class RuntimeSwitcher {
     });
   }
 
-  private loadKey(): Promise<KeyObject> {
-    return this.identity ??= (async () => {
-      const path = join(this.options.userDataDir, "remote-client-key.json");
-      const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (info) {
-        if (!info.isFile()) throw failedPrecondition("Invalid remote client key file.");
-        const saved = await readJsonFile<{ key: string }>(path);
-        const bytes = Buffer.from(saved!.key, "base64");
-        try {
-          const key = createPrivateKey({ key: bytes, type: "pkcs8", format: "der" });
-          if (key.asymmetricKeyType !== "ed25519") throw failedPrecondition("Invalid remote client key.");
-          return key;
-        } finally { bytes.fill(0); }
+  private core<T>(method: string, params: Record<string, unknown>) {
+    return this.options.local.call("vortex.core", method, params, { callerKind: "host", callerId: "host" }) as Promise<T>;
+  }
+
+  private async bindings() {
+    await this.loadLegacy();
+    return (await this.core<{ bindings: BoundHostProfile[] }>("remote.nodes.list", { includeBindings: true })).bindings;
+  }
+
+  private loadLegacy(): Promise<void> {
+    return this.loaded ??= (async () => {
+      const regular = async (path: string) => {
+        const info = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+        if (info && !info.isFile()) throw failedPrecondition("Invalid legacy remote settings file.");
+        return Boolean(info);
+      };
+      const archived = this.file + ".imported";
+      if (!await regular(this.file) && !await regular(archived)) return;
+      const keyPath = join(this.options.userDataDir, "remote-client-key.json");
+      if (!await regular(this.file)) {
+        if (await regular(keyPath)) await rename(keyPath, keyPath + ".imported");
+        return;
       }
-      const key = generateMobileSigningKey();
-      const bytes = key.export({ type: "pkcs8", format: "der" });
-      try {
-        await writeJsonAtomic(path, { key: bytes.toString("base64") }, { mode: 0o600 });
-        return key;
-      } finally { bytes.fill(0); }
-    })().catch(error => { this.identity = undefined; throw error; });
+      const nodes = await readJsonFile<BoundHostProfile[]>(this.file);
+      const key = await regular(keyPath) ? (await readJsonFile<{ key: string }>(keyPath))?.key : undefined;
+      await this.core("remote.nodes.importLegacy", { nodes, key });
+      await rename(this.file, archived);
+      if (key) await rename(keyPath, keyPath + ".imported");
+    })().catch(error => { this.loaded = undefined; throw error; });
   }
 }

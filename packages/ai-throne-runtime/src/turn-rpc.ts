@@ -49,6 +49,11 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 }
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
+  if (method === "remote.member.call" && typeof params === "object" && params !== null) {
+    const inner = params as Record<string, unknown>;
+    method = inner.method;
+    params = inner.params;
+  }
   if (method === "externalMcp.call") return 330_000; // Covers the external MCP tool's 300s wait.
   return isTurnRpc(method, params) ? 0 : sessionOpenRpcTimeoutMs(method, params) ?? gatewayWizardTimeoutMs(method, params) ?? 120_000;
 }
