@@ -87,13 +87,13 @@ export function createSecretaryDelegate(services: DelegateServices) {
       const snapshot = await readPreferences(defaultLocale);
       return withSavedFile === true ? snapshot : snapshot.preferences;
     }),
-    "preferences.update": p => queue.run(async () => {
-      const { preferences: current, hasSavedFile } = await readPreferences(p.defaultLocale);
-      const patch = Object.hasOwn(p, "defaultWorkspacesDir")
-        ? { ...p, defaultWorkspacesDir: await validateDefaultWorkspacesDirSetting(p.defaultWorkspacesDir, services.home) }
-        : p;
+    "preferences.update": ({ defaultLocale, ...fields }) => queue.run(async () => {
+      const { preferences: current, hasSavedFile } = await readPreferences(defaultLocale);
+      const patch = Object.hasOwn(fields, "defaultWorkspacesDir")
+        ? { ...fields, defaultWorkspacesDir: await validateDefaultWorkspacesDirSetting(fields.defaultWorkspacesDir, services.home) }
+        : fields;
       const next = sanitizeUiPreferences(patch, current);
-      if (!uiPreferencesEqual(next, current) || (!hasSavedFile && typeof p.locale === "string" && p.locale.trim())) {
+      if (!uiPreferencesEqual(next, current) || (!hasSavedFile && typeof fields.locale === "string" && fields.locale.trim())) {
         await writeJsonAtomic(preferencesPath, next);
         services.emit(HOST_PREFERENCES_CHANGED_EVENT, next);
       }

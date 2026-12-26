@@ -62,6 +62,28 @@ test("secretary openExternal validates before forwarding and handles an absent d
   assert.equal(open.mock.callCount(), 1);
 });
 
+test("preference updates use the default locale without storing request metadata", async t => {
+  const { home, start, connect } = await sandbox(t);
+  setTestEnv(t, "LC_ALL", "zh_TW.UTF-8");
+  await start();
+  const shell = await connect("shell");
+  const file = join(home, "desktop", "ui-preferences.json");
+  const update = (defaultLocale: string) => shell.call("vortex.core", "secretary.delegate", {
+    target: "host", method: "preferences.update", params: { defaultLocale, futureCompactPanel: false },
+  });
+
+  const preferences = await update("en");
+  const original = await readFile(file, "utf8");
+  const saved = JSON.parse(original) as Record<string, unknown>;
+  assert.deepEqual(preferences, saved);
+  assert.equal(saved.locale, "en");
+  assert.equal(saved.futureCompactPanel, false);
+  assert.equal(Object.hasOwn(saved, "defaultLocale"), false);
+
+  assert.deepEqual(await update("zh-CN"), preferences);
+  assert.equal(await readFile(file, "utf8"), original);
+});
+
 test("secretary delegation keeps caller, plugin, core and host authority bounded", { timeout: 20_000 }, async t => {
   const { root, home, start, connect } = await sandbox(t);
   const secretary = "hikoo.as-ai-has-written", outsider = "example.tools";

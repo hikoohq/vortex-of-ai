@@ -377,6 +377,45 @@ test("client writes stay independent of ordered host writes and late preference 
   assert.equal(local.get().lastPageId, "hikoo.written-chat");
 });
 
+test("a local preference write completed after switching returns the remote host fields", { timeout: 8_000 }, async t => {
+  const localStarted = deferred<void>();
+  const finishLocal = deferred<void>();
+  const local = new PreferencesStore({
+    defaults: { chatImageLimit: 8, defaultWorkspacesDir: "/A/Local Workspaces" },
+    writeThrough: async patch => {
+      localStarted.resolve();
+      await finishLocal.promise;
+      return patch;
+    },
+  });
+  const remoteHost = { chatImageLimit: 16, defaultWorkspacesDir: "/B/Team Workspaces" };
+  const remoteWrites: Partial<UiPreferences>[] = [];
+  const { runtime, hostId } = await mockPreferenceRuntime(t, local, async (_connection, method, params) => {
+    if (method === "preferences.get") return remoteHost;
+    remoteWrites.push(params);
+    return {};
+  });
+  await runtime.invoke("shell.runtime.switch", { target: "local" });
+
+  const pending = runtime.preferences.update({ chatImageLimit: 7, theme: "night" });
+  try {
+    await localStarted.promise;
+    await runtime.invoke("shell.runtime.switch", { target: hostId });
+    await waitForPreferences(runtime, prefs => prefs.defaultWorkspacesDir === remoteHost.defaultWorkspacesDir);
+  } finally {
+    finishLocal.resolve();
+  }
+
+  const result = await pending;
+  assert.deepEqual({
+    chatImageLimit: result.chatImageLimit, defaultWorkspacesDir: result.defaultWorkspacesDir,
+  }, remoteHost);
+  assert.equal(result.theme, "night");
+  assert.equal(local.get().chatImageLimit, 7);
+  assert.equal(local.get().defaultWorkspacesDir, "/A/Local Workspaces");
+  assert.deepEqual(remoteWrites, []);
+});
+
 test("switching away cancels queued host writes and discards responses from the replaced slot", { timeout: 8_000 }, async t => {
   const sent = deferred<void>();
   const reply = deferred<Partial<UiPreferences>>();
@@ -482,7 +521,8 @@ test("two daemons keep desktop client preferences on A from the main and pinned 
   }
   const untouchedB = await readFile(fileB);
   await main.preferences.update({ theme: "system", lastPageId: "hikoo.written-chat" });
-  await child.preferences.update({ sendShortcut: "mod-enter", secretaryCompleteNotification: false });
+  const clientPatch = { sendShortcut: "mod-enter" as const, secretaryCompleteNotification: false, futureCompactPanel: true };
+  await child.preferences.update(clientPatch);
   assert.deepEqual(requests, []);
   assert.deepEqual(await readFile(fileB), untouchedB);
   const persistedA = await new PreferencesStore({ filePath: fileA }).load();
@@ -492,10 +532,12 @@ test("two daemons keep desktop client preferences on A from the main and pinned 
     assert.equal(prefs.lastPageId, "hikoo.written-chat");
     assert.equal(prefs.sendShortcut, "mod-enter");
     assert.equal(prefs.secretaryCompleteNotification, false);
+    assert.equal(Reflect.get(prefs, "futureCompactPanel"), true);
   }
   assert.equal(persistedA.theme, "system");
   assert.equal(persistedA.sendShortcut, "mod-enter");
   assert.equal(persistedA.defaultWorkspacesDir, aLink);
+  assert.equal(Reflect.get(persistedA, "futureCompactPanel"), true);
   for (const seen of changes) {
     assert.equal(seen.length, 2);
     seen.length = 0;
@@ -509,12 +551,13 @@ test("two daemons keep desktop client preferences on A from the main and pinned 
     });
   }));
   await b.call("secretary.delegate", { target: "host", method: "preferences.update",
-    params: { theme: "night", locale: "zh-Hans", preventSleepWhileRunning: false } });
+    params: { theme: "night", locale: "zh-Hans", preventSleepWhileRunning: false, futureCompactPanel: false } });
   await Promise.all(delivered);
   assert.deepEqual(changes, [[], []]);
   assert.deepEqual(rawPreferenceEvents, []);
   assert.equal(localPreferences.get().locale, "en");
   assert.equal(localPreferences.get().preventSleepWhileRunning, true);
+  assert.equal(Reflect.get(main.preferences.get(), "futureCompactPanel"), true);
 
   const unchangedA = await readFile(fileA);
   await assert.rejects(validateWorkspaceDirectoryPatch({ defaultWorkspacesDir: bLink }, a.home),

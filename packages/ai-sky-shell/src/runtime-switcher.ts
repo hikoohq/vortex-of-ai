@@ -411,7 +411,10 @@ export class RuntimeSwitcher {
   private async updatePreferences(patch: Partial<UiPreferences>): Promise<UiPreferences> {
     const { primaryNodeId: id } = this.selection;
     const { localPreferences } = this.options;
-    if (id === "local") return localPreferences.update(patch);
+    if (id === "local") {
+      await localPreferences.update(patch);
+      return this.preferences.get();
+    }
 
     const { clientPatch, hostPatch, hasClientKeys, hasHostKeys } = splitUiPreferencesPatch(patch);
     const localWrite = hasClientKeys ? localPreferences.update(clientPatch) : localPreferences.load();

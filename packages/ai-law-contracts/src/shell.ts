@@ -310,8 +310,45 @@ export function resolveQuickSwitchModifier(
   return isMac ? "meta" : "ctrl";
 }
 
+type UiPreferencesInput = Partial<Record<keyof UiPreferences, unknown>> | Record<string, unknown>;
+type UnknownUiPreferenceValue = boolean | number | string | undefined;
+
+const MAX_UNKNOWN_UI_PREFERENCES = 32;
+const unknownUiPreferenceName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+function isKnownUiPreferenceKey(key: string): key is keyof UiPreferences {
+  return Object.hasOwn(DEFAULT_UI_PREFERENCES, key) ||
+    key === "lastPageId" || key === "feedbackOrbBottomRatio" || key === "defaultWorkspacesDir";
+}
+
+function unknownUiPreferences(prefs: object | undefined): Record<string, UnknownUiPreferenceValue> {
+  const result: Record<string, UnknownUiPreferenceValue> = {};
+  if (!prefs) return result;
+  const values = prefs as Record<string, unknown>;
+  let count = 0;
+  for (const key of Object.keys(prefs)) {
+    if (isKnownUiPreferenceKey(key) || isHostRuntimePreferenceKey(key) ||
+        key === "__proto__" || key === "constructor" || key === "prototype" || !unknownUiPreferenceName.test(key)) continue;
+    const value = values[key];
+    if (value === undefined || typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value)) ||
+        (typeof value === "string" && value.length <= 256 && !/\p{Cc}/u.test(value))) {
+      result[key] = value;
+      if (++count === MAX_UNKNOWN_UI_PREFERENCES) break;
+    }
+  }
+  return result;
+}
+
+function unknownUiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
+  const left = Object.entries(unknownUiPreferences(a));
+  const right = unknownUiPreferences(b);
+  return left.length === Object.keys(right).length &&
+    left.every(([key, value]) => Object.hasOwn(right, key) && value === right[key]);
+}
+
 export function sanitizeUiPreferences(
-  input: Partial<Record<keyof UiPreferences, unknown>> | undefined,
+  input: UiPreferencesInput | undefined,
   base: UiPreferences = DEFAULT_UI_PREFERENCES,
 ): UiPreferences {
   const locale =
@@ -402,6 +439,8 @@ export function sanitizeUiPreferences(
       defaultWorkspacesDir = configuredDir.trim();
     }
   }
+  const unknown = { ...unknownUiPreferences(base), ...unknownUiPreferences(input) };
+  // Apply explicit clears before limiting the merged snapshot. Existing keys keep their slots.
   return {
     locale, theme, density, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
@@ -410,6 +449,7 @@ export function sanitizeUiPreferences(
     ...(lastPageId ? { lastPageId } : {}),
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
+    ...Object.fromEntries(Object.entries(unknown).filter(([, value]) => value !== undefined).slice(0, MAX_UNKNOWN_UI_PREFERENCES)),
   };
 }
 
@@ -417,20 +457,20 @@ export function isHostRuntimePreferenceKey(key: string): key is HostRuntimePrefe
   return HOST_RUNTIME_PREFERENCE_KEYS.some(hostKey => hostKey === key);
 }
 
-export function splitUiPreferencesPatch<T extends Partial<Record<keyof UiPreferences, unknown>>>(patch: T | undefined) {
-  const clientPatch: Partial<Record<ClientLocalPreferenceKey, unknown>> = {};
+export function splitUiPreferencesPatch<T extends UiPreferencesInput>(patch: T | undefined) {
+  const clientPatch: Record<string, unknown> = unknownUiPreferences(patch);
   const hostPatch: Partial<Record<HostRuntimePreferenceKey, unknown>> = {};
-  for (const key of Object.keys(patch ?? {})) {
-    if (!patch || !Object.hasOwn(patch, key)) continue;
-    if (isHostRuntimePreferenceKey(key)) {
-      hostPatch[key] = patch[key];
-    } else if (Object.hasOwn(DEFAULT_UI_PREFERENCES, key) || key === "lastPageId" || key === "feedbackOrbBottomRatio") {
-      const clientKey = key as ClientLocalPreferenceKey;
-      clientPatch[clientKey] = patch[clientKey];
+  if (patch) {
+    for (const key of Object.keys(patch)) {
+      if (isHostRuntimePreferenceKey(key)) {
+        hostPatch[key] = patch[key];
+      } else if (isKnownUiPreferenceKey(key)) {
+        clientPatch[key] = patch[key];
+      }
     }
   }
   return {
-    clientPatch: clientPatch as Partial<Pick<T, keyof T & ClientLocalPreferenceKey>>,
+    clientPatch: clientPatch as Partial<Omit<T, HostRuntimePreferenceKey>>,
     hostPatch: hostPatch as Partial<Pick<T, keyof T & HostRuntimePreferenceKey>>,
     hasClientKeys: Object.keys(clientPatch).length > 0,
     hasHostKeys: Object.keys(hostPatch).length > 0,
@@ -465,7 +505,8 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.marketInstallPing === b.marketInstallPing &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&
-    a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir;
+    a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir &&
+    unknownUiPreferencesEqual(a, b);
 }
 
 export interface ExternalMcpStatusResult {
