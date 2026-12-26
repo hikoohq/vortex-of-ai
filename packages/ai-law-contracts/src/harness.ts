@@ -438,6 +438,7 @@ export type HarnessTurnEvent =
       replyId: string;
       /** Message ID of the turn that started the background work. */
       originMessageId?: string;
+      originMessageIds?: string[];
       text: string;
       servedModel?: string;
       observedModel?: string;
