@@ -741,8 +741,8 @@ export const SKY_MESSAGES: MessageBundle = {
     en: "Allow local external MCP clients to dispatch tasks to Hikoo identities",
   },
   "sky.settings.extMcpDesc": {
-    "zh-CN": "仅授权本机 Claude Desktop / Claude Code CLI 等外部 MCP 客户端向 Hikoo 独立工作区派发任务并在界面实时旁观，不读取外部客户端账号或密钥；关闭后立即拒绝外部调用。",
-    en: "Authorizes local MCP clients (Claude Desktop, Claude Code CLI) to dispatch tasks to standalone Hikoo workspaces with live in-app visibility. Never reads external client accounts or keys; turning off immediately rejects external calls.",
+    "zh-CN": "仅授权本机 Cursor / Windsurf / VS Code / Antigravity / Claude Desktop / Claude Code CLI 等外部 MCP 客户端向 Hikoo 独立工作区派发任务并在界面实时旁观，不读取外部客户端账号或密钥；关闭后立即拒绝外部调用。",
+    en: "Authorizes local MCP clients (Cursor, Windsurf, VS Code, Antigravity, Claude Desktop, Claude Code CLI) to dispatch tasks to standalone Hikoo workspaces with live in-app visibility. Never reads external client accounts or keys; turning off immediately rejects external calls.",
   },
   "sky.settings.extMcpBadgeOff": { "zh-CN": "未开启", en: "Off" },
   "sky.settings.extMcpBadgeChecking": { "zh-CN": "检测中…", en: "Checking…" },
@@ -784,10 +784,49 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "本机 MCP 启动脚本未能写入用户目录，请检查目录写权限后点击刷新重试。",
     en: "Could not write the local MCP launcher script to your Hikoo home directory. Check directory permissions and refresh.",
   },
-  "sky.settings.extMcpDesktopLabel": { "zh-CN": "Claude Desktop（JSON 配置）", en: "Claude Desktop (JSON Config)" },
+  "sky.settings.extMcpGuideTitle": { "zh-CN": "3 步接入与用法", en: "3-Step Setup & Usage" },
+  "sky.settings.extMcpGuideReadyHint": {
+    "zh-CN": "查看配置与示例话术",
+    en: "View config & example prompt",
+  },
+  "sky.settings.extMcpGuideCollapse": { "zh-CN": "收起", en: "Collapse" },
+  "sky.settings.extMcpGuideExpand": { "zh-CN": "展开", en: "Expand" },
+  "sky.settings.extMcpStep1Title": { "zh-CN": "开启接入开关", en: "Enable access" },
+  "sky.settings.extMcpStep1Desc": {
+    "zh-CN": "开启上方开关并确认徽章显示「已就绪」。",
+    en: "Turn on the switch above and confirm the badge shows “Ready”.",
+  },
+  "sky.settings.extMcpStep1Offline": {
+    "zh-CN": "待后台服务恢复连接后，开启上方开关并确认连接正常。",
+    en: "Once the background service reconnects, turn on the switch above to enable access.",
+  },
+  "sky.settings.extMcpStep2Title": { "zh-CN": "配置外部 IDE / 客户端", en: "Configure your external IDE or client" },
+  "sky.settings.extMcpStep2Desc": {
+    "zh-CN": "将下方配置粘贴到外部工具的 MCP 配置中并重载 MCP。",
+    en: "Paste the config below into your external tool's MCP settings and reload MCP.",
+  },
+  "sky.settings.extMcpDesktopLabel": {
+    "zh-CN": "通用 MCP JSON（Cursor / Windsurf / VS Code / Antigravity / Claude Desktop）",
+    en: "Universal MCP JSON (Cursor / Windsurf / VS Code / Antigravity / Claude Desktop)",
+  },
+  "sky.settings.extMcpDesktopLocation": {
+    "zh-CN": "常见位置：IDE 的 MCP 设置（如 mcp.json / mcp_config.json）或 claude_desktop_config.json。",
+    en: "Typical location: your IDE's MCP config (e.g. mcp.json / mcp_config.json) or claude_desktop_config.json.",
+  },
   "sky.settings.extMcpCliLabel": { "zh-CN": "Claude Code CLI（命令行）", en: "Claude Code CLI (Command)" },
+  "sky.settings.extMcpStep3Title": { "zh-CN": "在外部工具中直接派活", en: "Dispatch tasks in plain language" },
+  "sky.settings.extMcpPromptLabel": { "zh-CN": "示例话术（可直接试用）", en: "Example prompt (ready to try)" },
+  "sky.settings.extMcpPromptExample": {
+    "zh-CN": "查看 Hikoo 中可用的身份和独立工作区，将当前任务派给指定身份执行。",
+    en: "List available Hikoo identities and standalone workspaces, then dispatch this task to the chosen identity.",
+  },
+  "sky.settings.extMcpPrereq": {
+    "zh-CN": "核心前提：仅支持派往「未绑定项目组的独立工作区」；派发后回到主工作台左侧「外部派发」即可实时旁观、回复提问、审批或叫停。",
+    en: "Prerequisite: Only standalone workspaces (not bound to a project group) are supported. Once dispatched, monitor progress, reply, approve, or stop live under External Dispatch in the sidebar.",
+  },
   "sky.settings.extMcpCopyJson": { "zh-CN": "复制 JSON", en: "Copy JSON" },
   "sky.settings.extMcpCopyCmd": { "zh-CN": "复制命令", en: "Copy Command" },
+  "sky.settings.extMcpCopyPrompt": { "zh-CN": "复制话术", en: "Copy Prompt" },
   "sky.settings.extMcpCopied": { "zh-CN": "已复制", en: "Copied" },
   "sky.settings.extMcpCopyFailed": {
     "zh-CN": "无法写入剪贴板，请手动选中上方配置复制。",

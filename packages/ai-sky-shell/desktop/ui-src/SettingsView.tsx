@@ -47,14 +47,22 @@ import {
   type StartupLanding,
 } from "./types.js";
 import { MacosPermissionsRow } from "./MacosPermissionsRow.js";
-import { ExternalMcpSettingsRow } from "./ExternalMcpSettingsRow.js";
+import {
+  ExternalMcpSettingsRow,
+  type ExternalMcpFocusRequest,
+} from "./ExternalMcpSettingsRow.js";
 import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
 
-export type { CredentialsFocusRequest };
+export type { CredentialsFocusRequest, ExternalMcpFocusRequest };
+
+export function isExternalMcpFocusTab(tab?: string): boolean {
+  const clean = tab?.trim();
+  return clean === "externalMcp" || clean === "external-mcp";
+}
 
 export interface SystemUpdatesFocusRequest {
   seq: number;
@@ -250,6 +258,7 @@ export interface SettingsViewProps {
   onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
+  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
   systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
@@ -261,12 +270,14 @@ function GeneralSettingsTab({
   onOpenPath,
   onOpenHarnessFallback,
   evaluationEnabled,
+  externalMcpFocusRequest,
 }: {
   active: boolean;
   pathInstalled: boolean;
   onOpenPath: () => void;
   onOpenHarnessFallback: () => void;
   evaluationEnabled: boolean;
+  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
 }) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -640,7 +651,7 @@ function GeneralSettingsTab({
 
         <DefaultTerminalSettingRow />
 
-        <ExternalMcpSettingsRow active={active} />
+        <ExternalMcpSettingsRow active={active} focusRequest={externalMcpFocusRequest} />
 
         {!pathInstalled && (
           <div className="paper-settings-row" data-setting-row="harnessFallback">
@@ -1776,6 +1787,7 @@ export function SettingsView({
   onCredentialsChanged,
   harnessFocusRequest,
   credentialsFocusRequest,
+  externalMcpFocusRequest,
   systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
@@ -1797,6 +1809,7 @@ export function SettingsView({
           onOpenPath={onOpenPath}
           onOpenHarnessFallback={() => onTabChange("harness")}
           evaluationEnabled={evaluationEnabled}
+          externalMcpFocusRequest={externalMcpFocusRequest}
         />
       ),
     },

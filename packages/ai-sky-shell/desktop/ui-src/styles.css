@@ -1026,6 +1026,19 @@ body {
 }
 
 /* External MCP client access card (Settings → General & Chat; Paper & Ink tokens only, 0 Hex) */
+.sky-ext-mcp-row {
+  scroll-margin-top: 12px;
+  border-radius: var(--sp-radius-m, 6px);
+  transition:
+    background-color 240ms var(--sp-ease-out-fast, ease-out),
+    box-shadow 240ms var(--sp-ease-out-fast, ease-out);
+}
+.sky-ext-mcp-row.is-focused {
+  background: color-mix(in srgb, var(--sp-gold, var(--sp-accent)) 8%, transparent);
+  box-shadow:
+    0 0 0 6px color-mix(in srgb, var(--sp-gold, var(--sp-accent)) 8%, transparent),
+    0 0 0 7px color-mix(in srgb, var(--sp-gold, var(--sp-accent)) 36%, transparent);
+}
 .sky-ext-mcp-toggle-row {
   display: flex;
   flex-wrap: wrap;
@@ -1048,6 +1061,140 @@ body {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.sky-ext-mcp-guide {
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-sunken);
+  min-width: 0;
+  overflow: hidden;
+}
+.sky-ext-mcp-guide-toggle {
+  appearance: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--sp-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--sp-ease-out-fast, ease-out),
+    color 140ms var(--sp-ease-out-fast, ease-out);
+}
+.sky-ext-mcp-guide-toggle:hover {
+  background: var(--sp-hover);
+}
+.sky-ext-mcp-guide-toggle:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: -2px;
+}
+.sky-ext-mcp-guide-toggle-main {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sky-ext-mcp-guide-title {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+  line-height: 1.35;
+}
+.sky-ext-mcp-guide-summary {
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.sky-ext-mcp-guide-toggle-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  font-weight: 500;
+}
+.sky-ext-mcp-guide-chevron {
+  display: inline-block;
+  line-height: 1;
+  transform: rotate(-90deg);
+  transition: transform 160ms var(--sp-ease-out-fast, ease-out);
+}
+.sky-ext-mcp-guide[data-open="true"] .sky-ext-mcp-guide-chevron {
+  transform: rotate(0deg);
+}
+.sky-ext-mcp-steps {
+  margin: 0;
+  padding: 10px 12px 12px;
+  list-style: none;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  border-top: 1px solid var(--sp-line);
+}
+.sky-ext-mcp-step {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 6px 10px;
+  align-items: start;
+  min-width: 0;
+}
+.sky-ext-mcp-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-pill, 999px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.sky-ext-mcp-step-num.is-done {
+  border-color: var(--sp-tone-ok-border, var(--sp-line-strong));
+  background: var(--sp-tone-ok-soft, var(--sp-paper-raised));
+  color: var(--sp-tone-ok-ink, var(--sp-ink));
+}
+.sky-ext-mcp-step-body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.sky-ext-mcp-step-title {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.sky-ext-mcp-step-text,
+.sky-ext-mcp-card-note,
+.sky-ext-mcp-prereq {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sky-ext-mcp-prereq {
+  padding-top: 2px;
+}
 .sky-ext-mcp-off-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1058,7 +1205,7 @@ body {
   padding: 6px 10px;
   border: 1px dashed var(--sp-line-strong);
   border-radius: var(--sp-radius-m, 6px);
-  background: var(--sp-paper-sunken);
+  background: var(--sp-paper-raised);
 }
 .sky-ext-mcp-off-hint {
   color: var(--sp-ink-2);
@@ -1096,6 +1243,7 @@ body {
   font-size: var(--sp-text-meta, 0.8125rem);
   font-weight: 600;
   min-width: 0;
+  flex: 1 1 180px;
   overflow-wrap: anywhere;
 }
 .sky-ext-mcp-code {
@@ -1116,7 +1264,34 @@ body {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.sky-ext-mcp-prompt {
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--sp-line);
+  border-inline-start: 2px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: var(--sp-radius-s, 4px);
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data, 0.8125rem);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 639px) {
+  .sky-ext-mcp-guide-toggle {
+    padding: 7px 10px;
+  }
+  .sky-ext-mcp-steps {
+    padding: 9px 10px 10px;
+    gap: 10px;
+  }
+  .sky-ext-mcp-step {
+    grid-template-columns: 18px minmax(0, 1fr);
+    gap: 6px 8px;
+  }
+  .sky-ext-mcp-step-num {
+    width: 18px;
+    height: 18px;
+  }
   .sky-ext-mcp-card {
     padding: 9px 10px;
   }
@@ -1124,6 +1299,18 @@ body {
     padding: 7px 8px;
     font-size: var(--sp-text-data-tiny, 0.6875rem);
   }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sky-ext-mcp-row,
+  .sky-ext-mcp-guide-toggle,
+  .sky-ext-mcp-guide-chevron {
+    transition: none;
+  }
+}
+:root[data-sp-reduced-motion="true"] .sky-ext-mcp-row,
+:root[data-sp-reduced-motion="true"] .sky-ext-mcp-guide-toggle,
+:root[data-sp-reduced-motion="true"] .sky-ext-mcp-guide-chevron {
+  transition: none;
 }
 
 /* Background LaunchAgents management (Settings → System & Updates, #A6) */
