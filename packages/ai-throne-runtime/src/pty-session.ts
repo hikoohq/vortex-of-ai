@@ -165,7 +165,7 @@ export class PtySession {
         failed = true;
         clearTimeout(timeout);
         reject(this.windows && diagnostic.startsWith("!CONPTY:")
-          ? terminalPlatformUnsupported("当前 Windows 环境无法启用 ConPTY，请改用 Windows Terminal 或 PowerShell。", true)
+          ? terminalPlatformUnsupported("当前 Windows 的内置终端不可用，会自动切换到外部终端（Windows Terminal 或 PowerShell）。", true)
           : cwdError(cwd) ?? terminalStartFailed());
       };
       failStartup = onFailure;

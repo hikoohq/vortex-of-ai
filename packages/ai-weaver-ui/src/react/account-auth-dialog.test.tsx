@@ -3150,7 +3150,33 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.equal(getReactProps(autoRadio!)?.checked, true, "auto radio should be checked by default when degraded");
       assert.equal(wtRadio?.disabled, false, "windows-terminal radio must be enabled on Windows");
       assert.equal(psRadio?.disabled, false, "powershell radio must be enabled on Windows");
-      assert.match(document.body.textContent, /当前环境不可用|ConPTY 不可用/);
+      assert.match(document.body.textContent, /当前环境不可用|无法启用内置终端/);
+      assert.doesNotMatch(document.body.textContent, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
+
+      // UX-09: macOS DefaultTerminalSettingRow disambiguates system Terminal from built-in Terminal drawer
+      const macTermBridge = {
+        ...winBridge,
+        platform: "darwin",
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "locations.terminalApps") {
+            return {
+              apps: [{ id: "terminal", name: "Terminal", launchable: true }],
+              defaultApp: "terminal",
+              embeddedSupported: true,
+            } as T;
+          }
+          return winBridge.invoke<T>(method, params);
+        },
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={macTermBridge} scrollbars="native">
+            <DefaultTerminalSettingRow />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(document.body.textContent, /Terminal\.app/);
 
       // 2. IdentityQuickLaunchDialog auto-routes to sessions.openTuiExternal when degraded
       let launchedResult: IdentityQuickLaunchResult | null = null;
@@ -3169,8 +3195,10 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         );
       });
       await act(async () => { await flushMicrotasks(); });
-      assert.match(document.body.textContent, /无法启用内置终端|ConPTY 不可用/);
-      assert.match(document.body.textContent, /无内核级目录写锁定/);
+      assert.match(document.body.textContent, /无法启用内置终端/);
+      assert.match(document.body.textContent, /系统级目录写锁定/);
+      assert.match(document.body.textContent, /绕过代理|直接联网/);
+      assert.doesNotMatch(document.body.textContent, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
       const submitBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
       )[0];
@@ -3396,7 +3424,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       });
       await act(async () => { await flushMicrotasks(); });
       assert.doesNotMatch(document.body.textContent, /外部终端模式/);
-      assert.match(document.body.textContent, /无内核级目录写锁定/);
+      assert.match(document.body.textContent, /系统级目录写锁定/);
+      assert.doesNotMatch(document.body.textContent, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
       const enabledCardBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
       )[0];
@@ -3428,6 +3457,129 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await clickButton(degradeCardBtn);
       await act(async () => { await flushMicrotasks(); });
       assert.match(document.body.textContent, /外部终端模式/, "runtime TERMINAL_PLATFORM_UNSUPPORTED must degrade CliWorkbench to external mode");
+
+      // BULL-09 (1): IdentityQuickLaunchDialog Debug Shell degrades on TERMINAL_PLATFORM_UNSUPPORTED
+      // and routes the second click to mode="external" instead of repeating embedded/workbench.
+      let failShellOnce = true;
+      const shellCalls: Array<Record<string, unknown> | undefined> = [];
+      const shellRetryBridge = {
+        ...winEnabledBridge,
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "locations.openTerminal") {
+            shellCalls.push(params);
+            if (failShellOnce) {
+              failShellOnce = false;
+              throw { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+            }
+            return { opened: true, mode: "external" } as T;
+          }
+          return winEnabledBridge.invoke<T>(method, params);
+        },
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={shellRetryBridge} scrollbars="native">
+            <PaperToastProvider>
+              <IdentityQuickLaunchDialog
+                mode="identity"
+                identity={{ harness: "claude" }}
+                defaultCwd="C:\\Users\\demo\\repo"
+                open
+                onClose={() => {}}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      const findShellBtn = () =>
+        document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "open-shell-debug",
+        )[0];
+      const shellBtn1 = findShellBtn();
+      assert.ok(shellBtn1 && !shellBtn1.disabled, "expected shell debug button");
+      await clickButton(shellBtn1);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(shellCalls.length, 1);
+      assert.equal(shellCalls[0]?.mode, "embedded");
+      assert.equal(shellCalls[0]?.surface, "workbench");
+      // Second click after degradation must route to external without surface="workbench"
+      const shellBtn2 = findShellBtn();
+      assert.ok(shellBtn2 && !shellBtn2.disabled);
+      await clickButton(shellBtn2);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(shellCalls.length, 2);
+      assert.equal(shellCalls[1]?.mode, "external");
+      assert.equal(shellCalls[1]?.surface, undefined);
+
+      // BULL-09 (2): CliWorkbench exited capsule relaunch degrades on TERMINAL_PLATFORM_UNSUPPORTED
+      // and routes the retry click to sessions.openTuiExternal preserving identity, cwd, and workspaceIsolation.
+      const exitedWorkbenchSession = {
+        terminalId: "term-exited-relaunch-1",
+        kind: "tui" as const,
+        title: "Claude",
+        cwd: "C:\\Users\\demo\\repo",
+        cols: 80,
+        rows: 24,
+        status: "exited" as const,
+        exitCode: 1,
+        createdAt: "2026-12-26T00:00:00.000Z",
+        meta: {
+          workbench: true as const,
+          harnessId: "claude",
+          identityName: "Claude",
+          workspaceIsolation: true,
+        },
+      };
+      const relaunchCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const relaunchBridge = {
+        ...winEnabledBridge,
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "terminal.list") return { sessions: [exitedWorkbenchSession] } as T;
+          if (method === "terminal.attach") return { session: exitedWorkbenchSession, replay: "", seq: 0 } as T;
+          if (method === "terminal.kill") return { ok: true } as T;
+          if (method === "sessions.openTui") {
+            relaunchCalls.push({ method, params });
+            throw { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+          }
+          if (method === "sessions.openTuiExternal") {
+            relaunchCalls.push({ method, params });
+            return { opened: true, terminalApp: "windows-terminal" } as T;
+          }
+          return winEnabledBridge.invoke<T>(method, params);
+        },
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={relaunchBridge} scrollbars="native">
+            <PaperToastProvider>
+              <CliWorkbench key="relaunch-degrade-check" surface="host" active />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      const findRelaunchBtn = () =>
+        document.body.findAll(
+          (el) => el.tagName === "BUTTON" && /重新启动|在外部终端重启/.test(el.textContent),
+        )[0];
+      const relaunchBtn1 = findRelaunchBtn();
+      assert.ok(relaunchBtn1, "expected exited capsule relaunch button");
+      await clickButton(relaunchBtn1);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(relaunchCalls.length, 1);
+      assert.equal(relaunchCalls[0]?.method, "sessions.openTui");
+      // Second click must route to sessions.openTuiExternal preserving harness, cwd, and workspaceIsolation
+      const relaunchBtn2 = findRelaunchBtn();
+      assert.ok(relaunchBtn2, "expected degraded relaunch button");
+      assert.match(relaunchBtn2.textContent, /外部终端重启/);
+      await clickButton(relaunchBtn2);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(relaunchCalls.length, 2);
+      assert.equal(relaunchCalls[1]?.method, "sessions.openTuiExternal");
+      assert.equal(relaunchCalls[1]?.params?.harness, "claude");
+      assert.equal(relaunchCalls[1]?.params?.cwd, "C:\\Users\\demo\\repo");
+      assert.equal(relaunchCalls[1]?.params?.workspaceIsolation, true);
 
       await act(async () => { root.unmount(); });
     });

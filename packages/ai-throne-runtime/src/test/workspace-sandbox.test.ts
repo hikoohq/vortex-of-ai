@@ -67,8 +67,11 @@ test("Windows workspace CLI gets distinct releasable temp paths and preserves br
   assert.equal(probe.writeBoundaryLevel, "none");
   assert.equal(probe.processTreeIsolated, false);
   assert.equal(probe.proxyEnforced, true);
-  assert.match(probe.reason!, /代理环境变量/);
-  assert.match(probe.reason!, /直连 Socket/);
+  assert.match(probe.reason!, /暂不支持系统级目录写锁定/);
+  assert.match(probe.reason!, /配置本机代理与独立临时目录/);
+  assert.match(probe.reason!, /不阻止程序绕过代理直接联网/);
+  assert.match(probe.reason!, /运行条件就绪时自动回收子进程树/);
+  assert.doesNotMatch(probe.reason!, /ConPTY|\bPTY\b|helper|Job Object|直连 Socket/i);
 
   const original = process.platform;
   Object.defineProperty(process, "platform", { value: "win32" });
@@ -85,6 +88,41 @@ test("Windows workspace CLI gets distinct releasable temp paths and preserves br
   } finally { Object.defineProperty(process, "platform", { value: original }); }
   await assert.rejects(lstat(first.tempRoot!), { code: "ENOENT" });
   assert.ok((await lstat(second.tempRoot!)).isDirectory());
+});
+
+test("Windows workspace CLI tolerates a missing extra directory and still rejects protected overlap", async t => {
+  const { base, root } = await fixture(t);
+  const user = join(base, "user"), home = join(base, "Hikoo Data"), privateRoot = join(base, "Protected Data");
+  const localAppData = join(base, "AppData", "Local"), localHikoo = join(localAppData, "Hikoo");
+  const missing = join(base, "extra", "missing"), file = join(base, "not-a-directory");
+  await Promise.all([user, home, privateRoot, localHikoo].map(path => mkdir(path, { recursive: true })));
+  await writeFile(file, "fixture");
+  setTestEnv(t, process.platform === "win32" ? "USERPROFILE" : "HOME", user);
+  setTestEnv(t, "LOCALAPPDATA", localAppData);
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", privateRoot);
+  const prepare = async (...extraWritePaths: string[]) => {
+    const scope = await prepareWorkspaceSandbox(root, { repos: [], sandbox: { extraWritePaths } }, "member", undefined,
+      undefined, home, privateRoot, "cli", false, false, undefined, { platform: "win32" });
+    t.after(() => scope.release?.());
+    return scope;
+  };
+
+  await t.test("absent directory", async () => {
+    const scope = await prepare(missing);
+    assert.ok(scope.tempRoot);
+    assert.equal(scope.fileBoundary, undefined);
+    await assert.rejects(lstat(missing), { code: "ENOENT" });
+  });
+  await t.test("protected entries alongside absent entries", async () => {
+    const blocked = [privateRoot, join(home, "not-created")];
+    if (process.platform === "win32") blocked.push(localHikoo);
+    for (const path of blocked) {
+      await assert.rejects(prepare(missing, path), { code: "INVALID_ARGUMENT", details: { code: "SANDBOX_WRITE_PATH_PROTECTED", path } });
+    }
+  });
+  await t.test("an existing file is still invalid", async () => {
+    await assert.rejects(prepare(file), { code: "INVALID_ARGUMENT", details: { code: "SANDBOX_WRITE_PATH_MISSING", path: file } });
+  });
 });
 
 test("workspace sandbox assigns writable tool caches and preserves an existing pnpm store", {

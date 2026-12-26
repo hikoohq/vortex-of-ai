@@ -27,6 +27,41 @@ test("Windows launch resolves PATHEXT and prefers a native sibling to a CLI scri
     '""' + script + '" "two words" "say ""hello""" "a&b|100%%cd:~,%" "C:\\a b\\\\""']);
 });
 
+test("Windows launch selects the executable npm shim in three installation layouts", () => {
+  const base = "C:\\Users\\测试 用户\\npm\\codex";
+  const cwd = "C:\\Workspace";
+  const env = { Path: "C:\\Users\\测试 用户\\npm", PathExt: ".COM;.EXE;.BAT;.CMD", ComSpec: "C:\\Windows\\System32\\cmd.exe" };
+  const args = ["--version"];
+  const layouts = [[base, base + ".cmd", base + ".ps1"], [base, base + ".cmd", base + ".exe"], [base + ".cmd"]];
+  const batch = { command: env.ComSpec, args: ["/d", "/e:on", "/v:off", "/s", "/c", '""' + base + '.cmd" "--version""'], verbatim: true };
+  const launches = layouts.map(files => planWindowsProcess("codex", args, { cwd, env, isFile: path => files.includes(path) }));
+  deepStrictEqual(launches, [batch, { command: base + ".exe", args, verbatim: false }, batch]);
+});
+
+test("Windows launch and PATH discovery apply PATHEXT to dotted command names", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "hikoo-windows-path-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = join(directory, "fixture.v2.cmd");
+  await writeFile(script, "", { mode: 0o700 });
+  await writeFile(join(directory, "fixture.v2"), "#!/bin/sh\n");
+
+  const base = "C:\\Tools\\fixture.v2";
+  const launch = planWindowsProcess("fixture.v2", [], {
+    cwd: "C:\\Workspace", env: { Path: "C:\\Tools", PathExt: ".CMD" },
+    isFile: path => path === base || path === base + ".cmd",
+  });
+  strictEqual(launch.verbatim, true);
+  strictEqual(launch.command, "cmd.exe");
+  strictEqual(launch.args.at(-1), '""' + base + '.cmd""');
+
+  const platform = process.platform;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try {
+    const env = { Path: join(directory, "stale"), PATH: directory, PathExt: ".EXE", PATHEXT: ".CMD" };
+    deepStrictEqual(await findPathExecutables(["fixture.v2"], { env }), [await realpath(script)]);
+  } finally { Object.defineProperty(process, "platform", { value: platform }); }
+});
+
 test("Windows scripts reject line breaks and isolated env gives case-insensitive precedence to session variables", () => {
   for (const argument of ["first\rsecond", "first\nsecond"]) {
     throws(() => planWindowsProcess("fixture.bat", [argument], { isFile: () => false }), /single-line/);

@@ -428,7 +428,7 @@ export function resolveQuickLaunchBlockNotice(
         tone: "warn",
         text: tr(
           "shared.launch.windowsNoTerminalBlock",
-          "当前系统环境无法启用内置终端（ConPTY 不可用），且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
+          "当前系统环境无法启用内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
         ),
       };
     case "engine-unsupported":

@@ -224,7 +224,7 @@ export async function prepareWorkspaceSandbox(
   if (kind !== "cli") return { environment, requested };
   const policy = context.policy ?? resolveSandboxPolicy(workspace.sandbox);
   if (platform === "win32") {
-    if (!readOnly) await resolveWorkspaceExtraWritePaths(policy.extraWritePaths, hikooHome);
+    if (!readOnly) await resolveWorkspaceExtraWritePaths(policy.extraWritePaths, hikooHome, { platform, allowMissing: true });
     const temp = await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
     const release = () => rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     const tempRoot = await realpath(temp).catch(async error => { await release(); throw error; });

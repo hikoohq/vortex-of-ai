@@ -627,7 +627,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     try {
       const [listRes, appsRes] = await Promise.allSettled([
         coreCall<{ sessions: TerminalSessionInfo[] }>(bridge, "terminal.list"),
-        coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {}),
+        bridge.platform === "win32"
+          ? coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {})
+          : Promise.resolve<TerminalAppsResult | null>(null),
       ]);
       if (listRes.status === "fulfilled") {
         setDockSessions((listRes.value?.sessions ?? []).filter(isDockManagedTerminal));

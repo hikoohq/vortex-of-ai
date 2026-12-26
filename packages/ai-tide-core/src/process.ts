@@ -131,6 +131,22 @@ export function windowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | 
   return key === undefined ? undefined : env[key];
 }
 
+function windowsPathEntries(env: NodeJS.ProcessEnv): string[] {
+  const path = env.PATH ?? env.Path ?? windowsEnvValue(env, "PATH") ?? "";
+  return path.split(";").map(dir => dir.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): string[] {
+  return (env.PATHEXT ?? windowsEnvValue(env, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM")
+    .split(";").map(ext => ext.trim().toLowerCase()).filter(Boolean);
+}
+
+function windowsExecutableSuffixes(command: string, extensions: string[], explicitPath = false): string[] {
+  const extension = win32.extname(command).toLowerCase();
+  if (extensions.includes(extension) || (explicitPath && extension)) return [""];
+  return explicitPath ? [...extensions, ""] : extensions;
+}
+
 function windowsFile(path: string): boolean {
   try { return statSync(path, { throwIfNoEntry: false })?.isFile() === true; }
   catch { return false; }
@@ -146,12 +162,9 @@ interface WindowsExecutableOptions {
 export function findWindowsExecutable(command: string, {
   cwd = process.cwd(), env = process.env, extraDirs = [], isFile = windowsFile,
 }: WindowsExecutableOptions = {}): string | undefined {
-  const dirs = /[\\/]|^[a-z]:/i.test(command) ? [""] : [
-    ...(windowsEnvValue(env, "PATH") ?? "").split(";").map(dir => dir.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean),
-    ...extraDirs,
-  ];
-  const extensions = win32.extname(command) ? [""] : ["", ...(windowsEnvValue(env, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM")
-    .split(";").map(ext => ext.trim().toLowerCase()).filter(Boolean)];
+  const explicitPath = /[\\/]|^[a-z]:/i.test(command);
+  const dirs = explicitPath ? [""] : [...windowsPathEntries(env), ...extraDirs];
+  const extensions = windowsExecutableSuffixes(command, windowsPathExtensions(env), explicitPath);
   for (const dir of dirs) {
     const base = win32.resolve(cwd, dir, command);
     for (const ext of extensions) {
@@ -343,34 +356,21 @@ export async function findPathExecutables(
   } = {},
 ): Promise<string[]> {
   const env = options.env ?? process.env;
-  const pathValue = env.PATH ?? env.Path ?? "";
-  const dirs = [
-    ...pathValue.split(delimiter).filter(Boolean),
-    ...(options.extraDirs ?? []),
-  ];
-
-  const exts =
-    process.platform === "win32"
-      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
-          .split(";")
-          .map((e) => e.trim().toLowerCase())
-          .filter(Boolean)
-      : [""];
+  const windows = process.platform === "win32";
+  const pathEntries = windows ? windowsPathEntries(env) : (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean);
+  const dirs = [...pathEntries, ...(options.extraDirs ?? [])];
+  const extensions = windows ? windowsPathExtensions(env) : [""];
 
   const found: string[] = [];
   const seen = new Set<string>();
 
   for (const dir of dirs) {
     for (const name of names) {
-      const candidates =
-        process.platform === "win32" && !/\.[a-z0-9]+$/i.test(name)
-          ? exts.map((ext) => join(dir, `${name}${ext}`))
-          : [join(dir, name)];
-
-      for (const candidate of candidates) {
+      for (const ext of windows ? windowsExecutableSuffixes(name, extensions) : extensions) {
+        const candidate = join(dir, name + ext);
         if (!(await isExecutableFile(candidate))) continue;
         const resolved = await realpath(candidate).catch(() => resolve(candidate));
-        const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        const key = windows ? resolved.toLowerCase() : resolved;
         if (seen.has(key)) continue;
         seen.add(key);
         found.push(resolved);

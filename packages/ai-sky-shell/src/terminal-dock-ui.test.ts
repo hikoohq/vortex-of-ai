@@ -476,6 +476,10 @@ describe("TerminalDock Windows honest degradation", () => {
         status: "running" as const,
         createdAt: "2026-12-26T00:00:00.000Z",
       };
+      const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+      let liveSessions: Array<typeof winSession> = [];
+      let replayText = "";
+      let replaySeq = 0;
       const bridge: UiBridge = {
         nodeId: "local",
         platform: "win32",
@@ -495,13 +499,26 @@ describe("TerminalDock Windows honest degradation", () => {
                 embeddedSupported: true,
               } as T;
             }
-            if (coreMethod === "terminal.list") return { sessions: [] } as T;
-            if (coreMethod === "terminal.open") return { session: winSession } as T;
-            if (coreMethod === "terminal.attach") return { session: winSession, replay: "", seq: 0 } as T;
+            if (coreMethod === "terminal.list") return { sessions: liveSessions } as T;
+            if (coreMethod === "terminal.open") {
+              liveSessions = [winSession];
+              return { session: winSession } as T;
+            }
+            if (coreMethod === "terminal.attach") {
+              return { session: winSession, replay: replayText, seq: replaySeq, attachId: `att-${replaySeq}` } as T;
+            }
+            if (coreMethod === "terminal.resize" || coreMethod === "terminal.ack") {
+              return { ok: true } as T;
+            }
           }
           return {} as T;
         },
-        onEvent: () => () => {},
+        onEvent: (name, cb) => {
+          const set = eventListeners.get(name) ?? new Set();
+          set.add(cb);
+          eventListeners.set(name, set);
+          return () => { set.delete(cb); };
+        },
         getPreferences: async () => DEFAULT_UI_PREFERENCES,
         setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
         onPreferencesChange: () => () => {},
@@ -587,6 +604,86 @@ describe("TerminalDock Windows honest degradation", () => {
         coreMethods.some((c) => c.method === "terminal.openExternal"),
         true,
         "Rev 4: new terminal action after degradation must route to terminal.openExternal",
+      );
+
+      // BULL-04 regression: after partial degradation, hiding dock -> receiving output while hidden -> reopening & reconnecting
+      // must still run terminal.list + re-attach + replay on original terminalId with ZERO new terminal.open calls.
+      const renderDock = (controlledOpen: boolean) =>
+        createElement(UiBridgeProvider, {
+          bridge,
+          scrollbars: "native",
+          children: createElement(
+            PaperToastProvider,
+            null,
+            createElement(TerminalDock, {
+              mode: "overlay",
+              resolvedTheme: "day",
+              controlledOpen,
+              onSummaryChange: (summary) => { summaries.push(summary); },
+            }),
+          ),
+        });
+
+      await act(async () => {
+        root.render(renderDock(false));
+        await flushMicrotasks(8);
+      });
+      // Output arrives while hidden (ignored by UI while closed, persisted on server replay)
+      replayText = "hidden-output-line\r\n";
+      replaySeq = 2;
+      for (const cb of eventListeners.get("terminal.data") ?? []) {
+        cb({ terminalId: winSession.terminalId, seq: 2, data: replayText });
+      }
+      coreMethods.length = 0;
+
+      // Reopen dock while embeddedSupported is false
+      await act(async () => {
+        root.render(renderDock(true));
+        await flushMicrotasks(12);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.list"),
+        true,
+        "BULL-04: reopening degraded dock must still discover existing sessions via terminal.list",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.attach" && c.params?.terminalId === winSession.terminalId),
+        true,
+        "BULL-04: reopening degraded dock must re-attach existing session for replay & resize",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.open"),
+        false,
+        "BULL-04: reopening degraded dock must issue zero terminal.open calls",
+      );
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "BULL-04: live session panel must stay mounted on reopen",
+      );
+
+      // Simulate daemon reconnect while degraded
+      coreMethods.length = 0;
+      replaySeq = 3;
+      replayText = "post-reconnect-output\r\n";
+      await act(async () => {
+        for (const cb of eventListeners.get("throne.reconnected") ?? []) cb({});
+        await flushMicrotasks(12);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.list"),
+        true,
+        "BULL-04: throne.reconnected while degraded must still call terminal.list",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.attach" && c.params?.terminalId === winSession.terminalId),
+        true,
+        "BULL-04: throne.reconnected while degraded must re-attach existing session",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.open"),
+        false,
+        "BULL-04: throne.reconnected while degraded must issue zero terminal.open calls",
       );
 
       await act(async () => { root.unmount(); });

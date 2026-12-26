@@ -262,8 +262,8 @@ export function DefaultTerminalSettingRow() {
         desc:
           embeddedUnavailableReason ||
           t(
-            "当前系统环境无法启用内置终端（ConPTY 不可用），将自动使用外部终端。",
-            "Built-in terminal (ConPTY) is unavailable in this environment; external terminals are used instead.",
+            "当前系统环境无法启用内置终端，将自动使用外部终端（Windows Terminal / PowerShell）。",
+            "Built-in terminal is unavailable in this environment; external terminals (Windows Terminal / PowerShell) are used instead.",
           ),
         disabled: true,
       };
@@ -279,19 +279,25 @@ export function DefaultTerminalSettingRow() {
           },
         ]
       : []),
-    ...apps.map((app) => ({
-      value: app.id,
-      title: app.launchable
-        ? app.name
-        : `${app.name} ${t("（暂不支持隔离命令直启）", "(Isolated launch unsupported)")}`,
-      desc: app.launchable
-        ? undefined
-        : t(
-            "暂不支持以隔离环境参数直接拉起 AI CLI。",
-            "Does not support isolated CLI command launch directly.",
-          ),
-      disabled: !app.launchable,
-    })),
+    ...apps.map((app) => {
+      const displayName =
+        app.id === "terminal" && bridge?.platform === "darwin"
+          ? t("系统 Terminal (Terminal.app)", "Terminal.app (System)")
+          : app.name;
+      return {
+        value: app.id,
+        title: app.launchable
+          ? displayName
+          : `${displayName} ${t("（暂不支持隔离命令直启）", "(Isolated launch unsupported)")}`,
+        desc: app.launchable
+          ? undefined
+          : t(
+              "暂不支持以隔离环境参数直接拉起 AI CLI。",
+              "Does not support isolated CLI command launch directly.",
+            ),
+        disabled: !app.launchable,
+      };
+    }),
   ];
   const options = embeddedSupported ? [workbenchOption, ...externalOptions] : [...externalOptions, workbenchOption];
   const effectiveCurrent: DefaultTerminalApp =
@@ -303,8 +309,8 @@ export function DefaultTerminalSettingRow() {
       )
     : !embeddedSupported && current === "cli-workbench"
       ? t(
-          "当前系统环境无法启用内置 CLI 组终端（ConPTY 不可用），当前自动使用外部终端。",
-          "Built-in CLI Groups terminal is unavailable in this environment (ConPTY unavailable); external terminals are used automatically.",
+          "当前系统环境无法启用内置终端，已自动使用外部终端（Windows Terminal / PowerShell）。",
+          "Built-in terminal is unavailable in this environment; external terminals (Windows Terminal / PowerShell) are used automatically.",
         )
       : null;
 

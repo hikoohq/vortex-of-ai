@@ -102,16 +102,17 @@ internal static class HikooPtyHelper
     private static int RunJob(uint parentId, string program, StringBuilder line, IntPtr error)
     {
         IntPtr parent = IntPtr.Zero, job = IntPtr.Zero, child = IntPtr.Zero;
+        string phase = "!EXEC:";
         try
         {
             parent = OpenParent(parentId);
             job = CreateManagedJob();
-            child = StartTarget(program, line, job, IntPtr.Zero, error);
+            child = StartTarget(program, line, job, IntPtr.Zero, error, ref phase);
             uint result = WaitForMultipleObjects(2, new[] { child, parent }, false, Infinite);
             if (result == WaitFailed) throw LastError();
             return result == WaitObject ? ExitCode(child) : 1;
         }
-        catch (Win32Exception failure) { return Report(error, "!EXEC:", failure.NativeErrorCode); }
+        catch (Win32Exception failure) { return Report(error, phase, failure.NativeErrorCode); }
         finally { Close(job); Close(child); Close(parent); }
     }
 
@@ -144,8 +145,7 @@ internal static class HikooPtyHelper
             pump = new PtyPump(console, inputWrite, outputRead, stopped);
             pump.StartOutput();
 
-            phase = "!EXEC:";
-            child = StartTarget(program, line, job, console, error);
+            child = StartTarget(program, line, job, console, error, ref phase);
             inputRead.Dispose();
             outputWrite.Dispose();
             Close(error);
@@ -286,7 +286,7 @@ internal static class HikooPtyHelper
         throw failure;
     }
 
-    private static IntPtr StartTarget(string program, StringBuilder line, IntPtr job, IntPtr console, IntPtr error)
+    private static IntPtr StartTarget(string program, StringBuilder line, IntPtr job, IntPtr console, IntPtr error, ref string phase)
     {
         bool pty = console != IntPtr.Zero;
         IntPtr attributes = IntPtr.Zero;
@@ -318,6 +318,7 @@ internal static class HikooPtyHelper
 
             ProcessInfo child;
             string application = Path.IsPathRooted(program) ? program : null;
+            phase = "!EXEC:";
             if (!CreateProcessW(application, line, IntPtr.Zero, IntPtr.Zero, !pty, flags, IntPtr.Zero, null, ref info, out child))
                 throw LastError();
             try

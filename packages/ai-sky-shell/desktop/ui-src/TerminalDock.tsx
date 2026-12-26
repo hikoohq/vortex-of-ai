@@ -313,7 +313,6 @@ export function TerminalDock({
             ...(typeof res.embeddedUnavailableReason === "string" && res.embeddedUnavailableReason.trim()
               ? { embeddedUnavailableReason: res.embeddedUnavailableReason.trim() }
               : {}),
-            ...(res.workspaceSandbox ? { workspaceSandbox: res.workspaceSandbox } : {}),
           };
           terminalCapsRef.current = nextCaps;
           embeddedSupportedRef.current = nextCaps.embeddedSupported;
@@ -360,7 +359,6 @@ export function TerminalDock({
             defaultApp: prev?.defaultApp ?? null,
             embeddedSupported: false,
             ...(prev?.embeddedUnavailableReason ? { embeddedUnavailableReason: prev.embeddedUnavailableReason } : {}),
-            ...(prev?.workspaceSandbox ? { workspaceSandbox: prev.workspaceSandbox } : {}),
           };
           terminalCapsRef.current = degraded;
           return degraded;
@@ -372,8 +370,8 @@ export function TerminalDock({
   }, [bridge, isOverlay, attachSession, reportError, syncTerminalCapabilities]);
 
   const syncSessions = useCallback(
-    async (autoCreateIfEmpty = false) => {
-      if (!bridge || !embeddedSupportedRef.current) return;
+    async (autoCreateIfEmpty = false): Promise<number> => {
+      if (!bridge) return 0;
       try {
         const res = await coreCall<{ sessions: TerminalSessionInfo[] }>(bridge, "terminal.list");
         const list = (res?.sessions ?? []).filter(isDockManagedTerminal);
@@ -383,14 +381,14 @@ export function TerminalDock({
           return list[0]?.terminalId ?? null;
         });
         if (openRef.current) {
-          if (list.length === 0 && autoCreateIfEmpty && !autoOpeningRef.current) {
+          if (list.length === 0 && autoCreateIfEmpty && embeddedSupportedRef.current && !autoOpeningRef.current) {
             autoOpeningRef.current = true;
             try {
               await handleNewTerminal();
             } finally {
               autoOpeningRef.current = false;
             }
-            return;
+            return 0;
           }
           for (const session of list) {
             if (!attachedSeqRef.current.has(session.terminalId) && !attachingBuffersRef.current.has(session.terminalId)) {
@@ -398,8 +396,10 @@ export function TerminalDock({
             }
           }
         }
+        return list.length;
       } catch {
         // Daemon may still be starting/reconnecting.
+        return sessionsRef.current.length;
       }
     },
     [bridge, attachSession, handleNewTerminal],
@@ -407,8 +407,8 @@ export function TerminalDock({
 
   useEffect(() => {
     let alive = true;
-    void syncTerminalCapabilities().then((supported) => {
-      if (alive && supported && !openRef.current) void syncSessions(false);
+    void syncTerminalCapabilities().then(() => {
+      if (alive && !openRef.current) void syncSessions(false);
     });
     return () => {
       alive = false;
@@ -435,9 +435,9 @@ export function TerminalDock({
         const supported = needsProbe
           ? await syncTerminalCapabilities()
           : embeddedSupportedRef.current;
-        if (cancelled || !openRef.current || !supported) return;
-        await syncSessions(true);
         if (cancelled || !openRef.current) return;
+        const count = await syncSessions(supported);
+        if (cancelled || !openRef.current || (!supported && count === 0)) return;
         requestAnimationFrame(() => {
           panelRef.current?.fitActive(true);
           panelRef.current?.focusActive();
@@ -625,8 +625,8 @@ export function TerminalDock({
     renderedSeqRef.current.clear();
     attachingBuffersRef.current.clear();
     panelRef.current?.markReleased();
-    void syncTerminalCapabilities().then((supported) => {
-      if (supported) void syncSessions(false);
+    void syncTerminalCapabilities().then(() => {
+      void syncSessions(false);
     });
   });
 
@@ -1002,7 +1002,7 @@ export function TerminalDock({
                   {terminalCaps?.embeddedUnavailableReason ||
                     tr(
                       "sky.terminal.windowsUnsupportedBody",
-                      "当前系统环境无法启用内置 PTY 终端（ConPTY 不可用），你可以一键打开系统外部终端继续操作。",
+                      "当前系统环境无法启用内置终端，你可以一键打开系统外部终端（Windows Terminal / PowerShell）继续操作。",
                     )}
                 </p>
                 <div className="sky-term-unsupported-actions">

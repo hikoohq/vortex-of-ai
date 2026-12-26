@@ -35,7 +35,14 @@ test("terminal PTY resolves the macOS bundled helper and retains legacy and Linu
   assert.equal(resolveTerminalPtyHelper(legacy), external);
   const linux = join(root, "resources", "app.asar", "node_modules", "dist", "hikoo-pty-helper");
   assert.equal(resolveTerminalPtyHelper(linux), linux.replace("app.asar", "app.asar.unpacked"));
-  assert.equal(resolveTerminalPtyHelper(), helper);
+});
+
+test("terminal PTY selects the default helper for the host and explicit platforms", () => {
+  const windowsHelper = fileURLToPath(new URL("../hikoo-pty-helper.exe", import.meta.url));
+  assert.equal(resolveTerminalPtyHelper(), process.platform === "win32" ? windowsHelper : helper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "win32"), windowsHelper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "darwin"), helper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "linux"), helper);
 });
 
 test("macOS PTY helper is universal and signed", { skip: process.platform !== "darwin" }, async () => {
@@ -185,7 +192,10 @@ test("Windows PTY ConPTY failure invalidates cached capability and retains the r
   await assert.rejects(open({ FIXTURE_CONPTY: "fail" }), error);
   const result = await list();
   assert.equal(result.embeddedSupported, false);
-  assert.match(result.embeddedUnavailableReason!, /ConPTY/);
+  assert.match(result.embeddedUnavailableReason!, /内置终端不可用/);
+  assert.match(result.embeddedUnavailableReason!, /自动切换到外部终端/);
+  assert.match(result.embeddedUnavailableReason!, /Windows Terminal.*PowerShell/);
+  assert.doesNotMatch(result.embeddedUnavailableReason!, /ConPTY|\bPTY\b|helper|Job Object|直连 Socket/i);
   assert.equal(discover.mock.callCount(), 2);
   assert.deepEqual(manager.list().map(item => item.terminalId), [terminalId]);
   await assert.rejects(open(), error);

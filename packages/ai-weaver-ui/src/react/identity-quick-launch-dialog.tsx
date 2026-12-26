@@ -1029,6 +1029,9 @@ export function IdentityQuickLaunchDialog({
         });
       }
     } catch (error) {
+      if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+        setEmbeddedSupported(false);
+      }
       const formatted = formatIdentityError(error);
       if (isTerminalCwdError(error)) {
         setCwdError(formatted);
@@ -1165,7 +1168,7 @@ export function IdentityQuickLaunchDialog({
             tone="warn"
             text={tr(
               "shared.launch.windowsNoTerminalBlock",
-              "当前系统环境无法启用内置终端（ConPTY 不可用），且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
+              "当前系统环境无法启用内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
             )}
           />
         )}
@@ -1176,12 +1179,12 @@ export function IdentityQuickLaunchDialog({
               resolvedExternalApp
                 ? tr(
                     "shared.launch.windowsExternalNotice",
-                    "当前系统环境无法启用内置终端（ConPTY 不可用），将通过外部终端（{app}）启动此身份。",
+                    "当前系统环境无法启用内置终端，将通过外部终端（{app}）启动此身份。",
                     { app: resolvedExternalApp.name },
                   )
                 : tr(
                     "shared.launch.windowsExternalNoticeGeneric",
-                    "当前系统环境无法启用内置终端（ConPTY 不可用），将通过系统外部终端启动此身份。",
+                    "当前系统环境无法启用内置终端，将通过外部终端（Windows Terminal / PowerShell）启动此身份。",
                   )
             }
           />
@@ -1627,7 +1630,7 @@ export function IdentityQuickLaunchDialog({
                       )
                     : tr(
                         "shared.launch.workspaceIsolationHintWin",
-                        "Windows 非管理员环境无内核级目录写锁定；勾选后仍会注入本机代理环境变量与受控审批策略（非系统防火墙强制拦截直连 Socket）、独立临时目录及（helper 可用时的）Job Object 进程树清理。",
+                        "Windows 暂不支持系统级目录写锁定，文件范围由 AI 引擎自身规则约束；勾选后会配置本机代理与独立临时目录（不阻止程序绕过代理直接联网），并在支持时自动清理残留子进程。",
                       )}
                 </small>
               </label>

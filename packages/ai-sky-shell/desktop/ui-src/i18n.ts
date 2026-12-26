@@ -850,8 +850,8 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.terminal.windowsUnsupportedBadge": { "zh-CN": "内置终端不可用", en: "Built-in terminal unavailable" },
   "sky.terminal.windowsUnsupportedTitle": { "zh-CN": "当前环境无法启用内置终端", en: "Built-in terminal is unavailable in this environment" },
   "sky.terminal.windowsUnsupportedBody": {
-    "zh-CN": "当前系统环境无法启用内置 PTY 终端（ConPTY 不可用），你可以一键打开系统外部终端继续操作。",
-    en: "In-app PTY terminals are unavailable in this environment (ConPTY unavailable). Open your system external terminal in one click to continue.",
+    "zh-CN": "当前系统环境无法启用内置终端，你可以一键打开系统外部终端（Windows Terminal / PowerShell）继续操作。",
+    en: "Built-in terminal is unavailable in this environment. Open your external terminal (Windows Terminal / PowerShell) in one click to continue.",
   },
   "sky.terminal.openExternalNamed": { "zh-CN": "在 {app} 中打开", en: "Open in {app}" },
   "sky.terminal.openExternalGeneric": { "zh-CN": "在外部终端打开", en: "Open in External Terminal" },

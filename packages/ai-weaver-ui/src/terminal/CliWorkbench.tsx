@@ -710,6 +710,38 @@ export function CliWorkbench({
         const isolated =
           resolveSessionWorkspaceIsolation(session) ||
           sessionIsolationByTerminalRef.current.get(session.terminalId) === true;
+        if (!embeddedSupported) {
+          const externalApp = firstLaunchableExternal ?? preferredExternalApp;
+          if (!externalApp) {
+            setWorkbenchError(
+              tr(
+                "shared.cli.relaunchNoExternalError",
+                "当前环境无法启用内置终端，且未检测到可用的外部终端，请先安装后重试。",
+              ),
+            );
+            return;
+          }
+          const externalReq = buildWorkbenchDirectLaunchRequest({
+            embeddedSupported: false,
+            externalTerminalApp: externalApp.id,
+            targetRef: ref,
+            cwd: session.cwd,
+            workspaceIsolation: isolated,
+          });
+          const extRes = await bridge.invoke<ExternalOpenTuiResult>(externalReq.method, externalReq.params);
+          await closeSessionNow(session);
+          const launchedAppName =
+            terminalApps.find((app) => app.id === extRes?.terminalApp)?.name ?? externalApp.name;
+          toast.push({
+            id: "cli-relaunch-external",
+            tone: "ok",
+            text: tr("shared.cli.externalLaunchedNotice", "已在外部终端（{app}）打开「{name}」。", {
+              app: launchedAppName,
+              name: session.meta?.identityName ?? session.title,
+            }),
+          });
+          return;
+        }
         const res = await bridge.invoke<OpenTuiResult>(
           "sessions.openTui",
           buildWorkbenchRelaunchRequest(session, ref, isolated),
@@ -728,7 +760,7 @@ export function CliWorkbench({
         setWorkbenchError(formatIdentityError(error));
       }
     },
-    [bridge, closeSessionNow],
+    [bridge, closeSessionNow, embeddedSupported, firstLaunchableExternal, preferredExternalApp, terminalApps, toast],
   );
 
   const handleMigrateExternal = useCallback(async () => {
@@ -1226,7 +1258,7 @@ export function CliWorkbench({
                     size="small"
                     variant="primary"
                     busy={recoveringMigration}
-                    disabled={migratingExternal}
+                    disabled={migratingExternal || !embeddedSupported}
                     data-action="cli-resume-migration"
                     onClick={() => void handleResumeMigratedRecord(activeSession, failedRecordId)}
                   >
@@ -1243,8 +1275,15 @@ export function CliWorkbench({
                   </Button>
                 </>
               ) : (
-                <Button size="small" variant="primary" onClick={() => void handleRelaunchExited(activeSession)}>
-                  {tr("shared.cli.relaunchBtn", "重新启动")}
+                <Button
+                  size="small"
+                  variant="primary"
+                  disabled={!embeddedSupported && !firstLaunchableExternal && !preferredExternalApp}
+                  onClick={() => void handleRelaunchExited(activeSession)}
+                >
+                  {embeddedSupported
+                    ? tr("shared.cli.relaunchBtn", "重新启动")
+                    : tr("shared.cli.relaunchExternalBtn", "在外部终端重启")}
                 </Button>
               )}
               <Button size="small" variant="quiet" onClick={() => void closeSessionNow(activeSession)}>
@@ -1301,17 +1340,17 @@ export function CliWorkbench({
                     terminalAppsLoaded && !preferredExternalApp
                       ? tr(
                           "shared.cli.windowsNoExternalBanner",
-                          "当前系统环境无法启用内置终端（ConPTY 不可用），且未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。",
+                          "当前系统环境无法启用内置终端，且未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。",
                         )
                       : preferredExternalApp
                         ? tr(
                             "shared.cli.windowsExternalBanner",
-                            "当前系统环境无法启用内置终端（ConPTY 不可用）。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。",
+                            "当前系统环境无法启用内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。",
                             { app: preferredExternalApp.name },
                           )
                         : tr(
                             "shared.cli.windowsExternalBannerGeneric",
-                            "当前系统环境无法启用内置终端（ConPTY 不可用）。点击下方任意身份卡片或「+ 启动身份」，将自动在系统外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。",
+                            "当前系统环境无法启用内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。",
                           )
                   }
                 />
@@ -1345,7 +1384,7 @@ export function CliWorkbench({
                         )
                       : tr(
                           "shared.launch.workspaceIsolationHintWin",
-                          "Windows 非管理员环境无内核级目录写锁定；勾选后仍会注入本机代理环境变量与受控审批策略（非系统防火墙强制拦截直连 Socket）、独立临时目录及（helper 可用时的）Job Object 进程树清理。",
+                          "Windows 暂不支持系统级目录写锁定，文件范围由 AI 引擎自身规则约束；勾选后会配置本机代理与独立临时目录（不阻止程序绕过代理直接联网），并在支持时自动清理残留子进程。",
                         )}
                   </small>
                 </label>

@@ -869,19 +869,19 @@ describe("CliWorkbench pure session state", () => {
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*外部终端/,
       );
-      assert.match(
-        formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } }),
-        /内核级目录写锁定/,
-      );
+      const sandboxErrZh = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } });
+      assert.match(sandboxErrZh, /系统级目录写锁定/);
+      assert.match(sandboxErrZh, /绕过代理|直接联网/);
+      assert.doesNotMatch(sandboxErrZh, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
       i18n.set("en");
       assert.match(
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*external terminal/i,
       );
-      assert.match(
-        formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } }),
-        /OS-level directory write locking/i,
-      );
+      const sandboxErrEn = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } });
+      assert.match(sandboxErrEn, /OS-level folder write locking/i);
+      assert.match(sandboxErrEn, /without blocking direct connections/i);
+      assert.doesNotMatch(sandboxErrEn, /ConPTY|Job Object|direct sockets|\bhelper\b/i);
     } finally {
       i18n.set(prevLocale);
     }

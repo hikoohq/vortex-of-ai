@@ -91,10 +91,12 @@ export async function canonicalSandboxPath(path: string): Promise<string> {
 }
 
 export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome: string, {
-  platform = process.platform, canonicalize = canonicalSandboxPath, existingDirectory = existingSandboxDirectory, ...environment
+  platform = process.platform, canonicalize = canonicalSandboxPath, existingDirectory = existingSandboxDirectory,
+  allowMissing = false, ...environment
 }: SandboxPathEnvironment & {
   canonicalize?: typeof canonicalSandboxPath;
   existingDirectory?: typeof existingSandboxDirectory;
+  allowMissing?: boolean;
 } = {}): Promise<string[]> {
   if (paths.length === 0) return [];
   const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome, { ...environment, platform }),
@@ -103,14 +105,22 @@ export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome
     const actual = await existingDirectory(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOTDIR") throw error;
     });
-    if (!actual) throw invalidArgument("Sandbox write path must be an existing directory.", { code: "SANDBOX_WRITE_PATH_MISSING", path });
-    if (isVolumeRoot(actual, platform) ||
-        protectedPaths.some(protectedPath => within(protectedPath, actual, platform) || within(actual, protectedPath, platform))) {
+    if (!actual) {
+      const absent = allowMissing && await lstat(path).then(() => false, (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return true;
+        if (error.code !== "ENOTDIR") throw error;
+        return false;
+      });
+      if (!absent) throw invalidArgument("Sandbox write path must be an existing directory.", { code: "SANDBOX_WRITE_PATH_MISSING", path });
+    }
+    const candidate = actual ?? await canonicalize(path);
+    if (isVolumeRoot(candidate, platform) ||
+        protectedPaths.some(protectedPath => within(protectedPath, candidate, platform) || within(candidate, protectedPath, platform))) {
       throw invalidArgument("Sandbox write path overlaps a protected location.", { code: "SANDBOX_WRITE_PATH_PROTECTED", path });
     }
     return actual;
   }));
-  return [...new Set(resolved)];
+  return [...new Set(resolved.filter(path => path !== undefined))];
 }
 
 export async function workspaceSandboxWriteRoots(root: string, repos: WorkspaceRepo[]) {
@@ -189,10 +199,8 @@ export async function probeWorkspaceSandbox(platform = process.platform) {
       try { processTreeIsolated = statSync(helper, { throwIfNoEntry: false })?.isFile() === true; }
       catch { /* A helper that cannot be read is unavailable. */ }
     }
-    const job = processTreeIsolated ? "受管进程使用 Job Object 回收进程树。" : "当前未启用 Job Object 进程树回收。";
     return { ...base, processTreeIsolated,
-      reason: "Windows 暂无系统内核级目录写锁定。会话使用独立临时目录与工具层路径校验，注入本机代理环境变量并按策略审批。" +
-        "这些措施不提供系统防火墙级的直连 Socket 拦截。" + job };
+      reason: "Windows 暂不支持系统级目录写锁定；Hikoo 会配置本机代理与独立临时目录（但不阻止程序绕过代理直接联网），并在运行条件就绪时自动回收子进程树。" };
   }
   return { ...base, processTreeIsolated: false, reason: "当前平台由底层引擎权限与本机代理层约束。" };
 }
