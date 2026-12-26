@@ -79,9 +79,20 @@
 
 /* Mobile compact tier (<= 768px portrait OR short landscape <= 540px & <= 1024px): single-pane list/detail, touch-friendly >= 36px controls, zero overflow. */
 @media (max-width: 768px), (max-height: 540px) and (max-width: 1024px) {
+  .sp-instrument {
+    padding: 0;
+  }
+
+  .sp-instrument::before,
+  .sp-instrument::after {
+    display: none;
+  }
+
   .sld-root .sld-list-inner,
-  .sld-root .sld-detail-inner {
+  .sld-root .sld-detail-inner,
+  .sld-root[data-sld-mode="detail"] .sld-detail-inner {
     min-width: 0;
+    padding: 0;
   }
 
   .sld-root .sld-rail {
@@ -125,9 +136,20 @@
 }
 
 @media (max-height: 540px) {
+  :root[data-sp-mobile-shell="true"] .sp-instrument {
+    padding: 0;
+  }
+
+  :root[data-sp-mobile-shell="true"] .sp-instrument::before,
+  :root[data-sp-mobile-shell="true"] .sp-instrument::after {
+    display: none;
+  }
+
   :root[data-sp-mobile-shell="true"] .sld-root .sld-list-inner,
-  :root[data-sp-mobile-shell="true"] .sld-root .sld-detail-inner {
+  :root[data-sp-mobile-shell="true"] .sld-root .sld-detail-inner,
+  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="detail"] .sld-detail-inner {
     min-width: 0;
+    padding: 0;
   }
 
   :root[data-sp-mobile-shell="true"] .sld-root .sld-rail {
