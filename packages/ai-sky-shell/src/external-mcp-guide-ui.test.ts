@@ -600,4 +600,161 @@ describe("Wave 0 External MCP in-app setup guide & precision navigation", () => 
       i18n.set(prevLocale);
     }
   });
+
+  it("D1d regression: defers scroll while container height is 0, reconciles drifted top offset back to 12px after layout settles, and cancels on user wheel", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", externalMcpEnabled: false };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(method: string, params?: unknown) => {
+            if (method === "locations.terminalApps") return { embeddedSupported: true, apps: [] } as T;
+            if (method === "throne.call" && (params as { method?: string } | undefined)?.method === "externalMcp.status") {
+              return makeMockStatus(false) as T;
+            }
+            return {} as T;
+          },
+          onEvent: () => () => undefined,
+          getPreferences: async () => prefs,
+          setPreferences: async (patch) => Object.assign(prefs, patch),
+          onPreferencesChange: () => () => undefined,
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(SettingsView, {
+                    active: true,
+                    activeTab: "general",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                    externalMcpFocusRequest: null,
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+
+          const scrollBody = container.findAll((el) => el.className.includes("paper-scroll-body"))[0]!;
+          const extRow = container.findAll((el) => el.getAttribute("data-setting-row") === "externalMcp")[0]!;
+          assert.ok(scrollBody && extRow, "expected scroll container and externalMcp row");
+
+          const listeners = new Map<string, Set<() => void>>();
+          scrollBody.addEventListener = ((type: string, fn: () => void) => {
+            let set = listeners.get(type);
+            if (!set) { set = new Set(); listeners.set(type, set); }
+            set.add(fn);
+          }) as typeof scrollBody.addEventListener;
+          scrollBody.removeEventListener = ((type: string, fn: () => void) => {
+            listeners.get(type)?.delete(fn);
+          }) as typeof scrollBody.removeEventListener;
+
+          // Simulate D1d: container starts unmeasured (height=0) on cross-page first frame,
+          // and initial scrollIntoView overshoots/drifts so row top is -78px (heading & toggle clipped above viewport).
+          let containerHeight = 0;
+          let rowOffsetTop = 682;
+          let scrollIntoViewCalls = 0;
+          (scrollBody as unknown as { scrollTop: number }).scrollTop = 760;
+          scrollBody.getBoundingClientRect = () => ({
+            x: 0, y: 40, left: 0, top: 40, right: 900, bottom: 40 + containerHeight, width: 900, height: containerHeight, toJSON() {},
+          });
+          (extRow as unknown as { closest: (sel: string) => FakeElement | null }).closest = (sel: string) =>
+            sel === ".paper-scroll-body" ? scrollBody : null;
+          extRow.getBoundingClientRect = () => {
+            const top = 40 + rowOffsetTop - (scrollBody as unknown as { scrollTop: number }).scrollTop;
+            return { x: 0, y: top, left: 0, top, right: 860, bottom: top + 340, width: 860, height: 340, toJSON() {} };
+          };
+          extRow.scrollIntoView = () => {
+            scrollIntoViewCalls += 1;
+            // Simulate drifted smooth scroll that leaves heading 78px above viewport top.
+            (scrollBody as unknown as { scrollTop: number }).scrollTop = rowOffsetTop + 78;
+          };
+
+          // 1) Fire guided focus while container height === 0 -> must NOT scroll prematurely.
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(SettingsView, {
+                    active: true,
+                    activeTab: "general",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                    externalMcpFocusRequest: { seq: 1, expandGuide: true },
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(6);
+          });
+          assert.equal(scrollIntoViewCalls, 0, "must skip scroll while scroll container height is 0");
+
+          // 2) Container finishes layout (height=600) -> settle correction runs scrollIntoView and reconciles exact 12px gap.
+          containerHeight = 600;
+          await act(async () => {
+            await new Promise((r) => setTimeout(r, 260));
+            await flushMicrotasks(6);
+          });
+          assert.equal(scrollIntoViewCalls, 1, "must invoke scrollIntoView once container layout is ready");
+          const gapAfterSettle =
+            extRow.getBoundingClientRect().top - scrollBody.getBoundingClientRect().top;
+          assert.equal(
+            gapAfterSettle,
+            12,
+            `expected heading top aligned to 12px below scroll viewport, got ${gapAfterSettle}px`,
+          );
+
+          // 3) User wheel interaction immediately cancels remaining settle corrections without fighting user scroll.
+          rowOffsetTop = 740;
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(SettingsView, {
+                    active: true,
+                    activeTab: "general",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                    externalMcpFocusRequest: { seq: 2, expandGuide: true },
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(4);
+          });
+          await act(async () => {
+            (scrollBody as unknown as { scrollTop: number }).scrollTop = 120;
+            for (const fn of [...(listeners.get("wheel") ?? [])]) fn();
+            await new Promise((r) => setTimeout(r, 260));
+            await flushMicrotasks(4);
+          });
+          assert.equal(
+            (scrollBody as unknown as { scrollTop: number }).scrollTop,
+            120,
+            "user wheel must cancel follow-up scroll corrections immediately",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

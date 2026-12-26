@@ -117,28 +117,85 @@ export function ExternalMcpSettingsRow({ active, focusRequest }: ExternalMcpSett
     }, 2600);
 
     let cancelled = false;
+    let initialScrolled = false;
     const scrollBehavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
-    const scrollToRow = () => {
+    const resolveScrollContainer = (): HTMLElement | null => {
+      const row = rowRef.current;
+      return row && typeof row.closest === "function"
+        ? (row.closest(".paper-scroll-body") as HTMLElement | null)
+        : null;
+    };
+    const scrollParent = resolveScrollContainer();
+
+    const alignRow = (mode: "initial" | "settle") => {
       if (cancelled) return;
       const row = rowRef.current;
-      if (!row || typeof row.scrollIntoView !== "function") return;
-      row.scrollIntoView({ block: "start", behavior: scrollBehavior });
+      if (!row) return;
+      const container = scrollParent ?? resolveScrollContainer();
+      const containerRect =
+        container && typeof container.getBoundingClientRect === "function"
+          ? container.getBoundingClientRect()
+          : null;
+      if (container && containerRect && containerRect.height <= 0) return;
+
+      if (!initialScrolled) {
+        initialScrolled = true;
+        if (typeof row.scrollIntoView === "function") {
+          row.scrollIntoView({
+            block: "start",
+            behavior: mode === "initial" ? scrollBehavior : "auto",
+          });
+        }
+        if (mode === "initial" && scrollBehavior === "smooth") return;
+      }
+
+      if (
+        container &&
+        containerRect &&
+        containerRect.height > 0 &&
+        typeof row.getBoundingClientRect === "function"
+      ) {
+        const rowRect = row.getBoundingClientRect();
+        if (rowRect.height > 0) {
+          const delta = rowRect.top - containerRect.top - 12;
+          if (Math.abs(delta) > 2) {
+            container.scrollTop += delta;
+          }
+        }
+      }
     };
-    scrollToRow();
-    const scrollParent =
-      typeof rowRef.current?.closest === "function"
-        ? (rowRef.current.closest(".paper-scroll-body") as HTMLElement | null)
-        : null;
+
     const stopOnUserScroll = () => {
       cancelled = true;
     };
     scrollParent?.addEventListener("wheel", stopOnUserScroll, { passive: true });
     scrollParent?.addEventListener("touchstart", stopOnUserScroll, { passive: true });
     scrollParent?.addEventListener("pointerdown", stopOnUserScroll, { passive: true });
-    const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(scrollToRow) : 0;
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(() => alignRow("settle"));
+      if (scrollParent) observer.observe(scrollParent);
+      if (rowRef.current?.parentElement) observer.observe(rowRef.current.parentElement);
+    }
+
+    alignRow("initial");
+    const rafId =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => alignRow("settle"))
+        : 0;
+    const timers = [80, 220, 450].map((ms) => setTimeout(() => alignRow("settle"), ms));
+    const stopTimer = setTimeout(() => {
+      cancelled = true;
+      observer?.disconnect();
+    }, 650);
+
     return () => {
       cancelled = true;
       if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      for (const timer of timers) clearTimeout(timer);
+      clearTimeout(stopTimer);
+      observer?.disconnect();
       scrollParent?.removeEventListener("wheel", stopOnUserScroll);
       scrollParent?.removeEventListener("touchstart", stopOnUserScroll);
       scrollParent?.removeEventListener("pointerdown", stopOnUserScroll);
