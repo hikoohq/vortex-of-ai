@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
-import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, open as openFile, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, forbidden, invalidArgument, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, forbidden, invalidArgument, isUnsafeSystemOpenTarget, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -300,20 +300,38 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         throw notSupported("Could not open the workspace directory.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
       return { revealed: true };
     });
-    const openPath = async (path: string, suppressOpen: unknown) => {
-      if (suppressOpen !== true) {
-        const error = await electron.shell.openPath(path).catch(() => "openPath failed");
-        if (error) throw notSupported("Could not open the file with its default application.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+    const openPath = async (path: string, { dev, ino, suppressOpen }: Record<string, unknown>) => {
+      const file = await openFile(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+        .catch(() => { throw forbidden("The local file changed before the desktop action."); });
+      try {
+        const info = await file.stat({ bigint: true });
+        if (!info.isFile() || String(info.dev) !== dev || String(info.ino) !== ino)
+          throw forbidden("The local file changed before the desktop action.");
+        const header = Buffer.alloc(16);
+        let length = 0;
+        while (length < header.length) {
+          const { bytesRead } = await file.read(header, length, header.length - length, length);
+          if (!bytesRead) break;
+          length += bytesRead;
+        }
+        if (isUnsafeSystemOpenTarget(path, header.subarray(0, length)))
+          throw forbidden("Opening an executable file or script is blocked.", { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
+        if (suppressOpen !== true) {
+          const error = await electron.shell.openPath(path).catch(() => "openPath failed");
+          if (error) throw notSupported("Could not open the file with its default application.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+        }
+        return { opened: true };
+      } finally {
+        await file.close();
       }
-      return { opened: true };
     };
     const offOpenWorkspaceFile = throne.onRequest?.("shell.openWorkspaceFile", async params => {
       const target = await desktopWorkspaceTarget(params, false);
       if (!target.info.isFile()) throw forbidden("Only regular workspace files are supported.");
-      return openPath(target.path, params.suppressOpen);
+      return openPath(target.path, params);
     });
     const offOpenLocalFile = throne.onRequest?.("shell.openLocalFile", async params =>
-      openPath(await desktopLocalFileTarget(params), params.suppressOpen));
+      openPath(await desktopLocalFileTarget(params), params));
     const offRevealLocalFile = throne.onRequest?.("shell.revealLocalFile", async params => {
       const path = await desktopLocalFileTarget(params);
       if (params.suppressOpen !== true) {

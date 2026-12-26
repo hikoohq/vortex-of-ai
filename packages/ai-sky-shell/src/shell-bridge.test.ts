@@ -746,7 +746,7 @@ test("file actions in Electron recheck the daemon's identity before invoking the
   const { dev, ino } = await lstat(path, { bigint: true });
   const local = { path, dev: String(dev), ino: String(ino) };
   const target = await inspectWorkspacePath(f.root, relativePath);
-  const workspace = { path, root: f.root, relativePath, identity: target.identity };
+  const workspace = { ...local, root: f.root, relativePath, identity: target.identity };
 
   assert.deepEqual(await invoke("openLocalFile", local), { opened: true });
   assert.deepEqual(await invoke("openWorkspaceFile", workspace), { opened: true });
@@ -760,6 +760,29 @@ test("file actions in Electron recheck the daemon's identity before invoking the
   assert.deepEqual(await invoke("revealLocalFile", { ...local, suppressOpen: true }), { revealed: true });
   assert.equal(open.mock.callCount(), 3);
   assert.equal(reveal.mock.callCount(), 1);
+  await t.test("rejects executable content rewritten in place before desktop dispatch", async () => {
+    const cases = [
+      Buffer.from("#!/bin/sh\n"),
+      Buffer.from("7f454c46020101000000000000000000", "hex"),
+      Buffer.from("feedfacf000000000000000000000000", "hex"),
+    ];
+    const attempts = [];
+    for (const content of cases) {
+      await writeFile(path, content);
+      const current = await lstat(path, { bigint: true });
+      assert.deepEqual([current.dev, current.ino], [dev, ino]);
+      attempts.push(...await Promise.allSettled([
+        Promise.resolve().then(() => invoke("openLocalFile", local)),
+        Promise.resolve().then(() => invoke("openWorkspaceFile", workspace)),
+      ]));
+    }
+    assert.deepEqual(attempts.map(result => result.status === "rejected"
+      ? [result.reason.code, result.reason.details?.code] : result.status),
+    cases.flatMap(() => Array.from({ length: 2 }, () => ["FORBIDDEN", DETAIL_CODES.UNSAFE_OPEN_BLOCKED])));
+    assert.equal(open.mock.callCount(), 3);
+    await assert.rejects(async () => invoke("openLocalFile", { ...local, suppressOpen: true }),
+      { code: "FORBIDDEN", details: { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED } });
+  });
   await rename(path, path + ".prior");
   await writeFile(path, "replacement");
   await assert.rejects(async () => invoke("openLocalFile", local), { code: "FORBIDDEN" });

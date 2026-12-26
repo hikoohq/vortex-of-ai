@@ -1,13 +1,13 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
 import {
   DETAIL_CODES, LOCAL_MEDIA_HEADER_BYTES, detectLocalMediaFormat, forbidden, invalidArgument, isUnsafeSystemOpenTarget,
   isVortexError, notFound, notSupported, timeoutError, type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
 import {
   canonicalSandboxPath, checkId, inspectWorkspacePath, isWorkspaceVolumeRoot, otherWorkspaceLocations, readWorkspaceFile, verifyWorkspacePath,
-  workspaceRelativePath, workspaceSandboxProtectedPaths,
+  workspaceLocationPaths, workspaceRelativePath, workspaceSandboxProtectedPaths,
 } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, runProcess, type JsonRpcPeer } from "@hikoo-core/ai-tide-core";
 import { registeredWorkspace } from "./session-records.js";
@@ -28,6 +28,15 @@ function localFileError(error: unknown): never {
   if (code === "ELOOP" || code === "EMLINK" || code === "EACCES" || code === "EPERM")
     throw forbidden("The local file cannot be accessed.");
   throw error;
+}
+
+export function resolveLocalFilePath(input: unknown, platform = process.platform): string {
+  const path = platform === "win32" ? win32 : posix;
+  if (typeof input !== "string" || !path.isAbsolute(input) || /[\x00-\x1f\x7f-\x9f]/u.test(input) ||
+      input.split(platform === "win32" ? /[\\/]/u : "/").includes("..")) {
+    throw invalidArgument("Expected an absolute local file path without traversal segments.");
+  }
+  return path.resolve(input);
 }
 
 async function inspectFile(path: string, expected: BigIntStats, headerBytes: number) {
@@ -56,21 +65,22 @@ function assertSafeSystemOpen(path: string, header: Uint8Array) {
       { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
 }
 
-function mediaTarget(canonicalPath: string, ownerPluginId: string, info: BigIntStats, header: Uint8Array) {
+function mediaTarget(canonicalPath: string, info: BigIntStats, header: Uint8Array) {
   const media = detectLocalMediaFormat(canonicalPath, header);
   if (!media || info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw notSupported("Unsupported local media file.");
-  return { ...media, canonicalPath, ownerPluginId, dev: info.dev, ino: info.ino, size: Number(info.size) };
+  return { mimeType: media.mimeType, canonicalPath, dev: info.dev, ino: info.ino, size: Number(info.size) };
 }
 
 export class WorkspaceLocations {
   constructor(private readonly home: string, private readonly desktop: WorkspaceDesktopServices = {},
     private readonly privateRoot = join(home, "private")) {}
 
-  private async target(params: Record<string, unknown>, reveal: boolean) {
+  private async target(params: Record<string, unknown>, action: "file" | "trash" | "reveal") {
     if (Object.keys(params).some(key => key !== "workspaceId" && key !== "relativePath"))
       throw invalidArgument("Unexpected workspace location parameter.");
     let id: string;
     try { id = checkId(params.workspaceId); } catch { throw invalidArgument("Invalid workspace ID."); }
+    const reveal = action === "reveal";
     const relativePath = workspaceRelativePath(params.relativePath, reveal);
     const registration = await registeredWorkspace(this.home, id);
     const root = await realpath(registration.rootPath).catch(error => {
@@ -87,8 +97,14 @@ export class WorkspaceLocations {
       { code: DETAIL_CODES.WORKSPACE_NOT_FOUND, workspaceId: id });
 
     const target = await inspectWorkspacePath(root, relativePath, reveal);
+    if (action === "file") {
+      const mounts = await Promise.all((workspace.mountedPaths ?? []).map(canonicalSandboxPath));
+      if (mounts.some(path => isPathWithin(path, target.path)))
+        throw forbidden("Path belongs to a mounted workspace location.", { workspaceId: id });
+    }
     for (const other of await otherWorkspaceLocations(this.home, id, !reveal)) {
-      if ([other.root, ...other.repositories].some(path => overlap(path, target.path)))
+      const paths = action === "file" ? workspaceLocationPaths(other) : [other.root, ...other.repositories];
+      if (paths.some(path => overlap(path, target.path)))
         throw forbidden("Path overlaps another registered workspace or repository.", { workspaceId: other.workspaceId });
     }
     const current = await registeredWorkspace(this.home, id);
@@ -98,7 +114,7 @@ export class WorkspaceLocations {
   }
 
   private async workspaceFile(params: Record<string, unknown>, headerBytes: number) {
-    const target = await this.target(params, false);
+    const target = await this.target(params, "file");
     if (target.relativePath.split("/").some(part => [".hikoo", ".git"].includes(part.toLowerCase())))
       throw forbidden("Workspace or Git internal paths are protected.");
     const expected = await lstat(target.path, { bigint: true }).catch(localFileError);
@@ -108,11 +124,8 @@ export class WorkspaceLocations {
   }
 
   private async localFile(params: Record<string, unknown>, headerBytes: number) {
-    const input = params.path;
-    if (Object.keys(params).some(key => key !== "path") || typeof input !== "string" || !isAbsolute(input) ||
-        /[\x00-\x1f\x7f-\x9f]/u.test(input) || normalize(input) !== input || resolve(input) !== input) {
-      throw invalidArgument("Expected a normalized absolute local file path.");
-    }
+    if (Object.keys(params).some(key => key !== "path")) throw invalidArgument("Unexpected local file location parameter.");
+    const input = resolveLocalFilePath(params.path);
     const original = await lstat(input, { bigint: true }).catch(localFileError);
     if (original.isSymbolicLink()) throw forbidden("Local file links are protected.");
     const path = await realpath(input).catch(localFileError);
@@ -121,14 +134,14 @@ export class WorkspaceLocations {
     return { path, ...await inspectFile(path, original, headerBytes) };
   }
 
-  async workspaceMedia(params: Record<string, unknown>, ownerPluginId: string) {
+  async workspaceMedia(params: Record<string, unknown>) {
     const target = await this.workspaceFile(params, LOCAL_MEDIA_HEADER_BYTES);
-    return mediaTarget(target.path, ownerPluginId, target.info, target.header);
+    return mediaTarget(target.path, target.info, target.header);
   }
 
-  async localMedia(params: Record<string, unknown>, ownerPluginId: string) {
+  async localMedia(params: Record<string, unknown>) {
     const { path, info, header } = await this.localFile(params, LOCAL_MEDIA_HEADER_BYTES);
-    return mediaTarget(path, ownerPluginId, info, header);
+    return mediaTarget(path, info, header);
   }
 
   private async desktopFileAction<K extends "opened" | "revealed">(method: string, params: Record<string, unknown>, key: K) {
@@ -143,9 +156,10 @@ export class WorkspaceLocations {
   }
 
   async openWorkspace(params: Record<string, unknown>) {
-    const { path, root, relativePath, identity, header } = await this.workspaceFile(params, 16);
+    const { path, root, relativePath, identity, info, header } = await this.workspaceFile(params, 16);
     assertSafeSystemOpen(path, header);
-    return this.desktopFileAction("shell.openWorkspaceFile", { path, root, relativePath, identity }, "opened");
+    return this.desktopFileAction("shell.openWorkspaceFile",
+      { path, root, relativePath, identity, dev: String(info.dev), ino: String(info.ino) }, "opened");
   }
 
   async openLocal(params: Record<string, unknown>) {
@@ -164,7 +178,7 @@ export class WorkspaceLocations {
         (caller.callerKind !== "plugin" || caller.callerId !== "hikoo.library-of-ai")) {
       throw forbidden("Only the workspace plugin or host may move workspace files to Trash.");
     }
-    const { path, root, relativePath, identity } = await this.target(params, false);
+    const { path, root, relativePath, identity } = await this.target(params, "trash");
     await verifyWorkspacePath(root, relativePath, identity);
     const shell = this.desktop.shellPeers?.()[0];
     try {
@@ -196,7 +210,7 @@ export class WorkspaceLocations {
   }
 
   async reveal(params: Record<string, unknown>) {
-    const { path, root, relativePath, identity } = await this.target(params, true);
+    const { path, root, relativePath, identity } = await this.target(params, "reveal");
     await verifyWorkspacePath(root, relativePath, identity);
     if (isExternalOpenDisabled()) return this.desktopFileAction("shell.revealInFileManager",
       { path, root, relativePath, identity }, "revealed");

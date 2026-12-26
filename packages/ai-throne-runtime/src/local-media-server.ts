@@ -4,7 +4,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { pipeline } from "node:stream/promises";
-import { DETAIL_CODES, notSupported, type DetectedLocalMedia, type LocalMediaStreamResponse } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, notSupported, type LocalMediaMimeType, type LocalMediaStreamResponse } from "@hikoo-core/ai-law-contracts";
 
 const TTL_MS = 15 * 60_000;
 const MAX_LIFETIME_MS = 2 * 60 * 60_000;
@@ -12,12 +12,12 @@ const MAX_GRANTS = 256;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 export const LOCAL_FILE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
-interface MediaTarget extends DetectedLocalMedia {
+interface MediaTarget {
   canonicalPath: string;
   dev: bigint;
   ino: bigint;
   size: number;
-  ownerPluginId: string;
+  mimeType: LocalMediaMimeType;
   workspaceId?: string;
 }
 

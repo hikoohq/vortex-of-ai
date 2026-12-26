@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DETAIL_CODES, type LocalMediaStreamResponse, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
-import { createWorkspace, removeResource } from "@hikoo-core/ai-scroll-spec";
+import { createWorkspace, readWorkspaceFile, removeResource, writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { LocalMediaServer } from "../local-media-server.js";
+import { resolveLocalFilePath, WorkspaceLocations } from "../workspace-locations.js";
 import { setTestEnv } from "./daemon-fixture.js";
 import { host, setupSessions, written } from "./session-fixture.js";
 
@@ -29,7 +30,7 @@ test("a workspace revocation also cancels a grant waiting on file validation", a
   const validate = new Promise<void>(resolve => { finish = resolve; });
   const pending = server.issueWorkspace("project", async () => {
     await validate;
-    return { canonicalPath: "", dev: 0n, ino: 0n, size: 0, mimeType: "audio/flac", kind: "audio", ownerPluginId: "host" };
+    return { canonicalPath: "", dev: 0n, ino: 0n, size: 0, mimeType: "audio/flac" };
   });
   server.revokeWorkspace("project");
   finish();
@@ -39,7 +40,7 @@ test("a workspace revocation also cancels a grant waiting on file validation", a
 test("disposing the media server cancels a grant waiting for the listener", async () => {
   const server = new LocalMediaServer();
   const pending = server.issue({ canonicalPath: "", dev: 0n, ino: 0n, size: 0,
-    mimeType: "audio/flac", kind: "audio", ownerPluginId: "host" });
+    mimeType: "audio/flac" });
   const disposal = server.dispose();
   await assert.rejects(pending, openUnavailable);
   await disposal;
@@ -183,6 +184,72 @@ test("media authority confines paths, rejects leaf links and gates remote caller
   ] as const) await assert.rejects(core(method, input, remote), error);
 });
 
+test("workspace streaming and opening protect mount paths registered by either workspace", async t => {
+  const f = await fixture(t);
+  setTestEnv(t, "HIKOO_DISABLE_EXTERNAL_OPEN", "1");
+  const otherRoot = join(f.root, "other");
+  const ownName = "本区 挂载", otherName = "他区 挂载";
+  const ownMount = join(f.workspace, ownName), otherMount = join(f.workspace, otherName);
+  const ownAlias = join(f.root, "own-mount-alias"), otherAlias = join(f.root, "other-mount-alias");
+  for (const directory of [otherRoot, ownMount, otherMount]) await mkdir(directory);
+  await symlink(ownMount, ownAlias, "junction");
+  await symlink(otherMount, otherAlias, "junction");
+  await writeWorkspaceFile(f.workspace, { ...(await readWorkspaceFile(f.workspace))!, mountedPaths: [ownAlias] });
+  await createWorkspace(f.home, { id: "other", name: "Other", rootPath: otherRoot, repos: [], mountedPaths: [otherAlias] });
+  for (const directory of [ownMount, otherMount]) await writeFile(join(directory, name), mp4);
+  const attempts = [ownName, otherName].flatMap(mount => ["media.issueWorkspaceStream", "locations.openWorkspaceFile"]
+    .map(method => ({ method, relativePath: mount + "/" + name })));
+  const results = await Promise.allSettled(attempts.map(({ method, relativePath }) =>
+    f.core(method, { ...workspaceInput, relativePath }, library)));
+  assert.deepEqual(results.map((result, index) => ({ ...attempts[index],
+    outcome: result.status === "rejected" ? result.reason.code : result.status })),
+  attempts.map(attempt => ({ ...attempt, outcome: "FORBIDDEN" })));
+
+  const path = join(f.workspace, name);
+  await writeFile(path, mp4);
+  const { streamUrl } = await f.core<LocalMediaStreamResponse>("media.issueWorkspaceStream", workspaceInput, library);
+  assert.equal((await requestMedia(streamUrl)).status, 200);
+  const { dev, ino } = await lstat(path, { bigint: true });
+  const dispatch = t.mock.fn(async <T>(method: string, params?: Record<string, unknown>): Promise<T> => {
+    assert.equal(method, "shell.openWorkspaceFile");
+    assert.equal(params?.path, path);
+    assert.equal(params?.dev, String(dev));
+    assert.equal(params?.ino, String(ino));
+    assert.equal(params?.suppressOpen, true);
+    return { opened: true } as T;
+  });
+  const locations = new WorkspaceLocations(f.home, { shellPeers: () => [{ call: dispatch }] }, f.privateRoot);
+  assert.deepEqual(await locations.openWorkspace(workspaceInput), { opened: true });
+  assert.equal(dispatch.mock.callCount(), 1);
+});
+
+test("local file actions accept platform path separators and reject traversal and leaf links", async t => {
+  const f = await fixture(t);
+  setTestEnv(t, "HIKOO_DISABLE_EXTERNAL_OPEN", "1");
+  const path = join(f.workspace, name);
+  const link = join(f.workspace, "别名.mp4");
+  await writeFile(path, mp4);
+  await symlink(path, link, "file");
+  const raw = (file: string) => process.platform === "win32"
+    ? join(tmpdir(), basename(f.root), "workspace").replaceAll("\\", "/") + "/" + file
+    : `${tmpdir()}//${basename(f.root)}/workspace//${file}`;
+  const { streamUrl } = await f.core<LocalMediaStreamResponse>("media.issueLocalFileStream", { path: raw(name) }, written);
+  assert.equal((await requestMedia(streamUrl)).status, 200);
+  assert.deepEqual(await f.core("locations.openLocalFile", { path: raw(name) }, written), { opened: true });
+  assert.deepEqual(await f.core("locations.revealLocalFile", { path: raw(name) }, written), { revealed: true });
+  await assert.rejects(f.core("locations.openLocalFile", { path: raw("child/../" + name) }, written),
+    { code: "INVALID_ARGUMENT" });
+  await assert.rejects(f.core("locations.openLocalFile", { path: raw("别名.mp4") }, written), forbidden);
+  await assert.rejects(f.core("media.issueLocalFileStream", { path: raw("别名.mp4") }, written), forbidden);
+});
+
+test("Windows file URI paths accept forward slashes and reject either form of traversal separator", () => {
+  assert.equal(resolveLocalFilePath("C:/Users/本机/影片 # %.mp4", "win32"), "C:\\Users\\本机\\影片 # %.mp4");
+  for (const path of ["C:/Users/../movie.mp4", "C:\\Users\\..\\movie.mp4", "C:movie.mp4", "C:/clip\x00.mp4"]) {
+    assert.throws(() => resolveLocalFilePath(path, "win32"), { code: "INVALID_ARGUMENT" });
+  }
+});
+
 test("file substitution and workspace lifecycle changes revoke already-issued streams", async t => {
   const f = await fixture(t);
   const path = join(f.workspace, name);
@@ -297,8 +364,7 @@ test("grants expire, respect the lifetime cap and LRU limit, and close the liste
   const path = join(f.workspace, name);
   await writeFile(path, mp4);
   const { dev, ino, size } = await lstat(path, { bigint: true });
-  const media = { canonicalPath: path, dev, ino, size: Number(size), mimeType: "video/mp4", kind: "video",
-    ownerPluginId: written.callerId } as const;
+  const media = { canonicalPath: path, dev, ino, size: Number(size), mimeType: "video/mp4" } as const;
   let now = 0;
   const server = new LocalMediaServer(() => now);
   t.after(() => server.dispose());

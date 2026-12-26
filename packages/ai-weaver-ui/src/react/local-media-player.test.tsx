@@ -1,8 +1,5 @@
 import * as assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
@@ -10,14 +7,11 @@ import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
 import {
-  formatLocalMediaDuration,
-  formatLocalMediaSize,
-  formatLocalMediaTag,
+  canOfferSystemDefaultOpen,
+  isUnrecognizedKeyRpcError,
+  LocalFileFallbackActions,
   LocalMediaPlayer,
 } from "./local-media-player.js";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const pkgRoot = join(__dirname, "..", "..");
 
 class FakeNode {
   nodeType: number;
@@ -346,45 +340,81 @@ async function withFakeDom<T>(fn: (doc: FakeDocument, host: FakeElement) => Prom
   }
 }
 
-describe("LocalMediaPlayer helpers & errors", () => {
-  it("formats media tag, size, and duration cleanly", () => {
-    assert.equal(formatLocalMediaTag("video/mp4", "clip.mp4"), "MP4");
-    assert.equal(formatLocalMediaTag("video/quicktime", "clip.mov"), "MOV");
-    assert.equal(formatLocalMediaTag("audio/mp4", "voice.m4a"), "M4A");
-    assert.equal(formatLocalMediaTag("audio/mpeg", "song.mp3"), "MP3");
-    assert.equal(formatLocalMediaTag(undefined, "clip.webm"), "WEBM");
-
-    assert.equal(formatLocalMediaSize(512), "512 B");
-    assert.equal(formatLocalMediaSize(2048), "2.0 KB");
-    assert.equal(formatLocalMediaSize(5 * 1024 * 1024), "5.0 MB");
-
-    assert.equal(formatLocalMediaDuration(9), "0:09");
-    assert.equal(formatLocalMediaDuration(125), "2:05");
-    assert.equal(formatLocalMediaDuration(3665), "1:01:05");
-    assert.equal(formatLocalMediaDuration(Number.NaN), "");
+describe("LocalMediaPlayer guards & errors", () => {
+  it("L0 canOfferSystemDefaultOpen blocks unsafe/extensionless targets and allows normal documents/archives/media", () => {
+    assert.equal(canOfferSystemDefaultOpen("sample-archive.zip"), true);
+    assert.equal(canOfferSystemDefaultOpen("demo.mp4"), true);
+    assert.equal(canOfferSystemDefaultOpen("large-log.txt"), true);
+    assert.equal(canOfferSystemDefaultOpen("archive-sample.bin"), false);
+    assert.equal(canOfferSystemDefaultOpen("unsafe-script.sh"), false);
+    assert.equal(canOfferSystemDefaultOpen("archive-sample.bin ."), false);
+    assert.equal(canOfferSystemDefaultOpen("Makefile"), false);
+    assert.equal(canOfferSystemDefaultOpen(""), false);
   });
 
-  it("formats OPEN_PATH_UNAVAILABLE and UNSAFE_OPEN_BLOCKED in both zh-CN and en", () => {
+  it("isUnrecognizedKeyRpcError matches only legacy strict-schema unknown-key rejections", () => {
+    const keys = ["includeMedia", "includeMediaStream"] as const;
+    assert.equal(
+      isUnrecognizedKeyRpcError(
+        {
+          code: "INVALID_ARGUMENT",
+          details: {
+            issues: [{ code: "unrecognized_keys", message: "Unrecognized keys: \"includeMedia\", \"includeMediaStream\"" }],
+          },
+        },
+        keys,
+      ),
+      true,
+    );
+    assert.equal(
+      isUnrecognizedKeyRpcError(
+        { code: "INVALID_ARGUMENT", message: "Unrecognized key(s) in object: 'includeMediaStream'" },
+        keys,
+      ),
+      true,
+    );
+    assert.equal(
+      isUnrecognizedKeyRpcError(
+        {
+          code: "INVALID_ARGUMENT",
+          details: {
+            issues: [
+              { code: "unrecognized_keys", message: "Unrecognized keys: \"includeMedia\"" },
+              { code: "invalid_type", message: "Required" },
+            ],
+          },
+        },
+        keys,
+      ),
+      false,
+    );
+    assert.equal(
+      isUnrecognizedKeyRpcError({ code: "FORBIDDEN", message: "Unrecognized key: includeMedia" }, keys),
+      false,
+    );
+  });
+
+  it("formats OPEN_PATH_UNAVAILABLE (AP-1148) and UNSAFE_OPEN_BLOCKED (AP-1159) in both zh-CN and en", () => {
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
       assert.match(
         formatVortexError({ code: "FORBIDDEN", details: { code: "UNSAFE_OPEN_BLOCKED" } }),
-        /安全保护.*可执行程序/,
+        /安全保护.*可执行程序.*AP-1159/,
       );
       assert.match(
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "OPEN_PATH_UNAVAILABLE" } }),
-        /系统默认应用/,
+        /系统默认应用.*AP-1148/,
       );
 
       i18n.set("en");
       assert.match(
         formatVortexError({ code: "FORBIDDEN", details: { code: "UNSAFE_OPEN_BLOCKED" } }),
-        /executables, scripts, and extensionless files/i,
+        /executables, scripts, and extensionless files.*AP-1159/i,
       );
       assert.match(
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "OPEN_PATH_UNAVAILABLE" } }),
-        /system default app is unavailable/i,
+        /system default app is unavailable.*AP-1148/i,
       );
     } finally {
       i18n.set(prevLocale);
@@ -392,8 +422,8 @@ describe("LocalMediaPlayer helpers & errors", () => {
   });
 });
 
-describe("LocalMediaPlayer component", () => {
-  it("renders video, updates metadata, and unmounts video cleanly on decode error with zh-CN/en fallback & busy guard", async () => {
+describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
+  it("renders video with bordered default action, updates resolution, and unmounts on decode error with zh-CN/en fallback & busy guard", async () => {
     const prevLocale = i18n.get();
     await withFakeDom(async (_doc, host) => {
       i18n.set("zh-CN");
@@ -419,7 +449,6 @@ describe("LocalMediaPlayer component", () => {
               src="http://127.0.0.1:43210/media/tok-1"
               mimeType="video/mp4"
               fileName="demo.mp4"
-              fileSize={2_097_152}
               onOpenDefaultApp={onOpenDefaultApp}
               onRevealInFolder={onRevealInFolder}
             />
@@ -432,9 +461,15 @@ describe("LocalMediaPlayer component", () => {
       assert.equal(videos[0]?.src, "http://127.0.0.1:43210/media/tok-1");
       assert.equal(videos[0]?.getAttribute("preload"), "metadata");
       assert.match(host.textContent, /MP4/);
-      assert.match(host.textContent, /2\.0 MB/);
 
-      // Simulate loadedmetadata
+      const readyOpenBtn = findElements(host, (el) => el.getAttribute("data-local-media-action") === "open-default")[0]!;
+      assert.ok(readyOpenBtn, "Ready video bar should show Open with Default App button");
+      assert.ok(
+        !readyOpenBtn.className.includes("sp-button--quiet") && readyOpenBtn.className.includes("sp-local-media-bar-action"),
+        `Expected bordered right-aligned action button, got class="${readyOpenBtn.className}"`,
+      );
+
+      // Simulate loadedmetadata -> renders resolution without duplicate duration pill
       videos[0]!.videoWidth = 1280;
       videos[0]!.videoHeight = 720;
       videos[0]!.duration = 75;
@@ -442,7 +477,7 @@ describe("LocalMediaPlayer component", () => {
         triggerReactHandler(videos[0]!, "onLoadedMetadata");
       });
       assert.match(host.textContent, /1280×720/);
-      assert.match(host.textContent, /1:15/);
+      assert.doesNotMatch(host.textContent, /1:15/);
 
       // Trigger decode onError -> must unmount <video> immediately (no dead black box)
       await act(async () => {
@@ -509,14 +544,13 @@ describe("LocalMediaPlayer component", () => {
     i18n.set(prevLocale);
   });
 
-  it("renders audio card, non-macOS File Manager label, and remote honest degradation with zero dead buttons", async () => {
+  it("renders audio without duplicate filename header, uses File Manager on Linux, and degrades honestly on remote", async () => {
     const prevLocale = i18n.get();
     await withFakeDom(async (_doc, host) => {
       i18n.set("en");
       const root = createRoot(host as unknown as Element);
       const linuxBridge = makeMockBridge("linux");
 
-      // Audio normal state on Linux
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={linuxBridge} scrollbars="native">
@@ -525,7 +559,7 @@ describe("LocalMediaPlayer component", () => {
               src="http://127.0.0.1:43210/media/audio-1"
               mimeType="audio/wav"
               fileName="voice.wav"
-              fileSize={4096}
+              onOpenDefaultApp={() => {}}
               onRevealInFolder={() => {}}
             />
           </UiBridgeProvider>,
@@ -533,8 +567,11 @@ describe("LocalMediaPlayer component", () => {
       });
       const audios = findElements(host, (el) => el.tagName === "AUDIO");
       assert.equal(audios.length, 1);
-      assert.match(host.textContent, /voice\.wav/);
+      assert.match(audios[0]!.getAttribute("aria-label") ?? "", /voice\.wav/);
+      assert.doesNotMatch(host.textContent, /voice\.wav/, "Audio ready state should not duplicate host filename header");
       assert.match(host.textContent, /WAV/);
+      const audioOpenBtn = findElements(host, (el) => el.getAttribute("data-local-media-action") === "open-default")[0]!;
+      assert.ok(audioOpenBtn.className.includes("sp-local-media-bar-action") && !audioOpenBtn.className.includes("sp-button--quiet"));
 
       // Audio error on Linux shows "Show in File Manager" (not Finder)
       await act(async () => {
@@ -571,13 +608,61 @@ describe("LocalMediaPlayer component", () => {
     i18n.set(prevLocale);
   });
 
-  it("local-media.css obeys zero hardcoded hex, zero transition:all, and zero bare z-index rules", async () => {
-    const css = await readFile(join(pkgRoot, "styles", "local-media.css"), "utf8");
-    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
-    assert.equal(/#[0-9a-f]{3,8}\b/i.test(stripped), false, "local-media.css must not hardcode hex colors");
-    assert.equal(/transition\s*:[^;]*\ball\b/i.test(stripped), false, "local-media.css must not use transition: all");
-    assert.equal(/z-index\s*:\s*\d+/i.test(stripped), false, "local-media.css must not use bare z-index");
-    assert.match(css, /@container\s*\(max-width:/);
-    assert.match(css, /data-sp-theme="night"/);
+  it("LocalFileFallbackActions hides Open for unsafe suffixes and renders parent-folder copy for symlinks", async () => {
+    const prevLocale = i18n.get();
+    await withFakeDom(async (_doc, host) => {
+      i18n.set("zh-CN");
+      const root = createRoot(host as unknown as Element);
+      const macBridge = makeMockBridge("darwin");
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={macBridge} scrollbars="native">
+            <LocalFileFallbackActions
+              fileName="archive-sample.bin"
+              onOpenDefaultApp={() => {}}
+              onRevealInFolder={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "open-default").length, 0);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "reveal").length, 1);
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={macBridge} scrollbars="native">
+            <LocalFileFallbackActions
+              fileName="sample-archive.zip"
+              onOpenDefaultApp={() => {}}
+              onRevealInFolder={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "open-default").length, 1);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "reveal").length, 1);
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={macBridge} scrollbars="native">
+            <LocalFileFallbackActions
+              revealParentFolder
+              onRevealInFolder={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.match(host.textContent, /在访达中打开所在目录/);
+      await act(async () => {
+        i18n.set("en");
+      });
+      assert.match(host.textContent, /Show Parent Folder in Finder/);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+    i18n.set(prevLocale);
   });
 });

@@ -1,8 +1,138 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isUnsafeSystemOpenTarget } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { isMacShortcutPlatform } from "../quick-switch-shortcut.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
+
+const EMPTY_HEADER = new Uint8Array(0);
+
+/** L0 UI pre-check matching the backend extension/extensionless guard so blocked types never render a dead Open CTA. */
+export function canOfferSystemDefaultOpen(fileNameOrPath?: string): boolean {
+  const name = fileNameOrPath?.trim();
+  if (!name) return false;
+  return !isUnsafeSystemOpenTarget(name, EMPTY_HEADER);
+}
+
+/** Detects legacy strict-schema INVALID_ARGUMENT rejections caused solely by newly added optional keys. */
+export function isUnrecognizedKeyRpcError(error: unknown, expectedKeys: readonly string[]): boolean {
+  if (!error || typeof error !== "object" || expectedKeys.length === 0) return false;
+  const err = error as {
+    code?: unknown;
+    message?: unknown;
+    details?: { issues?: unknown };
+  };
+  if (err.code !== "INVALID_ARGUMENT") return false;
+  const matchesExpected = (text: string) => expectedKeys.some((key) => text.includes(key));
+  const issues = Array.isArray(err.details?.issues) ? err.details.issues : [];
+  if (issues.length > 0) {
+    return issues.every((issue) => {
+      if (!issue || typeof issue !== "object") return false;
+      const item = issue as { code?: unknown; message?: unknown; keys?: unknown };
+      if (item.code !== "unrecognized_keys") return false;
+      if (Array.isArray(item.keys)) {
+        return item.keys.length > 0 && item.keys.every((k) => typeof k === "string" && expectedKeys.includes(k));
+      }
+      return typeof item.message === "string" && matchesExpected(item.message);
+    });
+  }
+  return typeof err.message === "string" && /unrecognized key/i.test(err.message) && matchesExpected(err.message);
+}
+
+function useGuardedAsyncAction(fn?: () => void | Promise<void>): [boolean, () => Promise<void>] {
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const run = useCallback(async () => {
+    if (!fn || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      await fn();
+    } catch {
+      // Caller reports user-facing error; avoid unhandled rejection inside button handler.
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [fn]);
+
+  return [busy, run];
+}
+
+export interface LocalFileFallbackActionsProps {
+  /** File name or path used for L0 unsafe-suffix filtering before showing "Open with Default App". */
+  fileName?: string;
+  onOpenDefaultApp?: () => void | Promise<void>;
+  onRevealInFolder?: () => void | Promise<void>;
+  /** When true (e.g. symlink cards), reveals the checked parent directory with matching copy. */
+  revealParentFolder?: boolean;
+  className?: string;
+}
+
+export function LocalFileFallbackActions({
+  fileName,
+  onOpenDefaultApp,
+  onRevealInFolder,
+  revealParentFolder = false,
+  className = "",
+}: LocalFileFallbackActionsProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const [opening, runOpen] = useGuardedAsyncAction(onOpenDefaultApp);
+  const [revealing, runReveal] = useGuardedAsyncAction(onRevealInFolder);
+
+  const allowOpen = Boolean(onOpenDefaultApp) && (fileName === undefined || canOfferSystemDefaultOpen(fileName));
+  const allowReveal = Boolean(onRevealInFolder);
+  if (!allowOpen && !allowReveal) return null;
+
+  const isMac = isMacShortcutPlatform(bridge?.platform);
+  const openLabel = opening
+    ? tr("shared.localMedia.opening", "正在打开…")
+    : tr("shared.localMedia.openDefaultApp", "用系统默认应用打开");
+  const revealLabel = revealParentFolder
+    ? isMac
+      ? tr("shared.localMedia.revealParentFinder", "在访达中打开所在目录")
+      : tr("shared.localMedia.revealParentFileManager", "在文件管理器中打开所在目录")
+    : isMac
+      ? tr("shared.localMedia.revealFinder", "在访达中显示")
+      : tr("shared.localMedia.revealFileManager", "在文件管理器中显示");
+
+  return (
+    <div className={`sp-local-media-actions${className ? ` ${className}` : ""}`}>
+      {allowOpen && (
+        <Button
+          size="small"
+          variant="primary"
+          busy={opening}
+          data-local-media-action="open-default"
+          onClick={() => void runOpen()}
+        >
+          {openLabel}
+        </Button>
+      )}
+      {allowReveal && (
+        <Button
+          size="small"
+          variant={allowOpen ? "default" : "primary"}
+          busy={revealing}
+          data-local-media-action="reveal"
+          onClick={() => void runReveal()}
+        >
+          {revealLabel}
+        </Button>
+      )}
+    </div>
+  );
+}
 
 export interface LocalMediaPlayerProps {
   kind: "video" | "audio";
@@ -10,7 +140,6 @@ export interface LocalMediaPlayerProps {
   src?: string | null;
   mimeType?: string;
   fileName: string;
-  fileSize?: number;
   /** 远端节点或当前壳不支持流预览时的诚实降级原因 */
   unavailableReason?: "remote" | "unsupported";
   /** 仅桌面本机环境可用时传入；未传入时不渲染对应按钮（零死按钮） */
@@ -30,7 +159,7 @@ const MIME_TAG_LABELS: Readonly<Record<string, string>> = {
   "audio/flac": "FLAC",
 };
 
-export function formatLocalMediaTag(mimeType?: string, fileName?: string): string {
+function formatLocalMediaTag(mimeType?: string, fileName?: string): string {
   const normalizedMime = mimeType?.trim().toLowerCase();
   if (normalizedMime && MIME_TAG_LABELS[normalizedMime]) {
     return MIME_TAG_LABELS[normalizedMime];
@@ -43,24 +172,6 @@ export function formatLocalMediaTag(mimeType?: string, fileName?: string): strin
     }
   }
   return normalizedMime ? normalizedMime.toUpperCase() : "";
-}
-
-export function formatLocalMediaSize(bytes?: number): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-export function formatLocalMediaDuration(seconds?: number | null): string {
-  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
-  const total = Math.floor(seconds);
-  const hours = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
 }
 
 function MediaGlyph({ kind, warning = false }: { kind: "video" | "audio"; warning?: boolean }) {
@@ -88,10 +199,10 @@ function MediaGlyph({ kind, warning = false }: { kind: "video" | "audio"; warnin
   );
 }
 
-interface MediaMetaState {
+interface MediaDimensionsState {
   key: string;
-  dimensions: { width: number; height: number } | null;
-  duration: number | null;
+  width: number;
+  height: number;
 }
 
 export function LocalMediaPlayer({
@@ -99,113 +210,92 @@ export function LocalMediaPlayer({
   src,
   mimeType,
   fileName,
-  fileSize,
   unavailableReason,
   onOpenDefaultApp,
   onRevealInFolder,
   className = "",
 }: LocalMediaPlayerProps) {
   useUiLocale();
-  const bridge = useUiBridge();
 
   const normalizedSrc = typeof src === "string" && src.trim() ? src.trim() : "";
   const mediaKey = `${kind}\0${normalizedSrc}\0${fileName}`;
 
   const [errorForKey, setErrorForKey] = useState<string | null>(null);
-  const [metaState, setMetaState] = useState<MediaMetaState | null>(null);
-  const [openingDefault, setOpeningDefault] = useState(false);
-  const [revealing, setRevealing] = useState(false);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const [dimensionsState, setDimensionsState] = useState<MediaDimensionsState | null>(null);
+  const [openingDefault, handleOpenDefault] = useGuardedAsyncAction(onOpenDefaultApp);
 
   const decodeError = errorForKey === mediaKey;
-  const activeMeta = metaState?.key === mediaKey ? metaState : null;
+  const activeDimensions = dimensionsState?.key === mediaKey ? dimensionsState : null;
 
-  const isMac = isMacShortcutPlatform(bridge?.platform);
+  const canOfferOpen = Boolean(onOpenDefaultApp) && canOfferSystemDefaultOpen(fileName);
   const openLabel = openingDefault
     ? tr("shared.localMedia.opening", "正在打开…")
     : tr("shared.localMedia.openDefaultApp", "用系统默认应用打开");
-  const revealLabel = isMac
-    ? tr("shared.localMedia.revealFinder", "在访达中显示")
-    : tr("shared.localMedia.revealFileManager", "在文件管理器中显示");
-
-  const handleOpenDefault = useCallback(async () => {
-    if (!onOpenDefaultApp || openingDefault) return;
-    setOpeningDefault(true);
-    try {
-      await onOpenDefaultApp();
-    } catch {
-      // Caller reports user-facing error; avoid unhandled rejection inside button handler.
-    } finally {
-      if (mountedRef.current) setOpeningDefault(false);
-    }
-  }, [onOpenDefaultApp, openingDefault]);
-
-  const handleReveal = useCallback(async () => {
-    if (!onRevealInFolder || revealing) return;
-    setRevealing(true);
-    try {
-      await onRevealInFolder();
-    } catch {
-      // Caller reports user-facing error; avoid unhandled rejection inside button handler.
-    } finally {
-      if (mountedRef.current) setRevealing(false);
-    }
-  }, [onRevealInFolder, revealing]);
 
   const kindLabel =
     kind === "video"
       ? tr("shared.localMedia.videoLabel", "视频")
       : tr("shared.localMedia.audioLabel", "音频");
   const formatTag = formatLocalMediaTag(mimeType, fileName);
-  const sizeText = formatLocalMediaSize(fileSize);
-  const durationText = formatLocalMediaDuration(activeMeta?.duration);
-  const resolutionText = activeMeta?.dimensions
-    ? `${activeMeta.dimensions.width}×${activeMeta.dimensions.height}`
-    : "";
+  const resolutionText = activeDimensions ? `${activeDimensions.width}×${activeDimensions.height}` : "";
 
   const rootClass = `sp-local-media${className ? ` ${className}` : ""}`;
 
-  // 1) Remote or unavailable stream fallback — never mounts <video>/<audio> (0 failed requests)
-  if (unavailableReason === "remote" || unavailableReason === "unsupported" || !normalizedSrc) {
-    const isRemote = unavailableReason === "remote";
-    const showOpen = !isRemote && Boolean(onOpenDefaultApp);
-    const showReveal = !isRemote && Boolean(onRevealInFolder);
-    const hasActions = showOpen || showReveal;
+  // 1) Unified fallback state: remote / unsupported stream (never mounts <video>/<audio>) or codec decode failure
+  const isUnavailable = unavailableReason === "remote" || unavailableReason === "unsupported" || !normalizedSrc;
+  if (isUnavailable || decodeError) {
+    const state = isUnavailable
+      ? unavailableReason === "remote"
+        ? "remote"
+        : "unsupported"
+      : "error";
+    const isRemote = state === "remote";
+    const isError = state === "error";
+    const fallbackOpen = !isRemote && canOfferOpen ? onOpenDefaultApp : undefined;
+    const fallbackReveal = !isRemote ? onRevealInFolder : undefined;
+    const hasActions = Boolean(fallbackOpen || fallbackReveal);
     const title = isRemote
       ? tr("shared.localMedia.remoteUnavailableTitle", "当前为远端或网页环境，暂不支持本机音视频流")
-      : tr("shared.localMedia.unsupportedTitle", "当前环境暂不支持直接播放该音视频");
+      : isError
+        ? tr("shared.localMedia.decodeErrorTitle", "内置播放器暂不支持该编码格式")
+        : tr("shared.localMedia.unsupportedTitle", "当前环境暂不支持直接播放该音视频");
     const text = isRemote
       ? tr(
           "shared.localMedia.remoteUnavailableText",
           "出于安全隔离，本机音视频流预览与系统默认应用打开仅在桌面端本机运行时可用。",
         )
-      : hasActions
-        ? tr(
-            "shared.localMedia.unsupportedText",
-            "未能获取本地媒体流地址，可使用系统默认应用打开或在文件管理器中查看。",
-          )
-        : tr(
-            "shared.localMedia.unsupportedNoActionsText",
-            "未能获取该文件的本地媒体流地址，当前环境暂不支持直接播放。",
-          );
+      : isError
+        ? hasActions
+          ? tr(
+              "shared.localMedia.decodeErrorText",
+              "「{name}」使用了浏览器内置解码器暂不支持的编码或容器（如部分 H.265/HEVC 或特殊音轨），可使用系统默认应用直接播放。",
+              { name: fileName },
+            )
+          : tr(
+              "shared.localMedia.decodeErrorNoActionsText",
+              "「{name}」使用了浏览器内置解码器暂不支持的编码或容器，当前环境暂无法直接播放。",
+              { name: fileName },
+            )
+        : hasActions
+          ? tr(
+              "shared.localMedia.unsupportedText",
+              "未能获取本地媒体流地址，可使用系统默认应用打开或在文件管理器中查看。",
+            )
+          : tr(
+              "shared.localMedia.unsupportedNoActionsText",
+              "未能获取该文件的本地媒体流地址，当前环境暂不支持直接播放。",
+            );
 
     return (
       <div
         className={rootClass}
         data-local-media-player=""
         data-media-kind={kind}
-        data-media-state={isRemote ? "remote" : "unsupported"}
+        data-media-state={state}
       >
-        <div className="sp-local-media-fallback" role="status">
-          <div className="sp-local-media-icon-badge" aria-hidden="true">
-            <MediaGlyph kind={kind} />
+        <div className={`sp-local-media-fallback${isError ? " is-error" : ""}`} role="status">
+          <div className={`sp-local-media-icon-badge${isError ? " is-error" : ""}`} aria-hidden="true">
+            <MediaGlyph kind={kind} warning={isError} />
           </div>
           <div className="sp-local-media-fallback-copy">
             <h3 className="sp-local-media-fallback-title">{title}</h3>
@@ -214,108 +304,40 @@ export function LocalMediaPlayer({
           <div className="sp-local-media-pills">
             <span className="sp-local-media-pill">{kindLabel}</span>
             {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
-            {sizeText && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeText}</span>}
           </div>
-          {hasActions && (
-            <div className="sp-local-media-actions">
-              {showOpen && (
-                <Button
-                  size="small"
-                  variant="primary"
-                  busy={openingDefault}
-                  data-local-media-action="open-default"
-                  onClick={() => void handleOpenDefault()}
-                >
-                  {openLabel}
-                </Button>
-              )}
-              {showReveal && (
-                <Button
-                  size="small"
-                  variant={showOpen ? "default" : "primary"}
-                  busy={revealing}
-                  data-local-media-action="reveal"
-                  onClick={() => void handleReveal()}
-                >
-                  {revealLabel}
-                </Button>
-              )}
-            </div>
-          )}
+          <LocalFileFallbackActions
+            fileName={fileName}
+            onOpenDefaultApp={fallbackOpen}
+            onRevealInFolder={fallbackReveal}
+          />
         </div>
       </div>
     );
   }
 
-  // 2) Codec / decode failure fallback — unmounts <video>/<audio> immediately (no dead black frame)
-  if (decodeError) {
-    const hasActions = Boolean(onOpenDefaultApp || onRevealInFolder);
-    return (
-      <div
-        className={rootClass}
-        data-local-media-player=""
-        data-media-kind={kind}
-        data-media-state="error"
-      >
-        <div className="sp-local-media-fallback is-error" role="status">
-          <div className="sp-local-media-icon-badge is-error" aria-hidden="true">
-            <MediaGlyph kind={kind} warning />
-          </div>
-          <div className="sp-local-media-fallback-copy">
-            <h3 className="sp-local-media-fallback-title">
-              {tr("shared.localMedia.decodeErrorTitle", "内置播放器暂不支持该编码格式")}
-            </h3>
-            <p className="sp-local-media-fallback-text">
-              {hasActions
-                ? tr(
-                    "shared.localMedia.decodeErrorText",
-                    "「{name}」使用了浏览器内置解码器暂不支持的编码或容器（如部分 H.265/HEVC 或特殊音轨），可使用系统默认应用直接播放。",
-                    { name: fileName },
-                  )
-                : tr(
-                    "shared.localMedia.decodeErrorNoActionsText",
-                    "「{name}」使用了浏览器内置解码器暂不支持的编码或容器，当前环境暂无法直接播放。",
-                    { name: fileName },
-                  )}
-            </p>
-          </div>
-          <div className="sp-local-media-pills">
-            <span className="sp-local-media-pill">{kindLabel}</span>
-            {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
-            {sizeText && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeText}</span>}
-          </div>
-          {hasActions && (
-            <div className="sp-local-media-actions">
-              {onOpenDefaultApp && (
-                <Button
-                  size="small"
-                  variant="primary"
-                  busy={openingDefault}
-                  data-local-media-action="open-default"
-                  onClick={() => void handleOpenDefault()}
-                >
-                  {openLabel}
-                </Button>
-              )}
-              {onRevealInFolder && (
-                <Button
-                  size="small"
-                  variant={onOpenDefaultApp ? "default" : "primary"}
-                  busy={revealing}
-                  data-local-media-action="reveal"
-                  onClick={() => void handleReveal()}
-                >
-                  {revealLabel}
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
+  const readyBar = (
+    <div className="sp-local-media-bar">
+      <div className="sp-local-media-pills">
+        <span className="sp-local-media-pill">{kindLabel}</span>
+        {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
+        {resolutionText && <span className="sp-local-media-pill sp-local-media-pill--mono">{resolutionText}</span>}
       </div>
-    );
-  }
+      {canOfferOpen && (
+        <Button
+          size="small"
+          variant="default"
+          className="sp-local-media-bar-action"
+          busy={openingDefault}
+          data-local-media-action="open-default"
+          onClick={() => void handleOpenDefault()}
+        >
+          {openLabel}
+        </Button>
+      )}
+    </div>
+  );
 
-  // 3) Ready playback state
+  // 2) Ready playback state
   if (kind === "video") {
     return (
       <div
@@ -335,42 +357,14 @@ export function LocalMediaPlayer({
             aria-label={tr("shared.localMedia.videoAria", "视频播放器：{name}", { name: fileName })}
             onLoadedMetadata={(event) => {
               const el = event.currentTarget;
-              const dimensions =
-                el.videoWidth > 0 && el.videoHeight > 0
-                  ? { width: el.videoWidth, height: el.videoHeight }
-                  : null;
-              const duration =
-                Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
-              setMetaState({ key: mediaKey, dimensions, duration });
+              if (el.videoWidth > 0 && el.videoHeight > 0) {
+                setDimensionsState({ key: mediaKey, width: el.videoWidth, height: el.videoHeight });
+              }
             }}
             onError={() => setErrorForKey(mediaKey)}
           />
         </div>
-
-        <div className="sp-local-media-bar">
-          <div className="sp-local-media-pills">
-            <span className="sp-local-media-pill">{kindLabel}</span>
-            {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
-            {resolutionText && (
-              <span className="sp-local-media-pill sp-local-media-pill--mono">{resolutionText}</span>
-            )}
-            {durationText && (
-              <span className="sp-local-media-pill sp-local-media-pill--mono">{durationText}</span>
-            )}
-            {sizeText && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeText}</span>}
-          </div>
-          {onOpenDefaultApp && (
-            <Button
-              size="small"
-              variant="quiet"
-              busy={openingDefault}
-              data-local-media-action="open-default"
-              onClick={() => void handleOpenDefault()}
-            >
-              {openLabel}
-            </Button>
-          )}
-        </div>
+        {readyBar}
       </div>
     );
   }
@@ -383,25 +377,6 @@ export function LocalMediaPlayer({
       data-media-state="ready"
     >
       <div className="sp-local-media-audio-card">
-        <div className="sp-local-media-audio-head">
-          <div className="sp-local-media-icon-badge" aria-hidden="true">
-            <MediaGlyph kind="audio" />
-          </div>
-          <div className="sp-local-media-audio-info">
-            <div className="sp-local-media-audio-name" title={fileName}>
-              {fileName}
-            </div>
-            <div className="sp-local-media-pills">
-              <span className="sp-local-media-pill">{kindLabel}</span>
-              {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
-              {durationText && (
-                <span className="sp-local-media-pill sp-local-media-pill--mono">{durationText}</span>
-              )}
-              {sizeText && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeText}</span>}
-            </div>
-          </div>
-        </div>
-
         <audio
           key={normalizedSrc}
           className="sp-local-media-audio"
@@ -409,27 +384,9 @@ export function LocalMediaPlayer({
           preload="metadata"
           src={normalizedSrc}
           aria-label={tr("shared.localMedia.audioAria", "音频播放器：{name}", { name: fileName })}
-          onLoadedMetadata={(event) => {
-            const el = event.currentTarget;
-            const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
-            setMetaState({ key: mediaKey, dimensions: null, duration });
-          }}
           onError={() => setErrorForKey(mediaKey)}
         />
-
-        {onOpenDefaultApp && (
-          <div className="sp-local-media-audio-foot">
-            <Button
-              size="small"
-              variant="quiet"
-              busy={openingDefault}
-              data-local-media-action="open-default"
-              onClick={() => void handleOpenDefault()}
-            >
-              {openLabel}
-            </Button>
-          </div>
-        )}
+        {readyBar}
       </div>
     </div>
   );

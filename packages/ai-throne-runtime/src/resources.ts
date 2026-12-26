@@ -1586,13 +1586,13 @@ export class OpenResources {
   }
 
   plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>): PluginModule {
-    const localFileOnly = (handler: (p: Record<string, unknown>, caller: RpcCallContext) => unknown,
+    const localFileOnly = (handler: (p: Record<string, unknown>) => unknown,
       code?: Parameters<typeof assertLocalMediaConnection>[1]): RpcHandler =>
       (p, caller) => {
         assertLocalMediaConnection(caller, code);
         if (caller?.callerKind === "host" && caller.callerId === "secretary-delegate")
           throw forbidden("Local file actions are unavailable for secretary delegation.");
-        return handler(p, caller!);
+        return handler(p);
       };
     const baseHandlers = {
       ...this.network.methods(),
@@ -1750,10 +1750,9 @@ export class OpenResources {
       "locations.openWorkspaceFile": localFileOnly(p => this.workspaceLocations.openWorkspace(p)),
       "locations.openLocalFile": localFileOnly(p => this.workspaceLocations.openLocal(p)),
       "locations.revealLocalFile": localFileOnly(p => this.workspaceLocations.revealLocal(p), DETAIL_CODES.REVEAL_UNAVAILABLE),
-      "media.issueWorkspaceStream": localFileOnly((p, c) => this.localMedia.issueWorkspace(rpcString(p.workspaceId, "workspaceId"),
-        () => this.workspaceLocations.workspaceMedia(p, c.callerId))),
-      "media.issueLocalFileStream": localFileOnly(async (p, c) =>
-        this.localMedia.issue(await this.workspaceLocations.localMedia(p, c.callerId))),
+      "media.issueWorkspaceStream": localFileOnly(p => this.localMedia.issueWorkspace(rpcString(p.workspaceId, "workspaceId"),
+        () => this.workspaceLocations.workspaceMedia(p))),
+      "media.issueLocalFileStream": localFileOnly(async p => this.localMedia.issue(await this.workspaceLocations.localMedia(p))),
       "browsers.open": (p) => this.locations.openBrowser(p),
       "mcp.preview": (p) => this.preview(p.mcpId, p.harnessId),
       "mcp.confirm": async (p) => {
