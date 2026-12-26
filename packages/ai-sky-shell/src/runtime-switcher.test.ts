@@ -10,13 +10,14 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  errorRef, MOBILE_DEVICE_REVOKED_CLOSE, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
+  errorRef, HOST_PREFERENCES_CHANGED_EVENT, MOBILE_DEVICE_REVOKED_CLOSE, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT,
+  resolveNodeColorSlot, SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
   type BoundHostProfile, type MutualPairingAccept, type MutualPairingOffer, type PairedRemoteNodeSnapshot,
-  type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type RuntimeTargetSnapshot, type ShellRuntimeState,
+  type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type RuntimeTargetSnapshot, type ShellRuntimeState, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { RemoteThroneClient, servicePaths, startThroneDaemon, ThroneClient } from "@hikoo-core/ai-throne-runtime";
 import { generateMobileSigningKey, MobileWebSocket, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
-import { PreferencesStore } from "./preferences.js";
+import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import type { SkyThrone } from "./plugin-page.js";
 import { RuntimeSwitcher } from "./runtime-switcher.js";
 
@@ -234,9 +235,9 @@ async function daemonNodes(t: TestContext) {
         { privateNet: ["ws://127.0.0.1:" + status.port + "/hikoo/v1"] });
     };
     const userDataDir = join(alias, "Desktop Data");
-    const startRuntime = () => {
+    const startRuntime = (localPreferences = new PreferencesStore()) => {
       const runtime = new RuntimeSwitcher({ userDataDir, hikooHome: home, local: client,
-        localPreferences: new PreferencesStore(), powerSaveBlocker: false, beforeSwitch() {} });
+        localPreferences, powerSaveBlocker: false, beforeSwitch() {} });
       runtimes.push(runtime);
       return runtime;
     };
@@ -244,6 +245,307 @@ async function daemonNodes(t: TestContext) {
   }
   return launch;
 }
+
+function waitForPreferences(runtime: RuntimeSwitcher, predicate: (prefs: UiPreferences) => boolean) {
+  const current = runtime.preferences.get();
+  if (predicate(current)) return Promise.resolve(current);
+  return new Promise<UiPreferences>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error("Timed out waiting for runtime preferences."));
+    }, 5_000);
+    const off = runtime.onPreferences(prefs => {
+      if (!predicate(prefs)) return;
+      clearTimeout(timer);
+      off();
+      resolve(prefs);
+    });
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function mockPreferenceRuntime(t: TestContext, localPreferences: PreferencesStore,
+  request: (connection: number, method: string, params: Partial<UiPreferences>) => Promise<Partial<UiPreferences>>) {
+  const root = await mkdtemp(join(tmpdir(), "runtime preferences "));
+  const key = generateMobileSigningKey();
+  const encoded = key.export({ format: "der", type: "pkcs8" }).toString("base64");
+  const hostSigningPublicKey = mobilePublicKey(generateMobileSigningKey());
+  const hostId = mobileIdentityId("host", hostSigningPublicKey);
+  const binding: BoundHostProfile = {
+    hostId, hostSigningPublicKey, hostAlias: "B", deviceId: mobileIdentityId("dev", mobilePublicKey(key)),
+    pairedAt: "2026-01-01T00:00:00.000Z", endpoints: { lan: [], privateNet: [] },
+  };
+  const local: SkyThrone = {
+    listPlugins: () => [], listCapabilities: () => [], getPluginManifest: () => undefined, getPluginBaseDir: () => undefined,
+    call: async (_plugin, method) => {
+      if (method === "remote.nodes.list") return { bindings: [binding], legacyImported: true };
+      if (method === "remote.client.ensureKey") return { key: encoded };
+    },
+    callCapability: async () => undefined,
+  };
+  const links: Array<{ emit(prefs: Partial<UiPreferences>): void; setStatus(status: RuntimeTargetSnapshot["status"]): void }> = [];
+  t.mock.method(RemoteThroneClient, "connect", async (profile: BoundHostProfile) => {
+    const events = new EventEmitter();
+    const connection = links.length;
+    let target: RuntimeTargetSnapshot = { kind: "remote", hostId, hostAlias: "B", platform: "linux", status: "connected" };
+    links.push({
+      emit: prefs => { events.emit("event", HOST_PREFERENCES_CHANGED_EVENT, prefs); },
+      setStatus: status => { target = { ...target, status }; events.emit("state", target); },
+    });
+    return {
+      ...local, profile, get target() { return target; }, close() {},
+      request: (method: string, params: Partial<UiPreferences> = {}) => request(connection, method, params),
+      onEvent(listener: (...args: unknown[]) => void) { events.on("event", listener); return () => { events.off("event", listener); }; },
+      onStateChanged(listener: (next: RuntimeTargetSnapshot) => void) { events.on("state", listener); return () => {}; },
+    };
+  });
+  const runtime = new RuntimeSwitcher({ userDataDir: root, hikooHome: root, local, localPreferences,
+    powerSaveBlocker: true, beforeSwitch() {} });
+  t.after(async () => { runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  await runtime.invoke("shell.runtime.switch", { target: hostId });
+  await waitForRuntimeState(runtime, state => state.activeTarget.status === "connected");
+  return { runtime, links, hostId };
+}
+
+test("client writes stay independent of ordered host writes and late preference snapshots", { timeout: 8_000 }, async t => {
+  const localStarted = deferred<void>();
+  const finishLocal = deferred<void>();
+  const local = new PreferencesStore({
+    defaults: { locale: "en", theme: "night", defaultWorkspacesDir: "/local workspaces" },
+    writeThrough: async patch => {
+      if (patch.locale === "zh-CN") {
+        localStarted.resolve();
+        await finishLocal.promise;
+      }
+      return patch;
+    },
+  });
+  const refresh = deferred<Partial<UiPreferences>>();
+  const firstSent = deferred<void>(), secondSent = deferred<void>();
+  const firstReply = deferred<Partial<UiPreferences>>(), secondReply = deferred<Partial<UiPreferences>>();
+  const writes: Partial<UiPreferences>[] = [];
+  let reads = 0;
+  const { runtime, links } = await mockPreferenceRuntime(t, local, async (_connection, method, params) => {
+    if (method === "preferences.get") {
+      return reads++ === 0 ? { chatImageLimit: 12, theme: "day", locale: "zh-CN" } : refresh.promise;
+    }
+    writes.push(params);
+    if (params.chatImageLimit === 16) {
+      firstSent.resolve();
+      return firstReply.promise;
+    }
+    secondSent.resolve();
+    return secondReply.promise;
+  });
+  const prefs = await waitForPreferences(runtime, next => next.chatImageLimit === 12);
+  assert.equal(prefs.theme, "night");
+  assert.equal(prefs.locale, "en");
+  assert.equal(Object.hasOwn(prefs, "defaultWorkspacesDir"), false);
+  const notes: UiPreferences[] = [];
+  runtime.onPreferences(next => notes.push(next));
+  const [link] = links;
+  link.emit({ theme: "day", locale: "zh-CN" });
+  await delay(0);
+  assert.deepEqual(notes, []);
+  assert.equal(runtime.preferences.get().chatImageLimit, 12);
+
+  link.setStatus("connected");
+  const first = runtime.preferences.update({ locale: "zh-CN", chatImageLimit: 16 });
+  await localStarted.promise;
+  const second = runtime.preferences.update({ chatImageLimit: 18 });
+  await delay(0);
+  assert.deepEqual(writes, []);
+  finishLocal.resolve();
+  await firstSent.promise;
+  const client = await runtime.preferences.update({ lastPageId: "hikoo.written-chat" });
+  assert.equal(client.lastPageId, "hikoo.written-chat");
+  assert.deepEqual(writes, [{ chatImageLimit: 16 }]);
+  link.emit({ chatImageLimit: 19, theme: "day" });
+  refresh.resolve({ chatImageLimit: 11 });
+  firstReply.resolve({ chatImageLimit: 16 });
+  assert.equal((await first).chatImageLimit, 19);
+  await secondSent.promise;
+  assert.deepEqual(writes, [{ chatImageLimit: 16 }, { chatImageLimit: 18 }]);
+  secondReply.resolve({ chatImageLimit: 18 });
+  assert.equal((await second).chatImageLimit, 18);
+  assert.equal(local.get().chatImageLimit, 10);
+  assert.equal(local.get().lastPageId, "hikoo.written-chat");
+});
+
+test("switching away cancels queued host writes and discards responses from the replaced slot", { timeout: 8_000 }, async t => {
+  const sent = deferred<void>();
+  const reply = deferred<Partial<UiPreferences>>();
+  const writes: Partial<UiPreferences>[] = [];
+  const local = new PreferencesStore({ defaults: { chatImageLimit: 7, locale: "en" } });
+  const { runtime, links, hostId } = await mockPreferenceRuntime(t, local, async (connection, method, params) => {
+    if (method === "preferences.get") return { chatImageLimit: connection === 0 ? 14 : 18 };
+    writes.push(params);
+    if (connection !== 0) return { chatImageLimit: 18, ...params };
+    sent.resolve();
+    return reply.promise;
+  });
+  const linuxPath = "/home/ubuntu/Team Workspaces";
+  const pending = assert.rejects(runtime.preferences.update({ defaultWorkspacesDir: linuxPath }), { code: "UNAVAILABLE" });
+  await sent.promise;
+  const queued = assert.rejects(runtime.preferences.update({ chatImageLimit: 13 }), { code: "UNAVAILABLE" });
+  await runtime.invoke("shell.runtime.switch", { target: "local" });
+  await runtime.invoke("shell.runtime.switch", { target: hostId });
+  await waitForPreferences(runtime, prefs => prefs.chatImageLimit === 18);
+  const seen: UiPreferences[] = [];
+  runtime.onPreferences(prefs => seen.push(prefs));
+  links[0].emit({ chatImageLimit: 13 });
+  reply.resolve({ chatImageLimit: 13, defaultWorkspacesDir: linuxPath });
+  await Promise.all([pending, queued]);
+  assert.deepEqual(seen, []);
+  assert.deepEqual(writes, [{ defaultWorkspacesDir: linuxPath }]);
+
+  links[1].setStatus("offline");
+  await assert.rejects(runtime.preferences.update({ chatImageLimit: 16, locale: "zh-CN" }), { code: "UNAVAILABLE" });
+  assert.equal(local.get().locale, "zh-CN");
+  assert.equal(runtime.preferences.get().chatImageLimit, 18);
+  assert.equal(writes.length, 1);
+  links[1].setStatus("connected");
+  const windowsPath = "D:\\Team Workspaces";
+  const updated = await runtime.preferences.update({ defaultWorkspacesDir: windowsPath });
+  assert.equal(updated.defaultWorkspacesDir, windowsPath);
+  assert.deepEqual(writes[1], { defaultWorkspacesDir: windowsPath });
+  assert.equal(local.get().defaultWorkspacesDir, undefined);
+});
+
+test("two daemons keep desktop client preferences on A from the main and pinned B windows", { timeout: 25_000 }, async t => {
+  const launch = await daemonNodes(t);
+  const a = await launch("A");
+  const b = await launch("B");
+  const fileA = join(a.alias, "desktop", "ui-preferences.json");
+  const fileB = join(b.alias, "desktop", "ui-preferences.json");
+  const aDirectory = join(a.home, "..", "Local Workspaces");
+  const aLink = join(a.alias, "..", "Local Workspaces Link");
+  const bDirectory = join(a.home, "Mounted Volume", "Team Workspaces");
+  const bLink = join(b.alias, "..", "Team Workspaces Link");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await Promise.all([aDirectory, bDirectory, join(fileA, ".."), join(fileB, "..")]
+    .map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([symlink(aDirectory, aLink, linkType), symlink(bDirectory, bLink, linkType)]);
+  await Promise.all([
+    writeFile(fileA, JSON.stringify({ theme: "night", locale: "en", chatImageLimit: 8,
+      preventSleepWhileRunning: true, defaultWorkspacesDir: aLink })),
+    writeFile(fileB, JSON.stringify({ theme: "day", locale: "zh-CN", chatImageLimit: 16 })),
+  ]);
+
+  const status = await b.enable(process.env.HIKOO_TEST_MUTUAL_B_PORT);
+  const code = await b.call<RemotePairingResult>("remote.pairing.create");
+  const localPreferences = new PreferencesStore({
+    filePath: fileA, validatePatch: patch => validateWorkspaceDirectoryPatch(patch, a.home),
+    writeThroughReturnsFullSnapshot: true,
+    writeThrough: patch => a.call("secretary.delegate", { target: "host", method: "preferences.update", params: patch }),
+  });
+  const requests: Record<string, unknown>[] = [];
+  const request = RemoteThroneClient.prototype.request;
+  t.mock.method(RemoteThroneClient.prototype, "request", function (this: RemoteThroneClient, method: string,
+    params?: Record<string, unknown>, timeout?: number) {
+    if (method === "preferences.update") requests.push(params ?? {});
+    return request.call(this, method, params, timeout);
+  });
+
+  const main = a.startRuntime(localPreferences);
+  assert.equal((await main.invoke("shell.runtime.pair", { code: code.code })).activeTarget.hostId, status.hostId);
+  const child = main.forWindow(status.hostId, () => {});
+  t.after(() => child.dispose());
+  const windows = [main, child];
+  await Promise.all(windows.map(async runtime => {
+    await runtime.ready();
+    await runtime.preferences.load();
+    const prefs = await waitForPreferences(runtime, next => next.chatImageLimit === 16);
+    assert.equal(prefs.theme, "night");
+    assert.equal(prefs.locale, "en");
+    assert.equal(prefs.preventSleepWhileRunning, true);
+    assert.equal(Object.hasOwn(prefs, "defaultWorkspacesDir"), false);
+  }));
+
+  const changes = windows.map(runtime => {
+    const seen: UiPreferences[] = [];
+    runtime.onPreferences(prefs => seen.push(prefs));
+    return seen;
+  });
+  const rawPreferenceEvents: unknown[] = [];
+  for (const runtime of windows) {
+    runtime.throne.onEvent((topic, payload) => {
+      if (topic === HOST_PREFERENCES_CHANGED_EVENT ||
+          (topic === SHELL_NODE_EVENT && (payload as { topic?: string }).topic === HOST_PREFERENCES_CHANGED_EVENT))
+        rawPreferenceEvents.push(payload);
+    });
+  }
+  const untouchedB = await readFile(fileB);
+  await main.preferences.update({ theme: "system", lastPageId: "hikoo.written-chat" });
+  await child.preferences.update({ sendShortcut: "mod-enter", secretaryCompleteNotification: false });
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await readFile(fileB), untouchedB);
+  const persistedA = await new PreferencesStore({ filePath: fileA }).load();
+  for (const runtime of windows) {
+    const prefs = runtime.preferences.get();
+    assert.equal(prefs.theme, "system");
+    assert.equal(prefs.lastPageId, "hikoo.written-chat");
+    assert.equal(prefs.sendShortcut, "mod-enter");
+    assert.equal(prefs.secretaryCompleteNotification, false);
+  }
+  assert.equal(persistedA.theme, "system");
+  assert.equal(persistedA.sendShortcut, "mod-enter");
+  assert.equal(persistedA.defaultWorkspacesDir, aLink);
+  for (const seen of changes) {
+    assert.equal(seen.length, 2);
+    seen.length = 0;
+  }
+
+  const delivered = windows.map(runtime => new Promise<void>(resolve => {
+    const off = runtime.remote!.onEvent(topic => {
+      if (topic !== HOST_PREFERENCES_CHANGED_EVENT) return;
+      off();
+      resolve();
+    });
+  }));
+  await b.call("secretary.delegate", { target: "host", method: "preferences.update",
+    params: { theme: "night", locale: "zh-Hans", preventSleepWhileRunning: false } });
+  await Promise.all(delivered);
+  assert.deepEqual(changes, [[], []]);
+  assert.deepEqual(rawPreferenceEvents, []);
+  assert.equal(localPreferences.get().locale, "en");
+  assert.equal(localPreferences.get().preventSleepWhileRunning, true);
+
+  const unchangedA = await readFile(fileA);
+  await assert.rejects(validateWorkspaceDirectoryPatch({ defaultWorkspacesDir: bLink }, a.home),
+    { details: { code: "DEFAULT_WORKSPACES_DIR_INVALID", reason: "protected_path" } });
+  const patch = { defaultWorkspacesDir: bLink, chatImageLimit: 17, showCommunityExecutablePlugins: true, marketInstallPing: false };
+  await main.preferences.update(patch);
+  const savedB = await new PreferencesStore({ filePath: fileB }).load();
+  const canonicalB = await realpath(bDirectory);
+  assert.equal(savedB.defaultWorkspacesDir, canonicalB);
+  assert.equal(savedB.chatImageLimit, 17);
+  assert.equal(savedB.showCommunityExecutablePlugins, true);
+  assert.equal(savedB.marketInstallPing, false);
+  assert.equal((await waitForPreferences(child, prefs => prefs.chatImageLimit === 17)).defaultWorkspacesDir, canonicalB);
+  assert.deepEqual(await readFile(fileA), unchangedA);
+
+  await assert.rejects(child.preferences.update({ externalMcpEnabled: true }), { code: "FORBIDDEN" });
+  assert.equal((await new PreferencesStore({ filePath: fileB }).load()).externalMcpEnabled, false);
+  assert.deepEqual(await readFile(fileA), unchangedA);
+  const reset = await child.preferences.update({ locale: "zh-CN", defaultWorkspacesDir: undefined });
+  assert.equal(reset.locale, "zh-CN");
+  assert.equal(Object.hasOwn(reset, "defaultWorkspacesDir"), false);
+  assert.deepEqual(requests, [patch, { externalMcpEnabled: true }, { defaultWorkspacesDir: "" }]);
+  assert.equal(Object.hasOwn(await waitForPreferences(main, prefs => prefs.defaultWorkspacesDir === undefined), "defaultWorkspacesDir"), false);
+  const resetB = await new PreferencesStore({ filePath: fileB }).load();
+  assert.equal(Object.hasOwn(resetB, "defaultWorkspacesDir"), false);
+  assert.equal(resetB.locale, "zh-Hans");
+  await main.invoke("shell.runtime.switch", { target: "local" });
+  assert.equal(main.preferences.get().defaultWorkspacesDir, aLink);
+  assert.equal(main.preferences.get().chatImageLimit, 8);
+  assert.equal(child.preferences.get().chatImageLimit, 17);
+});
 
 test("real daemons enforce B opt-in before consuming the code and isolate 4403 in a mutual pairing", { timeout: 35_000 }, async t => {
   const launch = await daemonNodes(t);

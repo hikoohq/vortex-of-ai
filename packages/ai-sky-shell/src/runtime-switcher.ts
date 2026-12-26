@@ -4,10 +4,10 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod,
+  failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, HOST_RUNTIME_PREFERENCE_KEYS, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod,
   isMarketScopedMethod, isValidPluginId, isVortexError, MAX_SELECTED_RUNTIME_NODES, MOBILE_DEVICE_ID, MOBILE_HOST_ID,
-  notFound, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, SECRETARY_REPLY_COMPLETED_EVENT,
-  SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT, unavailable,
+  mergeClientAndHostPreferences, notFound, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, SECRETARY_REPLY_COMPLETED_EVENT,
+  SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT, splitUiPreferencesPatch, uiPreferencesEqual, unavailable,
   type BoundHostProfile, type MultiNodeViewMode, type MutualPairingAccept, type MutualPairingOffer,
   type MutualPairingResult, type RemoteGatewayStatus, type RpcCallContext, type RuntimeTargetSnapshot,
   type ShellRuntimePairResult, type ShellRuntimeState, type UiPreferences,
@@ -19,7 +19,7 @@ import {
 } from "@hikoo-core/ai-tide-core";
 import { uiCoreMethod } from "./core-ui-method.js";
 import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
-import { PreferencesStore } from "./preferences.js";
+import type { PreferencesStore } from "./preferences.js";
 
 type Listener = Parameters<NonNullable<SkyThrone["onEvent"]>>[0];
 
@@ -37,7 +37,7 @@ export class SwitchableSkyThrone implements SkyThrone {
     this.unsubscribe?.();
     this.current = throne;
     this.unsubscribe = throne.onEvent?.((...args) => {
-      if (!isRuntimeEvent(args[0])) this.emit(...args);
+      if (!isRuntimeEvent(args[0]) && (throne === this.local || args[0] !== HOST_PREFERENCES_CHANGED_EVENT)) this.emit(...args);
     });
   }
 
@@ -107,7 +107,9 @@ type RemoteSlot = {
   pairedAt: string;
   snapshot: RuntimeTargetSnapshot;
   controller: AbortController;
-  preferences: PreferencesStore;
+  hostPreferences: Partial<UiPreferences>;
+  hostPreferencesRevision: number;
+  preferenceWrites: SerialQueue;
   pluginVersions: Map<string, Promise<string>>;
   failures: number;
   client?: RemoteThroneClient;
@@ -327,6 +329,12 @@ export function electronShellCapabilities(remote = false, powerSaveBlocker = tru
 
 export class RuntimeSwitcher {
   readonly throne: SwitchableSkyThrone;
+  readonly preferences: Pick<PreferencesStore, "load" | "get" | "update" | "subscribe"> = {
+    load: async () => this.mergePreferences(await this.options.localPreferences.load()),
+    get: () => this.mergePreferences(this.options.localPreferences.get()),
+    update: patch => this.updatePreferences(patch),
+    subscribe: listener => this.onPreferences(listener),
+  };
   private readonly prefsListeners = new Set<(prefs: UiPreferences) => void>();
   private readonly bindings: RuntimeBindings;
   private readonly selectionFile?: string;
@@ -335,8 +343,8 @@ export class RuntimeSwitcher {
   private readonly localPluginVersions = new Map<string, Promise<string>>();
   private readonly remoteClients = new Map<string, RemoteSlot>();
   private selection = defaultSelection;
-  private prefs: PreferencesStore;
-  private offPrefs?: () => void;
+  private lastBroadcastPreferences: UiPreferences;
+  private readonly offPrefs: () => void;
   private offLocalEvents?: () => void;
   private abort?: AbortController;
   private disposed = false;
@@ -353,15 +361,15 @@ export class RuntimeSwitcher {
     const { windowTarget } = options;
     const bindings = this.bindings = windowTarget?.parent.bindings ?? new RuntimeBindings(options.userDataDir, options.hikooHome, options.local);
     this.selectionFile = windowTarget ? undefined : join(options.userDataDir, "remote-selection.json");
-    this.prefs = options.localPreferences;
+    this.lastBroadcastPreferences = options.localPreferences.get();
     this.localTarget = { kind: "local", hostId: "local", hostAlias: hostname(), platform: process.platform,
       homeDir: homedir(), hikooHome: options.hikooHome, status: "connected" };
     this.throne = new SwitchableSkyThrone(options.local);
-    this.watchPreferences(this.prefs);
+    this.offPrefs = options.localPreferences.subscribe(() => this.notifyPreferences(this.selection.primaryNodeId === "local"));
     this.offLocalEvents = options.local.onEvent?.((...args) => this.nodeEvent("local", ...args));
     this.bindings.listeners.add(this.onBindingsChanged);
     this.loaded = (async () => {
-      await bindings.loaded;
+      await Promise.all([bindings.loaded, options.localPreferences.load()]);
       const saved = this.selectionFile && selectionSchema.safeParse(await readJsonFile(this.selectionFile));
       if (this.disposed) return;
       if (windowTarget && !this.isBound(windowTarget.hostId)) throw notFound("Unknown runtime node.");
@@ -373,7 +381,6 @@ export class RuntimeSwitcher {
   }
 
   ready() { return this.loaded; }
-  get preferences() { return this.prefs; }
   get remote() { return this.remoteClients.get(this.selection.primaryNodeId)?.client; }
   get capabilities() {
     return electronShellCapabilities(this.selection.primaryNodeId !== "local", this.options.powerSaveBlocker);
@@ -393,6 +400,51 @@ export class RuntimeSwitcher {
   onPreferences(listener: (prefs: UiPreferences) => void) {
     this.prefsListeners.add(listener);
     return () => { this.prefsListeners.delete(listener); };
+  }
+
+  private mergePreferences(local: UiPreferences): UiPreferences {
+    const { primaryNodeId } = this.selection;
+    if (primaryNodeId === "local") return local;
+    return mergeClientAndHostPreferences(local, this.remoteClients.get(primaryNodeId)?.hostPreferences ?? {});
+  }
+
+  private async updatePreferences(patch: Partial<UiPreferences>): Promise<UiPreferences> {
+    const { primaryNodeId: id } = this.selection;
+    const { localPreferences } = this.options;
+    if (id === "local") return localPreferences.update(patch);
+
+    const { clientPatch, hostPatch, hasClientKeys, hasHostKeys } = splitUiPreferencesPatch(patch);
+    const localWrite = hasClientKeys ? localPreferences.update(clientPatch) : localPreferences.load();
+    if (!hasHostKeys) {
+      await localWrite;
+      return this.preferences.get();
+    }
+
+    const slot = this.remoteClients.get(id);
+    const client = slot?.client;
+    if (!slot || client?.target.status !== "connected") {
+      const error = offlineTarget(this.snapshot(id));
+      await localWrite;
+      throw error;
+    }
+    if (Object.hasOwn(hostPatch, "defaultWorkspacesDir")) hostPatch.defaultWorkspacesDir ??= "";
+    const checkConnection = () => {
+      if (this.remoteClients.get(id) !== slot || slot.client !== client || client.target.status !== "connected")
+        throw offlineTarget(this.snapshot(id));
+    };
+    await Promise.all([localWrite, slot.preferenceWrites.run(async () => {
+      await localWrite;
+      if (this.selection.primaryNodeId !== id) throw unavailable("The selected runtime node changed.");
+      checkConnection();
+      const revision = slot.hostPreferencesRevision;
+      const prefs = await client.request<Partial<UiPreferences>>("preferences.update", hostPatch);
+      checkConnection();
+      if (slot.hostPreferencesRevision === revision) {
+        slot.hostPreferencesRevision++;
+        this.setHostPreferences(id, slot, splitUiPreferencesPatch(prefs).hostPatch);
+      }
+    })]);
+    return this.preferences.get();
   }
 
   async invoke(method: "shell.runtime.pair", params: Record<string, unknown>): Promise<ShellRuntimePairResult>;
@@ -527,7 +579,7 @@ export class RuntimeSwitcher {
   dispose() {
     this.disposed = true;
     this.abort?.abort(unavailable("Runtime switch cancelled."));
-    this.offPrefs?.();
+    this.offPrefs();
     this.offLocalEvents?.();
     this.bindings.listeners.delete(this.onBindingsChanged);
     if (!this.options.windowTarget) this.bindings.dispose();
@@ -712,15 +764,10 @@ export class RuntimeSwitcher {
 
   private createSlot(profile: BoundHostProfile): RemoteSlot {
     const snapshot = { ...this.snapshot(profile.hostId), status: "probing" } as const;
-    const slot: RemoteSlot = {
+    return {
       deviceId: profile.deviceId, pairedAt: profile.pairedAt, snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
-      preferences: new PreferencesStore({
-        defaults: { locale: this.options.localPreferences.get().locale }, writeThroughReturnsFullSnapshot: true,
-        writeThrough: patch => slot.client?.request("preferences.update", patch as Record<string, unknown>) ??
-          Promise.reject(offlineTarget(slot.snapshot)),
-      }),
+      hostPreferences: {}, hostPreferencesRevision: 0, preferenceWrites: new SerialQueue(),
     };
-    return slot;
   }
 
   private closeSlot(id: string) {
@@ -730,7 +777,6 @@ export class RuntimeSwitcher {
     slot.controller.abort(unavailable("The runtime node was deselected."));
     clearTimeout(slot.timer);
     slot.client?.close();
-    slot.preferences.dispose();
   }
 
   private async connectionOptions(signal: AbortSignal, deviceId?: string) {
@@ -776,13 +822,16 @@ export class RuntimeSwitcher {
   private attachClient(id: string, slot: RemoteSlot, client: RemoteThroneClient) {
     slot.client = client;
     slot.pluginVersions.clear();
+    const isCurrent = () => this.remoteClients.get(id) === slot && slot.client === client;
     const refresh = () => {
-      void client.request<UiPreferences>("preferences.get", { defaultLocale: slot.preferences.get().locale }).then(prefs => {
-        if (this.remoteClients.get(id) === slot) return slot.preferences.applyExternal(prefs, { replace: true, saved: true });
+      const revision = ++slot.hostPreferencesRevision;
+      void client.request<Partial<UiPreferences>>("preferences.get").then(prefs => {
+        if (isCurrent() && client.target.status === "connected" && slot.hostPreferencesRevision === revision)
+          this.setHostPreferences(id, slot, splitUiPreferencesPatch(prefs).hostPatch);
       }).catch(() => {});
     };
     client.onStateChanged(state => {
-      if (this.remoteClients.get(id) !== slot) return;
+      if (!isCurrent()) return;
       if (state.status === "revoked" && this.needsNewConnection(id, slot)) {
         this.onBindingsChanged();
         return;
@@ -795,9 +844,18 @@ export class RuntimeSwitcher {
       this.broadcast();
     });
     client.onEvent((topic, payload, owner, terminalId) => {
-      if (this.remoteClients.get(id) !== slot) return;
-      if (topic === HOST_PREFERENCES_CHANGED_EVENT && owner === undefined && payload && typeof payload === "object") {
-        void slot.preferences.applyExternal(payload as Partial<UiPreferences>, { replace: true, saved: true }).catch(() => {});
+      if (!isCurrent()) return;
+      if (topic === HOST_PREFERENCES_CHANGED_EVENT) {
+        if (owner === undefined && payload && typeof payload === "object") {
+          const { hostPatch, hasHostKeys } = splitUiPreferencesPatch(payload as Partial<UiPreferences>);
+          if (hasHostKeys) {
+            // A full host snapshot omits the workspace directory after a reset.
+            const full = HOST_RUNTIME_PREFERENCE_KEYS.every(key => key === "defaultWorkspacesDir" || Object.hasOwn(hostPatch, key));
+            slot.hostPreferencesRevision++;
+            this.setHostPreferences(id, slot, full ? hostPatch : { ...slot.hostPreferences, ...hostPatch });
+          }
+        }
+        return;
       }
       this.nodeEvent(id, topic, payload, owner, terminalId);
     });
@@ -839,8 +897,12 @@ export class RuntimeSwitcher {
       });
     }
     invalidatePluginPages(this.throne);
-    this.watchPreferences(slot?.preferences ?? this.options.localPreferences);
-    this.notifyPreferences(this.prefs.get());
+    this.notifyPreferences(primaryNodeId === "local");
+  }
+
+  private setHostPreferences(id: string, slot: RemoteSlot, prefs: Partial<UiPreferences>) {
+    slot.hostPreferences = prefs;
+    if (id === this.selection.primaryNodeId) this.notifyPreferences();
   }
 
   private nodeEvent(nodeId: string, topic: string, payload: unknown, owner?: string, terminalId?: number) {
@@ -857,16 +919,13 @@ export class RuntimeSwitcher {
     if (reconnected) this.throne.emit("throne.reconnected", {});
   }
 
-  private notifyPreferences(prefs: UiPreferences) {
+  private notifyPreferences(force = false) {
+    const prefs = this.preferences.get();
+    if (!force && uiPreferencesEqual(this.lastBroadcastPreferences, prefs)) return;
+    this.lastBroadcastPreferences = prefs;
     for (const listener of this.prefsListeners) {
       try { listener(prefs); } catch { /* isolate window listeners */ }
     }
-  }
-
-  private watchPreferences(prefs: PreferencesStore) {
-    this.offPrefs?.();
-    this.prefs = prefs;
-    this.offPrefs = prefs.subscribe(next => this.notifyPreferences(next));
   }
 }
 

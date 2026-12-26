@@ -268,9 +268,11 @@ export interface LaunchSkyShellOptions {
   windowIcon?: string | Electron.NativeImage;
 }
 
+type SkyPreferences = Pick<PreferencesStore, "load" | "get" | "update" | "subscribe">;
+
 export interface SkyShellInstance {
   readonly window: Electron.BrowserWindow;
-  readonly preferences: PreferencesStore;
+  readonly preferences: SkyPreferences;
   readonly views: EmbeddedViewManager;
   readonly staticProtocol?: StaticProtocolRegistry;
   emitEvent(topic: string, payload?: unknown, ownerCallerId?: string): void;
@@ -403,7 +405,7 @@ export async function launchSkyShell(
     filePath: join(dataDir, "ui-preferences.json"),
     validatePatch: patch => validateWorkspaceDirectoryPatch(patch, options.hikooHome ?? resolveHikooHome()),
   });
-  const activePreferences = () => options.runtime?.preferences ?? preferences;
+  const activePreferences = (): SkyPreferences => options.runtime?.preferences ?? preferences;
   const capabilities = () => options.runtime?.capabilities ?? electronShellCapabilities(false, Boolean(electron.powerSaveBlocker));
   const initialPrefs = await activePreferences().load();
   let runtimeRevision = 0;
@@ -1130,7 +1132,7 @@ export async function launchSkyShell(
     viewPrefs = nextPrefs;
     views.broadcastPreferences(nextPrefs);
   };
-  const unsubscribePrefs = options.runtime?.onPreferences(onPreferences) ?? preferences.subscribe(onPreferences);
+  const unsubscribePrefs = activePreferences().subscribe(onPreferences);
 
   const resolveSenderContext = (sender: Electron.WebContents): SkyInvokeContext => {
     if (pendingRuntimeReset && sender.id !== mainWindow.webContents.id)

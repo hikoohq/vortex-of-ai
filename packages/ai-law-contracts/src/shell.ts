@@ -255,6 +255,13 @@ export interface UiPreferences {
 
 export type ShellPreferences = UiPreferences;
 
+export const HOST_RUNTIME_PREFERENCE_KEYS = Object.freeze([
+  "chatImageLimit", "showCommunityExecutablePlugins", "externalMcpEnabled", "marketInstallPing", "defaultWorkspacesDir",
+] as const satisfies readonly (keyof UiPreferences)[]);
+
+export type HostRuntimePreferenceKey = typeof HOST_RUNTIME_PREFERENCE_KEYS[number];
+export type ClientLocalPreferenceKey = Exclude<keyof UiPreferences, HostRuntimePreferenceKey>;
+
 export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   locale: "zh-CN",
   theme: "day",
@@ -404,6 +411,38 @@ export function sanitizeUiPreferences(
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
   };
+}
+
+export function isHostRuntimePreferenceKey(key: string): key is HostRuntimePreferenceKey {
+  return HOST_RUNTIME_PREFERENCE_KEYS.some(hostKey => hostKey === key);
+}
+
+export function splitUiPreferencesPatch<T extends Partial<Record<keyof UiPreferences, unknown>>>(patch: T | undefined) {
+  const clientPatch: Partial<Record<ClientLocalPreferenceKey, unknown>> = {};
+  const hostPatch: Partial<Record<HostRuntimePreferenceKey, unknown>> = {};
+  for (const key of Object.keys(patch ?? {})) {
+    if (!patch || !Object.hasOwn(patch, key)) continue;
+    if (isHostRuntimePreferenceKey(key)) {
+      hostPatch[key] = patch[key];
+    } else if (Object.hasOwn(DEFAULT_UI_PREFERENCES, key) || key === "lastPageId" || key === "feedbackOrbBottomRatio") {
+      const clientKey = key as ClientLocalPreferenceKey;
+      clientPatch[clientKey] = patch[clientKey];
+    }
+  }
+  return {
+    clientPatch: clientPatch as Partial<Pick<T, keyof T & ClientLocalPreferenceKey>>,
+    hostPatch: hostPatch as Partial<Pick<T, keyof T & HostRuntimePreferenceKey>>,
+    hasClientKeys: Object.keys(clientPatch).length > 0,
+    hasHostKeys: Object.keys(hostPatch).length > 0,
+  };
+}
+
+export function mergeClientAndHostPreferences(clientPrefs: UiPreferences, hostPrefs?: Partial<UiPreferences>): UiPreferences {
+  const prefs = sanitizeUiPreferences(clientPrefs);
+  if (!hostPrefs) return prefs;
+  const { hostPatch } = splitUiPreferencesPatch(sanitizeUiPreferences(hostPrefs));
+  delete prefs.defaultWorkspacesDir;
+  return { ...prefs, ...hostPatch };
 }
 
 export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
