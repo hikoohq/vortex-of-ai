@@ -19,13 +19,17 @@ import {
 import {
   createNodeScopedBridge,
   createShellUiBridge,
+  detectOperatorPlatform,
   formatHikooHomeDisplay,
+  isOperatorMacPlatform,
   NodeScopedBridgeProvider,
   resolveViewportTier,
   UiBridgeProvider,
+  useOperatorIsMac,
   useShellCapabilities,
   useUiBridge,
   useUiEvent,
+  useUiPreferences,
 } from "./bridge.js";
 import { createDialogStack } from "./dialog-stack.js";
 import {
@@ -1084,4 +1088,134 @@ test("dialogStack.dismissTop respects interceptor priority, closes non-busy top 
   stack.pop(modalId);
   assert.equal(stack.dismissTop(), false);
   stack.destroy();
+});
+
+test("BULL-03 & BULL-08: UiBridgeProvider guards stale setPreferences responses across runtime switch and keeps operator platform distinct from remote bridge.platform", async () => {
+  assert.equal(detectOperatorPlatform("darwin"), "darwin");
+  assert.equal(isOperatorMacPlatform("darwin"), true);
+  assert.equal(isOperatorMacPlatform("linux"), false);
+
+  const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+  const prefListeners = new Set<(next: UiPreferences) => void>();
+  let resolveStaleWrite!: (next: UiPreferences) => void;
+  const localPrefs: UiPreferences = {
+    ...prefs,
+    theme: "day",
+    chatImageLimit: 7,
+    defaultWorkspacesDir: "/A/Local",
+  };
+  const remotePrefs: UiPreferences = {
+    ...prefs,
+    theme: "night",
+    chatImageLimit: 16,
+    defaultWorkspacesDir: "/B/Remote",
+  };
+  const bridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    homeDir: "/Users/macA",
+    invoke: async <T,>() => ({} as T),
+    onEvent: (topic, fn) => {
+      let set = eventListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        eventListeners.set(topic, set);
+      }
+      set.add(fn);
+      return () => set!.delete(fn);
+    },
+    getPreferences: async () => ({ ...localPrefs }),
+    setPreferences: async () =>
+      await new Promise<UiPreferences>((resolve) => {
+        resolveStaleWrite = resolve;
+      }),
+    onPreferencesChange: (fn) => {
+      prefListeners.add(fn);
+      return () => prefListeners.delete(fn);
+    },
+  };
+  const emit = (topic: string, payload: unknown) => {
+    for (const fn of eventListeners.get(topic) ?? []) fn(payload);
+  };
+
+  await withMiniReactDom(async ({ document: fakeDoc }) => {
+    const observed: {
+      prefs: UiPreferences | null;
+      bridgePlatform: string | undefined;
+      operatorIsMac: boolean | undefined;
+    } = { prefs: null, bridgePlatform: undefined, operatorIsMac: undefined };
+    let triggerSetPreferences!: (patch: Partial<UiPreferences>) => Promise<UiPreferences>;
+
+    function Probe() {
+      const b = useUiBridge();
+      const { preferences, setPreferences } = useUiPreferences();
+      const opIsMac = useOperatorIsMac();
+      observed.prefs = preferences;
+      observed.bridgePlatform = b?.platform;
+      observed.operatorIsMac = opIsMac;
+      triggerSetPreferences = setPreferences;
+      return null;
+    }
+
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(UiBridgeProvider, {
+            bridge,
+            scrollbars: "native",
+            children: createElement(Probe),
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      assert.equal(observed.bridgePlatform, "darwin");
+      assert.equal(observed.operatorIsMac, true);
+
+      // Start a local setPreferences write that remains in-flight across a switch to Linux remote node B
+      let pendingWrite!: Promise<UiPreferences>;
+      await act(async () => {
+        pendingWrite = triggerSetPreferences({ theme: "night" });
+        await Promise.resolve();
+      });
+
+      // Switch to Linux remote node B and deliver B's preferences
+      await act(async () => {
+        emit(SHELL_RUNTIME_CHANGED_EVENT, {
+          activeTarget: {
+            kind: "remote",
+            hostId: "node-linux-b",
+            hostAlias: "Ubuntu B",
+            platform: "linux",
+            homeDir: "/home/ubuntu",
+            status: "connected",
+          },
+        });
+        for (const fn of prefListeners) fn({ ...remotePrefs });
+        await Promise.resolve();
+      });
+
+      assert.equal(observed.bridgePlatform, "linux", "effectiveBridge.platform must stay remote host platform for host paths");
+      assert.equal(observed.operatorIsMac, true, "BULL-08: operator macOS platform must NOT flip to linux on remote switch");
+      assert.equal(observed.prefs?.chatImageLimit, 16);
+      assert.equal(observed.prefs?.defaultWorkspacesDir, "/B/Remote");
+
+      // Stale in-flight local write resolves late with A's snapshot -> must NOT overwrite B's view (BULL-03)
+      let returned!: UiPreferences;
+      await act(async () => {
+        resolveStaleWrite({ ...localPrefs, theme: "night" });
+        returned = await pendingWrite;
+        await Promise.resolve();
+      });
+      assert.equal(observed.prefs?.chatImageLimit, 16);
+      assert.equal(observed.prefs?.defaultWorkspacesDir, "/B/Remote");
+      assert.equal(returned.chatImageLimit, 16);
+      assert.equal(returned.defaultWorkspacesDir, "/B/Remote");
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
 });

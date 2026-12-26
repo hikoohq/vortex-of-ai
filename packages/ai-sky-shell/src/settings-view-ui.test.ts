@@ -2741,4 +2741,251 @@ describe("SettingsView external MCP access card", () => {
       i18n.set(prevLocale);
     }
   });
+
+  it("BULL-02 & BULL-08: cancels pending/queued chatImageLimit write on cross-node switch while preserving same-node flush, and keeps macOS shortcuts when connected to Linux host", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const openImageLimitSection = async (container: FakeElement) => {
+      const section = container.findAll(
+        (el) =>
+          el.getAttribute("data-sp-advanced-closed") === "true" &&
+          el.findAll((row) => row.getAttribute("data-setting-row") === "chatImageLimit").length > 0,
+      )[0];
+      const trigger = section?.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-expanded") === "false")[0];
+      if (trigger) {
+        await act(async () => {
+          (getReactProps(trigger).onClick as () => void)();
+          await flushMicrotasks(4);
+        });
+      }
+    };
+    try {
+      // Scenario A: 120ms debounce pending on remote B -> switch to local + unmount must send 0 writes to local
+      await withFakeDom(async ({ container }) => {
+        const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+        let activeNode = "node-b";
+        const writes: Array<{ node: string; patch: Partial<UiPreferences> }> = [];
+        const bPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, chatImageLimit: 16 };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          nodeId: "node-b",
+          invoke: async <T,>() => ({} as T),
+          onEvent: (topic, fn) => {
+            let set = eventListeners.get(topic);
+            if (!set) { set = new Set(); eventListeners.set(topic, set); }
+            set.add(fn);
+            return () => set!.delete(fn);
+          },
+          onPreferencesChange: () => () => {},
+          getPreferences: async () => ({ ...bPrefs }),
+          setPreferences: async (patch) => {
+            writes.push({ node: activeNode, patch: { ...patch } });
+            return { ...bPrefs, ...patch };
+          },
+        };
+        const emit = (topic: string, payload: unknown) => {
+          for (const fn of eventListeners.get(topic) ?? []) fn(payload);
+        };
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(mod.SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          // Emit remote Linux target identity -> BULL-08: Mac operator must STILL see Command/Control macOS shortcut radios
+          await act(async () => {
+            emit("shell.runtime.changed", {
+              activeTarget: { kind: "remote", hostId: "node-b", hostAlias: "Linux B", platform: "linux", status: "connected" },
+            });
+            await flushMicrotasks(4);
+          });
+          const quickRow = container.findAll((el) => el.getAttribute("data-setting-row") === "quickSwitchShortcut")[0]!;
+          const macRadios = quickRow.findAll((el) => el.tagName === "INPUT");
+          assert.deepEqual(
+            macRadios.map((el) => el.value || el.getAttribute("value")),
+            ["default", "alt", "ctrl", "off"],
+            "BULL-08: macOS operator connected to Linux host must retain macOS quick-switch options",
+          );
+          assert.match(quickRow.textContent, /Command/);
+
+          await openImageLimitSection(container);
+          const imgRow = container.findAll((el) => el.getAttribute("data-setting-row") === "chatImageLimit")[0]!;
+          const stepper = imgRow.findAll((el) => el.className.includes("sky-limit-stepper"))[0]!;
+          const plusBtn = stepper.findAll((el) => el.tagName === "BUTTON")[1]!;
+
+          // Click "+" (arms 120ms debounce for 17) then immediately switch node to local and unmount SettingsView
+          await act(async () => {
+            (getReactProps(plusBtn).onClick as () => void)();
+            await flushMicrotasks(2);
+          });
+          activeNode = "local";
+          await act(async () => {
+            emit("shell.runtime.changed", {
+              activeTarget: { kind: "local", hostId: "local", hostAlias: "Local Mac", platform: "darwin", status: "connected" },
+            });
+            root.unmount();
+            await flushMicrotasks(8);
+          });
+          assert.deepEqual(writes, [], "BULL-02: switching node during 120ms debounce must write 0 times to local");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // Scenario B: in-flight write + queued step -> switch node + unmount -> finally() must NOT restart drainLimit onto local
+      await withFakeDom(async ({ container }) => {
+        const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+        let activeNode = "node-b";
+        const writes: Array<{ node: string; patch: Partial<UiPreferences> }> = [];
+        let resolveFirst!: (val: UiPreferences) => void;
+        const bPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, chatImageLimit: 16 };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          nodeId: "node-b",
+          invoke: async <T,>() => ({} as T),
+          onEvent: (topic, fn) => {
+            let set = eventListeners.get(topic);
+            if (!set) { set = new Set(); eventListeners.set(topic, set); }
+            set.add(fn);
+            return () => set!.delete(fn);
+          },
+          onPreferencesChange: () => () => {},
+          getPreferences: async () => ({ ...bPrefs }),
+          setPreferences: async (patch) => {
+            writes.push({ node: activeNode, patch: { ...patch } });
+            if (writes.length === 1) {
+              return await new Promise<UiPreferences>((resolve) => { resolveFirst = resolve; });
+            }
+            return { ...bPrefs, ...patch };
+          },
+        };
+        const emit = (topic: string, payload: unknown) => {
+          for (const fn of eventListeners.get(topic) ?? []) fn(payload);
+        };
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(mod.SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          await openImageLimitSection(container);
+          const imgRow = container.findAll((el) => el.getAttribute("data-setting-row") === "chatImageLimit")[0]!;
+          const numInput = imgRow.findAll((el) => el.tagName === "INPUT")[0]!;
+          const stepper = imgRow.findAll((el) => el.className.includes("sky-limit-stepper"))[0]!;
+          const plusBtn = stepper.findAll((el) => el.tagName === "BUTTON")[1]!;
+
+          // Direct commit starts an in-flight write (17) immediately on node-b
+          await act(async () => {
+            numInput.value = "17";
+            (getReactProps(numInput).onChange as (ev: unknown) => void)({ target: numInput, currentTarget: numInput });
+            (getReactProps(numInput).onBlur as () => void)();
+            await flushMicrotasks(4);
+          });
+          assert.equal(writes.length, 1);
+          assert.deepEqual(writes[0], { node: "node-b", patch: { chatImageLimit: 17 } });
+
+          // Queue another step (+ -> 18) while 17 is still in-flight, then switch to local & unmount
+          await act(async () => {
+            (getReactProps(plusBtn).onClick as () => void)();
+            await flushMicrotasks(2);
+          });
+          activeNode = "local";
+          await act(async () => {
+            emit("shell.runtime.changed", {
+              activeTarget: { kind: "local", hostId: "local", hostAlias: "Local Mac", platform: "darwin", status: "connected" },
+            });
+            root.unmount();
+            await flushMicrotasks(4);
+          });
+          await act(async () => {
+            resolveFirst({ ...bPrefs, chatImageLimit: 17 });
+            await flushMicrotasks(8);
+          });
+          assert.equal(writes.length, 1, "BULL-02: in-flight finally() must NOT drain queued 18 onto local after unmount");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // Scenario C: same-node unmount still flushes pending 120ms debounce to the SAME node B
+      await withFakeDom(async ({ container }) => {
+        const writes: Array<Partial<UiPreferences>> = [];
+        const bPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, chatImageLimit: 16 };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          nodeId: "node-b",
+          invoke: async <T,>() => ({} as T),
+          onEvent: () => () => {},
+          onPreferencesChange: () => () => {},
+          getPreferences: async () => ({ ...bPrefs }),
+          setPreferences: async (patch) => {
+            writes.push({ ...patch });
+            return { ...bPrefs, ...patch };
+          },
+        };
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(mod.SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          await openImageLimitSection(container);
+          const imgRow = container.findAll((el) => el.getAttribute("data-setting-row") === "chatImageLimit")[0]!;
+          const stepper = imgRow.findAll((el) => el.className.includes("sky-limit-stepper"))[0]!;
+          const plusBtn = stepper.findAll((el) => el.tagName === "BUTTON")[1]!;
+          await act(async () => {
+            (getReactProps(plusBtn).onClick as () => void)();
+            await flushMicrotasks(2);
+          });
+          await act(async () => {
+            root.unmount();
+            await flushMicrotasks(8);
+          });
+          assert.deepEqual(writes, [{ chatImageLimit: 17 }], "Same-node unmount must preserve pending flush");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

@@ -5,9 +5,11 @@ import {
   EVALUATION_FEATURE_MODE,
   isEvaluationFeatureEnabled,
   MAX_CHAT_IMAGE_LIMIT,
+  SHELL_RUNTIME_CHANGED_EVENT,
   type BusySendMode,
   type EvaluationFeatureMode,
   type ShellBookmarkPageId,
+  type ShellRuntimeChanged,
   type ShellRuntimeState,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
@@ -30,7 +32,9 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
+  useActiveRuntimeNodeIdRef,
   useDefaultWorkspacesDirDraft,
+  useOperatorIsMac,
   usePageDraftState,
   usePaperToast,
   useShellCapabilities,
@@ -283,12 +287,11 @@ function GeneralSettingsTab({
 }) {
   useUiLocale();
   const bridge = useUiBridge();
+  const activeNodeIdRef = useActiveRuntimeNodeIdRef();
   const capabilities = useShellCapabilities();
   const { preferences, setPreferences } = useUiPreferences();
   const wsDirDraft = useDefaultWorkspacesDirDraft();
-  const isMac = bridge?.platform
-    ? bridge.platform === "darwin"
-    : typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const isMac = useOperatorIsMac();
 
   const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
@@ -323,24 +326,50 @@ function GeneralSettingsTab({
   const [optimisticLimit, setOptimisticLimit] = useState(savedChatImageLimit);
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
   const displayedLimit = editingLimit ?? String(optimisticLimit);
+  const originNodeIdRef = useRef<string>(activeNodeIdRef?.current ?? bridge?.nodeId ?? "local");
+  const latestNodeIdRef = useRef<string>(activeNodeIdRef?.current ?? bridge?.nodeId ?? "local");
+  latestNodeIdRef.current = activeNodeIdRef?.current ?? bridge?.nodeId ?? latestNodeIdRef.current;
+  const isStillOnOriginNode = () =>
+    (activeNodeIdRef?.current ?? latestNodeIdRef.current) === originNodeIdRef.current;
   const limitSync = useRef({
     desired: savedChatImageLimit, saved: savedChatImageLimit,
-    inFlight: false, timer: null as ReturnType<typeof setTimeout> | null, save: setPreferences,
+    inFlight: false, cancelled: false, timer: null as ReturnType<typeof setTimeout> | null, save: setPreferences,
   });
   limitSync.current.save = setPreferences;
 
+  const cancelPendingLimit = () => {
+    const s = limitSync.current;
+    s.cancelled = true;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    s.desired = s.saved;
+  };
+
+  useUiEvent<Partial<ShellRuntimeChanged>>(SHELL_RUNTIME_CHANGED_EVENT, (ev) => {
+    const nextId = ev?.activeTarget?.hostId;
+    if (nextId) {
+      latestNodeIdRef.current = nextId;
+      if (nextId !== originNodeIdRef.current) {
+        cancelPendingLimit();
+      }
+    }
+  });
+
   const drainLimit = () => {
     const s = limitSync.current;
-    if (s.inFlight || s.desired === s.saved) return;
+    if (s.inFlight || s.cancelled || !isStillOnOriginNode() || s.desired === s.saved) return;
     const target = s.desired;
     s.inFlight = true;
     void s.save({ chatImageLimit: target }).then(
       () => { s.saved = target; },
-      () => { if (s.desired === target) { s.desired = s.saved; setOptimisticLimit(s.saved); } },
-    ).finally(() => { s.inFlight = false; if (!s.timer && s.desired !== s.saved) drainLimit(); });
+      () => { if (!s.cancelled && s.desired === target) { s.desired = s.saved; setOptimisticLimit(s.saved); } },
+    ).finally(() => {
+      s.inFlight = false;
+      if (!s.cancelled && isStillOnOriginNode() && !s.timer && s.desired !== s.saved) drainLimit();
+    });
   };
   const scheduleLimit = (next: number, debounceMs = 0) => {
     const s = limitSync.current;
+    if (s.cancelled || !isStillOnOriginNode()) return;
     const clamped = clampChatImageLimit(Math.round(next));
     if (debounceMs > 0 && clamped === s.desired) return;
     s.desired = clamped;
@@ -358,7 +387,16 @@ function GeneralSettingsTab({
   useEffect(() => () => {
     const s = limitSync.current;
     if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-    if (!s.inFlight && s.desired !== s.saved) void s.save({ chatImageLimit: (s.saved = s.desired) });
+    if (s.cancelled || !isStillOnOriginNode()) {
+      s.cancelled = true;
+      s.desired = s.saved;
+      return;
+    }
+    if (!s.inFlight && s.desired !== s.saved) {
+      void s.save({ chatImageLimit: (s.saved = s.desired) });
+    }
+    // Block any in-flight finally() from restarting drainLimit after unmount (BULL-02).
+    s.cancelled = true;
   }, []);
 
   const updatePref = (patch: Partial<UiPreferences>) => {

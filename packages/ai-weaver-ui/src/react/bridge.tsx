@@ -137,11 +137,46 @@ function runtimeIdentityEqual(
 // when a preference changes.
 const UiBridgeContext = createContext<UiBridge | null>(null);
 const ShellCapabilitiesContext = createContext<ShellCapabilities>(DEFAULT_SHELL_CAPABILITIES);
+const OperatorPlatformContext = createContext<string | undefined>(undefined);
+const ActiveRuntimeNodeIdContext = createContext<{ readonly current: string } | null>(null);
 const UiPreferencesContext = createContext<UiPreferencesContextValue>({
   preferences: readInitialPreferences(),
   preferencesReady: true,
   setPreferences: async (patch) => ({ ...readInitialPreferences(), ...patch }),
 });
+
+/**
+ * Detects the operator's physical OS platform for local keyboard shortcut display/matching.
+ * Real browsers / Electron renderers read `navigator` first so remote host `bridge.platform`
+ * never overrides the operator's keyboard; headless/jsdom unit tests fall back cleanly to
+ * the originating operator platform (`fallbackPlatform`).
+ */
+export function detectOperatorPlatform(fallbackPlatform?: string): string | undefined {
+  if (typeof navigator !== "undefined") {
+    const ua = typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+    const navPlatform = typeof navigator.platform === "string" ? navigator.platform : "";
+    const isSyntheticEnv = /jsdom|node\.js/i.test(ua);
+    if (!isSyntheticEnv) {
+      const hint = `${navPlatform} ${ua}`.trim();
+      if (hint) {
+        if (/Mac|iPhone|iPad|iPod/i.test(hint)) return "darwin";
+        if (/Win/i.test(hint)) return "win32";
+        if (/Android/i.test(hint)) return "android";
+        if (/Linux|X11/i.test(hint)) return "linux";
+      }
+    }
+  }
+  return fallbackPlatform;
+}
+
+export function isOperatorMacPlatform(fallbackPlatform?: string): boolean {
+  const platform = detectOperatorPlatform(fallbackPlatform);
+  if (platform) return platform === "darwin";
+  if (typeof navigator !== "undefined") {
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  }
+  return false;
+}
 
 function stripTrailingPathSeparators(input: string): string {
   if (/^[/\\]+$/.test(input)) return input[0] ?? input;
@@ -300,6 +335,11 @@ export function UiBridgeProvider({
   const prefsRef = useRef(preferences);
   prefsRef.current = preferences;
   const appliedRef = useRef(false);
+  const prefSyncSeqRef = useRef(0);
+  const activeNodeIdRef = useRef<string>(bridge?.nodeId ?? "local");
+  if (!runtimeIdentity?.hostId) {
+    activeNodeIdRef.current = bridge?.nodeId ?? "local";
+  }
 
   const commit = useCallback((next: UiPreferences) => {
     if (appliedRef.current && uiPreferencesEqual(next, prefsRef.current)) return;
@@ -310,6 +350,8 @@ export function UiBridgeProvider({
   }, []);
 
   useEffect(() => {
+    prefSyncSeqRef.current += 1;
+    activeNodeIdRef.current = bridge?.nodeId ?? "local";
     const fallbackCaps = inferFallbackCapabilities(bridge);
     setCapabilities((prev) => (shellCapabilitiesEqual(prev, fallbackCaps) ? prev : fallbackCaps));
     setRuntimeIdentity((prev) => (prev === null ? prev : null));
@@ -320,7 +362,9 @@ export function UiBridgeProvider({
     setPreferencesReady(false);
     let active = true;
     const sync = (next: UiPreferences) => {
-      if (active) commit(next);
+      if (!active) return;
+      prefSyncSeqRef.current += 1;
+      commit(next);
     };
 
     void bridge
@@ -354,6 +398,10 @@ export function UiBridgeProvider({
           homeDir: ev.activeTarget.homeDir,
           hikooHome: ev.activeTarget.hikooHome,
         };
+        if (nextIdentity.hostId && nextIdentity.hostId !== activeNodeIdRef.current) {
+          activeNodeIdRef.current = nextIdentity.hostId;
+          prefSyncSeqRef.current += 1;
+        }
         setRuntimeIdentity((prev) => (runtimeIdentityEqual(prev, nextIdentity) ? prev : nextIdentity));
       }
     });
@@ -463,9 +511,13 @@ export function UiBridgeProvider({
 
   const setPreferences = useCallback(
     async (patch: Partial<UiPreferences>): Promise<UiPreferences> => {
+      const startSeq = prefSyncSeqRef.current;
       const next = bridge ? await bridge.setPreferences(patch) : { ...prefsRef.current, ...patch };
-      commit(next);
-      return next;
+      if (prefSyncSeqRef.current === startSeq) {
+        commit(next);
+        return next;
+      }
+      return prefsRef.current;
     },
     [bridge, commit],
   );
@@ -475,14 +527,23 @@ export function UiBridgeProvider({
     [preferences, preferencesReady, setPreferences],
   );
 
+  const operatorPlatform = useMemo(
+    () => detectOperatorPlatform(bridge?.platform),
+    [bridge?.platform],
+  );
+
   return (
-    <UiBridgeContext.Provider value={effectiveBridge}>
-      <ShellCapabilitiesContext.Provider value={capabilities}>
-        <UiPreferencesContext.Provider value={preferencesValue}>
-          {!bridge && fallback !== undefined ? fallback : children}
-        </UiPreferencesContext.Provider>
-      </ShellCapabilitiesContext.Provider>
-    </UiBridgeContext.Provider>
+    <OperatorPlatformContext.Provider value={operatorPlatform}>
+      <ActiveRuntimeNodeIdContext.Provider value={activeNodeIdRef}>
+        <UiBridgeContext.Provider value={effectiveBridge}>
+          <ShellCapabilitiesContext.Provider value={capabilities}>
+            <UiPreferencesContext.Provider value={preferencesValue}>
+              {!bridge && fallback !== undefined ? fallback : children}
+            </UiPreferencesContext.Provider>
+          </ShellCapabilitiesContext.Provider>
+        </UiBridgeContext.Provider>
+      </ActiveRuntimeNodeIdContext.Provider>
+    </OperatorPlatformContext.Provider>
   );
 }
 
@@ -495,6 +556,22 @@ export function useUiLocale(): string {
 
 export function useUiBridge(): UiBridge | null {
   return useContext(UiBridgeContext);
+}
+
+export function useOperatorPlatform(): string | undefined {
+  const ctxPlatform = useContext(OperatorPlatformContext);
+  const bridge = useContext(UiBridgeContext);
+  return detectOperatorPlatform(ctxPlatform ?? bridge?.platform);
+}
+
+export function useOperatorIsMac(): boolean {
+  const ctxPlatform = useContext(OperatorPlatformContext);
+  const bridge = useContext(UiBridgeContext);
+  return isOperatorMacPlatform(ctxPlatform ?? bridge?.platform);
+}
+
+export function useActiveRuntimeNodeIdRef(): { readonly current: string } | null {
+  return useContext(ActiveRuntimeNodeIdContext);
 }
 
 export function useShellCapabilities(): ShellCapabilities {
