@@ -2,7 +2,6 @@ import {
   classifyQuotaConsumptionWindow,
   computeQuotaLinearForecast,
   DEFAULT_QUOTA_FORECAST_LOOKBACK,
-  isNativeHarnessAccountId,
   isPeriodicQuotaWindow,
   nativeHarnessAccountTargetId,
   projectQuotaSnapshot,
@@ -18,6 +17,7 @@ import {
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
+import { formatHarnessAccountDisplayLabel } from "../account-display.js";
 import {
   formatCompactResetSlot,
   formatQuotaAmount,
@@ -29,6 +29,7 @@ import {
   formatQuotaWindowLabel,
   shouldOmitQuotaBucketPrefix,
 } from "../quota-window-labels.js";
+import { formatTargetDisplayLabel } from "../readable-label.js";
 
 export interface QuotaForecastAccountMeta {
   id: string;
@@ -44,6 +45,8 @@ export interface QuotaForecastHarnessMeta {
   targetId?: string;
   label?: string;
   name?: string;
+  /** False for isolated harnesses that do not share the native CLI login (QF-B05). */
+  nativeExtensions?: boolean;
 }
 
 export interface QuotaForecastGatewayMeta {
@@ -95,21 +98,7 @@ export interface BuildQuotaForecastItemsInput {
   lookback?: QuotaForecastLookback;
   windowPolicy?: QuotaForecastWindowPolicy;
   nowMs?: number;
-  locale?: string;
 }
-
-const KNOWN_ENGINE_NAMES: Readonly<Record<string, string>> = {
-  codex: "Codex",
-  claude: "Claude Code",
-  "claude-code": "Claude Code",
-  antigravity: "Antigravity",
-  gemini: "Gemini",
-  "gemini-cli": "Gemini CLI",
-  kimi: "Kimi",
-  opencode: "OpenCode",
-  cursor: "Cursor",
-  grok: "Grok",
-};
 
 const WINDOW_ORDER: readonly string[] = ["5h", "7d", "30d", "1d", "1m"];
 
@@ -125,17 +114,37 @@ function windowOrderRank(key: string, kind?: QuotaConsumptionWindowKind): number
   return WINDOW_ORDER.length;
 }
 
-function friendlyEngineName(
+function resolveEngineDisplayName(
   targetId: string | undefined,
   adapterNames?: Readonly<Record<string, string>>,
 ): string | undefined {
   const key = targetId?.trim();
   if (!key) return undefined;
-  const fromAdapter = adapterNames?.[key]?.trim();
-  if (fromAdapter) return fromAdapter;
-  const known = KNOWN_ENGINE_NAMES[key.toLowerCase()];
-  if (known) return known;
-  return key.charAt(0).toUpperCase() + key.slice(1);
+  const label = formatTargetDisplayLabel(key, adapterNames?.[key]);
+  return label || undefined;
+}
+
+/**
+ * Resolves the authoritative primary native harness ID for each `targetId`,
+ * matching runtime `primaryNativeHarness` (excludes `nativeExtensions === false`,
+ * prefers `id === targetId`, then lexicographically smallest ID).
+ */
+function resolvePrimaryNativeHarnessIds(
+  harnesses: readonly QuotaForecastHarnessMeta[],
+): ReadonlyMap<string, string> {
+  const primary = new Map<string, string>();
+  for (const row of harnesses) {
+    if (!row?.id || row.nativeExtensions === false) continue;
+    const targetId = row.targetId?.trim();
+    if (!targetId) continue;
+    const prev = primary.get(targetId);
+    if (row.id === targetId) {
+      primary.set(targetId, row.id);
+    } else if (prev !== targetId && (!prev || row.id < prev)) {
+      primary.set(targetId, row.id);
+    }
+  }
+  return primary;
 }
 
 function formatBucketDisplayName(bucket: string): string {
@@ -206,11 +215,25 @@ function dedupeSnapshots(snapshots: readonly UnifiedQuotaSnapshot[]): UnifiedQuo
   return [...byKey.values()];
 }
 
+function formatGroupPrefix(prefix: string): string {
+  return prefix
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => (part.length <= 2 ? part.toUpperCase() : part[0]!.toUpperCase() + part.slice(1).toLowerCase()))
+    .join(" ");
+}
+
 function normalizeForecastPeriodLabel(win: QuotaWindow, omitBucketPrefix: boolean): string {
-  const base = formatQuotaWindowLabel(win, { omitBucketPrefix });
-  if (!omitBucketPrefix) return base;
-  const suffixMatch = /^(?:[a-z0-9]+[-_])+(\d+(?:\.\d+)?[hdwm])$/i.exec(base.trim());
-  return suffixMatch ? suffixMatch[1]!.toUpperCase() : base;
+  const base = formatQuotaWindowLabel(win, { omitBucketPrefix }).trim();
+  // Normalize hyphen/underscore-delimited period keys like "claude-5h" or MiniMax "text-5h" / "text-7d":
+  // - Single-bucket cards drop the redundant prefix ("claude-5h" -> "5H").
+  // - Multi-group / shared cards preserve the group label while uppercasing the cycle ("text-5h" -> "Text 5H").
+  const delimitedMatch = /^([a-z0-9]+(?:[-_][a-z0-9]+)*)[-_](\d+(?:\.\d+)?[hdwm])$/i.exec(base);
+  if (delimitedMatch) {
+    const duration = delimitedMatch[2]!.toUpperCase();
+    return omitBucketPrefix ? duration : `${formatGroupPrefix(delimitedMatch[1]!)} ${duration}`;
+  }
+  return base.replace(/(^|\s)(\d+(?:\.\d+)?)([hdwm])$/i, (_, pre: string, n: string, u: string) => `${pre}${n}${u.toUpperCase()}`);
 }
 
 function buildWindowRow(
@@ -286,7 +309,6 @@ function buildBalanceRow(
 
   const forecast = computeQuotaLinearForecast({
     series,
-    ...(usedPct !== undefined ? { currentUsedPercent: usedPct } : {}),
     currentRemaining: snapshot.remaining,
     exhausted,
     resetsAt: snapshot.resetsAt,
@@ -373,13 +395,18 @@ function resolveBaseName(
   if (snapshot.scope === "harness") {
     const harness = harnessesById.get(snapshot.scopeId);
     const explicit = harness?.label?.trim() || harness?.name?.trim();
-    const engine = friendlyEngineName(harness?.targetId ?? snapshot.scopeId, adapterNames);
+    const engine = resolveEngineDisplayName(harness?.targetId ?? snapshot.scopeId, adapterNames);
     const label = explicit || engine || snapshot.scopeId;
     return { fullName: label, capsuleName: label };
   }
   const acc = accountsById.get(snapshot.scopeId);
-  const engine = friendlyEngineName(acc?.targetId, adapterNames);
-  const accLabel = acc?.label?.trim();
+  const engine = resolveEngineDisplayName(acc?.targetId, adapterNames);
+  if (acc?.isNative === true) {
+    const nativeSlot = formatHarnessAccountDisplayLabel({ ...acc, isNative: true });
+    const fullName = engine ? `${engine} (${nativeSlot})` : nativeSlot;
+    return { fullName, capsuleName: engine || nativeSlot };
+  }
+  const accLabel = acc ? formatHarnessAccountDisplayLabel({ ...acc, isNative: undefined }) : undefined;
   if (accLabel && engine) {
     const alreadyContainsEngine = accLabel.toLowerCase().includes(engine.toLowerCase());
     const fullName = alreadyContainsEngine ? accLabel : `${engine} (${accLabel})`;
@@ -391,8 +418,9 @@ function resolveBaseName(
 
 /**
  * Aggregates harness, account, and gateway snapshots into clean monitored forecast items:
- * - Deduplicates `isNative` mirror accounts when a corresponding `harness` snapshot is present;
- * - Filters out `group` and `external` gateway entries;
+ * - Deduplicates confirmed `isNative === true` mirror accounts ONLY when a primary native
+ *   harness (`nativeExtensions !== false`) snapshot for that `targetId` is visibly present;
+ * - Filters out `group`, `external`, and catalog-deleted gateway entries;
  * - Splits multi-bucket snapshots (e.g. Antigravity `gemini` / `claude` / `3p`) into independent items;
  * - Computes strictly linear burn rate and compact uppercase ETA for every window.
  */
@@ -401,7 +429,7 @@ export function buildQuotaForecastItems(input: BuildQuotaForecastItemsInput): Qu
     snapshots,
     accounts = [],
     harnesses = [],
-    gateways = [],
+    gateways,
     adapterNames,
     lookback = DEFAULT_QUOTA_FORECAST_LOOKBACK,
     windowPolicy = "auto",
@@ -416,64 +444,75 @@ export function buildQuotaForecastItems(input: BuildQuotaForecastItemsInput): Qu
   for (const a of accounts) {
     if (a?.id) accountsById.set(a.id, a);
   }
+  const hasGatewayCatalog = gateways !== undefined;
   const gatewaysById = new Map<string, QuotaForecastGatewayMeta>();
-  for (const g of gateways) {
+  for (const g of gateways ?? []) {
     if (g?.id) gatewaysById.set(g.id, g);
   }
 
   const deduped = dedupeSnapshots(snapshots);
+  const primaryNativeByTarget = resolvePrimaryNativeHarnessIds(harnesses);
 
-  // Track active harness scopes and targetIds that carry visible renderable quota so native
-  // mirror accounts are deduplicated ONLY when a primary harness snapshot is actually present.
-  const activeHarnessScopeIds = new Set<string>();
-  const activeHarnessTargetIds = new Set<string>();
-  const hasVisibleForecastQuota = (snap: UnifiedQuotaSnapshot): boolean => {
-    if (snap.state === "unsupported" || snap.errorKind === "auth" || snap.errorKind === "retired") return false;
-    const proj = projectQuotaSnapshot(snap, nowMs);
-    const hasPeriodic = (proj.windows ?? []).some(
-      (w) =>
-        isPeriodicQuotaWindow(w, proj.source, proj.runtimeErrorBuckets) &&
-        (windowRemainingPercent(w) !== null ||
-          (typeof w.remaining === "number" && Number.isFinite(w.remaining)) ||
-          w.status === "exhausted"),
-    );
-    return hasPeriodic || (typeof proj.remaining === "number" && Number.isFinite(proj.remaining));
-  };
+  // Project each eligible snapshot ONCE so primary-harness detection and row construction share
+  // identical projected windows without duplicate work (BEAR-02).
+  const projectedList: Array<{ raw: UnifiedQuotaSnapshot; projected: UnifiedQuotaSnapshot; periodic: QuotaWindow[]; visible: boolean }> = [];
+  const visiblePrimaryHarnessTargets = new Set<string>();
+
   for (const raw of deduped) {
-    if (raw.scope !== "harness" || !hasVisibleForecastQuota(raw)) continue;
-    activeHarnessScopeIds.add(raw.scopeId);
-    const meta = harnessesById.get(raw.scopeId);
-    if (meta?.targetId) activeHarnessTargetIds.add(meta.targetId);
-    activeHarnessTargetIds.add(raw.scopeId);
+    if (raw.state === "unsupported" || raw.errorKind === "auth" || raw.errorKind === "retired") continue;
+    const projected = projectQuotaSnapshot(raw, nowMs);
+    const periodic = (projected.windows ?? []).filter((w) =>
+      isPeriodicQuotaWindow(w, projected.source, projected.runtimeErrorBuckets),
+    );
+    const hasPeriodicVisible = periodic.some(
+      (w) =>
+        windowRemainingPercent(w) !== null ||
+        (typeof w.remaining === "number" && Number.isFinite(w.remaining)) ||
+        w.status === "exhausted",
+    );
+    const visible =
+      hasPeriodicVisible || (typeof projected.remaining === "number" && Number.isFinite(projected.remaining));
+    projectedList.push({ raw, projected, periodic, visible });
+
+    if (raw.scope === "harness" && visible) {
+      const meta = harnessesById.get(raw.scopeId);
+      if (meta?.nativeExtensions === false) continue;
+      const targetId = meta?.targetId?.trim();
+      if (targetId) {
+        const expectedPrimary = primaryNativeByTarget.get(targetId);
+        if (!expectedPrimary || expectedPrimary === raw.scopeId) {
+          visiblePrimaryHarnessTargets.add(targetId);
+        }
+      } else if (harnesses.length === 0) {
+        // Fallback when caller did not supply a harness catalog at all (standalone unit tests).
+        visiblePrimaryHarnessTargets.add(raw.scopeId);
+      }
+    }
   }
 
   const items: QuotaForecastItem[] = [];
 
-  for (const raw of deduped) {
-    if (raw.state === "unsupported" || raw.errorKind === "auth" || raw.errorKind === "retired") continue;
+  for (const { raw, projected, periodic: periodicWindows, visible } of projectedList) {
+    if (!visible) continue;
 
     if (raw.scope === "gateway") {
       const gw = gatewaysById.get(raw.scopeId);
+      // QF-B07: When an authoritative gateway catalog is supplied, drop snapshots for deleted/merged gateways
+      // instead of falling back to raw machine IDs.
+      if (hasGatewayCatalog && !gw) continue;
       if (gw?.entryKind === "group" || gw?.entryKind === "external") continue;
     }
 
     if (raw.scope === "account") {
       const acc = accountsById.get(raw.scopeId);
       if (acc?.lastAuthState === "logged-out" || acc?.enabled === false) continue;
-      const isNativeMirror = acc?.isNative === true || isNativeHarnessAccountId(raw.scopeId);
-      if (isNativeMirror) {
-        const targetId = acc?.targetId ?? nativeHarnessAccountTargetId(raw.scopeId);
-        const hasMatchingHarness = Boolean(
-          targetId && (activeHarnessTargetIds.has(targetId) || activeHarnessScopeIds.has(targetId)),
-        );
-        if (hasMatchingHarness) continue;
+      // QF-B05: Deduplicate ONLY accounts explicitly marked `isNative === true` (never guess from legacy
+      // `native-*` managed account IDs), and ONLY when that targetId has a visible primary native harness.
+      if (acc?.isNative === true) {
+        const targetId = acc.targetId?.trim() || nativeHarnessAccountTargetId(raw.scopeId);
+        if (targetId && visiblePrimaryHarnessTargets.has(targetId)) continue;
       }
     }
-
-    const projected = projectQuotaSnapshot(raw, nowMs);
-    const periodicWindows = (projected.windows ?? []).filter((w) =>
-      isPeriodicQuotaWindow(w, projected.source, projected.runtimeErrorBuckets),
-    );
 
     const { fullName, capsuleName } = resolveBaseName(
       projected,

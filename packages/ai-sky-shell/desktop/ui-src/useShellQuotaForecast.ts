@@ -15,10 +15,14 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import {
   buildQuotaForecastItems,
+  createQuotaOverlayTracker,
+  mergeQuotaOverlayList,
+  recordQuotaOverlay,
   useQuotaLocalClock,
   useUiBridge,
   useUiEvent,
   type QuotaForecastItem,
+  type QuotaOverlayTracker,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { ResourceItem } from "./types.js";
 
@@ -28,6 +32,10 @@ function isExplicitGatewayInvalidation(
   snapshot: GatewayQuotaSnapshot | UnifiedQuotaSnapshot | null | undefined,
 ): boolean {
   if (!snapshot) return false;
+  const isGateway =
+    ("scope" in snapshot && snapshot.scope === "gateway") ||
+    ("gatewayId" in snapshot && typeof snapshot.gatewayId === "string");
+  if (!isGateway) return false;
   return (
     snapshot.checkedAt === "" &&
     (snapshot.state === "unknown" || snapshot.state === "unsupported") &&
@@ -83,12 +91,27 @@ function removeScopeFromMap(
   return next;
 }
 
+function pruneDeletedGatewaysFromTracker(
+  tracker: QuotaOverlayTracker,
+  confirmedGatewayIds: ReadonlySet<string>,
+): void {
+  for (const key of [...tracker.entries.keys()]) {
+    if (!key.startsWith("gateway:")) continue;
+    const rest = key.slice("gateway:".length);
+    const id = rest.split(":", 1)[0] ?? "";
+    if (!confirmedGatewayIds.has(id)) {
+      tracker.entries.delete(key);
+    }
+  }
+}
+
 export interface UseShellQuotaForecastOptions {
   enabled: boolean;
   runtimeKey: string;
   resources: readonly ResourceItem[];
+  /** Whether `resources` represents a loaded catalog snapshot (QF-B07 confirmed-deletion pruning). */
+  resourcesLoaded?: boolean;
   preferences: UiPreferences;
-  locale: string;
 }
 
 export interface UseShellQuotaForecastResult {
@@ -103,44 +126,69 @@ export interface UseShellQuotaForecastResult {
 
 /**
  * Loads and subscribes to current-node quota snapshots (core + gateway) and accounts
- * for the desktop shell top-bar `QuotaForecastCapsule`, with sequence & event guards.
+ * for the desktop shell top-bar `QuotaForecastCapsule`, converging on shared `QuotaOverlayTracker`
+ * for causal ordering and confirmed-catalog deletion cleanup.
  */
 export function useShellQuotaForecast({
   enabled,
   runtimeKey,
   resources,
+  resourcesLoaded = true,
   preferences,
-  locale,
 }: UseShellQuotaForecastOptions): UseShellQuotaForecastResult {
   const bridge = useUiBridge();
   const [snapshotMap, setSnapshotMap] = useState<Map<string, UnifiedQuotaSnapshot>>(() => new Map());
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
 
   const fetchSeqRef = useRef(0);
-  const eventClockRef = useRef(0);
-  const scopeEventSeqRef = useRef<Map<string, number>>(new Map());
+  const trackerRef = useRef<QuotaOverlayTracker>(createQuotaOverlayTracker());
 
-  const protectedSince = useCallback((sinceSeq: number) => {
-    const out = new Set<string>();
-    for (const [key, seq] of scopeEventSeqRef.current) {
-      if (seq > sinceSeq) out.add(key);
-    }
-    return out;
-  }, []);
+  const gateways = useMemo(
+    () =>
+      resources
+        .filter((r) => r.kind === "gateway")
+        .map((r) => ({ id: r.id, name: r.name, label: r.label, entryKind: r.entryKind })),
+    [resources],
+  );
+  const confirmedGatewayIds = useMemo(() => new Set(gateways.map((g) => g.id)), [gateways]);
+  const confirmedGatewayIdsRef = useRef(confirmedGatewayIds);
+  confirmedGatewayIdsRef.current = confirmedGatewayIds;
+  const resourcesLoadedRef = useRef(resourcesLoaded);
+  resourcesLoadedRef.current = resourcesLoaded;
+
+  const confirmedGatewayKey = useMemo(
+    () => (resourcesLoaded ? [...confirmedGatewayIds].sort().join("\0") : "__unloaded__"),
+    [resourcesLoaded, confirmedGatewayIds],
+  );
+
+  // QF-B07: When the authoritative resource catalog confirms a gateway was deleted or merged,
+  // immediately prune stale cached snapshots & overlay entries (while preserving read-error empty
+  // quota lists for gateways that still exist in the catalog).
+  useEffect(() => {
+    if (!resourcesLoaded) return;
+    pruneDeletedGatewaysFromTracker(trackerRef.current, confirmedGatewayIds);
+    setSnapshotMap((prev) => {
+      let changed = false;
+      for (const snap of prev.values()) {
+        if (snap.scope === "gateway" && !confirmedGatewayIds.has(snap.scopeId)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Map<string, UnifiedQuotaSnapshot>();
+      for (const [k, snap] of prev) {
+        if (snap.scope === "gateway" && !confirmedGatewayIds.has(snap.scopeId)) continue;
+        next.set(k, snap);
+      }
+      return next;
+    });
+  }, [resourcesLoaded, confirmedGatewayKey, confirmedGatewayIds]);
 
   const fetchAll = useCallback(() => {
     if (!bridge || !enabled) return;
     const reqSeq = ++fetchSeqRef.current;
-    const reqEventSeq = eventClockRef.current;
-
-    const isProtected = (
-      protectedKeys: ReadonlySet<string>,
-      scope: string,
-      scopeId: string,
-      bucket?: string,
-    ) =>
-      protectedKeys.has(`${scope}:${scopeId}`) ||
-      Boolean(bucket?.trim() && protectedKeys.has(`${scope}:${scopeId}:${bucket.trim()}`));
+    const sinceSeq = trackerRef.current.seq;
 
     void Promise.allSettled([
       bridge.invoke<QuotaListResult>("quota.list", {}),
@@ -148,7 +196,7 @@ export function useShellQuotaForecast({
       bridge.invoke<{ accounts?: HarnessAccountSummary[] }>("harnessAccounts.list", {}),
     ]).then(([coreRes, gwRes, accRes]) => {
       if (reqSeq !== fetchSeqRef.current) return;
-      const protectedKeys = protectedSince(reqEventSeq);
+      const tracker = trackerRef.current;
 
       const coreItems =
         coreRes.status === "fulfilled" && Array.isArray(coreRes.value?.items)
@@ -170,15 +218,16 @@ export function useShellQuotaForecast({
       if (coreItems !== null || gatewayItems !== null || accList !== null) {
         setSnapshotMap((prev) => {
           const next = new Map(prev);
+          const catalogLoaded = resourcesLoadedRef.current;
+          const validGateways = confirmedGatewayIdsRef.current;
+
           if (coreItems !== null) {
             for (const [k, v] of next) {
-              if ((v.scope === "harness" || v.scope === "account") && !isProtected(protectedKeys, v.scope, v.scopeId, v.bucket)) {
-                next.delete(k);
-              }
+              if (v.scope === "harness" || v.scope === "account") next.delete(k);
             }
-            for (const snap of coreItems) {
-              if (!snap?.scope || !snap.scopeId) continue;
-              if (isProtected(protectedKeys, snap.scope, snap.scopeId, snap.bucket)) continue;
+            const mergedHarness = mergeQuotaOverlayList(coreItems, tracker, sinceSeq, "harness");
+            const mergedAccount = mergeQuotaOverlayList(coreItems, tracker, sinceSeq, "account");
+            for (const snap of [...mergedHarness, ...mergedAccount]) {
               const key = quotaScopeKey({
                 scope: snap.scope,
                 id: snap.scopeId,
@@ -187,30 +236,42 @@ export function useShellQuotaForecast({
               next.set(key, snap);
             }
           }
+
           if (accList !== null) {
-            for (const acc of accList) {
-              if (!acc?.id || !acc.quota || acc.lastAuthState === "logged-out" || acc.enabled === false) continue;
-              if (isProtected(protectedKeys, "account", acc.id, acc.quota.bucket)) continue;
+            const accSnaps = accList
+              .map((acc) => acc?.quota)
+              .filter((q): q is UnifiedQuotaSnapshot => Boolean(q && q.scope === "account" && q.scopeId));
+            for (const snap of mergeQuotaOverlayList(accSnaps, tracker, sinceSeq, "account")) {
               const key = quotaScopeKey({
-                scope: "account",
-                id: acc.id,
-                ...(acc.quota.bucket ? { bucket: acc.quota.bucket } : {}),
+                scope: snap.scope,
+                id: snap.scopeId,
+                ...(snap.bucket ? { bucket: snap.bucket } : {}),
               });
-              if (!next.has(key)) next.set(key, acc.quota);
+              if (!next.has(key)) next.set(key, snap);
             }
           }
+
           if (gatewayItems !== null) {
+            const explicitRemoved = new Set<string>();
+            const validList: UnifiedQuotaSnapshot[] = [];
             for (const snap of gatewayItems) {
               if (!snap?.scopeId) continue;
-              if (isProtected(protectedKeys, "gateway", snap.scopeId, snap.bucket)) continue;
               if (isExplicitGatewayInvalidation(snap)) {
-                for (const k of [...next.keys()]) {
-                  if (k === `gateway:${snap.scopeId}` || k.startsWith(`gateway:${snap.scopeId}:`)) {
-                    next.delete(k);
-                  }
-                }
+                explicitRemoved.add(snap.scopeId);
+                recordQuotaOverlay(tracker, "gateway", snap.scopeId, null, snap.bucket);
                 continue;
               }
+              validList.push(snap);
+            }
+            for (const id of explicitRemoved) {
+              for (const k of [...next.keys()]) {
+                if (k === `gateway:${id}` || k.startsWith(`gateway:${id}:`)) next.delete(k);
+              }
+            }
+            // Note: An empty gateway quota list on transient error does NOT wipe confirmed gateways;
+            // only explicit invalidations or confirmed catalog deletions remove them (QF-B07).
+            for (const snap of mergeQuotaOverlayList(validList, tracker, sinceSeq, "gateway")) {
+              if (catalogLoaded && !validGateways.has(snap.scopeId)) continue;
               const key = quotaScopeKey({
                 scope: "gateway",
                 id: snap.scopeId,
@@ -219,11 +280,20 @@ export function useShellQuotaForecast({
               next.set(key, snap);
             }
           }
+
+          if (catalogLoaded) {
+            for (const [k, snap] of [...next.entries()]) {
+              if (snap.scope === "gateway" && !validGateways.has(snap.scopeId)) {
+                next.delete(k);
+              }
+            }
+          }
+
           return next;
         });
       }
     });
-  }, [bridge, enabled, protectedSince]);
+  }, [bridge, enabled]);
 
   const prevRuntimeKeyRef = useRef(runtimeKey);
 
@@ -233,7 +303,7 @@ export function useShellQuotaForecast({
       prevRuntimeKeyRef.current = runtimeKey;
       setSnapshotMap(new Map());
       setAccounts([]);
-      scopeEventSeqRef.current.clear();
+      trackerRef.current = createQuotaOverlayTracker();
     }
     if (!enabled) return;
     fetchAll();
@@ -244,14 +314,14 @@ export function useShellQuotaForecast({
     const { scope, scopeId } = payload;
     const snap = payload.snapshot;
     const bucket = (payload.bucket ?? (snap && "bucket" in snap ? snap.bucket : undefined))?.trim();
-    const evSeq = ++eventClockRef.current;
-    scopeEventSeqRef.current.set(bucket ? `${scope}:${scopeId}:${bucket}` : `${scope}:${scopeId}`, evSeq);
 
     if (snap === null) {
+      recordQuotaOverlay(trackerRef.current, scope, scopeId, null, bucket);
       setSnapshotMap((prev) => removeScopeFromMap(prev, scope, scopeId, bucket));
       return;
     }
     if (!snap) return;
+    if (!recordQuotaOverlay(trackerRef.current, scope, scopeId, snap, bucket)) return;
     const key = quotaScopeKey({ scope, id: scopeId, ...(bucket ? { bucket } : {}) });
     setSnapshotMap((prev) => {
       const next = new Map(prev);
@@ -266,14 +336,15 @@ export function useShellQuotaForecast({
       if (!enabled || !payload?.gatewayId) return;
       const gwId = payload.gatewayId;
       const snap = payload.snapshot;
-      scopeEventSeqRef.current.set(`gateway:${gwId}`, ++eventClockRef.current);
 
       if (snap === null || isExplicitGatewayInvalidation(snap)) {
+        recordQuotaOverlay(trackerRef.current, "gateway", gwId, null);
         setSnapshotMap((prev) => removeScopeFromMap(prev, "gateway", gwId));
         return;
       }
       if (!snap) return;
       const unified = gatewayEventToUnified(gwId, snap);
+      if (!recordQuotaOverlay(trackerRef.current, "gateway", gwId, unified, unified.bucket)) return;
       const key = quotaScopeKey({
         scope: "gateway",
         id: gwId,
@@ -303,15 +374,13 @@ export function useShellQuotaForecast({
     () =>
       resources
         .filter((r) => r.kind === "harness")
-        .map((r) => ({ id: r.id, targetId: r.targetId, label: r.label, name: r.name })),
-    [resources],
-  );
-
-  const gateways = useMemo(
-    () =>
-      resources
-        .filter((r) => r.kind === "gateway")
-        .map((r) => ({ id: r.id, name: r.name, label: r.label, entryKind: r.entryKind })),
+        .map((r) => ({
+          id: r.id,
+          targetId: r.targetId,
+          label: r.label,
+          name: r.name,
+          ...(r.nativeExtensions !== undefined ? { nativeExtensions: r.nativeExtensions } : {}),
+        })),
     [resources],
   );
 
@@ -321,13 +390,12 @@ export function useShellQuotaForecast({
         snapshots: [...snapshotMap.values()],
         accounts,
         harnesses,
-        gateways,
+        ...(resourcesLoaded ? { gateways } : {}),
         lookback,
         windowPolicy,
         nowMs,
-        locale,
       }),
-    [snapshotMap, accounts, harnesses, gateways, lookback, windowPolicy, nowMs, locale],
+    [snapshotMap, accounts, harnesses, gateways, resourcesLoaded, lookback, windowPolicy, nowMs],
   );
 
   return {

@@ -6,6 +6,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
+import { ForecastWindowColumnHead, ForecastWindowRows } from "./ForecastWindowTable.js";
 import type { QuotaForecastItem } from "./quota-forecast-model.js";
 
 export interface QuotaBurnForecastBoardProps {
@@ -94,6 +95,11 @@ export function QuotaBurnForecastBoard({
           >
             <span className="sp-qf-toggle-dot" aria-hidden="true" />
             <span>{tr("shared.quotaForecast.showCapsuleShort", "顶栏胶囊")}</span>
+            <span className="sp-qf-toggle-state">
+              {capsuleVisible
+                ? tr("shared.quotaForecast.capsuleStateShown", "已显示")
+                : tr("shared.quotaForecast.capsuleStateHidden", "已隐藏")}
+            </span>
           </button>
         </div>
       </div>
@@ -125,72 +131,37 @@ export function QuotaBurnForecastBoard({
                   <div className="sp-qf-card-tags">
                     {item.planLabel ? <span className="sp-qf-badge is-gold">{item.planLabel}</span> : null}
                     <span className="sp-qf-badge">{item.scopeLabel}</span>
-                    <button
-                      type="button"
-                      className={`sp-qf-pin-btn${isPinned ? " is-pinned" : ""}`}
-                      data-action="qf-board-pin"
-                      data-item-id={item.id}
-                      aria-pressed={isPinned}
-                      aria-label={
-                        isPinned
-                          ? tr("shared.quotaForecast.unpinItemAria", "取消钉住「{name}」并恢复自动轮播", {
-                              name: item.name,
-                            })
-                          : tr("shared.quotaForecast.pinItemAria", "将「{name}」钉在顶栏胶囊", {
-                              name: item.name,
-                            })
-                      }
-                      onClick={() =>
-                        void onUpdatePreferences({ quotaForecastPinnedItemId: isPinned ? "" : item.id })
-                      }
-                    >
-                      {isPinned
-                        ? tr("shared.quotaForecast.unpinBtn", "取消钉住")
-                        : tr("shared.quotaForecast.pinBtn", "钉住")}
-                    </button>
+                    {capsuleVisible ? (
+                      <button
+                        type="button"
+                        className={`sp-qf-pin-btn${isPinned ? " is-pinned" : ""}`}
+                        data-action="qf-board-pin"
+                        data-item-id={item.id}
+                        aria-pressed={isPinned}
+                        aria-label={
+                          isPinned
+                            ? tr("shared.quotaForecast.unpinItemAria", "取消钉住「{name}」并恢复自动轮播", {
+                                name: item.name,
+                              })
+                            : tr("shared.quotaForecast.pinItemAria", "将「{name}」钉在顶栏胶囊", {
+                                name: item.name,
+                              })
+                        }
+                        onClick={() =>
+                          void onUpdatePreferences({ quotaForecastPinnedItemId: isPinned ? "" : item.id })
+                        }
+                      >
+                        {isPinned
+                          ? tr("shared.quotaForecast.unpinBtn", "取消钉住")
+                          : tr("shared.quotaForecast.pinBtn", "钉住")}
+                      </button>
+                    ) : null}
                   </div>
                 </div>
 
                 <div className="sp-qf-card-table">
-                  <div className="sp-qf-col-head sp-qf-card-col-head">
-                    <span>{tr("shared.quotaForecast.colPeriod", "周期水位")}</span>
-                    <span className="sp-qf-col-num">{tr("shared.quotaForecast.colRate", "线性速率")}</span>
-                    <span className="sp-qf-col-num">{tr("shared.quotaForecast.colEta", "预计用完")}</span>
-                    <span className="sp-qf-col-num">{tr("shared.quotaForecast.colReset", "重置时间")}</span>
-                  </div>
-
-                  {item.windows.map((win) => {
-                    const etaToneClass =
-                      win.forecast.etaText === "--"
-                        ? "is-muted"
-                        : win.tone === "error"
-                          ? "is-error"
-                          : win.tone === "warn"
-                            ? "is-warn"
-                            : "";
-                    return (
-                      <div
-                        key={win.key}
-                        className={`sp-qf-win-row is-${win.tone}`}
-                        data-forecast-window={win.key}
-                      >
-                        <span className="sp-qf-win-level-cell">
-                          <span className={`sp-qf-win-level is-${win.tone}`}>{win.levelText}</span>
-                          {win.levelPercent !== null ? (
-                            <span className="sp-qf-mini-bar" aria-hidden="true">
-                              <span
-                                className="sp-qf-mini-fill"
-                                style={{ transform: `scaleX(${Math.max(0, Math.min(1, win.levelPercent / 100))})` }}
-                              />
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="sp-qf-win-rate">{win.forecast.rateText}</span>
-                        <span className={`sp-qf-win-eta ${etaToneClass}`}>{win.forecast.etaText}</span>
-                        <span className="sp-qf-win-reset">{win.resetText ?? "--"}</span>
-                      </div>
-                    );
-                  })}
+                  <ForecastWindowColumnHead className="sp-qf-card-col-head" />
+                  <ForecastWindowRows windows={item.windows} includeDataAttr />
                 </div>
               </article>
             );

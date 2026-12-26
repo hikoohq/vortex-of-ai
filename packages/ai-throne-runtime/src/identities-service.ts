@@ -491,6 +491,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const { identities, resources, records, adapterCapabilities, harnessCapabilities } = await read({});
       const harnesses = resources.flatMap(row => row.kind === "harness" ? [{
         id: row.id, name: row.label ?? row.name, targetId: row.targetId,
+        ...(row.nativeExtensions === false && { nativeExtensions: false as const }),
         ...(row.defaultModel !== undefined && { defaultModel: row.defaultModel }),
         ...(row.defaultReasoningEffort !== undefined && { defaultReasoningEffort: row.defaultReasoningEffort }),
       }] : []);

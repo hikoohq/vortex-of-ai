@@ -40,9 +40,9 @@ export const QUOTA_FORECAST_MESSAGES: MessageBundle = {
     "zh-CN": "额度耗尽预测配置浮层",
     en: "Quota burn forecast settings popover",
   },
-  "shared.quotaForecast.rotationModeLabel": { "zh-CN": "轮播方式", en: "Display mode" },
   "shared.quotaForecast.autoRotate": { "zh-CN": "自动轮播（5s）", en: "Auto rotate (5s)" },
-  "shared.quotaForecast.pinnedMode": { "zh-CN": "已钉住：{name}", en: "Pinned: {name}" },
+  "shared.quotaForecast.pinnedResumeRotation": { "zh-CN": "已钉住 · 恢复轮播", en: "Pinned · Resume" },
+  "shared.quotaForecast.noRotatingItems": { "zh-CN": "无轮播项", en: "No rotating items" },
   "shared.quotaForecast.itemsLabel": { "zh-CN": "监控项与轮播勾选", en: "Monitored items" },
   "shared.quotaForecast.includeItemAria": {
     "zh-CN": "勾选「{name}」参与顶栏轮播",
@@ -60,6 +60,8 @@ export const QUOTA_FORECAST_MESSAGES: MessageBundle = {
   },
   "shared.quotaForecast.showCapsuleLabel": { "zh-CN": "显示顶栏额度胶囊", en: "Show top-bar capsule" },
   "shared.quotaForecast.showCapsuleShort": { "zh-CN": "顶栏胶囊", en: "Top-bar capsule" },
+  "shared.quotaForecast.capsuleStateShown": { "zh-CN": "已显示", en: "Shown" },
+  "shared.quotaForecast.capsuleStateHidden": { "zh-CN": "已隐藏", en: "Hidden" },
   "shared.quotaForecast.hideCapsuleHint": {
     "zh-CN": "隐藏后可随时在「用量」页顶部重新开启。",
     en: "You can turn it back on anytime at the top of the Usage page.",

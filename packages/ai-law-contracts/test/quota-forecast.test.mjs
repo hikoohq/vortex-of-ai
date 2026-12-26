@@ -70,6 +70,16 @@ test("durations remain concrete past reset and round across unit boundaries", ()
   assert.equal(formatQuotaLinearBurnRate(0, "balance", "cny"), "¥0/H");
 });
 
+test("a linear forecast uses the same measured endpoint for rate and ETA", () => {
+  const resetsAt = iso(now + minute);
+  const series = { ...points([[now - 2 * minute, 10], [now - minute, 20]]), resetsAt };
+  const result = forecast(series, { currentUsedPercent: 90, resetsAt });
+  assert.deepEqual([result.rateText, result.etaText], ["600%/H", "8M"]);
+  assert.ok(result.etaMs > minute);
+  const changed = forecast(series, { currentUsedPercent: 0, resetsAt: iso(now + 5 * hour) });
+  assert.deepEqual([changed.rateText, changed.etaText, changed.sampleCount], ["--", "--", 0]);
+});
+
 test("observations start fresh when a cycle advances, elapses, drops, or is topped up", () => {
   const start = now - 2 * minute;
   const end = now - minute;
@@ -124,16 +134,30 @@ test("sampling uses measured window times, ignores invalid reports and filters p
   assert.deepEqual(valid["7d"].points, [{ t: now, v: 75 }]);
 });
 
-test("only bursts under 30 seconds coalesce, and retention and the hard limit are enforced", () => {
-  assert.equal(QUOTA_SAMPLE_BUCKET_MS, 30_000);
-  assert.equal(QUOTA_SAMPLE_MAX_POINTS, 2048);
+test("legacy balance and counter percentages cannot yield an absolute forecast", () => {
+  const legacy = points([[now - 2 * minute, 10], [now - minute, 20]]);
+  const history = { [QUOTA_BALANCE_SERIES_KEY]: legacy, "5h": legacy };
+  assert.deepEqual(sanitizeQuotaSampleHistory(history, now), { "5h": legacy });
+  const resumed = recordQuotaSnapshotSamples(history, snapshot(now, [], { remaining: 80, limit: 200, unit: "usd" }), now);
+  assert.deepEqual(resumed[QUOTA_BALANCE_SERIES_KEY], { ...points([[now, 80]], "balance"), unit: "usd" });
+
+  const counter = forecast(points([[now - minute, 10], [now, 10]]), {
+    currentRemaining: 8999, currentUsedPercent: 10, unit: "requests",
+  });
+  assert.deepEqual([counter.kind, counter.rateText, counter.etaText], ["balance", "--", "--"]);
+});
+
+test("retention preserves distinct observations and only replaces repeated timestamps", () => {
+  assert.equal(QUOTA_SAMPLE_BUCKET_MS, 60_000);
+  assert.equal(QUOTA_SAMPLE_MAX_POINTS, 4096);
   const start = now - 4 * minute;
   let history;
   for (const [time, value] of [[0, 0], [10_000, 1], [29_999, 2], [30_000, 3], [29_000, 80], [30_000, 4], [60_000, 5]]) {
     history = recordQuotaSnapshotSamples(history, snapshot(start + time, [periodic(value)]), now);
   }
   assert.deepEqual(history["5h"].points, [
-    { t: start, v: 0 }, { t: start + 29_999, v: 2 }, { t: start + 30_000, v: 4 }, { t: start + minute, v: 5 },
+    { t: start, v: 0 }, { t: start + 10_000, v: 1 }, { t: start + 29_999, v: 2 },
+    { t: start + 30_000, v: 4 }, { t: start + minute, v: 5 },
   ]);
 
   for (const interval of [minute, 5 * minute]) {
@@ -145,11 +169,11 @@ test("only bursts under 30 seconds coalesce, and retention and the hard limit ar
     assert.equal(regular["5h"].points[0].t, now - QUOTA_SAMPLE_RETENTION_MS);
   }
   let frequent;
-  for (let t = now - QUOTA_SAMPLE_RETENTION_MS; t <= now; t += QUOTA_SAMPLE_BUCKET_MS) {
+  for (let t = now - QUOTA_SAMPLE_RETENTION_MS; t <= now; t += 30_000) {
     frequent = recordQuotaSnapshotSamples(frequent, snapshot(t, [periodic(0)]), now);
   }
-  assert.equal(frequent["5h"].points.length, QUOTA_SAMPLE_MAX_POINTS);
-  assert.equal(frequent["5h"].points[0].t, now - (QUOTA_SAMPLE_MAX_POINTS - 1) * QUOTA_SAMPLE_BUCKET_MS);
+  assert.equal(frequent["5h"].points.length, 3001);
+  assert.equal(frequent["5h"].points[0].t, now - QUOTA_SAMPLE_RETENTION_MS);
 
   const restored = sanitizeQuotaSampleHistory({
     "5h": { kind: "percent", unit: "invalid", resetsAt: "invalid", points: [
@@ -162,6 +186,39 @@ test("only bursts under 30 seconds coalesce, and retention and the hard limit ar
   const past = { "5h": points([[start, 10]]) };
   assert.equal(recordQuotaSnapshotSamples(past, snapshot(start, []), now + QUOTA_SAMPLE_RETENTION_MS), undefined);
 });
+
+test("30m forecast preserves the observed point exactly at the start of its lookback", () => {
+  const start = now - 30 * minute;
+  let history;
+  for (const [offset, usedPercent] of [[-5000, 5], [0, 10], [10_000, 15], [minute, 20]]) {
+    history = recordQuotaSnapshotSamples(history, snapshot(start + offset, [{ key: "7d", usedPercent }]), now);
+  }
+  const result = forecast(history["7d"], { lookback: "30m" });
+  assert.deepEqual([result.rateText, result.etaText, result.sampleCount, result.spanMs], ["600%/H", "8M", 3, minute]);
+});
+
+for (const interval of [30_000, 15_000]) {
+  test(`24h forecast preserves both endpoints of ${interval / 1000}s observations`, () => {
+    const start = now - day;
+    let history;
+    for (let t = start; t <= now; t += interval) {
+      const usedPercent = t === start ? 0 : t === now ? 30 : 20;
+      history = recordQuotaSnapshotSamples(history, snapshot(t, [{ key: "7d", usedPercent }]), now);
+    }
+    const series = history["7d"];
+    const result = forecast(series, { lookback: "24h" });
+    assert.deepEqual([result.rateText, result.etaText, result.spanMs], ["1.3%/H", "2.3D", day]);
+    if (interval === 30_000) {
+      assert.equal(series.points.length, 2881);
+    } else {
+      assert.ok(series.points.length <= 4096);
+      const recent = series.points.slice(-1024);
+      assert.equal(recent[0].t, now - 1023 * interval);
+      assert.ok(recent.every((point, index) => point.t === recent[0].t + index * interval));
+    }
+    assert.deepEqual([series.points[0], series.points.at(-1)], [{ t: start, v: 0 }, { t: now, v: 30 }]);
+  });
+}
 
 test("forecast preferences preserve explicit false and support clearing a pinned item over JSON", () => {
   const defaults = sanitizeUiPreferences(undefined);

@@ -21,11 +21,12 @@ export const QUOTA_FORECAST_WINDOW_POLICIES = ["auto", "5h", "7d"] as const;
 export type QuotaForecastWindowPolicy = (typeof QUOTA_FORECAST_WINDOW_POLICIES)[number];
 
 export const QUOTA_SAMPLE_RETENTION_MS = 25 * HOUR_MS;
-export const QUOTA_SAMPLE_BUCKET_MS = 30_000;
-export const QUOTA_SAMPLE_MAX_POINTS = 2048;
+export const QUOTA_SAMPLE_BUCKET_MS = MINUTE_MS;
+export const QUOTA_SAMPLE_MAX_POINTS = 4096;
 export const MIN_QUOTA_FORECAST_SPAN_MS = MINUTE_MS;
 export const QUOTA_RESET_DRIFT_TOLERANCE_MS = 5 * MINUTE_MS;
 export const QUOTA_RESET_DROP_TOLERANCE_PCT = 1;
+const QUOTA_SAMPLE_RAW_TAIL_POINTS = 1024;
 
 export interface QuotaSamplePoint {
   /** Observation timestamp in epoch milliseconds. */
@@ -76,6 +77,10 @@ function isAmount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isQuotaCountUnit(unit?: QuotaUnit): boolean {
+  return unit === "requests" || unit === "tokens";
+}
+
 function isSampleValue(value: unknown, kind: QuotaSampleSeries["kind"]): value is number {
   return isAmount(value) && (kind === "balance" || value <= 100);
 }
@@ -84,10 +89,41 @@ function resetTime(resetsAt?: string): number {
   return resetsAt === undefined ? NaN : Date.parse(resetsAt);
 }
 
-function trimPoints(points: QuotaSamplePoint[], cutoff: number): QuotaSamplePoint[] {
-  let start = Math.max(0, points.length - QUOTA_SAMPLE_MAX_POINTS);
+export function hasQuotaResetCycleChanged(previousReset?: string, observedReset?: string): boolean {
+  return Math.abs(resetTime(observedReset) - resetTime(previousReset)) > QUOTA_RESET_DRIFT_TOLERANCE_MS;
+}
+
+function bucketEndpoints(points: QuotaSamplePoint[], bucketMs: number): QuotaSamplePoint[] {
+  const endpoints: QuotaSamplePoint[] = [];
+  let first = 0;
+  while (first < points.length) {
+    const bucket = Math.floor(points[first].t / bucketMs);
+    let next = first + 1;
+    while (next < points.length && Math.floor(points[next].t / bucketMs) === bucket) next++;
+    endpoints.push(points[first]);
+    if (next - first > 1) endpoints.push(points[next - 1]);
+    first = next;
+  }
+  return endpoints;
+}
+
+function compactPoints(points: QuotaSamplePoint[], cutoff: number): QuotaSamplePoint[] {
+  let start = 0;
   while (start < points.length && points[start].t < cutoff) start++;
-  return start === 0 ? points : points.slice(start);
+  const retained = start === 0 ? points : points.slice(start);
+  if (retained.length <= QUOTA_SAMPLE_MAX_POINTS) return retained;
+
+  let bucketMs = QUOTA_SAMPLE_BUCKET_MS;
+  const tailStart = retained.length - QUOTA_SAMPLE_RAW_TAIL_POINTS;
+  const compacted = bucketEndpoints(retained.slice(0, tailStart), bucketMs).concat(retained.slice(tailStart));
+  if (compacted.length <= QUOTA_SAMPLE_MAX_POINTS) return compacted;
+
+  let endpoints = bucketEndpoints(retained, bucketMs);
+  while (endpoints.length > QUOTA_SAMPLE_MAX_POINTS) {
+    bucketMs *= 2;
+    endpoints = bucketEndpoints(retained, bucketMs);
+  }
+  return endpoints;
 }
 
 export function sanitizeQuotaSampleHistory(raw: unknown, nowMs = Date.now()): QuotaSampleHistory | undefined {
@@ -98,13 +134,15 @@ export function sanitizeQuotaSampleHistory(raw: unknown, nowMs = Date.now()): Qu
     if (!key.trim() || !isRecord(series)) continue;
     const { kind, unit, resetsAt, points } = series;
     if ((kind !== "percent" && kind !== "balance") || !Array.isArray(points)) continue;
+    // Legacy percentage points lack the cap needed to recover observed balances.
+    if (key === QUOTA_BALANCE_SERIES_KEY && kind === "percent") continue;
     const byTime = new Map<number, QuotaSamplePoint>();
     for (const point of points) {
       if (isRecord(point) && isAmount(point.t) && point.t >= cutoff && isSampleValue(point.v, kind)) {
         byTime.set(point.t, { t: point.t, v: point.v });
       }
     }
-    const clean = trimPoints([...byTime.values()].sort((a, b) => a.t - b.t), cutoff);
+    const clean = compactPoints([...byTime.values()].sort((a, b) => a.t - b.t), cutoff);
     if (clean.length) history.set(key, {
       kind, points: clean,
       ...(quotaUnits.has(unit) && { unit: unit as QuotaUnit }),
@@ -135,13 +173,12 @@ function appendSample(
 
   const priorReset = resetTime(previous?.resetsAt);
   const reset = !last || kind !== previous?.kind || (unit !== undefined && previous.unit !== undefined && unit !== previous.unit) ||
-    point.t >= priorReset || resetTime(resetsAt) - priorReset > QUOTA_RESET_DRIFT_TOLERANCE_MS ||
+    point.t >= priorReset || hasQuotaResetCycleChanged(previous?.resetsAt, resetsAt) ||
     (kind === "percent"
       ? point.v < last.v - QUOTA_RESET_DROP_TOLERANCE_PCT || (last.v > 0 && point.v === 0)
       : point.v > last.v + 1e-6);
   const points = reset ? [] : previous!.points.slice();
-  const penultimate = points.at(-2);
-  if (points.length && (point.t === last?.t || (penultimate && point.t - penultimate.t < QUOTA_SAMPLE_BUCKET_MS))) {
+  if (points.length && point.t === last?.t) {
     points[points.length - 1] = point;
   } else {
     points.push(point);
@@ -171,18 +208,20 @@ export function recordQuotaSnapshotSamples(
     const windows = snapshot.windows?.filter(win => isPeriodicQuotaWindow(win, snapshot.source, snapshot.runtimeErrorBuckets)) ?? [];
     for (const win of windows) {
       if (win.resetElapsed) continue;
-      const value = toUsedPercent(win);
-      if (value !== undefined) record(quotaWindowSeriesKey(win), value,
-        resolveWindowObservedAt?.(win) ?? snapshot.checkedAt, "percent", "percent", win.resetsAt);
+      const remaining = isAmount(win.remaining) ? win.remaining : undefined;
+      const used = remaining !== undefined && isQuotaCountUnit(win.unit) ? undefined : toUsedPercent(win);
+      const value = used ?? remaining;
+      if (value === undefined) continue;
+      const kind = used === undefined ? "balance" : "percent";
+      record(quotaWindowSeriesKey(win), value, resolveWindowObservedAt?.(win) ?? snapshot.checkedAt,
+        kind, kind === "balance" ? win.unit : "percent", win.resetsAt);
     }
     if (!windows.length && !snapshot.runtimeErrorBuckets?.length && isAmount(snapshot.remaining)) {
-      const used = toUsedPercent(snapshot);
-      record(QUOTA_BALANCE_SERIES_KEY, used ?? snapshot.remaining, snapshot.checkedAt, used === undefined ? "balance" : "percent",
-        used === undefined ? snapshot.unit : "percent", snapshot.resetsAt);
+      record(QUOTA_BALANCE_SERIES_KEY, snapshot.remaining, snapshot.checkedAt, "balance", snapshot.unit, snapshot.resetsAt);
     }
   }
   for (const [key, series] of history) {
-    const points = trimPoints(series.points, cutoff);
+    const points = compactPoints(series.points, cutoff);
     if (!points.length) history.delete(key);
     else if (points !== series.points) history.set(key, { ...series, points });
   }
@@ -203,7 +242,10 @@ export function computeQuotaLinearForecast({
   nowMs: number;
   unit?: QuotaUnit;
 }): QuotaLinearForecastResult {
-  const kind = series?.kind ?? (currentUsedPercent === undefined && currentRemaining !== undefined ? "balance" : "percent");
+  const hasCount = isAmount(currentRemaining) && isQuotaCountUnit(unit);
+  // Older counter histories retained rounded percentages and cannot supply exact counts.
+  if (hasCount && series?.kind === "percent") series = undefined;
+  const kind = series?.kind ?? (hasCount || (currentUsedPercent === undefined && currentRemaining !== undefined) ? "balance" : "percent");
   let first: QuotaSamplePoint | undefined;
   let last: QuotaSamplePoint | undefined;
   let sampleCount = 0;
@@ -215,6 +257,7 @@ export function computeQuotaLinearForecast({
   if (resetElapsed || resetTime(resetsAt) <= nowMs || resetTime(series?.resetsAt) <= nowMs) {
     return result("reset-elapsed", null, null);
   }
+  if (hasQuotaResetCycleChanged(series?.resetsAt, resetsAt)) return result("insufficient-samples", null, null);
 
   const cutoff = nowMs - QUOTA_FORECAST_LOOKBACK_MS[lookback];
   for (const point of series?.points ?? []) {
@@ -223,20 +266,19 @@ export function computeQuotaLinearForecast({
     if (!first || point.t < first.t) first = point;
     if (!last || point.t > last.t) last = point;
   }
-  const current = (kind === "percent" ? currentUsedPercent : currentRemaining) ?? last?.v;
+  const measuredDepleted = last !== undefined && (kind === "percent" ? last.v >= 100 : last.v <= 0);
   const depleted = exhausted || (currentUsedPercent !== undefined && currentUsedPercent >= 100) ||
-    (currentRemaining !== undefined && currentRemaining <= 0) ||
-    (current !== undefined && (kind === "percent" ? current >= 100 : current <= 0));
-  const remaining = current === undefined ? undefined : kind === "percent" ? 100 - current : current;
+    (currentRemaining !== undefined && currentRemaining <= 0) || measuredDepleted;
   spanMs = first && last ? last.t - first.t : 0;
   if (!first || !last || spanMs < MIN_QUOTA_FORECAST_SPAN_MS) {
     return depleted ? result("exhausted", null, 0) : result("insufficient-samples", null, null);
   }
   const consumed = kind === "percent" ? last.v - first.v : first.v - last.v;
   const ratePerHour = consumed * (HOUR_MS / spanMs);
-  if (depleted) return result("exhausted", consumed > 0 ? ratePerHour : null, 0);
+  if (depleted) return result("exhausted", measuredDepleted && consumed > 0 ? ratePerHour : null, 0);
   if (consumed <= 0) return result("zero-burn", 0, null);
-  return result("ok", ratePerHour, remaining === undefined ? null : remaining / consumed * spanMs);
+  const remaining = kind === "percent" ? 100 - last.v : last.v;
+  return result("ok", ratePerHour, remaining / consumed * spanMs);
 }
 
 export function formatQuotaForecastDuration(etaMs: number | null | undefined): string {

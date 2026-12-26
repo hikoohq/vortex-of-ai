@@ -75,6 +75,7 @@ export interface ResourceItem {
   label?: string;
   entryKind?: string;
   targetId?: string;
+  nativeExtensions?: boolean;
   harness?: string;
   accountId?: string;
   accountPool?: boolean;

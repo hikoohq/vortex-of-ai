@@ -218,6 +218,16 @@ body {
   font-size: var(--sp-text-data-small);
 }
 .book-embedded-page-body { position: relative; display: flex; flex: 1 1 auto; min-height: 0; width: 100%; }
+.sky-quota-overlay-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
 .hikoo-embed-placeholder { display: grid; place-items: center; width: 100%; height: 100%; padding: 2rem; }
 .hikoo-embed-placeholder-inner { width: min(26rem, 100%); display: grid; gap: 12px; }
 
@@ -806,31 +816,43 @@ body {
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 49rem);
   }
+}
 
-  /* Reserve 220px + gap for the fixed-width top-bar quota burn forecast capsule */
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+/* Reserve 220px + gap ONLY when the top-bar quota capsule is actually visible (BEAR-01 & UX-P3-1). */
+@media (min-width: 64.01rem) {
+  :root:not([data-sp-frame="borderless"]):not(:lang(en)) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 47.5rem);
   }
+  :root:not([data-sp-frame="borderless"]):not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 52rem);
+  }
+  :root[data-sp-frame="borderless"]:not(:lang(en)) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+    max-width: calc(100% - 49.5rem);
+  }
+  :root[data-sp-frame="borderless"]:not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 54rem);
+  }
+}
+
+/* English utility buttons are wider; yield the capsule at <=72rem (1152px) so 1060-1100px titles stay readable (UX-P3-1). */
+@media (min-width: 72.01rem) {
   :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 49.5rem);
-  }
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
-    max-width: calc(100% - var(--book-start) - var(--book-end) - 52rem);
   }
   :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 52.5rem);
   }
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
-    max-width: calc(100% - 49.5rem);
-  }
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
     max-width: calc(100% - 51rem);
   }
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
-    max-width: calc(100% - 54rem);
-  }
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 54.5rem);
+  }
+}
+
+@media (max-width: 72rem) {
+  :root:lang(en) .sky-quota-forecast-slot {
+    display: none;
   }
 }
 
@@ -889,9 +911,6 @@ body {
 }
 
 @media (max-width: 55rem) {
-  .sky-quota-forecast-slot {
-    display: none;
-  }
   .workspace { --sky-bar-right: max(10px, calc(var(--book-end) - var(--frame-edge) + 6px)); }
   .sky-utility-bar {
     top: max(8px, calc((var(--book-top) - var(--frame-edge)) / 2 - 14px));

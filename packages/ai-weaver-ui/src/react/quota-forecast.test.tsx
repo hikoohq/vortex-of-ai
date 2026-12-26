@@ -408,7 +408,6 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
           lookback: "2h",
           windowPolicy: "auto",
           nowMs: NOW,
-          locale,
         });
 
         const noopUpdate = (_patch: Partial<UiPreferences>) => undefined;
@@ -537,6 +536,7 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       attributes = new Map<string, string>();
       listeners = new Map<string, Set<(e: unknown) => void>>();
       style: Record<string, string> = {};
+      dataset: Record<string, string> = {};
       checked = false;
       constructor(tag: string, doc: SimpleDoc) { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
       get className(): string { return this.attributes.get("class") ?? ""; }
@@ -548,6 +548,9 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       getAttribute(k: string): string | null { return this.attributes.get(k) ?? null; }
       hasAttribute(k: string): boolean { return this.attributes.has(k); }
       focus(): void {}
+      get clientWidth(): number { return 1280; }
+      get clientHeight(): number { return 800; }
+      closest(): SimpleEl | null { return null; }
       querySelectorAll(): SimpleEl[] { return []; }
       querySelector(): SimpleEl | null { return null; }
       getBoundingClientRect() { return { left: 700, top: 12, right: 920, bottom: 40, width: 220, height: 28 }; }
@@ -600,6 +603,7 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       innerWidth: 1280,
       innerHeight: 800,
       HTMLIFrameElement: SimpleIFrame,
+      getComputedStyle: () => ({ overflowX: "visible", overflowY: "visible" }),
       addEventListener() {},
       removeEventListener() {},
       setTimeout,
@@ -710,6 +714,149 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       await act(async () => { root.unmount(); });
       i18n.set(prevLocale);
       Object.assign(globalThis, prevGlobals);
+    }
+  });
+
+  it("QF-B05/B07/B08 + BEAR-02/03 + UX-P2-1/2: handles isolated harnesses, authoritative gateways, MiniMax period labels, target formatting, and UI states", () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+
+      // QF-B05: isolated harness (nativeExtensions: false) must NOT deduplicate isNative account;
+      // legacy "native-*" managed account (isNative: false) must NOT be deduplicated even when primary native harness exists.
+      const itemsB05 = buildQuotaForecastItems({
+        snapshots: [
+          {
+            scope: "harness",
+            scopeId: "codex-isolated",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 10 }],
+          },
+          {
+            scope: "account",
+            scopeId: "acc-codex-native",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 25 }],
+          },
+          {
+            scope: "harness",
+            scopeId: "claude-main",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 30 }],
+          },
+          {
+            scope: "account",
+            scopeId: "native-claude-legacy",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 40 }],
+          },
+          {
+            scope: "account",
+            scopeId: "acc-claude-native-mirror",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 30 }],
+          },
+        ],
+        harnesses: [
+          { id: "codex-isolated", targetId: "codex-cli", nativeExtensions: false },
+          { id: "claude-main", targetId: "claude-desktop", nativeExtensions: true },
+        ],
+        accounts: [
+          { id: "acc-codex-native", targetId: "codex-cli", label: "Codex 本机", isNative: true },
+          { id: "native-claude-legacy", targetId: "claude-desktop", label: "历史托管 Claude", isNative: false },
+          { id: "acc-claude-native-mirror", targetId: "claude-desktop", label: "Claude 本机镜像", isNative: true },
+        ],
+        lookback: "1h",
+        windowPolicy: "auto",
+        nowMs: NOW,
+      });
+      const idsB05 = itemsB05.map((x) => x.id);
+      assert.equal(idsB05.includes("harness:codex-isolated"), true);
+      assert.equal(idsB05.includes("account:acc-codex-native"), true, "isolated harness must not swallow isNative account");
+      assert.equal(idsB05.includes("harness:claude-main"), true);
+      assert.equal(idsB05.includes("account:native-claude-legacy"), true, "legacy native-* managed account must never be deduplicated");
+      assert.equal(idsB05.includes("account:acc-claude-native-mirror"), false, "primary native harness must deduplicate true isNative mirror");
+      // BEAR-02: formatTargetDisplayLabel maps -cli / -desktop cleanly without leaking raw suffix
+      assert.equal(itemsB05.find((x) => x.id === "harness:codex-isolated")?.name, "Codex");
+      assert.equal(itemsB05.find((x) => x.id === "harness:claude-main")?.name, "Claude Desktop");
+
+      // QF-B07: when authoritative gateways catalog is supplied, deleted gateway snapshot is dropped (never leaks raw ID)
+      const itemsB07 = buildQuotaForecastItems({
+        snapshots: [
+          {
+            scope: "gateway",
+            scopeId: "gw-deleted-ghost",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [{ key: "5h", windowMinutes: 300, usedPercent: 50 }],
+          },
+          {
+            scope: "gateway",
+            scopeId: "gw-live",
+            state: "ok",
+            source: "adapter-query",
+            checkedAt: new Date(NOW).toISOString(),
+            windows: [
+              { key: "text-5h", windowMinutes: 300, usedPercent: 12 },
+              { key: "text-7d", windowMinutes: 10_080, usedPercent: 4 },
+            ],
+          },
+        ],
+        gateways: [{ id: "gw-live", name: "MiniMax", entryKind: "provider" }],
+        lookback: "1h",
+        windowPolicy: "auto",
+        nowMs: NOW,
+      });
+      assert.deepEqual(itemsB07.map((x) => x.id), ["gateway:gw-live"]);
+      // QF-B08: MiniMax text-5h / text-7d uppercases cleanly without losing group prefix
+      assert.deepEqual(
+        itemsB07[0]!.windows.map((w) => w.periodLabel),
+        ["Text 5H", "Text 7D"],
+      );
+
+      // BEAR-03 + UX-P2-1: Usage board hides per-card pin buttons when capsuleVisible=false and renders explicit state badge
+      const hiddenBoardHtml = renderToStaticMarkup(
+        createElement(QuotaBurnForecastBoard, {
+          items: itemsB07,
+          lookback: "1h",
+          capsuleVisible: false,
+          onUpdatePreferences: () => undefined,
+        }),
+      );
+      assert.doesNotMatch(hiddenBoardHtml, /data-action="qf-board-pin"/, "per-card pin buttons must hide when capsule is hidden");
+      assert.match(hiddenBoardHtml, /已隐藏/);
+      assert.match(hiddenBoardHtml, /aria-checked="false"/);
+
+      const shownBoardHtml = renderToStaticMarkup(
+        createElement(QuotaBurnForecastBoard, {
+          items: itemsB07,
+          lookback: "1h",
+          capsuleVisible: true,
+          onUpdatePreferences: () => undefined,
+        }),
+      );
+      assert.match(shownBoardHtml, /data-action="qf-board-pin"/);
+      assert.match(shownBoardHtml, /已显示/);
+      assert.match(shownBoardHtml, /aria-checked="true"/);
+
+      // UX-P2-2: Check message strings for pinned resume & zero-rotating items in both locales
+      assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.pinnedResumeRotation"]?.["zh-CN"] ?? ""), /已钉住/);
+      assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.noRotatingItems"]?.["zh-CN"] ?? ""), /无轮播项/);
+      assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.pinnedResumeRotation"]?.en ?? ""), /Pinned/);
+      assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.noRotatingItems"]?.en ?? ""), /No rotating/);
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });

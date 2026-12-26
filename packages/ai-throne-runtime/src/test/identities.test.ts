@@ -72,6 +72,24 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
 });
 
+test("deriveCatalog only adds nativeExtensions for an isolated Harness", async t => {
+  const { home, entryPath, adapter, core } = await setupSessions(t);
+  const registration = { entryPath, targetId: adapter.targetId };
+  await writeResource(home, "harness", "isolated", { ...registration, id: "isolated", nativeExtensions: false });
+  await writeResource(home, "harness", "explicit-native", { ...registration, id: "explicit-native", nativeExtensions: true });
+
+  const { harnesses } = await core<{ harnesses: Array<{ id: string; nativeExtensions?: boolean }> }>("identities.deriveCatalog", {});
+  const byId = new Map(harnesses.map(harness => [harness.id, harness]));
+  const isolated = byId.get("isolated");
+  const native = byId.get("explicit-native");
+  const legacy = byId.get("local");
+  assert.ok(isolated && native && legacy);
+  assert.deepEqual(
+    [isolated, native, legacy].map(harness => [Object.hasOwn(harness, "nativeExtensions"), harness.nativeExtensions]),
+    [[true, false], [false, undefined], [false, undefined]],
+  );
+});
+
 test("identity save inspects only its bound Harness and projects the same identity as get", async t => {
   const { adapter, core, home, root } = await setupSessions(t);
   const otherEntry = join(root, "other-engine");

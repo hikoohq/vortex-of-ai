@@ -18,8 +18,8 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
-import { dialogStack, useOverlayFocusAndEscape } from "../dialog-stack.js";
-import { PopoverPortal } from "../popover.js";
+import { PopoverPortal, useAnchoredPopover } from "../popover.js";
+import { ForecastWindowColumnHead, ForecastWindowRows } from "./ForecastWindowTable.js";
 import type { QuotaForecastItem } from "./quota-forecast-model.js";
 
 const DEFAULT_ROTATE_INTERVAL_MS = 5_000;
@@ -35,6 +35,8 @@ export interface QuotaForecastCapsuleProps {
   disabledItemIds?: readonly string[];
   rotateIntervalMs?: number;
   onUpdatePreferences: (patch: Partial<UiPreferences>) => void | Promise<unknown>;
+  /** Notifies host shell when hover card or config popover opens/closes (QF-B09 WebContentsView coordination). */
+  onOverlayOpenChange?: (open: boolean) => void;
   className?: string;
 }
 
@@ -87,13 +89,12 @@ export function QuotaForecastCapsule({
   disabledItemIds = [],
   rotateIntervalMs = DEFAULT_ROTATE_INTERVAL_MS,
   onUpdatePreferences,
+  onOverlayOpenChange,
   className = "",
 }: QuotaForecastCapsuleProps) {
   useUiLocale();
   const hoverCardId = useId();
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
-  const configRef = useRef<HTMLDivElement | null>(null);
   const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -101,6 +102,26 @@ export function QuotaForecastCapsule({
   const [hoverOpen, setHoverOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [rotationIndex, setRotationIndex] = useState(0);
+
+  const handleCloseConfig = useCallback((restoreFocus: boolean) => {
+    setConfigOpen(false);
+    if (restoreFocus) buttonRef.current?.focus();
+  }, []);
+
+  // BEAR-03: Reuse shared useAnchoredPopover for positioning, ResizeObserver reflow,
+  // capture-phase pointerdown outside close, dialogStack overlay registration & Escape priority.
+  const { anchorRef: buttonRef, popoverRef: configRef } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
+    configOpen,
+    handleCloseConfig,
+    {
+      align: "end",
+      placement: "bottom",
+      offset: 8,
+      matchWidth: false,
+      minWidth: 320,
+      maxWidth: 380,
+    },
+  );
 
   const disabledSet = useMemo(() => new Set(disabledItemIds), [disabledItemIds]);
   const enabledItems = useMemo(
@@ -155,33 +176,22 @@ export function QuotaForecastCapsule({
     return () => clearInterval(timer);
   }, [capsuleVisible, isPinned, hovered, configOpen, enabledItems.length, rotateIntervalMs]);
 
+  const overlayOpen = capsuleVisible && items.length > 0 && (hoverOpen || configOpen);
+  const onOverlayOpenChangeRef = useRef(onOverlayOpenChange);
+  onOverlayOpenChangeRef.current = onOverlayOpenChange;
+
+  useEffect(() => {
+    onOverlayOpenChangeRef.current?.(overlayOpen);
+  }, [overlayOpen]);
+
+  useEffect(() => () => {
+    onOverlayOpenChangeRef.current?.(false);
+  }, []);
+
   useEffect(() => {
     if (!configOpen) return;
-    return dialogStack.registerOverlay();
-  }, [configOpen]);
-
-  useOverlayFocusAndEscape({
-    open: configOpen,
-    containerRef: configRef,
-    autoFocus: true,
-    onRequestClose: () => {
-      setConfigOpen(false);
-      buttonRef.current?.focus();
-    },
-  });
-
-  useEffect(() => {
-    if (!configOpen || typeof document === "undefined") return;
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (!target) return;
-      if (configRef.current?.contains(target)) return;
-      if (buttonRef.current?.contains(target)) return;
-      setConfigOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [configOpen]);
+    configRef.current?.focus();
+  }, [configOpen, configRef]);
 
   useEffect(() => {
     if (!hoverOpen || typeof document === "undefined") return;
@@ -202,15 +212,7 @@ export function QuotaForecastCapsule({
     sync();
     window.addEventListener("resize", sync);
     return () => window.removeEventListener("resize", sync);
-  }, [hoverOpen, items.length, lookback]);
-
-  useLayoutEffect(() => {
-    if (!configOpen) return;
-    const sync = () => placeAnchoredFixed(buttonRef.current, configRef.current, 380);
-    sync();
-    window.addEventListener("resize", sync);
-    return () => window.removeEventListener("resize", sync);
-  }, [configOpen, items.length, lookback, windowPolicy]);
+  }, [hoverOpen, items.length, lookback, buttonRef]);
 
   const handlePointerEnter = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
@@ -362,12 +364,7 @@ export function QuotaForecastCapsule({
               </span>
             </div>
 
-            <div className="sp-qf-col-head" aria-hidden="true">
-              <span>{tr("shared.quotaForecast.colPeriod", "周期水位")}</span>
-              <span className="sp-qf-col-num">{tr("shared.quotaForecast.colRate", "线性速率")}</span>
-              <span className="sp-qf-col-num">{tr("shared.quotaForecast.colEta", "预计用完")}</span>
-              <span className="sp-qf-col-num">{tr("shared.quotaForecast.colReset", "重置时间")}</span>
-            </div>
+            <ForecastWindowColumnHead />
 
             <div className="sp-qf-hover-list">
               {items.map((item) => {
@@ -387,34 +384,7 @@ export function QuotaForecastCapsule({
                       <span className="sp-qf-badge">{item.scopeLabel}</span>
                     </div>
 
-                    {item.windows.map((win) => {
-                      const etaToneClass =
-                        win.forecast.etaText === "--"
-                          ? "is-muted"
-                          : win.tone === "error"
-                            ? "is-error"
-                            : win.tone === "warn"
-                              ? "is-warn"
-                              : "";
-                      return (
-                        <div key={win.key} className={`sp-qf-win-row is-${win.tone}`}>
-                          <span className="sp-qf-win-level-cell">
-                            <span className={`sp-qf-win-level is-${win.tone}`}>{win.levelText}</span>
-                            {win.levelPercent !== null ? (
-                              <span className="sp-qf-mini-bar" aria-hidden="true">
-                                <span
-                                  className="sp-qf-mini-fill"
-                                  style={{ transform: `scaleX(${Math.max(0, Math.min(1, win.levelPercent / 100))})` }}
-                                />
-                              </span>
-                            ) : null}
-                          </span>
-                          <span className="sp-qf-win-rate">{win.forecast.rateText}</span>
-                          <span className={`sp-qf-win-eta ${etaToneClass}`}>{win.forecast.etaText}</span>
-                          <span className="sp-qf-win-reset">{win.resetText ?? "--"}</span>
-                        </div>
-                      );
-                    })}
+                    <ForecastWindowRows windows={item.windows} />
                   </div>
                 );
               })}
@@ -499,12 +469,17 @@ export function QuotaForecastCapsule({
                 </span>
                 <button
                   type="button"
-                  className={`sp-qf-pin-btn${!isPinned ? " is-pinned" : ""}`}
+                  className={`sp-qf-pin-btn${!isPinned && enabledItems.length > 0 ? " is-pinned" : ""}`}
                   data-action="qf-auto-rotate"
-                  aria-pressed={!isPinned}
+                  disabled={enabledItems.length === 0 && !isPinned}
+                  aria-pressed={!isPinned && enabledItems.length > 0}
                   onClick={() => handleSetPinned(null)}
                 >
-                  {tr("shared.quotaForecast.autoRotate", "自动轮播（5s）")}
+                  {isPinned
+                    ? tr("shared.quotaForecast.pinnedResumeRotation", "已钉住 · 恢复轮播")
+                    : enabledItems.length === 0
+                      ? tr("shared.quotaForecast.noRotatingItems", "无轮播项")
+                      : tr("shared.quotaForecast.autoRotate", "自动轮播（5s）")}
                 </button>
               </div>
               <div className="sp-qf-config-items">

@@ -1089,6 +1089,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           (!updateState.version || dismissedUpdateVersion !== updateState.version))),
   );
 
+  const quotaOverlayOpenRef = useRef(false);
+
   const {
     embedErrors,
     staleViewIds,
@@ -1096,7 +1098,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setPageTurnInFlight,
     hideAll,
     dispatchFocusForPage,
-    syncActive,
+    syncActive: rawSyncActive,
     reloadStaleView,
     captureForTurn,
     invalidateSnapshots,
@@ -1110,6 +1112,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     `${windowFrame}:${slots ? 1 : 0}:${updateBannerVisible ? 1 : 0}`,
     toolsRef,
     snapshotContextRef,
+  );
+
+  const syncActive = useCallback(
+    (pageId: string, nextTools: readonly ToolEntry[]) =>
+      quotaOverlayOpenRef.current ? Promise.resolve() : rawSyncActive(pageId, nextTools),
+    [rawSyncActive],
   );
 
   useEffect(() => {
@@ -1998,8 +2006,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       });
     }
   });
-  useUiEvent("opendata.changed", () => {
-    if (activePageRef.current === "catalog") {
+  useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
+    const kind = typeof payload?.kind === "string" ? payload.kind : "";
+    const affectsTopBarForecast =
+      prefsRef.current.quotaForecastCapsuleVisible !== false &&
+      (!kind || kind === "gateway" || kind === "harness");
+    if (activePageRef.current === "catalog" || affectsTopBarForecast) {
       scheduleRefresh({ resources: true });
     } else {
       dirtyFlagsRef.current.resources = true;
@@ -2198,9 +2210,74 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     enabled: Boolean(slots?.quotaForecastSlot) && preferences.quotaForecastCapsuleVisible !== false,
     runtimeKey: "local",
     resources,
+    resourcesLoaded,
     preferences,
-    locale,
   });
+
+  // QF-B09: Native Electron WebContentsView sits above mainWindow DOM; when the capsule hover card
+  // or config popover opens over an embedded plugin page, capture a crisp live backdrop image into
+  // the embedded host container and temporarily hide the child WebContentsView so the entire overlay
+  // is unoccluded and clickable, then restore the live view immediately on close.
+  const [quotaOverlayOpen, setQuotaOverlayOpen] = useState(false);
+  quotaOverlayOpenRef.current = quotaOverlayOpen;
+  const quotaOverlaySeqRef = useRef(0);
+  const quotaSuspendedViewRef = useRef(false);
+  const quotaBackdropElRef = useRef<HTMLImageElement | null>(null);
+
+  const clearQuotaOverlayBackdrop = useCallback(() => {
+    const el = quotaBackdropElRef.current;
+    if (el) {
+      el.remove();
+      quotaBackdropElRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const seq = ++quotaOverlaySeqRef.current;
+    if (!views) return;
+
+    if (quotaOverlayOpen) {
+      const pageId = activePageRef.current;
+      if (BUILTIN_PAGE_IDS.has(pageId)) return;
+      const viewId = viewIdForPageId(pageId);
+      void (async () => {
+        const captured = await views.capture(viewId).catch(() => null);
+        if (seq !== quotaOverlaySeqRef.current) return;
+        clearQuotaOverlayBackdrop();
+        if (captured?.dataUrl && typeof document !== "undefined") {
+          const host = document.querySelector<HTMLElement>(`[data-embedded-host="${CSS.escape(pageId)}"]`);
+          if (host) {
+            const img = document.createElement("img");
+            img.className = "sky-quota-overlay-backdrop";
+            img.setAttribute("data-quota-overlay-backdrop", pageId);
+            img.alt = "";
+            img.src = captured.dataUrl;
+            host.appendChild(img);
+            quotaBackdropElRef.current = img;
+          }
+        }
+        quotaSuspendedViewRef.current = true;
+        await hideAll();
+        if (seq !== quotaOverlaySeqRef.current && quotaSuspendedViewRef.current) {
+          quotaSuspendedViewRef.current = false;
+          void rawSyncActive(activePageRef.current, toolsRef.current).finally(clearQuotaOverlayBackdrop);
+        }
+      })();
+      return;
+    }
+
+    if (quotaSuspendedViewRef.current) {
+      quotaSuspendedViewRef.current = false;
+      void rawSyncActive(activePageRef.current, toolsRef.current).finally(clearQuotaOverlayBackdrop);
+    } else {
+      clearQuotaOverlayBackdrop();
+    }
+  }, [quotaOverlayOpen, views, hideAll, rawSyncActive, clearQuotaOverlayBackdrop]);
+
+  useEffect(() => () => {
+    quotaOverlaySeqRef.current += 1;
+    clearQuotaOverlayBackdrop();
+  }, [clearQuotaOverlayBackdrop]);
 
   return (
     <>
@@ -2216,6 +2293,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             pinnedItemId={quotaForecast.pinnedItemId}
             disabledItemIds={quotaForecast.disabledItemIds}
             onUpdatePreferences={setPreferences}
+            onOverlayOpenChange={setQuotaOverlayOpen}
           />,
           slots.quotaForecastSlot,
         )}

@@ -97,6 +97,9 @@ function installShellDom(document: any, slotPageIds: readonly string[]) {
     const anyEl = el as unknown as Record<string, unknown>;
     if (typeof anyEl.dataset !== "object") anyEl.dataset = {};
     if (typeof anyEl.focus !== "function") anyEl.focus = () => undefined;
+    if (typeof anyEl.closest !== "function") anyEl.closest = () => null;
+    if (typeof anyEl.clientWidth !== "number") anyEl.clientWidth = 1280;
+    if (typeof anyEl.clientHeight !== "number") anyEl.clientHeight = 800;
     if (typeof anyEl.append !== "function") {
       anyEl.append = (...nodes: FakeElement[]) => {
         for (const n of nodes) el.appendChild(n);
@@ -133,11 +136,9 @@ function installShellDom(document: any, slotPageIds: readonly string[]) {
   const workspace = makeEl("div", "workspace", "workspace");
   const utilityBar = makeEl("div", "sky-utility-bar", "sky-utility-bar");
   const quotaSlot = makeEl("span", "sky-quota-forecast-slot", "sky-quota-forecast-slot");
-  const runtimeSlot = makeEl("span", "sky-runtime-slot", "sky-runtime-slot");
   const catalogReturn = makeEl("button", "catalog-return", "catalog-return");
   catalogReturn.setAttribute("hidden", "");
   utilityBar.appendChild(quotaSlot);
-  utilityBar.appendChild(runtimeSlot);
   utilityBar.appendChild(catalogReturn);
 
   const stage = makeEl("div", "sky-content-stage", "sky-content-stage");
@@ -197,42 +198,69 @@ function installShellDom(document: any, slotPageIds: readonly string[]) {
     querySelectorAll: (selector: string) => queryAll(document.body, selector),
   });
 
-  return { utilityBar, quotaSlot, runtimeSlot };
+  return { utilityBar, quotaSlot, catalogReturn };
 }
 
 describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield & preference sync", () => {
-  it("places #sky-quota-forecast-slot immediately before #sky-runtime-slot in index.html and yields on narrow viewports", () => {
+  it("places #sky-quota-forecast-slot leftmost before #catalog-return in index.html and yields on narrow viewports", () => {
     const html = readFileSync(join(pkgRoot, "desktop", "ui", "index.html"), "utf8");
+    const utilityIdx = html.indexOf('id="sky-utility-bar"');
     const quotaIdx = html.indexOf('id="sky-quota-forecast-slot"');
-    const runtimeIdx = html.indexOf('id="sky-runtime-slot"');
-    assert.ok(quotaIdx > 0, "index.html must include #sky-quota-forecast-slot");
-    assert.ok(runtimeIdx > quotaIdx, "#sky-quota-forecast-slot must appear immediately before #sky-runtime-slot");
-    const between = html.slice(quotaIdx, runtimeIdx);
-    assert.doesNotMatch(between, /<(?:button|div|a)\b/i, "no sibling control should sit between quota slot and runtime slot");
+    const catalogIdx = html.indexOf('id="catalog-return"');
+    assert.ok(utilityIdx > 0 && quotaIdx > utilityIdx, "index.html must include #sky-quota-forecast-slot inside #sky-utility-bar");
+    assert.ok(catalogIdx > quotaIdx, "#sky-quota-forecast-slot must appear immediately before #catalog-return");
+    const beforeQuota = html.slice(utilityIdx, quotaIdx);
+    assert.doesNotMatch(beforeQuota, /<(?:button|div|a)\b/i, "no sibling control should precede #sky-quota-forecast-slot in #sky-utility-bar");
+    const between = html.slice(quotaIdx, catalogIdx);
+    assert.doesNotMatch(between, /<(?:button|div|a|span)\b/i, "no sibling control should sit between quota slot and #catalog-return");
 
     const css = readFileSync(join(pkgRoot, "desktop", "ui-src", "styles.css"), "utf8");
-    const baseSlotIdx = css.indexOf(".sky-quota-forecast-slot {\n  display: inline-flex;");
-    const media64Idx = css.indexOf("@media (max-width: 64rem)");
-    assert.ok(baseSlotIdx > 0 && media64Idx > baseSlotIdx, "base .sky-quota-forecast-slot rule must precede @media (max-width: 64rem) so narrow yield wins cascade");
-    assert.match(css, /\.sky-quota-forecast-slot\s*\{/, "styles.css must style .sky-quota-forecast-slot");
+    const baseSlotMatch = /\.sky-quota-forecast-slot\s*\{\s*display:\s*inline-flex;/s.exec(css);
+    const media64Match = /@media\s*\(max-width:\s*64rem\)/s.exec(css);
+    assert.ok(
+      baseSlotMatch && media64Match && media64Match.index > baseSlotMatch.index,
+      "base .sky-quota-forecast-slot rule must precede @media (max-width: 64rem) so narrow yield wins cascade",
+    );
     assert.match(
       css,
       /@media\s*\(max-width:\s*64rem\)\s*\{[^}]*\.sky-quota-forecast-slot\s*\{\s*display:\s*none;\s*\}/s,
       "capsule slot must yield cleanly at <=64rem",
     );
+    // UX-P3-1: English wide titles yield the capsule cleanly at <=72rem
     assert.match(
       css,
-      /@media\s*\(max-width:\s*55rem\)\s*\{[^}]*\.sky-quota-forecast-slot\s*\{\s*display:\s*none;\s*\}/s,
-      "capsule slot must yield cleanly at <=55rem",
+      /@media\s*\(max-width:\s*72rem\)\s*\{[^}]*:root:lang\(en\)\s+\.sky-quota-forecast-slot\s*\{\s*display:\s*none;\s*\}/s,
+      "EN capsule slot must yield cleanly at <=72rem to protect window titles",
+    );
+    // BEAR-01: <=55rem must not duplicate .sky-quota-forecast-slot { display: none; }
+    const media55Match = /@media\s*\(max-width:\s*55rem\)\s*\{([\s\S]*?)\n\}/.exec(css);
+    assert.ok(media55Match, "styles.css must contain @media (max-width: 55rem)");
+    assert.doesNotMatch(
+      media55Match[1] ?? "",
+      /\.sky-quota-forecast-slot\s*\{\s*display:\s*none;/,
+      "BEAR-01: <=55rem must not duplicate .sky-quota-forecast-slot hide rule",
+    );
+    // BEAR-01 + UX-P3-1: :has(#btn-sky-quota-forecast) title width deduction must live in >=64.01rem (non-EN) & >=72.01rem (EN), NOT 55.01rem
+    const media5501Match = /@media\s*\(min-width:\s*55\.01rem\)\s*\{([\s\S]*?)\n\}/.exec(css);
+    assert.ok(media5501Match, "styles.css must contain @media (min-width: 55.01rem)");
+    assert.doesNotMatch(
+      media5501Match[1] ?? "",
+      /:has\(#btn-sky-quota-forecast\)/,
+      "BEAR-01: 55.01rem media block must not deduct title width while capsule is hidden at 881-1024px",
     );
     assert.match(
       css,
-      /:has\(#btn-sky-quota-forecast\)\s+\.sp-window-title/,
-      "window title must reserve width for #btn-sky-quota-forecast to avoid collisions",
+      /@media\s*\(min-width:\s*64\.01rem\)\s*\{[\s\S]*?:has\(#btn-sky-quota-forecast\)\s+\.sp-window-title/s,
+      "BEAR-01: non-EN title width deduction must align with min-width: 64.01rem",
+    );
+    assert.match(
+      css,
+      /@media\s*\(min-width:\s*72\.01rem\)\s*\{[\s\S]*?:lang\(en\)[\s\S]*?:has\(#btn-sky-quota-forecast\)\s+\.sp-window-title/s,
+      "UX-P3-1: EN title width deduction must align with min-width: 72.01rem",
     );
   });
 
-  it("mounts #btn-sky-quota-forecast beside #sky-runtime-slot, reacts to gateway quota events, and syncs UiPreferences", async () => {
+  it("mounts #btn-sky-quota-forecast leftmost before #catalog-return, reacts to gateway quota events, and syncs UiPreferences", async () => {
     const { BookShellApp, SHELL_SLOTS } = await loadModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
@@ -301,16 +329,6 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
               return { items: [codexSnap] } as unknown as T;
             }
             if (method === "harnessAccounts.list") return { accounts: [] } as unknown as T;
-            if (method === "shell.runtime.getState") {
-              return {
-                activeTarget: { kind: "local", hostId: "local", hostAlias: "本机", platform: "darwin", status: "connected" },
-                capabilities: { container: "electron", runtimeLocation: "local", nativeFileDialog: true, nativeDirectoryTarget: true, nativeWindowControls: true, nativePreviewView: true, powerSaveBlocker: true },
-                boundNodes: [],
-                selectedNodeIds: ["local"],
-                selectedTargets: [{ kind: "local", hostId: "local", hostAlias: "本机", platform: "darwin", status: "connected" }],
-                multiViewMode: "merged",
-              } as unknown as T;
-            }
             return {} as T;
           },
           onEvent: (topic, listener) => {
@@ -358,7 +376,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
           const capsule = dom.quotaSlot.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0];
           assert.ok(capsule, "#btn-sky-quota-forecast must mount inside #sky-quota-forecast-slot");
           assert.equal(dom.utilityBar.childNodes[0], dom.quotaSlot);
-          assert.equal(dom.utilityBar.childNodes[1], dom.runtimeSlot);
+          assert.equal(dom.utilityBar.childNodes[1], dom.catalogReturn);
           assert.match(capsule.textContent, /Codex/);
           assert.match(capsule.textContent, /5H 65%/);
           assert.match(capsule.textContent, /4\.3H/);
@@ -433,6 +451,218 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
           const refreshedCapsule = dom.quotaSlot.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0];
           assert.ok(refreshedCapsule);
           assert.match(refreshedCapsule.textContent, /OpenCode Go \(caelusecho\)/);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      if (prevCss === undefined) delete g.CSS;
+      else g.CSS = prevCss;
+      if (prevMutationObserver === undefined) delete g.MutationObserver;
+      else g.MutationObserver = prevMutationObserver;
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("QF-B09 + QF-B07: hides native embedded WebContentsView with static backdrop while capsule popover is open, restores on close, and prunes deleted gateways", async () => {
+    const { BookShellApp, SHELL_SLOTS } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const now = Date.now();
+    const min = 60_000;
+    const hour = 60 * min;
+
+    const gwSnap: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-opencode",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(now).toISOString(),
+      windows: [{ key: "7d", windowMinutes: 10_080, usedPercent: 12, resetsAt: new Date(now + 6 * 24 * hour).toISOString() }],
+      sampleHistory: {
+        "7d": { kind: "percent", points: [{ t: now - 30 * min, v: 10 }, { t: now, v: 12 }] },
+      },
+    };
+    const codexSnap: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "codex-local",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(now).toISOString(),
+      windows: [{ key: "5h", windowMinutes: 300, usedPercent: 35, resetsAt: new Date(now + 3 * hour).toISOString() }],
+      sampleHistory: {
+        "5h": { kind: "percent", points: [{ t: now - 30 * min, v: 25 }, { t: now, v: 35 }] },
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevCss = g.CSS;
+    const prevMutationObserver = g.MutationObserver;
+    g.CSS = { escape: (s: string) => s, supports: () => false };
+    g.MutationObserver = class FakeMutationObserver {
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    };
+
+    const viewOps: string[] = [];
+    const views: ShellViewsBridge = {
+      mount: async (opts) => { viewOps.push(`mount:${opts.id}`); return { id: opts.id, url: opts.url }; },
+      show: async (id) => { viewOps.push(`show:${id}`); },
+      hide: async (id) => { viewOps.push(`hide:${id}`); },
+      setBounds: async () => undefined,
+      capture: async (id) => {
+        viewOps.push(`capture:${id}`);
+        return { dataUrl: "data:image/png;base64,iVBORw0KGgo=", width: 1000, height: 680 };
+      },
+      dispose: async (id) => { viewOps.push(`dispose:${id}`); },
+    };
+
+    let currentResources: Array<Record<string, unknown>> = [
+      { kind: "harness", id: "codex-local", targetId: "codex", label: "Codex", nativeExtensions: true },
+      { kind: "gateway", id: "gw-opencode", name: "OpenCode Go (caelusecho)", entryKind: "provider" },
+    ];
+    let gwListItems: UnifiedQuotaSnapshot[] = [gwSnap];
+    let resourcesListCalls = 0;
+
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "last", lastPageId: "written-usage" };
+        const prefListeners = new Set<(p: UiPreferences) => void>();
+        const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+        const emitEvent = (topic: string, payload: unknown) => {
+          for (const fn of eventListeners.get(topic) ?? []) fn(payload);
+        };
+
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+            if (method === "shell.listTools") {
+              return [
+                { id: "hikoo.as-ai-has-written", title: "Written", embeddedUrl: "http://127.0.0.1:4199/written/" },
+              ] as unknown as T;
+            }
+            if (method === "throne.plugins.inventory") {
+              return { officialKeyConfigured: true, platformTarget: "darwin-arm64", plugins: [], trustedPublishers: [] } as unknown as T;
+            }
+            if (method === "throne.call" && params?.method === "resources.list") {
+              resourcesListCalls += 1;
+              return { resources: currentResources } as unknown as T;
+            }
+            if (method === "quota.list") {
+              if (params?.scope === "gateway") return { items: gwListItems } as unknown as T;
+              return { items: [codexSnap] } as unknown as T;
+            }
+            if (method === "harnessAccounts.list") return { accounts: [] } as unknown as T;
+            return {} as T;
+          },
+          onEvent: (topic, listener) => {
+            const set = eventListeners.get(topic) ?? new Set();
+            set.add(listener);
+            eventListeners.set(topic, set);
+            return () => set.delete(listener);
+          },
+          getPreferences: async () => prefs,
+          setPreferences: async (patch) => {
+            prefs = { ...prefs, ...patch };
+            for (const fn of prefListeners) fn(prefs);
+            return prefs;
+          },
+          onPreferencesChange: (fn) => {
+            prefListeners.add(fn);
+            return () => prefListeners.delete(fn);
+          },
+          chooseDirectory: async () => null,
+          chooseFile: async () => null,
+          openExternal: async () => undefined,
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(BookShellApp, { views }),
+                }),
+              }),
+            );
+            await flushMicrotasks();
+            await flushMicrotasks();
+            await flushMicrotasks();
+          });
+
+          // Embedded written-usage view should be mounted & shown before popover opens
+          assert.ok(viewOps.some((op) => op.startsWith("show:")), `expected initial show op, got ${viewOps.join(", ")}`);
+          const opsBeforeOpen = viewOps.length;
+
+          const capsule = dom.quotaSlot.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0]!;
+          assert.ok(capsule);
+
+          // Open config popover -> captures static backdrop into [data-embedded-host="written-usage"] and hides native view
+          await act(async () => {
+            (getReactProps(capsule)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks();
+            await flushMicrotasks();
+          });
+
+          const opsOnOpen = viewOps.slice(opsBeforeOpen);
+          assert.ok(opsOnOpen.some((op) => op.startsWith("capture:")), `QF-B09: expected views.capture on overlay open, got ${opsOnOpen.join(", ")}`);
+          assert.ok(opsOnOpen.some((op) => op.startsWith("hide:")), `QF-B09: expected views.hide on overlay open, got ${opsOnOpen.join(", ")}`);
+          assert.equal(opsOnOpen.some((op) => op.startsWith("show:")), false, "QF-B09: native view must stay hidden while overlay is open");
+          const backdrop = document.body.findAll((el: FakeElement) => el.hasAttribute("data-quota-overlay-backdrop"))[0];
+          assert.ok(backdrop, "QF-B09: static backdrop image must render inside embedded host while native view is hidden");
+          assert.equal(backdrop.getAttribute("data-quota-overlay-backdrop"), "written-usage");
+
+          // Verify QF-B07: gateway present before deletion
+          const configOpen = document.body.findAll((el: FakeElement) => el.hasAttribute("data-quota-forecast-config"))[0]!;
+          assert.match(configOpen.textContent, /OpenCode Go \(caelusecho\)/);
+
+          // Close config popover -> restores native view & clears static backdrop
+          const opsBeforeClose = viewOps.length;
+          await act(async () => {
+            (getReactProps(capsule)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks();
+            await flushMicrotasks();
+          });
+          const opsOnClose = viewOps.slice(opsBeforeClose);
+          assert.ok(opsOnClose.some((op) => op.startsWith("show:")), `QF-B09: expected views.show on overlay close, got ${opsOnClose.join(", ")}`);
+          assert.equal(
+            document.body.findAll((el: FakeElement) => el.hasAttribute("data-quota-overlay-backdrop")).length,
+            0,
+            "QF-B09: static backdrop must be removed once live view is restored",
+          );
+
+          // QF-B07: removing gateway from resources.list (triggered by opendata.changed even off-catalog)
+          // prunes deleted gateway immediately without leaking raw ID
+          currentResources = [
+            { kind: "harness", id: "codex-local", targetId: "codex", label: "Codex", nativeExtensions: true },
+          ];
+          gwListItems = [];
+          const callsBeforeDelete = resourcesListCalls;
+          await act(async () => {
+            emitEvent("opendata.changed", { kind: "gateway" });
+            const deadline = Date.now() + 2000;
+            while (resourcesListCalls <= callsBeforeDelete && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            await flushMicrotasks();
+            await flushMicrotasks();
+          });
+          assert.ok(resourcesListCalls > callsBeforeDelete, "QF-B07: opendata.changed(gateway) must refresh resources.list");
+
+          await act(async () => {
+            (getReactProps(capsule)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks();
+          });
+          const configAfterDelete = document.body.findAll((el: FakeElement) => el.hasAttribute("data-quota-forecast-config"))[0]!;
+          assert.doesNotMatch(configAfterDelete.textContent, /gw-opencode/, "QF-B07: deleted gateway raw ID must never remain in top-bar capsule");
+          assert.doesNotMatch(configAfterDelete.textContent, /OpenCode Go/, "QF-B07: deleted gateway must be pruned from top-bar capsule");
         } finally {
           await act(async () => {
             root.unmount();
