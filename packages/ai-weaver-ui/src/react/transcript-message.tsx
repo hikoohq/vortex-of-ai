@@ -303,9 +303,10 @@ export const TranscriptMessage = memo(function TranscriptMessage({
   const [expanded, setExpanded] = useState(false);
   const touchKey = useId();
   const [touchActionsOpen, setTouchActionsOpen] = useState(false);
+  const hasActions = Boolean(actions);
 
   useEffect(() => {
-    if (!actions) {
+    if (!hasActions) {
       if (activeTouchActionsKey === touchKey) setActiveTouchActionsKey(null);
       setTouchActionsOpen(false);
       return;
@@ -317,7 +318,7 @@ export const TranscriptMessage = memo(function TranscriptMessage({
       touchActionsListeners.delete(sync);
       if (activeTouchActionsKey === touchKey) setActiveTouchActionsKey(null);
     };
-  }, [actions, touchKey]);
+  }, [hasActions, touchKey]);
 
   const handleBubbleClick = (ev: MouseEvent<HTMLDivElement>) => {
     if (!actions || !isTouchLikeViewport()) return;

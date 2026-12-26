@@ -636,11 +636,36 @@ describe("Wave 0 shared UI regressions", () => {
       assert.equal(articles[0].getAttribute("data-actions-open"), null);
       assert.equal(articles[1].getAttribute("data-actions-open"), "true");
 
-      // Tapping message 2 again dismisses its action bar cleanly
+      // Parent re-rendering with fresh `actions` JSX element references must NOT collapse open bar
       await act(async () => {
-        (getReactProps(bubbles[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[1] });
+        root.render(
+          createElement(
+            "div",
+            null,
+            createElement(TranscriptMessage, {
+              role: "assistant",
+              dataMsgId: "m1",
+              actions: createElement("button", null, "Reply"),
+              children: "First message",
+            }),
+            createElement(TranscriptMessage, {
+              role: "assistant",
+              dataMsgId: "m2",
+              actions: createElement("button", null, "Reply"),
+              children: "Second message (updated)",
+            }),
+          ),
+        );
       });
-      assert.equal(articles[1].getAttribute("data-actions-open"), null);
+      const articlesAfterRerender = container.findAll((el) => el.tagName === "ARTICLE");
+      assert.equal(articlesAfterRerender[1].getAttribute("data-actions-open"), "true");
+
+      // Tapping message 2 again dismisses its action bar cleanly
+      const bubblesAfterRerender = container.findAll((el) => el.className.includes("spt-bubble"));
+      await act(async () => {
+        (getReactProps(bubblesAfterRerender[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubblesAfterRerender[1] });
+      });
+      assert.equal(articlesAfterRerender[1].getAttribute("data-actions-open"), null);
 
       await act(async () => { root.unmount(); });
     });
