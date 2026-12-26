@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { buildPtyHelper } from "./build-pty-helper.mjs";
 
-if (process.platform === "darwin" || process.platform === "linux") await buildPtyHelper();
+if (["darwin", "linux", "win32"].includes(process.platform)) await buildPtyHelper();
 await build({
   entryPoints: {
     "module-worker": "src/module-worker.ts", "host-mcp": "src/host-mcp.ts",

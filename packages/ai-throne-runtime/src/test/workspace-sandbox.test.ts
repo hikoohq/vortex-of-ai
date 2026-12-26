@@ -10,7 +10,7 @@ import { text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { isValidHikooId, PROXY_NODE_DIRECT, SANDBOX_EGRESS_MODES, SANDBOX_LOCAL_PORT_MODES, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
-import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSeatbelt, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
+import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSandbox, probeWorkspaceSeatbelt, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
   seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource,
   type Mcp, type Skill } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
@@ -42,6 +42,50 @@ async function fixture(t: TestContext, parent = tmpdir()) {
   });
   return { base, root };
 }
+
+test("Windows workspace CLI gets distinct releasable temp paths and preserves browser sandboxing", async t => {
+  const { base, root } = await fixture(t);
+  const prepare = () => prepareWorkspaceSandbox(root, { repos: [] }, "member", undefined,
+    { env: { Temp: "old", HIKOO_SANDBOX_WRITE_BOUNDARY: "1" } }, join(base, "home"), join(base, "private"), "cli",
+    false, false, undefined, { platform: "win32" });
+  const [first, second] = await Promise.all([prepare(), prepare()]);
+  t.after(async () => { await first.release?.(); await second.release?.(); });
+  assert.notEqual(first.tempRoot, second.tempRoot);
+  assert.equal(first.fileBoundary, undefined);
+  assert.equal(first.rules, undefined);
+  assert.equal(first.sandboxEnv, undefined);
+  const env = first.environment?.env;
+  assert.equal(env?.Temp, undefined);
+  assert.ok(env?.TMPDIR);
+  assert.equal(await realpath(env.TMPDIR), first.tempRoot);
+  assert.equal(env.TMPDIR, env.TEMP);
+  assert.equal(env.TMPDIR, env.TMP);
+
+  setTestEnv(t, "HIKOO_WIN_JOB_HELPER", "unavailable.exe");
+  const probe = await probeWorkspaceSandbox("win32");
+  assert.equal(probe.supported, false);
+  assert.equal(probe.writeBoundaryLevel, "none");
+  assert.equal(probe.processTreeIsolated, false);
+  assert.equal(probe.proxyEnforced, true);
+  assert.match(probe.reason!, /代理环境变量/);
+  assert.match(probe.reason!, /直连 Socket/);
+
+  const original = process.platform;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try {
+    const egress = await prepareHarnessEgress(network(true), "fixture.exe", "cli", first.environment, join(base, "private"),
+      { workspace: first, spawnPrefix: true });
+    try {
+      assert.equal(egress.entryPath, "fixture.exe");
+      assert.equal(egress.environment.env?.HTTPS_PROXY, "http://127.0.0.1:1");
+      assert.equal(egress.environment.env?.NODE_USE_ENV_PROXY, "1");
+      for (const key of ["HIKOO_SANDBOX_WRITE_BOUNDARY", "ELECTRON_DISABLE_SANDBOX", "PLAYWRIGHT_MCP_SANDBOX", "AGENT_BROWSER_ARGS"])
+        assert.equal(egress.environment.env?.[key], undefined, key);
+    } finally { await egress.release(); }
+  } finally { Object.defineProperty(process, "platform", { value: original }); }
+  await assert.rejects(lstat(first.tempRoot!), { code: "ENOENT" });
+  assert.ok((await lstat(second.tempRoot!)).isDirectory());
+});
 
 test("workspace sandbox assigns writable tool caches and preserves an existing pnpm store", {
   skip: process.platform !== "darwin" && process.platform !== "linux",
@@ -653,6 +697,46 @@ assert.throws(() => readFileSync(vault), { code: "EPERM" });`;
       for (const file of [auth, credentials]) assert.equal(await readFile(file, "utf8"), declared ? "refreshed" : "old");
     }
   }
+});
+
+test("managed credential grants follow protected Hikoo host paths", {
+  skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+  const { base, root } = await fixture(t);
+  const home = join(base, "home"), state = join(home, ".local", "state");
+  const hostRoot = process.platform === "darwin" ? join(home, "Library", "Application Support", "Hikoo") : join(state, "hikoo");
+  const privateRoot = join(hostRoot, "private", "fixture"), accountDir = join(privateRoot, "harness-accounts", "codex-cli", "work");
+  const auth = join(accountDir, "auth.json"), alias = join(accountDir, "auth-alias.json"), cache = join(accountDir, "cache");
+  const vault = join(privateRoot, "vault.json");
+  setTestEnv(t, "HOME", home);
+  setTestEnv(t, "XDG_STATE_HOME", state);
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", privateRoot);
+  await mkdir(cache, { recursive: true });
+  await Promise.all([writeFile(auth, "old"), symlink(auth, alias), writeFile(vault, "private")]);
+
+  const scope = await prepareWorkspaceSandbox(root, { repos: [] }, "member", undefined,
+    { accountDir, accountWritableFiles: ["auth-alias.json", "cache"] }, join(hostRoot, "data"), privateRoot, "cli",
+    false, false, undefined, { ephemeralTemp: true });
+  t.after(() => scope.release?.());
+  assert.ok(scope.fileBoundary);
+  if (process.platform === "darwin") {
+    await t.test("Seatbelt rules", () => {
+      const rules = scope.rules!;
+      const hostDeny = rules.indexOf(`(subpath ${JSON.stringify(hostRoot)})`);
+      const authAllow = rules.indexOf(`(literal ${JSON.stringify(auth)})`);
+      const vaultDeny = rules.indexOf(`(literal ${JSON.stringify(vault)})`);
+      assert.ok(hostDeny >= 0 && authAllow > hostDeny && vaultDeny > authAllow);
+    });
+  }
+  await t.test("bubblewrap mounts", async () => {
+    const { args } = await prepareLinuxSandbox({ bwrap: "bwrap", directory: base, boundary: scope.fileBoundary,
+      allowedPorts: [], network: linuxSandboxNetwork("all-local", "proxy-routed", false), quote: JSON.stringify });
+    const hostBind = args.findIndex((arg, index) => arg === "--ro-bind-try" && args[index + 1] === hostRoot);
+    const authBind = args.findIndex((arg, index) => arg === "--bind-try" && args[index + 1] === auth);
+    const vaultMask = args.findIndex((arg, index) => arg === "--ro-bind" && args[index + 1] === "/dev/null" && args[index + 2] === vault);
+    assert.ok(hostBind >= 0 && authBind > hostBind && vaultMask > authBind);
+    assert.deepEqual(args.flatMap((arg, index) => arg === "--bind-try" ? [args[index + 1]] : []), [auth]);
+  });
 });
 
 test("a third-party adapter declaration cannot mark the workspace write launcher effective", async t => {

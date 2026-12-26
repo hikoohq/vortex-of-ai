@@ -12,11 +12,13 @@ import {
   FEEDBACK_PREFILL_EVENT,
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
+  supportsEmbeddedTerminal,
   type FeedbackOriginPageId,
   type FeedbackPrefillPayload,
   type HarnessAccountSummary,
   type NotificationCenterSnapshot,
   type ShellViewsBridge,
+  type TerminalAppsResult,
   type TerminalExitEvent,
   type TerminalOpenedEvent,
   type TerminalSessionInfo,
@@ -311,10 +313,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   });
   const [dockSessions, setDockSessions] = useState<TerminalSessionInfo[]>([]);
   const [nativeTerminalOpen, setNativeTerminalOpen] = useState(false);
+  const [nativeTerminalEmbeddedSupported, setNativeTerminalEmbeddedSupported] = useState<boolean>(() =>
+    supportsEmbeddedTerminal(bridge?.platform),
+  );
   const [fallbackTerminalSummary, setFallbackTerminalSummary] = useState<TerminalDockSummary>({
     open: false,
     runningCount: 0,
     tuiCount: 0,
+    embeddedSupported: supportsEmbeddedTerminal(bridge?.platform),
   });
   const terminalHostEl = useMemo(
     () => (typeof document !== "undefined" ? document.getElementById("terminal-dock-root") : null),
@@ -326,8 +332,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     for (const session of dockSessions) {
       if (session.status === "running") runningCount += 1;
     }
-    return { open: nativeTerminalOpen, runningCount, tuiCount: 0 };
-  }, [nativeOverlaysAvailable, fallbackTerminalSummary, dockSessions, nativeTerminalOpen]);
+    return {
+      open: nativeTerminalOpen,
+      runningCount,
+      tuiCount: 0,
+      embeddedSupported: nativeTerminalEmbeddedSupported,
+    };
+  }, [
+    nativeOverlaysAvailable,
+    fallbackTerminalSummary,
+    dockSessions,
+    nativeTerminalOpen,
+    nativeTerminalEmbeddedSupported,
+  ]);
   const {
     runningCount: cliRunningCount,
     attentionCount: cliAttentionCount,
@@ -608,8 +625,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const syncHostTerminalCount = useCallback(async () => {
     if (!bridge || !nativeOverlaysAvailable) return;
     try {
-      const res = await coreCall<{ sessions: TerminalSessionInfo[] }>(bridge, "terminal.list");
-      setDockSessions((res?.sessions ?? []).filter(isDockManagedTerminal));
+      const [listRes, appsRes] = await Promise.allSettled([
+        coreCall<{ sessions: TerminalSessionInfo[] }>(bridge, "terminal.list"),
+        coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {}),
+      ]);
+      if (listRes.status === "fulfilled") {
+        setDockSessions((listRes.value?.sessions ?? []).filter(isDockManagedTerminal));
+      }
+      if (appsRes.status === "fulfilled" && typeof appsRes.value?.embeddedSupported === "boolean") {
+        setNativeTerminalEmbeddedSupported(appsRes.value.embeddedSupported);
+      }
     } catch {
       // Ignore transient daemon startup gaps.
     }

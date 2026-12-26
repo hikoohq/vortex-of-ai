@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
+import { resolveWindowsPtyHelperArtifact } from "../../ai-throne-runtime/scripts/build-pty-helper.mjs";
 import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
 import { packMacosArtifacts } from "../../../scripts/release/sign-and-pack-release.mjs";
 
@@ -36,6 +37,8 @@ const { values } = parseArgs({
     "notary-profile": { type: "string" },
     "require-signed": { type: "boolean", default: false },
     "windows-signed": { type: "boolean", default: false },
+    "win-pty-helper": { type: "string" },
+    "require-pty-helper": { type: "boolean", default: false },
     unsigned: { type: "boolean", default: false },
     "hikoo-home": { type: "string" },
     "private-home": { type: "string" },
@@ -61,6 +64,9 @@ const root = fileURLToPath(new URL("../", import.meta.url)),
   workspace = resolve(root, "../..");
 const out = resolve(values.out ?? join(workspace, "out"));
 const platform = values.platform ?? process.platform;
+const windowsPtyHelper = platform === "win32" ? resolveWindowsPtyHelperArtifact(
+  values["win-pty-helper"] ?? process.env.HIKOO_WIN_PTY_HELPER, !values.unsigned || values["require-pty-helper"],
+) : undefined;
 if ((values.dmg || values.zip) && (platform !== "darwin" || process.platform !== "darwin"))
   throw Error("DMG and ZIP outputs require a macOS build host and target.");
 if (values.notarize && (platform !== "darwin" || process.platform !== "darwin"))
@@ -115,6 +121,17 @@ try {
   const rel = relative(realStage, runtime);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))
     throw Error("Staged runtime is outside the application.");
+  const runtimeDist = join(runtime, "dist");
+  if (platform === "win32") {
+    if (windowsPtyHelper) {
+      const stagedHelper = join(runtimeDist, "hikoo-pty-helper.exe");
+      await copyFile(windowsPtyHelper, stagedHelper);
+      resolveWindowsPtyHelperArtifact(stagedHelper, true);
+    }
+    await rm(join(runtimeDist, "hikoo-pty-helper"), { force: true });
+  } else {
+    await rm(join(runtimeDist, "hikoo-pty-helper.exe"), { force: true });
+  }
   const ptyHelper = values.unsigned && platform === "darwin" ? join(temp, "hikoo-pty-helper") : undefined;
   if (ptyHelper) await rename(join(runtime, "dist", "hikoo-pty-helper"), ptyHelper);
   if (keyText) await writeFile(join(runtime, "official-key.pem"), keyText, { mode: 0o644 });
@@ -262,7 +279,7 @@ try {
     extraResource,
     icon: iconPath,
     // ASAR matches basenames for patterns without a slash, including under hidden staging directories.
-    asar: { unpack: "{*.node,hikoo-pty-helper,module-worker.mjs,host-mcp.mjs,external-mcp.mjs,daemon-entry.mjs,official-key.pem,main.mjs,service-entry.mjs}" },
+    asar: { unpack: "{*.node,hikoo-pty-helper,hikoo-pty-helper.exe,module-worker.mjs,host-mcp.mjs,external-mcp.mjs,daemon-entry.mjs,official-key.pem,main.mjs,service-entry.mjs}" },
     prune: false,
     derefSymlinks: false,
     overwrite: values.overwrite,

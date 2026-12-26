@@ -1,8 +1,9 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { release } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  failedPrecondition, notFound, supportsEmbeddedTerminal, type TerminalDataEvent, type TerminalExitEvent,
+  failedPrecondition, isVortexError, notFound, supportsEmbeddedTerminal, type TerminalDataEvent, type TerminalExitEvent,
   type TerminalOpenedEvent, type TerminalOpenOptions, type TerminalSignal, type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { unpackedPath } from "@hikoo-core/ai-tide-core";
@@ -10,10 +11,19 @@ import { PtySession, terminalPlatformUnsupported, type TerminalPeer } from "./pt
 
 type Listener<T> = (event: T, owner?: string, peer?: TerminalPeer) => void;
 
-export function resolveTerminalPtyHelper(path = fileURLToPath(new URL("./hikoo-pty-helper", import.meta.url))): string {
+export function resolveTerminalPtyHelper(
+  path: string | undefined = undefined, platform = process.platform,
+): string {
+  path ??= fileURLToPath(new URL(platform === "win32" ? "./hikoo-pty-helper.exe" : "./hikoo-pty-helper", import.meta.url));
+  if (path.endsWith(".exe")) return unpackedPath(path);
   const contents = /^(.*[/\\]Contents)[/\\]Resources[/\\]app\.asar(?:\.unpacked)?[/\\]/.exec(path)?.[1];
   const external = contents && join(contents, "Helpers", "hikoo-pty-helper");
   return external && existsSync(external) ? external : unpackedPath(path);
+}
+
+export function isWindowsConPtySupported(osRelease: string): boolean {
+  const [major, , build] = osRelease.split(".").map(Number);
+  return major > 10 || (major === 10 && build >= 17763);
 }
 
 export interface EmbeddedTerminals {
@@ -29,16 +39,32 @@ export class PtyManager {
   private readonly state = new Set<Listener<TerminalStateEvent>>();
   private disposing?: Promise<void>;
 
-  readonly supported: boolean;
+  private readonly startupReason?: string;
+  private conptyFailure?: string;
 
-  constructor(private readonly helper?: string, private readonly platform: NodeJS.Platform = process.platform) {
-    this.supported = supportsEmbeddedTerminal(platform);
+  constructor(private readonly helper?: string, readonly platform: NodeJS.Platform = process.platform, osRelease = release()) {
+    if (platform !== "win32") return;
+    if (!isWindowsConPtySupported(osRelease)) {
+      this.startupReason = "内置终端需要 Windows 10 1809 或更新版本，请改用外部终端。";
+    } else if (!helper) {
+      const file = resolveTerminalPtyHelper(undefined, platform);
+      let installed = false;
+      try { installed = statSync(file, { throwIfNoEntry: false })?.isFile() === true; } catch { /* Unavailable. */ }
+      if (!installed) this.startupReason = "当前安装缺少内置终端组件，请改用外部终端。";
+    }
+  }
+
+  get supported() { return supportsEmbeddedTerminal(this.platform) && !this.unavailableReason; }
+  get unavailableReason() { return this.conptyFailure ?? this.startupReason; }
+
+  assertSupported() {
+    if (!this.supported) throw terminalPlatformUnsupported(this.unavailableReason, this.conptyFailure !== undefined);
   }
 
   async open(options: TerminalOpenOptions = {}, onExit?: (event: TerminalExitEvent) => void, owner?: string) {
-    if (!this.supported) throw terminalPlatformUnsupported();
+    this.assertSupported();
     if (this.disposing) throw failedPrecondition("Terminal manager is shutting down.");
-    const helper = this.helper ?? resolveTerminalPtyHelper();
+    const helper = this.helper ?? resolveTerminalPtyHelper(undefined, this.platform);
     const session = new PtySession(helper, options,
       (event, peer) => { for (const listener of this.data) listener(event, owner, peer); },
       event => {
@@ -56,6 +82,8 @@ export class PtyManager {
       await session.ready;
     } catch (error) {
       this.sessions.delete(terminalId);
+      if (isVortexError(error) && error.details?.conptyDegraded === true) this.conptyFailure ??= error.message;
+      if (this.platform === "win32") await session.kill();
       throw error;
     }
     for (const listener of this.opened) listener({ session: session.info, focus: options.focus }, owner);

@@ -7,6 +7,10 @@ export type SandboxLocalPortMode = typeof SANDBOX_LOCAL_PORT_MODES[number];
 export const SANDBOX_EGRESS_MODES = ["proxy-routed", "proxy-only", "offline"] as const;
 export type SandboxEgressMode = typeof SANDBOX_EGRESS_MODES[number];
 
+export function supportsOsWorkspaceWriteBoundary(platform?: string): boolean {
+  return platform === "darwin" || platform === "linux";
+}
+
 export interface SandboxPolicy {
   /** Legacy workspace flag. An explicit fileScope takes precedence. */
   enabled?: boolean;

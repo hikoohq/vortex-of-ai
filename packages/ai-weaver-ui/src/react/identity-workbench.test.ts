@@ -828,6 +828,8 @@ describe("CliWorkbench pure session state", () => {
       "shared.launch.windowsExternalNoticeGeneric",
       "shared.launch.windowsNoTerminalBlock",
       "shared.launch.shellDebugExternal",
+      "shared.launch.workspaceIsolationLabelWin",
+      "shared.launch.workspaceIsolationHintWin",
       "shared.cli.externalModePill",
       "shared.cli.windowsExternalBanner",
       "shared.cli.windowsExternalBannerGeneric",
@@ -867,10 +869,18 @@ describe("CliWorkbench pure session state", () => {
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*外部终端/,
       );
+      assert.match(
+        formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } }),
+        /内核级目录写锁定/,
+      );
       i18n.set("en");
       assert.match(
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*external terminal/i,
+      );
+      assert.match(
+        formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } }),
+        /OS-level directory write locking/i,
       );
     } finally {
       i18n.set(prevLocale);

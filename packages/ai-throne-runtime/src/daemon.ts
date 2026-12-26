@@ -41,7 +41,8 @@ import {
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
-import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
+  JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords } from "./session-records.js";
@@ -58,7 +59,7 @@ import { PluginInstaller, type ReleaseSignature } from "./installer.js";
 import { marketPluginInstallation, useCommunityStage } from "./market-plugins.js";
 import { watchResources } from "./resource-watch.js";
 import { HostMcpState } from "./host-mcp-state.js";
-import { PtyManager } from "./pty-manager.js";
+import { PtyManager, resolveTerminalPtyHelper } from "./pty-manager.js";
 import type { TerminalPeer } from "./pty-session.js";
 import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
@@ -165,6 +166,10 @@ export async function startThroneDaemon(
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;
+  if (process.platform === "win32") {
+    const helper = resolveTerminalPtyHelper();
+    if (await isExecutableFile(helper)) configureWindowsJobHelper(helper);
+  }
   // Preserve the same short home alias or temporary base that servicePaths used for the Unix socket.
   const homeSocket = process.platform !== "win32" && basename(paths.endpoint) === "throne.sock";
   const launcherHome = homeSocket ? dirname(dirname(paths.endpoint)) : paths.home;

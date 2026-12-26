@@ -208,7 +208,14 @@ test("Windows discovers launchable terminal apps in order and reports the embedd
     const result = terminalAppsResult(apps, "win32");
     assert.deepEqual(result.apps.map(app => [app.id, app.launchable]), ids.map(id => [id, true]));
     assert.equal(result.defaultApp, ids[0] ?? null);
-    assert.equal(result.embeddedSupported, false);
+    assert.equal(result.embeddedSupported, true);
+    const degraded = terminalAppsResult(apps, "win32", {
+      embeddedSupported: false, embeddedUnavailableReason: "ConPTY unavailable",
+    });
+    assert.equal(degraded.embeddedSupported, false);
+    assert.equal(degraded.embeddedUnavailableReason, "ConPTY unavailable");
+    assert.deepEqual(degraded.apps, result.apps);
+    assert.equal(degraded.defaultApp, result.defaultApp);
     const powerShell = apps.find(app => app.id === "powershell");
     if (powerShell) assert.equal(powerShell.executable, available.includes("pwsh.exe") ? paths["pwsh.exe"] : paths["powershell.exe"]);
   }
@@ -223,7 +230,8 @@ test("terminal app RPC shares discovery, expires it after 30 seconds and retries
     if (fail) throw new Error("Probe failed");
     return [];
   });
-  const service = new TerminalService({ pty: new PtyManager(), shellOnline: () => true, publish() {},
+  const pty = new PtyManager(undefined, "linux");
+  const service = new TerminalService({ pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected plan"), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
   root, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
@@ -232,7 +240,7 @@ test("terminal app RPC shares discovery, expires it after 30 seconds and retries
   const rpc = service.methods()["locations.terminalApps"], list = () => rpc({}, host);
 
   const [first, concurrent] = await Promise.all([list(), list()]);
-  assert.deepEqual(first, terminalAppsResult([]));
+  assert.deepEqual(first, terminalAppsResult([], pty.platform));
   assert.deepEqual(concurrent, first);
   assert.equal(discover.mock.callCount(), 1);
   t.mock.timers.tick(29_999);

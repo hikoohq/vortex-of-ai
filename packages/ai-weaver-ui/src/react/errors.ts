@@ -382,7 +382,13 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   DAEMON_STOPPED: "Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。",
   TERMINAL_CWD_NOT_FOUND: "终端没能打开，因为当前工作目录已不存在。请重新选择有效目录后再开终端。",
   TERMINAL_START_FAILED: "终端启动失败，未能拉起系统命令行。请重试，或在「设置」中检查默认终端配置。",
-  TERMINAL_PLATFORM_UNSUPPORTED: "当前系统（Windows）暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）打开。",
+  TERMINAL_PLATFORM_UNSUPPORTED: "当前系统环境无法启用内置终端（例如 Windows ConPTY 不可用或系统版本过低），请改用外部终端（Windows Terminal / PowerShell）打开。",
+  WORKSPACE_SANDBOX_UNAVAILABLE: (err) => {
+    const reason = readDetailLabel(err, "reason");
+    return reason
+      ? `当前系统环境暂不支持系统内核级目录写锁定（${reason}）。请取消勾选“限制仅可写入当前目录”后再试。`
+      : "当前系统环境暂不支持系统内核级目录写锁定（例如 Windows 非管理员环境无内核写边界，但仍保留本机代理环境变量与受控审批策略（非系统防火墙强拦直连）及 helper 就绪时的进程树清理）。请取消勾选“限制仅可写入当前目录”后再试。";
+  },
   SHELL_BRIDGE_UNAVAILABLE: "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。",
   COW_COPY_SPECIAL_FILE: (err) => {
     const fsCode = readDetailLabel(err, "fsCode");
@@ -622,7 +628,13 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   DAEMON_STOPPED: "Hikoo's background service is not running. Reopen Hikoo and try again.",
   TERMINAL_CWD_NOT_FOUND: "Could not open terminal because the working directory no longer exists. Choose a valid folder and try again.",
   TERMINAL_START_FAILED: "Could not start the terminal shell. Try again or check your default terminal settings.",
-  TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminals are not supported on Windows yet. Open in an external terminal (Windows Terminal / PowerShell) instead.",
+  TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminal is unavailable in this environment (for example, Windows ConPTY is unavailable or the OS is unsupported). Open in an external terminal (Windows Terminal / PowerShell) instead.",
+  WORKSPACE_SANDBOX_UNAVAILABLE: (err) => {
+    const reason = readDetailLabel(err, "reason");
+    return reason
+      ? `OS-level directory write locking is unavailable in this environment (${reason}). Uncheck "Restrict writes to workspace folder" and try again.`
+      : "OS-level directory write locking is unavailable in this environment (for example, non-admin Windows has no kernel write boundary, while local proxy env vars & governed policies—not OS firewall blocking—and helper-backed process-tree cleanup remain available). Uncheck directory write restriction and try again.";
+  },
   SHELL_BRIDGE_UNAVAILABLE: "This page cannot connect to Hikoo's background service right now. Reopen the page or restart Hikoo.",
   COW_COPY_SPECIAL_FILE: (err) => {
     const fsCode = readDetailLabel(err, "fsCode");

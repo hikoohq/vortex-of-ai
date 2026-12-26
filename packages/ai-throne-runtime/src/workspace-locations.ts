@@ -101,7 +101,8 @@ export class WorkspaceLocations {
         const result = process.platform === "darwin" ? await run("/usr/bin/open", relativePath ? ["-R", path] : [path])
           : process.platform === "linux" ? await run("/usr/bin/xdg-open", [relativePath ? dirname(path) : path])
           : process.platform === "win32" && process.env.SystemRoot
-            ? await run(join(process.env.SystemRoot, "explorer.exe"), relativePath ? ["/select,", path] : [path])
+            ? await run(join(process.env.SystemRoot, "explorer.exe"), relativePath ? ["/select,", path] : [path],
+              { independentLifecycle: true })
             : undefined;
         if (result?.code === 0) return { revealed: true as const };
       }

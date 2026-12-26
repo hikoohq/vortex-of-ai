@@ -166,7 +166,7 @@ async function canonicalRules(rules: PathRule[]) {
 export interface WorkspaceFileBoundary {
   restrictWrites: boolean;
   writeRoots: string[];
-  writeFiles: string[];
+  accountWriteFiles: string[];
   hostWriteDenials: PathRule[];
   writeDenials: PathRule[];
   reopenedRoots: string[];
@@ -186,6 +186,7 @@ export interface WorkspaceSandbox {
 }
 
 interface WorkspaceSandboxContext {
+  platform?: NodeJS.Platform;
   policy?: ResolvedSandboxPolicy;
   additionalWorkspaces?: WorkspaceLocation[];
   workspaceRegistered?: boolean;
@@ -202,9 +203,9 @@ function seatbeltFileRules(boundary: WorkspaceFileBoundary, gitPatterns: string[
     "(allow file-" + op + "* " + [...new Set(rules)].join(" ") + ")" : "";
   const pathRule = ({ path, tree }: PathRule) => (tree ? subpath : literal)(path);
   return (boundary.restrictWrites ? "(deny file-write*)" +
-    allow("write", [...boundary.writeRoots.map(subpath), ...boundary.writeFiles.map(literal)]) : "") +
+    allow("write", [...boundary.writeRoots.map(subpath), ...devices.map(literal)]) : "") +
     block("write", boundary.hostWriteDenials.map(pathRule)) +
-    (boundary.restrictWrites ? allow("write", boundary.reopenedRoots.map(subpath)) : "") +
+    (boundary.restrictWrites ? allow("write", [...boundary.reopenedRoots.map(subpath), ...boundary.accountWriteFiles.map(literal)]) : "") +
     block("write", [...boundary.writeDenials.map(pathRule), ...gitPatterns]) +
     block("read", [...boundary.privateFiles.map(literal), ...boundary.privateTempRoots.map(dir => pathRegex(dir, "/\\.[^/]+\\.tmp"))]) +
     boundary.privateTrees.map(({ path, visible, memberKeys }) =>
@@ -219,8 +220,18 @@ export async function prepareWorkspaceSandbox(
   context: WorkspaceSandboxContext = {},
 ): Promise<WorkspaceSandbox> {
   const requested = true;
-  if (kind !== "cli" || (process.platform !== "darwin" && process.platform !== "linux")) return { environment, requested };
+  const platform = context.platform ?? process.platform;
+  if (kind !== "cli") return { environment, requested };
   const policy = context.policy ?? resolveSandboxPolicy(workspace.sandbox);
+  if (platform === "win32") {
+    if (!readOnly) await resolveWorkspaceExtraWritePaths(policy.extraWritePaths, hikooHome);
+    const temp = await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
+    const release = () => rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    const tempRoot = await realpath(temp).catch(async error => { await release(); throw error; });
+    const env = Object.fromEntries(Object.entries(environment?.env ?? {}).filter(([key]) => !/^(TMPDIR|TMP|TEMP)$/i.test(key)));
+    return { requested, tempRoot, environment: { ...environment, env: { ...env, TMPDIR: temp, TMP: temp, TEMP: temp } }, release };
+  }
+  if (platform !== "darwin" && platform !== "linux") return { environment, requested };
   const controlled = policy.fileScope !== "full-machine";
   const restrictWrites = controlled || readOnly;
   const locations = [{ root, repos: workspace.repos }, ...(context.additionalWorkspaces ?? [])];
@@ -302,7 +313,7 @@ export async function prepareWorkspaceSandbox(
     } : undefined;
     const boundary: WorkspaceFileBoundary = {
       restrictWrites, writeRoots: [...new Set([...defaultRoots, ...extra, ...engineRoots, tempRoot, cacheDir])],
-      writeFiles: [...devices, ...accountFiles], hostWriteDenials: hostDenials.map(path => ({ path, tree: true })),
+      accountWriteFiles: accountFiles, hostWriteDenials: hostDenials.map(path => ({ path, tree: true })),
       writeDenials: [...writeDenials, ...privateFiles.map(path => ({ path }))], reopenedRoots: [...reopenedRoots], privateFiles,
       privateTempRoots: [...new Set([privateDir, ...runtimeDirs])], privateTrees,
     };

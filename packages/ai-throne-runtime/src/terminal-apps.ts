@@ -86,11 +86,15 @@ export async function discoverTerminalApps(run = runProcess, platform = process.
 
 const canLaunch = (app: InstalledTerminal): app is LaunchableTerminal => "launch" in app;
 
-export function terminalAppsResult(apps: InstalledTerminal[], platform = process.platform): TerminalAppsResult {
+export function terminalAppsResult(
+  apps: InstalledTerminal[], platform = process.platform,
+  capabilities?: Pick<TerminalAppsResult, "embeddedSupported" | "embeddedUnavailableReason" | "workspaceSandbox">,
+): TerminalAppsResult {
   return {
     apps: apps.map(app => ({ id: app.id, name: app.name, launchable: canLaunch(app) })),
     defaultApp: apps.find(app => canLaunch(app) && app.preferred)?.id ?? apps.find(canLaunch)?.id ?? null,
     embeddedSupported: supportsEmbeddedTerminal(platform),
+    ...capabilities,
   };
 }
 
@@ -141,7 +145,9 @@ const launchOptions = { timeoutMs: 8_000 };
 
 export async function launchWindowsTerminal(app: WindowsTerminal, cwd: string, runner?: string, run?: typeof runProcess) {
   const { command, args } = buildWindowsExternalLaunch(app, cwd, runner);
-  if (app.launch === "powershell" || run) return (await (run ?? runProcess)(command, args, launchOptions)).code === 0;
+  if (app.launch === "powershell" || run) {
+    return (await (run ?? runProcess)(command, args, { ...launchOptions, independentLifecycle: true })).code === 0;
+  }
   try {
     // The wt alias can start the GUI process itself, which lives as long as the terminal.
     const child = spawn(command, args, { detached: true, stdio: "ignore", shell: false });

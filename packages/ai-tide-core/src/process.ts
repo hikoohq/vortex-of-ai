@@ -1,11 +1,12 @@
-import { execFile, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, statSync } from "node:fs";
 import { access, readdir, realpath, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, join, resolve, win32 } from "node:path";
 
 export interface ProcessResult {
   code: number | null;
@@ -21,6 +22,7 @@ export interface ProcessResult {
 export interface RunProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  independentLifecycle?: boolean;
   stdin?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -115,25 +117,104 @@ export async function ensureMacLoginShellPath({
   return path;
 }
 
-/** A child started here owns its POSIX process group. */
-export async function spawnOwned(
-  command: string, args: string[], options: SpawnOptions = {},
-): Promise<ChildProcess> {
-  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
-    const file = isAbsolute(command) ? command : command.includes("/") || command.includes("\\")
-      ? resolve(String(options.cwd ?? "."), command)
-      : (await findPathExecutables([command], { env: options.env }))[0];
-    if (file) {
-      const native = join(dirname(file), basename(file, extname(file)) + ".exe");
-      command = await isExecutableFile(native) ? native : file;
-    }
-    if ([command, ...args].some((arg) => /[\r\n]/.test(arg))) {
-      throw new Error("Windows command scripts require single-line arguments.");
+const windowsBatch = /\.(?:cmd|bat)$/i;
+const windowsJobHelperEnv = "HIKOO_WIN_JOB_HELPER";
+
+export function configureWindowsJobHelper(helperPath?: string): void {
+  if (helperPath) process.env[windowsJobHelperEnv] = helperPath;
+  else delete process.env[windowsJobHelperEnv];
+}
+
+export function windowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const upper = name.toUpperCase();
+  const key = Object.keys(env).find(key => key.toUpperCase() === upper);
+  return key === undefined ? undefined : env[key];
+}
+
+function windowsFile(path: string): boolean {
+  try { return statSync(path, { throwIfNoEntry: false })?.isFile() === true; }
+  catch { return false; }
+}
+
+interface WindowsExecutableOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  extraDirs?: string[];
+  isFile?: (path: string) => boolean;
+}
+
+export function findWindowsExecutable(command: string, {
+  cwd = process.cwd(), env = process.env, extraDirs = [], isFile = windowsFile,
+}: WindowsExecutableOptions = {}): string | undefined {
+  const dirs = /[\\/]|^[a-z]:/i.test(command) ? [""] : [
+    ...(windowsEnvValue(env, "PATH") ?? "").split(";").map(dir => dir.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean),
+    ...extraDirs,
+  ];
+  const extensions = win32.extname(command) ? [""] : ["", ...(windowsEnvValue(env, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM")
+    .split(";").map(ext => ext.trim().toLowerCase()).filter(Boolean)];
+  for (const dir of dirs) {
+    const base = win32.resolve(cwd, dir, command);
+    for (const ext of extensions) {
+      const file = base + ext;
+      if (!isFile(file)) continue;
+      if (windowsBatch.test(file)) {
+        const sibling = file.slice(0, -4) + ".exe";
+        if (isFile(sibling)) return sibling;
+      }
+      return file;
     }
   }
-  const child = crossSpawn(command, args, {
-    ...options, shell: false, windowsHide: true, detached: process.platform !== "win32",
-  });
+}
+
+function quoteWindowsBatchArg(arg: string): string {
+  let quoted = '"', backslashes = 0;
+  for (const char of arg) {
+    if (char === "\\") {
+      backslashes++;
+      continue;
+    }
+    quoted += char === '"' ? "\\".repeat(backslashes * 2) + '""' : "\\".repeat(backslashes) + char;
+    backslashes = 0;
+  }
+  return quoted + "\\".repeat(backslashes * 2) + '"';
+}
+
+export function planWindowsProcess(command: string, args: string[], options: WindowsExecutableOptions = {}) {
+  return windowsLaunch(findWindowsExecutable(command, options) ?? command, args, options.env ?? process.env);
+}
+
+function windowsLaunch(file: string, args: string[], env: NodeJS.ProcessEnv) {
+  if (!windowsBatch.test(file)) return { command: file, args, verbatim: false };
+  if (file.includes('"') || [file, ...args].some(arg => /[\0\r\n]/.test(arg)))
+    throw new Error("Windows command scripts require single-line arguments.");
+  // Batch shims may parse %* again. Keep arguments quoted and neutralize percent expansion.
+  const line = [`"${file}"`, ...args.map(quoteWindowsBatchArg)].join(" ").replaceAll("%", "%%cd:~,%");
+  return {
+    command: windowsEnvValue(env, "COMSPEC") || "cmd.exe",
+    args: ["/d", "/e:on", "/v:off", "/s", "/c", `"${line}"`],
+    verbatim: true,
+  };
+}
+
+/** Owns a POSIX process group or a Windows job when the native helper is available. */
+export async function spawnOwned(
+  command: string, args: string[], { independentLifecycle = false, ...options }: SpawnOptions & { independentLifecycle?: boolean } = {},
+): Promise<ChildProcess> {
+  const windows = process.platform === "win32";
+  const spawnOptions: SpawnOptions = { ...options, shell: false, windowsHide: true, detached: !windows || options.detached === true };
+  if (windows) {
+    const cwd = typeof options.cwd === "string" ? options.cwd : options.cwd && fileURLToPath(options.cwd);
+    command = findWindowsExecutable(command, { cwd, env: options.env, extraDirs: [cwd ?? process.cwd()] }) ?? command;
+    const helper = process.env[windowsJobHelperEnv];
+    if (!independentLifecycle && options.detached !== true && helper && win32.isAbsolute(helper) && windowsFile(helper)) {
+      const launch = windowsLaunch(command, args, options.env ?? process.env);
+      const child = spawn(helper, ["--job", String(process.pid), ...(launch.verbatim ? ["--verbatim"] : []),
+        "--", launch.command, ...launch.args], { ...spawnOptions, argv0: undefined, windowsVerbatimArguments: false });
+      await once(child, "spawn");
+      return child;
+    }
+  }
+  const child = crossSpawn(command, args, spawnOptions);
   await once(child, "spawn");
   return child;
 }
@@ -155,7 +236,7 @@ export async function stopOwnedPid(pid: number, { pgid = pid, graceMs = 500 }: {
   if (process.platform === "win32") {
     return new Promise((done) => {
       execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"],
-        { windowsHide: true, timeout: 2_000 }, (error) => done(!error));
+        { windowsHide: true, timeout: 2_000 }, (error) => done(!error || !isProcessAlive(pid)));
     });
   }
   if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) return false;
@@ -193,7 +274,9 @@ export async function runProcess(
   let child: ChildProcess;
   try {
     options.signal?.throwIfAborted();
-    child = await spawnOwned(command, args, { cwd: options.cwd, env: options.env, stdio: "pipe" });
+    child = await spawnOwned(command, args, {
+      cwd: options.cwd, env: options.env, independentLifecycle: options.independentLifecycle, stdio: "pipe",
+    });
   } catch (error) {
     return { ...base, error: error instanceof Error ? error.message : String(error) };
   }
@@ -349,18 +432,22 @@ export async function quitMacApp(
 export function buildIsolatedEnv(
   base: NodeJS.ProcessEnv = process.env,
   overrides: Record<string, string | undefined> = {},
+  platform = process.platform,
 ): Record<string, string> {
   const allowPattern =
     /^(PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|SHELL|LANG|LC_[A-Z_]+|TZ|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|(?:HTTPS?|ALL|NO)_PROXY)$/i;
   const env: Record<string, string> = {};
+  const windows = platform === "win32";
+  const windowsEnv = /^(USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|USERNAME|SYSTEMDRIVE|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|COMMONPROGRAMFILES(?:\(X86\))?|TEMP|TMP|PSMODULEPATH|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|OS|HIKOO_WIN_JOB_HELPER)$/i;
   for (const [key, value] of Object.entries(base)) {
-    if (typeof value === "string" && allowPattern.test(key)) {
-      env[key] = value;
+    if (typeof value === "string" && (allowPattern.test(key) || (windows && windowsEnv.test(key)))) {
+      env[windows ? key.toUpperCase() : key] = value;
     }
   }
   for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
+    const name = windows ? key.toUpperCase() : key;
+    if (value === undefined) delete env[name];
+    else env[name] = value;
   }
   return env;
 }

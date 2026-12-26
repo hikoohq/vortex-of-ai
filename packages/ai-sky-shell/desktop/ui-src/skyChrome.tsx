@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { supportsEmbeddedTerminal, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { theme, tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
@@ -238,7 +238,9 @@ export function useSkyChrome({
     if (termLabel) termLabel.textContent = tr("sky.chrome.terminalLabel", "终端");
     if (termBtn) {
       const open = Boolean(terminalSummary?.open);
-      const externalOnly = bridge?.platform === "win32";
+      const externalOnly =
+        terminalSummary?.embeddedSupported === false ||
+        (terminalSummary?.embeddedSupported === undefined && !supportsEmbeddedTerminal(bridge?.platform));
       termBtn.setAttribute("aria-pressed", String(open));
       termBtn.setAttribute(
         "aria-label",

@@ -112,6 +112,9 @@ class FakeNode {
     child.parentNode = null;
     return child;
   }
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
   contains(other: FakeNode | null): boolean {
     let cur: FakeNode | null = other;
     while (cur) {
@@ -3143,13 +3146,13 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const autoRadio = radios.find((el) => radioVal(el) === "auto");
       const wtRadio = radios.find((el) => radioVal(el) === "windows-terminal");
       const psRadio = radios.find((el) => radioVal(el) === "powershell");
-      assert.equal(wbRadio?.disabled, true, "cli-workbench radio must be disabled on Windows");
-      assert.equal(getReactProps(autoRadio!)?.checked, true, "auto radio should be checked by default on Windows");
+      assert.equal(wbRadio?.disabled, true, "cli-workbench radio must be disabled when ConPTY is unavailable");
+      assert.equal(getReactProps(autoRadio!)?.checked, true, "auto radio should be checked by default when degraded");
       assert.equal(wtRadio?.disabled, false, "windows-terminal radio must be enabled on Windows");
       assert.equal(psRadio?.disabled, false, "powershell radio must be enabled on Windows");
-      assert.match(document.body.textContent, /Windows 暂不支持/);
+      assert.match(document.body.textContent, /当前环境不可用|ConPTY 不可用/);
 
-      // 2. IdentityQuickLaunchDialog auto-routes to sessions.openTuiExternal on Windows
+      // 2. IdentityQuickLaunchDialog auto-routes to sessions.openTuiExternal when degraded
       let launchedResult: IdentityQuickLaunchResult | null = null;
       await act(async () => {
         root.render(
@@ -3166,7 +3169,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         );
       });
       await act(async () => { await flushMicrotasks(); });
-      assert.match(document.body.textContent, /Windows 暂不支持内置终端/);
+      assert.match(document.body.textContent, /无法启用内置终端|ConPTY 不可用/);
+      assert.match(document.body.textContent, /无内核级目录写锁定/);
       const submitBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
       )[0];
@@ -3209,7 +3213,32 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   external: true,
                 }));
                 b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-                  contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                  contents: `
+                    export class Terminal {
+                      constructor(opts = {}) { this.options = opts; this.cols = 80; this.rows = 24; }
+                      loadAddon() {}
+                      open() {}
+                      attachCustomKeyEventHandler() {}
+                      onData() { return { dispose() {} }; }
+                      write(_data, cb) { cb?.(); }
+                      reset() {}
+                      clear() {}
+                      focus() {}
+                      hasSelection() { return false; }
+                      getSelection() { return ""; }
+                      clearSelection() {}
+                      paste() {}
+                      dispose() {}
+                    }
+                    export class FitAddon {
+                      fit() {}
+                      proposeDimensions() { return { cols: 80, rows: 24 }; }
+                      dispose() {}
+                    }
+                    export class WebLinksAddon {
+                      dispose() {}
+                    }
+                  `,
                   loader: "js",
                 }));
               },
@@ -3231,7 +3260,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         );
       });
       await act(async () => { await flushMicrotasks(); });
-      assert.match(document.body.textContent, /Windows 外部终端模式/);
+      assert.match(document.body.textContent, /外部终端模式/);
       assert.match(document.body.textContent, /Windows Terminal/);
       const cardBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
@@ -3249,6 +3278,156 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         0,
         "external launch receipt must render in PaperToast without inserting inline sp-term-banner",
       );
+
+      // 4. ConPTY-enabled Windows branch: cli-workbench enabled, direct sessions.openTui works, and runtime degradation flips back cleanly
+      const enabledInvoked: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      let failOpenTuiWithConpty = false;
+      const enabledBase = createMockBridge(async (method, params) => {
+        enabledInvoked.push({ method, params });
+        if (method === "locations.terminalApps") {
+          return { apps: winApps, defaultApp: "windows-terminal", embeddedSupported: true };
+        }
+        if (method === "terminal.list") return { sessions: [] };
+        if (method === "core.identities.catalog") {
+          return {
+            identities: [
+              {
+                ref: { harness: "claude" },
+                id: "claude",
+                name: "Claude Code",
+                default: true,
+                targetId: "claude-code-cli",
+                harnessId: "claude",
+                issues: [],
+                document: { specVersion: "1", harness: "claude" },
+              },
+            ],
+            adapterCapabilities: {
+              "claude-code-cli": { openTui: true, tuiResume: true, openDesktop: false },
+            },
+            issues: [],
+            tools: [],
+            gateways: [],
+          };
+        }
+        if (method === "harnesses.list") {
+          return {
+            harnesses: [{ id: "claude", name: "Claude Code", targetId: "claude-code-cli", entryPath: "C:\\Tools\\claude.exe" }],
+            adapters: [{ targetId: "claude-code-cli", capabilities: { openTui: true, tuiResume: true, openDesktop: false } }],
+          };
+        }
+        if (method === "sessions.openTui") {
+          if (failOpenTuiWithConpty) {
+            throw { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+          }
+          return {
+            session: {
+              terminalId: "term-win-conpty-1",
+              kind: "tui",
+              title: "Claude Code",
+              cwd: String(params?.cwd ?? "C:\\Users\\demo\\repo"),
+              cols: 80,
+              rows: 24,
+              status: "running",
+              createdAt: "2026-12-26T00:00:00.000Z",
+              meta: { workbench: true, harnessId: "claude", identityName: "Claude Code" },
+            },
+            mode: "attach",
+            nativeSessionId: null,
+          };
+        }
+        if (method === "terminal.attach") {
+          return {
+            session: {
+              terminalId: "term-win-conpty-1",
+              kind: "tui",
+              title: "Claude Code",
+              cwd: "C:\\Users\\demo\\repo",
+              cols: 80,
+              rows: 24,
+              status: "running",
+              createdAt: "2026-12-26T00:00:00.000Z",
+              meta: { workbench: true, harnessId: "claude", identityName: "Claude Code" },
+            },
+            replay: "",
+            seq: 0,
+            attachId: "att-win-1",
+          };
+        }
+        return {};
+      }).bridge;
+      const winEnabledBridge: UiBridge = {
+        ...enabledBase,
+        platform: "win32",
+        homeDir: "C:\\Users\\demo",
+        getPreferences: async () => ({ ...DEFAULT_PREFS, defaultTerminalApp: "cli-workbench" }),
+        setPreferences: async (patch) => ({ ...DEFAULT_PREFS, defaultTerminalApp: "cli-workbench", ...patch }),
+      };
+
+      // 4a. DefaultTerminalSettingRow enables cli-workbench on ConPTY-capable Windows
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winEnabledBridge} scrollbars="native">
+            <DefaultTerminalSettingRow />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      const enabledRadios = document.body.findAll((el) => {
+        if (el.tagName !== "INPUT") return false;
+        const props = getReactProps(el);
+        return props?.name === "sp-setting-defaultTerminalApp" || el.getAttribute("name") === "sp-setting-defaultTerminalApp";
+      });
+      const enabledWbRadio = enabledRadios.find((el) => radioVal(el) === "cli-workbench");
+      assert.equal(enabledWbRadio?.disabled, false, "cli-workbench radio must be enabled when Windows ConPTY is available");
+      assert.equal(getReactProps(enabledWbRadio!)?.checked, true, "cli-workbench radio should stay checked on ConPTY-capable Windows");
+      assert.doesNotMatch(document.body.textContent, /当前环境不可用/);
+
+      // 4b. CliWorkbench launches directly via sessions.openTui on ConPTY-capable Windows
+      enabledInvoked.length = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winEnabledBridge} scrollbars="native">
+            <PaperToastProvider>
+              <CliWorkbench surface="host" active prefillCwd={{ seq: 2, cwd: "C:\\Users\\demo\\repo" }} />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.doesNotMatch(document.body.textContent, /外部终端模式/);
+      assert.match(document.body.textContent, /无内核级目录写锁定/);
+      const enabledCardBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
+      )[0];
+      assert.ok(enabledCardBtn && !enabledCardBtn.disabled, "expected launchable card on ConPTY-capable Windows");
+      await clickButton(enabledCardBtn);
+      await act(async () => { await flushMicrotasks(); });
+      const openTuiCall = enabledInvoked.find((c) => c.method === "sessions.openTui");
+      assert.ok(openTuiCall, "clicking identity card on ConPTY-capable Windows must invoke sessions.openTui");
+      assert.equal(openTuiCall.params?.cwd, "C:\\Users\\demo\\repo");
+      assert.equal(enabledInvoked.some((c) => c.method === "sessions.openTuiExternal"), false);
+
+      // 4c. Runtime ConPTY failure (TERMINAL_PLATFORM_UNSUPPORTED) degrades CliWorkbench to external mode cleanly
+      failOpenTuiWithConpty = true;
+      enabledInvoked.length = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winEnabledBridge} scrollbars="native">
+            <PaperToastProvider>
+              <CliWorkbench key="degrade-check" surface="host" active prefillCwd={{ seq: 3, cwd: "C:\\Users\\demo\\repo" }} />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      const degradeCardBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
+      )[0];
+      assert.ok(degradeCardBtn);
+      await clickButton(degradeCardBtn);
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(document.body.textContent, /外部终端模式/, "runtime TERMINAL_PLATFORM_UNSUPPORTED must degrade CliWorkbench to external mode");
 
       await act(async () => { root.unmount(); });
     });
@@ -3385,7 +3564,32 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   external: true,
                 }));
                 b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-                  contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                  contents: `
+                    export class Terminal {
+                      constructor(opts = {}) { this.options = opts; this.cols = 80; this.rows = 24; }
+                      loadAddon() {}
+                      open() {}
+                      attachCustomKeyEventHandler() {}
+                      onData() { return { dispose() {} }; }
+                      write(_data, cb) { cb?.(); }
+                      reset() {}
+                      clear() {}
+                      focus() {}
+                      hasSelection() { return false; }
+                      getSelection() { return ""; }
+                      clearSelection() {}
+                      paste() {}
+                      dispose() {}
+                    }
+                    export class FitAddon {
+                      fit() {}
+                      proposeDimensions() { return { cols: 80, rows: 24 }; }
+                      dispose() {}
+                    }
+                    export class WebLinksAddon {
+                      dispose() {}
+                    }
+                  `,
                   loader: "js",
                 }));
               },

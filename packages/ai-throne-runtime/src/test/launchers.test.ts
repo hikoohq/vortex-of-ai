@@ -94,7 +94,7 @@ test("isExternalOpenDisabled and openExternalBrowser suppress external launches 
   assert.deepEqual(run.mock.calls.map(call => call.arguments), [
     ["/usr/bin/open", [...isolatedArgs, url]],
     ["/usr/bin/open", [url]],
-    ["rundll32", ["url.dll,FileProtocolHandler", url]],
+    ["rundll32", ["url.dll,FileProtocolHandler", url], { independentLifecycle: true }],
     ["xdg-open", [url]],
   ]);
 });

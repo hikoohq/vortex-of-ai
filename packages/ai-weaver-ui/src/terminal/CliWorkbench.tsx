@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AdapterCapabilitySummary,
-  CoreIdentityRef,
-  ExternalOpenTuiResult,
-  OpenTuiResult,
-  TerminalAppsResult,
-  TerminalExitEvent,
-  TerminalOpenedEvent,
+import {
+  supportsEmbeddedTerminal,
+  supportsOsWorkspaceWriteBoundary,
+  type AdapterCapabilitySummary,
+  type CoreIdentityRef,
+  type ExternalOpenTuiResult,
+  type OpenTuiResult,
+  type TerminalAppsResult,
+  type TerminalExitEvent,
+  type TerminalOpenedEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "../react/avatar-badge.js";
 import { useUiBridge, useUiEvent, useUiLocale, useUiPreferences } from "../react/bridge.js";
 import { Button, Notice, StatusBadge } from "../react/controls.js";
+import { extractVortexErrorCode } from "../react/errors.js";
 import {
   IdentityQuickLaunchDialog,
   readRecentLaunchedIdentities,
@@ -138,7 +141,10 @@ export function CliWorkbench({
   const [refreshedIntentSeq, setRefreshedIntentSeq] = useState<number | null>(null);
   const [terminalApps, setTerminalApps] = useState<TerminalAppsResult["apps"]>([]);
   const [defaultExternalAppId, setDefaultExternalAppId] = useState<TerminalAppsResult["defaultApp"]>(null);
-  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
+  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() =>
+    supportsEmbeddedTerminal(bridge?.platform),
+  );
+  const osWriteBoundarySupported = supportsOsWorkspaceWriteBoundary(bridge?.platform);
   const [terminalAppsLoaded, setTerminalAppsLoaded] = useState(false);
   const [emptyCwd, setEmptyCwd] = useState<string>(() => readRememberedLaunchCwd(null));
   const emptyCwdRef = useRef(emptyCwd);
@@ -585,6 +591,9 @@ export function CliWorkbench({
           await loadWorkbenchState();
         }
       } catch (error) {
+        if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+          setEmbeddedSupported(false);
+        }
         setWorkbenchError(formatIdentityError(error));
         setLoginRedirect(
           extractLoginRequiredTarget(error, {
@@ -713,6 +722,9 @@ export function CliWorkbench({
           setActiveId(res.session.terminalId);
         }
       } catch (error) {
+        if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+          setEmbeddedSupported(false);
+        }
         setWorkbenchError(formatIdentityError(error));
       }
     },
@@ -769,6 +781,9 @@ export function CliWorkbench({
         }
         await closeSessionNow(session);
       } catch (error) {
+        if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+          setEmbeddedSupported(false);
+        }
         setWorkbenchError(formatIdentityError(error));
       } finally {
         setRecoveringMigration(false);
@@ -857,7 +872,7 @@ export function CliWorkbench({
               </span>
             ) : (
               <StatusBadge tone="info" plain>
-                {tr("shared.cli.externalModePill", "Windows 外部终端模式")}
+                {tr("shared.cli.externalModePill", "外部终端模式（内置终端不可用）")}
               </StatusBadge>
             )
           ) : (
@@ -1286,17 +1301,17 @@ export function CliWorkbench({
                     terminalAppsLoaded && !preferredExternalApp
                       ? tr(
                           "shared.cli.windowsNoExternalBanner",
-                          "Windows 暂不支持应用内内置终端，且当前未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。",
+                          "当前系统环境无法启用内置终端（ConPTY 不可用），且未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。",
                         )
                       : preferredExternalApp
                         ? tr(
                             "shared.cli.windowsExternalBanner",
-                            "Windows 暂不支持应用内内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。",
+                            "当前系统环境无法启用内置终端（ConPTY 不可用）。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。",
                             { app: preferredExternalApp.name },
                           )
                         : tr(
                             "shared.cli.windowsExternalBannerGeneric",
-                            "Windows 暂不支持应用内内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在系统外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。",
+                            "当前系统环境无法启用内置终端（ConPTY 不可用）。点击下方任意身份卡片或「+ 启动身份」，将自动在系统外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。",
                           )
                   }
                 />
@@ -1317,12 +1332,21 @@ export function CliWorkbench({
                     checked={workspaceIsolation}
                     onChange={(e) => setWorkspaceIsolation(e.target.checked)}
                   />
-                  <span>{tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")}</span>
+                  <span>
+                    {osWriteBoundarySupported
+                      ? tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")
+                      : tr("shared.launch.workspaceIsolationLabelWin", "套用工作区代理与隔离临时环境")}
+                  </span>
                   <small>
-                    {tr(
-                      "shared.launch.workspaceIsolationHint",
-                      "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
-                    )}
+                    {osWriteBoundarySupported
+                      ? tr(
+                          "shared.launch.workspaceIsolationHint",
+                          "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
+                        )
+                      : tr(
+                          "shared.launch.workspaceIsolationHintWin",
+                          "Windows 非管理员环境无内核级目录写锁定；勾选后仍会注入本机代理环境变量与受控审批策略（非系统防火墙强制拦截直连 Socket）、独立临时目录及（helper 可用时的）Job Object 进程树清理。",
+                        )}
                   </small>
                 </label>
               </div>

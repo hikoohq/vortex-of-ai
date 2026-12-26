@@ -8,17 +8,25 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import type {
-  ResolvedTheme,
-  TerminalAppsResult,
-  TerminalAttachResult,
-  TerminalDataEvent,
-  TerminalExitEvent,
-  TerminalOpenedEvent,
-  TerminalSessionInfo,
+import {
+  supportsEmbeddedTerminal,
+  type ResolvedTheme,
+  type TerminalAppsResult,
+  type TerminalAttachResult,
+  type TerminalDataEvent,
+  type TerminalExitEvent,
+  type TerminalOpenedEvent,
+  type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
-import { formatVortexError, usePaperToast, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  extractVortexErrorCode,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
+  useUiEvent,
+  useUiLocale,
+} from "@hikoo-core/ai-weaver-ui/react";
 import {
   TERMINAL_DEFAULT_FONT_SIZE,
   TerminalPanel,
@@ -46,6 +54,7 @@ export interface TerminalDockSummary {
   open: boolean;
   runningCount: number;
   tuiCount: number;
+  embeddedSupported?: boolean;
 }
 
 export interface TerminalDockProps {
@@ -130,6 +139,8 @@ export function TerminalDock({
   const wasOpenRef = useRef(false);
   const closingIdsRef = useRef<Set<string>>(new Set());
   const autoOpeningRef = useRef(false);
+  const capsInFlightRef = useRef<Promise<boolean> | null>(null);
+  const openSystemExternalRef = useRef<() => Promise<void>>(async () => {});
 
   const [localOpen, setLocalOpen] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -140,7 +151,8 @@ export function TerminalDock({
   const [dockError, setDockError] = useState<string | null>(null);
   const [terminalCaps, setTerminalCaps] = useState<TerminalAppsResult | null>(null);
   const [openingExternal, setOpeningExternal] = useState(false);
-  const embeddedSupported = terminalCaps?.embeddedSupported ?? bridge?.platform !== "win32";
+  const embeddedSupported =
+    terminalCaps?.embeddedSupported ?? supportsEmbeddedTerminal(bridge?.platform);
   const externalApps = terminalCaps?.apps ?? EMPTY_TERMINAL_APPS;
   const defaultExternalApp = terminalCaps?.defaultApp ?? null;
   const capabilitiesLoaded = terminalCaps !== null;
@@ -285,30 +297,45 @@ export function TerminalDock({
     [bridge, reportError, writeAndAck],
   );
 
-  const syncTerminalCapabilities = useCallback(async () => {
-    if (!bridge) return;
-    try {
-      const res = await coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {});
-      if (res && Array.isArray(res.apps)) {
-        const nextCaps: TerminalAppsResult = {
-          apps: res.apps,
-          defaultApp: res.defaultApp ?? null,
-          embeddedSupported:
-            typeof res.embeddedSupported === "boolean"
-              ? res.embeddedSupported
-              : bridge.platform !== "win32",
-        };
-        terminalCapsRef.current = nextCaps;
-        embeddedSupportedRef.current = nextCaps.embeddedSupported;
-        setTerminalCaps(nextCaps);
-      }
-    } catch {
-      // Keep platform fallback until daemon responds.
-    }
+  const syncTerminalCapabilities = useCallback((): Promise<boolean> => {
+    if (!bridge) return Promise.resolve(embeddedSupportedRef.current);
+    if (capsInFlightRef.current) return capsInFlightRef.current;
+    const req = coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {})
+      .then((res) => {
+        if (res && (Array.isArray(res.apps) || typeof res.embeddedSupported === "boolean")) {
+          const nextCaps: TerminalAppsResult = {
+            apps: Array.isArray(res.apps) ? res.apps : [],
+            defaultApp: res.defaultApp ?? null,
+            embeddedSupported:
+              typeof res.embeddedSupported === "boolean"
+                ? res.embeddedSupported
+                : supportsEmbeddedTerminal(bridge.platform),
+            ...(typeof res.embeddedUnavailableReason === "string" && res.embeddedUnavailableReason.trim()
+              ? { embeddedUnavailableReason: res.embeddedUnavailableReason.trim() }
+              : {}),
+            ...(res.workspaceSandbox ? { workspaceSandbox: res.workspaceSandbox } : {}),
+          };
+          terminalCapsRef.current = nextCaps;
+          embeddedSupportedRef.current = nextCaps.embeddedSupported;
+          setTerminalCaps(nextCaps);
+          return nextCaps.embeddedSupported;
+        }
+        return embeddedSupportedRef.current;
+      })
+      .catch(() => embeddedSupportedRef.current)
+      .finally(() => {
+        if (capsInFlightRef.current === req) capsInFlightRef.current = null;
+      });
+    capsInFlightRef.current = req;
+    return req;
   }, [bridge]);
 
   const handleNewTerminal = useCallback(async () => {
-    if (!bridge || !embeddedSupportedRef.current) return;
+    if (!bridge) return;
+    if (!embeddedSupportedRef.current) {
+      await openSystemExternalRef.current();
+      return;
+    }
     try {
       const res = await coreCall<{ session: TerminalSessionInfo }>(bridge, "terminal.open", {
         kind: "shell",
@@ -325,9 +352,24 @@ export function TerminalDock({
         void attachSession(created.terminalId);
       }
     } catch (error) {
+      if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+        embeddedSupportedRef.current = false;
+        setTerminalCaps((prev) => {
+          const degraded: TerminalAppsResult = {
+            apps: prev?.apps ?? EMPTY_TERMINAL_APPS,
+            defaultApp: prev?.defaultApp ?? null,
+            embeddedSupported: false,
+            ...(prev?.embeddedUnavailableReason ? { embeddedUnavailableReason: prev.embeddedUnavailableReason } : {}),
+            ...(prev?.workspaceSandbox ? { workspaceSandbox: prev.workspaceSandbox } : {}),
+          };
+          terminalCapsRef.current = degraded;
+          return degraded;
+        });
+        void syncTerminalCapabilities();
+      }
       reportError(error);
     }
-  }, [bridge, isOverlay, attachSession, reportError]);
+  }, [bridge, isOverlay, attachSession, reportError, syncTerminalCapabilities]);
 
   const syncSessions = useCallback(
     async (autoCreateIfEmpty = false) => {
@@ -364,8 +406,13 @@ export function TerminalDock({
   );
 
   useEffect(() => {
-    void syncTerminalCapabilities();
-    if (embeddedSupportedRef.current) void syncSessions(false);
+    let alive = true;
+    void syncTerminalCapabilities().then((supported) => {
+      if (alive && supported && !openRef.current) void syncSessions(false);
+    });
+    return () => {
+      alive = false;
+    };
   }, [syncSessions, syncTerminalCapabilities]);
 
   // Hydrate persisted height ratio into the main process overlay on mount.
@@ -380,17 +427,26 @@ export function TerminalDock({
     if (open) {
       wasOpenRef.current = true;
       if (isOverlay && !prefersInstantMotion()) setAnimateEnter(true);
-      if (!embeddedSupportedRef.current) {
-        if (!terminalCapsRef.current || !terminalCapsRef.current.apps.some((app) => app.launchable)) {
-          void syncTerminalCapabilities();
-        }
-        return;
-      }
-      void syncSessions(true);
-      requestAnimationFrame(() => {
-        panelRef.current?.fitActive(true);
-        panelRef.current?.focusActive();
-      });
+      let cancelled = false;
+      const runOpen = async () => {
+        const needsProbe =
+          !terminalCapsRef.current ||
+          (!embeddedSupportedRef.current && !terminalCapsRef.current.apps.some((app) => app.launchable));
+        const supported = needsProbe
+          ? await syncTerminalCapabilities()
+          : embeddedSupportedRef.current;
+        if (cancelled || !openRef.current || !supported) return;
+        await syncSessions(true);
+        if (cancelled || !openRef.current) return;
+        requestAnimationFrame(() => {
+          panelRef.current?.fitActive(true);
+          panelRef.current?.focusActive();
+        });
+      };
+      void runOpen();
+      return () => {
+        cancelled = true;
+      };
     } else if (wasOpenRef.current) {
       wasOpenRef.current = false;
       setAnimateEnter(false);
@@ -469,8 +525,8 @@ export function TerminalDock({
         if (s.kind === "tui") tuiCount += 1;
       }
     }
-    return { open, runningCount, tuiCount };
-  }, [open, sessions]);
+    return { open, runningCount, tuiCount, embeddedSupported };
+  }, [open, sessions, embeddedSupported]);
 
   useEffect(() => {
     onSummaryChange?.(summary);
@@ -569,8 +625,9 @@ export function TerminalDock({
     renderedSeqRef.current.clear();
     attachingBuffersRef.current.clear();
     panelRef.current?.markReleased();
-    void syncTerminalCapabilities();
-    if (embeddedSupportedRef.current) void syncSessions(false);
+    void syncTerminalCapabilities().then((supported) => {
+      if (supported) void syncSessions(false);
+    });
   });
 
   useEffect(() => {
@@ -696,6 +753,7 @@ export function TerminalDock({
       setOpeningExternal(false);
     }
   }, [bridge, externalLaunchDir, onError, openingExternal, preferredExternalApp, toast]);
+  openSystemExternalRef.current = handleOpenSystemExternal;
 
   const handleOpenExternal = useCallback(
     (terminalId: string) => {
@@ -907,7 +965,7 @@ export function TerminalDock({
             </button>
           </div>
         )}
-        {!embeddedSupported ? (
+        {!embeddedSupported && sessions.length === 0 ? (
           <section
             className="sp-term-panel sky-term-unsupported"
             aria-label={tr("sky.terminal.externalHeaderTitle", "外部终端")}
@@ -918,7 +976,7 @@ export function TerminalDock({
                   {tr("sky.terminal.externalHeaderTitle", "外部终端")}
                 </span>
                 <span className="sky-term-unsupported-pill">
-                  {tr("sky.terminal.windowsUnsupportedBadge", "Windows 暂不支持内置终端")}
+                  {tr("sky.terminal.windowsUnsupportedBadge", "内置终端不可用")}
                 </span>
               </div>
               <div className="sp-term-actions">
@@ -938,13 +996,14 @@ export function TerminalDock({
             <div className="sky-term-unsupported-stage">
               <div className="sky-term-unsupported-card">
                 <p className="sp-term-empty-title">
-                  {tr("sky.terminal.windowsUnsupportedTitle", "当前系统暂不支持内置终端")}
+                  {tr("sky.terminal.windowsUnsupportedTitle", "当前环境无法启用内置终端")}
                 </p>
                 <p className="sp-term-empty-hint">
-                  {tr(
-                    "sky.terminal.windowsUnsupportedBody",
-                    "Windows 平台暂不支持应用内 PTY 终端，你可以一键打开系统外部终端继续操作。",
-                  )}
+                  {terminalCaps?.embeddedUnavailableReason ||
+                    tr(
+                      "sky.terminal.windowsUnsupportedBody",
+                      "当前系统环境无法启用内置 PTY 终端（ConPTY 不可用），你可以一键打开系统外部终端继续操作。",
+                    )}
                 </p>
                 <div className="sky-term-unsupported-actions">
                   <button

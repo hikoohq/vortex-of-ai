@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { resolveWindowsPtyHelperArtifact } from "../../packages/ai-throne-runtime/scripts/build-pty-helper.mjs";
 import { ALL_PINNED_REPOS, DEFAULT_RELEASE_REPO, MAIN_REPO, validatePinsDoc } from "./release-catalog.mjs";
 import {
   getRemoteUrl,
@@ -378,8 +379,9 @@ function main() {
     }
   }
   const hasMacos = targets.some((t) => t.startsWith("macos-"));
-  const hasWindows = targets.includes("windows-x64");
+  const hasWindows = targets.some((target) => target.startsWith("windows-"));
   const hasLinux = targets.includes("linux-x64");
+  const winPtyHelper = hasWindows ? resolveWindowsPtyHelperArtifact(expandHome(cfg("HIKOO_WIN_PTY_HELPER")), true) : undefined;
 
   // 1. Validate required secrets/files (never logging values)
   const releaseKeyFile = assertPrivateFile(cfg("HIKOO_RELEASE_KEY_FILE", join(defaultKeysDir, "release-private.pem")), "Ed25519 private key");
@@ -636,6 +638,7 @@ function main() {
     // 6. Assemble all requested targets (reusing plugins after the first target)
     const assembleEnv = {
       ...process.env,
+      ...(winPtyHelper && { HIKOO_WIN_PTY_HELPER: winPtyHelper }),
       ...(hasMacos
         ? {
             APPLE_API_KEY: appleApiKey,

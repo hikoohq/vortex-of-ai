@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -18,6 +18,7 @@ import {
   toDebianVersion,
 } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS } from "./release-catalog.mjs";
+import { resolveWindowsPtyHelperArtifact } from "../../packages/ai-throne-runtime/scripts/build-pty-helper.mjs";
 
 const installer = new URL("../../packages/ai-sky-shell/scripts/pack-installer.mjs", import.meta.url);
 const nsisScript = new URL("./installers/hikoo.nsi", installer);
@@ -92,7 +93,7 @@ childProcess.spawnSync = (command, args, options) => {
   } else if (command === "powershell") {
     assert.match(args.at(-1), /Get-AuthenticodeSignature -LiteralPath/);
     assert.match(args.at(-1), /-ne 'Valid'/);
-    const layer = args.at(-1).includes("-setup.exe") ? "outer" : "inner";
+    const layer = args.at(-1).includes("-setup.exe") ? "outer" : args.at(-1).includes("hikoo-pty-helper.exe") ? "helper" : "inner";
     record("auth " + layer);
     if (layer === process.env.FIXTURE_REJECT_LAYER) return { status: 1 };
   } else if (command === "makensis") {
@@ -111,8 +112,13 @@ syncBuiltinESMExports();
   const app = "Hikoo.exe", setup = "Hikoo-win32-x64-setup.exe";
   const inner = ["sign " + app, "verify " + app, "auth inner"];
   const complete = [...inner, "package", "sign " + setup, "verify " + setup, "auth outer"];
-  for (const rejected of ["inner", "outer", ""]) {
-    const out = join(root, rejected || "accepted");
+  const helper = join(input, "resources", "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "hikoo-pty-helper.exe");
+  for (const [withHelper, rejected] of [[false, "inner"], [false, "outer"], [false, ""], [true, "helper"], [true, ""]]) {
+    if (withHelper) {
+      await mkdir(dirname(helper), { recursive: true });
+      await writeFile(helper, "fixture helper");
+    }
+    const out = join(root, (withHelper ? "with-helper-" : "") + (rejected || "accepted"));
     await writeFile(trace, "");
     const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, fileURLToPath(installer),
       "--input", input, "--out", out, "--win-sign"], {
@@ -124,7 +130,11 @@ syncBuiltinESMExports();
         FIXTURE_TRACE: trace, FIXTURE_REJECT_LAYER: rejected },
     });
     assert.ifError(result.error);
-    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), rejected === "inner" ? inner : complete);
+    const helperTrace = ["sign hikoo-pty-helper.exe", "verify hikoo-pty-helper.exe", "auth helper"];
+    const expected = withHelper
+      ? rejected ? [...inner, ...helperTrace] : [...inner, ...helperTrace, ...complete.slice(inner.length)]
+      : rejected === "inner" ? inner : complete;
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), expected);
     if (rejected) {
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /powershell failed/);
@@ -134,6 +144,19 @@ syncBuiltinESMExports();
       assert.deepEqual(await readdir(out), [setup]);
     }
   }
+});
+
+test("Windows desktop packaging preflight accepts supplied PE and rejects missing or non-PE helpers", async t => {
+  const root = await tempFixture(t), helper = join(root, "test helper.exe");
+  assert.throws(() => resolveWindowsPtyHelperArtifact(helper, true), /Missing Windows PTY helper/);
+  await writeFile(helper, Buffer.from("MZ"));
+  assert.throws(() => resolveWindowsPtyHelperArtifact(helper, true), /Invalid Windows PTY helper PE file/);
+  const image = Buffer.alloc(68);
+  image.write("MZ");
+  image.writeUInt32LE(64, 0x3c);
+  image.write("PE\0\0", 64);
+  await writeFile(helper, image);
+  assert.equal(resolveWindowsPtyHelperArtifact(helper, true), helper);
 });
 
 test("macOS disk image creation and app copies run without signing credentials", async t => {

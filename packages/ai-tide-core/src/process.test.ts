@@ -1,10 +1,78 @@
-import { deepStrictEqual, ok, strictEqual } from "node:assert";
+import { deepStrictEqual, ok, strictEqual, throws } from "node:assert";
 import type { ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ensureMacLoginShellPath, findPathExecutables, stopOwned } from "./process.js";
+import { buildIsolatedEnv, ensureMacLoginShellPath, findPathExecutables, planWindowsProcess, stopOwned, stopOwnedPid } from "./process.js";
+
+test("Windows launch resolves PATHEXT and prefers a native sibling to a CLI script", () => {
+  const directory = "C:\\Users\\测试 用户\\O'Neil's (Repo)";
+  const script = directory + "\\fixture.cmd", native = directory + "\\fixture.exe";
+  const files = new Set([script, native]);
+  const options = {
+    cwd: "C:\\Workspace",
+    env: { Path: '"' + directory + '"', PathExt: ".CMD;.EXE", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+    isFile: (file: string) => files.has(file),
+  };
+  for (const command of ["fixture", script, script.replaceAll("\\", "/")])
+    deepStrictEqual(planWindowsProcess(command, ["中文"], options), { command: native, args: ["中文"], verbatim: false });
+
+  files.delete(native);
+  const launch = planWindowsProcess("fixture", ["two words", 'say "hello"', "a&b|100%", "C:\\a b\\"], options);
+  strictEqual(launch.command, options.env.ComSpec);
+  strictEqual(launch.verbatim, true);
+  deepStrictEqual(launch.args, ["/d", "/e:on", "/v:off", "/s", "/c",
+    '""' + script + '" "two words" "say ""hello""" "a&b|100%%cd:~,%" "C:\\a b\\\\""']);
+});
+
+test("Windows scripts reject line breaks and isolated env gives case-insensitive precedence to session variables", () => {
+  for (const argument of ["first\rsecond", "first\nsecond"]) {
+    throws(() => planWindowsProcess("fixture.bat", [argument], { isFile: () => false }), /single-line/);
+  }
+  const env = { Path: "C:\\Bin", SystemRoot: "C:\\Windows", UserProfile: "C:\\Users\\Alice",
+    LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local", Temp: "C:\\Temp", Tmp: "C:\\Temp",
+    PSModulePath: "C:\\Modules", "ProgramFiles(x86)": "C:\\Program Files (x86)", NODE_OPTIONS: "--inspect",
+    HIKOO_WIN_JOB_HELPER: "C:\\Hikoo\\hikoo-pty-helper.exe" };
+  deepStrictEqual(buildIsolatedEnv(env, { TEMP: "C:\\Session", tmp: "C:\\Session", path: "C:\\Session\\Bin" }, "win32"), {
+    PATH: "C:\\Session\\Bin", SYSTEMROOT: env.SystemRoot, USERPROFILE: env.UserProfile, LOCALAPPDATA: env.LOCALAPPDATA,
+    TEMP: "C:\\Session", TMP: "C:\\Session", PSMODULEPATH: env.PSModulePath, "PROGRAMFILES(X86)": env["ProgramFiles(x86)"],
+    HIKOO_WIN_JOB_HELPER: env.HIKOO_WIN_JOB_HELPER,
+  });
+});
+
+test("Windows stop confirms a process that exited before taskkill and keeps failure for a live process", async t => {
+  const pid = 42_424;
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const execFile = t.mock.method(childProcess, "execFile", (file: string, args: string[], _options: unknown, callback: (error: Error) => void) => {
+    strictEqual(file, "taskkill.exe");
+    deepStrictEqual(args, ["/PID", String(pid), "/T", "/F"]);
+    callback(Object.assign(new Error("taskkill failed"), { code: 128 }));
+  });
+  let alive = true;
+  const kill = t.mock.method(process, "kill", (target: number, signal: number) => {
+    strictEqual(target, pid);
+    strictEqual(signal, 0);
+    if (!alive) throw Object.assign(new Error("exited"), { code: "ESRCH" });
+    return true;
+  });
+  const platform = process.platform;
+  syncBuiltinESMExports();
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try {
+    strictEqual(await stopOwnedPid(pid), false);
+    alive = false;
+    strictEqual(await stopOwnedPid(pid), true);
+    strictEqual(execFile.mock.callCount(), 2);
+    strictEqual(kill.mock.callCount(), 2);
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    kill.mock.restore();
+    execFile.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("macOS PATH keeps existing precedence, reads the login PATH, and coalesces callers", { skip: process.platform === "win32" }, async t => {
   const tools = await mkdtemp(join(tmpdir(), "hikoo-path-"));

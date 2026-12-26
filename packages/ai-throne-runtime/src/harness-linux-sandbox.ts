@@ -38,10 +38,6 @@ async function fileMounts(boundary?: WorkspaceFileBoundary) {
     for (const name of await readdir(root)) if (/^\.[^.].*\.tmp$/.test(name)) privateFiles.add(join(root, name));
   }
   for (const path of boundary.writeRoots) bind("--bind", path);
-  for (const path of boundary.writeFiles) {
-    // --dev creates the standard device nodes independently of the host root bind.
-    if (!path.startsWith("/dev/") && await present(path)) bind("--bind-try", path);
-  }
   const restrict = async (rules: WorkspaceFileBoundary["writeDenials"]) => {
     for (const { path, seatbeltOnly } of rules) {
       if (!seatbeltOnly && !privateFiles.has(path) && !maskedTrees.some(tree => isPathWithin(tree.path, path)) && await present(path))
@@ -49,6 +45,10 @@ async function fileMounts(boundary?: WorkspaceFileBoundary) {
     }
   };
   await restrict(boundary.hostWriteDenials);
+  for (const path of boundary.accountWriteFiles) {
+    // The canonical target gets the file bind when a credential path is a symlink.
+    if (!path.startsWith("/dev/") && (await present(path))?.isFile()) bind("--bind-try", path);
+  }
   for (const { path, visible } of maskedTrees) {
     if (!visible && !(await present(path))?.isDirectory()) continue;
     args.push("--tmpfs", path);

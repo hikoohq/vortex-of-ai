@@ -29,17 +29,27 @@ export function supportsDesktopDirectory(capabilities?: DesktopCapabilityInput):
 }
 
 export function supportsEmbeddedTerminal(platform?: string): boolean {
-  return platform === "darwin" || platform === "linux";
+  return platform === "darwin" || platform === "linux" || platform === "win32";
 }
 
 export const EXTERNAL_TERMINAL_APP_IDS = ["terminal", "iterm2", "warp", "ghostty", "alacritty", "windows-terminal", "powershell"] as const;
 export type ExternalTerminalAppId = (typeof EXTERNAL_TERMINAL_APP_IDS)[number];
 export type DefaultTerminalApp = "cli-workbench" | "auto" | ExternalTerminalAppId;
 
+export interface WorkspaceSandboxCapabilitySummary {
+  supported: boolean;
+  writeBoundary: "os-kernel" | "none";
+  processTreeIsolated: boolean;
+  proxyEnforced: boolean;
+  reason?: string;
+}
+
 export interface TerminalAppsResult {
   apps: { id: ExternalTerminalAppId; name: string; launchable: boolean }[];
   defaultApp: ExternalTerminalAppId | null;
   embeddedSupported: boolean;
+  embeddedUnavailableReason?: string;
+  workspaceSandbox?: WorkspaceSandboxCapabilitySummary;
 }
 
 export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string }) & {

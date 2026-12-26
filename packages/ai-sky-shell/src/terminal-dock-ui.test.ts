@@ -21,7 +21,9 @@ interface LoadedDockModule {
     resolvedTheme: "day" | "night";
     controlledOpen?: boolean;
     onRequestClose?: () => void;
+    onSummaryChange?: (summary: { open: boolean; runningCount: number; tuiCount: number; embeddedSupported?: boolean }) => void;
   }>;
+  useSkyChrome: (input: Record<string, unknown>) => void;
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -39,7 +41,7 @@ function loadDockModule(): Promise<LoadedDockModule> {
     try {
       await build({
         stdin: {
-          contents: 'export * from "./TerminalDock.tsx";\nexport * from "./i18n.ts";\n',
+          contents: 'export * from "./TerminalDock.tsx";\nexport * from "./skyChrome.tsx";\nexport * from "./i18n.ts";\n',
           resolveDir: uiSrcDir,
           loader: "ts",
         },
@@ -66,7 +68,32 @@ function loadDockModule(): Promise<LoadedDockModule> {
                 path: join(pkgRoot, "..", "ai-weaver-ui", "dist", "terminal", "index.js"),
               }));
               b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-                contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                contents: `
+                  export class Terminal {
+                    constructor(opts = {}) { this.options = opts; this.cols = 80; this.rows = 24; }
+                    loadAddon() {}
+                    open() {}
+                    attachCustomKeyEventHandler() {}
+                    onData() { return { dispose() {} }; }
+                    write(_data, cb) { cb?.(); }
+                    reset() {}
+                    clear() {}
+                    focus() {}
+                    hasSelection() { return false; }
+                    getSelection() { return ""; }
+                    clearSelection() {}
+                    paste() {}
+                    dispose() {}
+                  }
+                  export class FitAddon {
+                    fit() {}
+                    proposeDimensions() { return { cols: 80, rows: 24 }; }
+                    dispose() {}
+                  }
+                  export class WebLinksAddon {
+                    dispose() {}
+                  }
+                `,
                 loader: "js",
               }));
             },
@@ -140,6 +167,9 @@ class FakeNode {
     child.parentNode = null;
     return child;
   }
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
 }
 
 class FakeElement extends FakeNode {
@@ -149,6 +179,7 @@ class FakeElement extends FakeNode {
   style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
   dataset: Record<string, string> = {};
   disabled = false;
+  title = "";
 
   constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
     super(1, tagName.toUpperCase(), ownerDocument);
@@ -156,8 +187,32 @@ class FakeElement extends FakeNode {
     if (namespaceURI) this.namespaceURI = namespaceURI;
   }
 
+  get id(): string { return this.attrs.get("id") ?? ""; }
+  set id(val: string) { this.attrs.set("id", String(val ?? "")); }
   get className(): string { return this.attrs.get("class") ?? ""; }
   set className(val: string) { this.attrs.set("class", String(val ?? "")); }
+  get classList() {
+    const tokens = () => this.className.split(/\s+/).filter(Boolean);
+    return {
+      contains: (cls: string) => tokens().includes(cls),
+      add: (...cls: string[]) => {
+        const set = new Set(tokens());
+        for (const c of cls) set.add(c);
+        this.className = [...set].join(" ");
+      },
+      remove: (...cls: string[]) => {
+        const drop = new Set(cls);
+        this.className = tokens().filter((t) => !drop.has(t)).join(" ");
+      },
+      toggle: (cls: string, force?: boolean) => {
+        const has = tokens().includes(cls);
+        const want = force ?? !has;
+        if (want && !has) this.className = [...tokens(), cls].join(" ");
+        else if (!want && has) this.className = tokens().filter((t) => t !== cls).join(" ");
+        return want;
+      },
+    };
+  }
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, String(value));
     if (name === "disabled") this.disabled = true;
@@ -206,6 +261,10 @@ class FakeDocument extends FakeNode {
   createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
   createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
   createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  getElementById(id: string): FakeElement | null {
+    return this.body.findAll((el) => el.id === id)[0] ?? null;
+  }
+  querySelector(): FakeElement | null { return null; }
   addEventListener(): void {}
   removeEventListener(): void {}
 }
@@ -322,7 +381,7 @@ describe("TerminalDock Windows honest degradation", () => {
       await act(async () => { await flushMicrotasks(); });
 
       assert.equal(coreMethods.some((c) => c.method === "terminal.open"), false);
-      assert.match(document.body.textContent, /当前系统暂不支持内置终端/);
+      assert.match(document.body.textContent, /当前环境无法启用内置终端/);
       assert.equal(
         document.body.findAll((el) => el.className.includes("sky-term-unsupported-hide")).length,
         0,
@@ -399,6 +458,183 @@ describe("TerminalDock Windows honest degradation", () => {
       assert.equal(disabledBtn?.disabled, true);
       assert.match(document.body.textContent, /未检测到可用的 Windows Terminal 或 PowerShell/);
       await act(async () => { root2.unmount(); });
+    });
+  });
+
+  it("mounts embedded TerminalPanel on ConPTY-capable Windows and reports embeddedSupported=true in summary", async () => {
+    const { TerminalDock } = await loadDockModule();
+    await withFakeDom(async ({ document, container }) => {
+      const coreMethods: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const summaries: Array<{ open: boolean; runningCount: number; tuiCount: number; embeddedSupported?: boolean }> = [];
+      const winSession = {
+        terminalId: "win-conpty-shell-1",
+        kind: "shell" as const,
+        title: "PowerShell",
+        cwd: "C:\\Users\\demo",
+        cols: 80,
+        rows: 24,
+        status: "running" as const,
+        createdAt: "2026-12-26T00:00:00.000Z",
+      };
+      const bridge: UiBridge = {
+        nodeId: "local",
+        platform: "win32",
+        homeDir: "C:\\Users\\demo",
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "throne.call") {
+            const coreMethod = String(params?.method ?? "");
+            const coreParams = params?.params as Record<string, unknown> | undefined;
+            coreMethods.push({ method: coreMethod, params: coreParams });
+            if (coreMethod === "locations.terminalApps") {
+              return {
+                apps: [
+                  { id: "windows-terminal", name: "Windows Terminal", launchable: true },
+                  { id: "powershell", name: "PowerShell", launchable: true },
+                ],
+                defaultApp: "windows-terminal",
+                embeddedSupported: true,
+              } as T;
+            }
+            if (coreMethod === "terminal.list") return { sessions: [] } as T;
+            if (coreMethod === "terminal.open") return { session: winSession } as T;
+            if (coreMethod === "terminal.attach") return { session: winSession, replay: "", seq: 0 } as T;
+          }
+          return {} as T;
+        },
+        onEvent: () => () => {},
+        getPreferences: async () => DEFAULT_UI_PREFERENCES,
+        setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+        onPreferencesChange: () => () => {},
+      };
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          createElement(UiBridgeProvider, {
+            bridge,
+            scrollbars: "native",
+            children: createElement(
+              PaperToastProvider,
+              null,
+              createElement(TerminalDock, {
+                mode: "overlay",
+                resolvedTheme: "day",
+                controlledOpen: true,
+                onSummaryChange: (summary) => { summaries.push(summary); },
+              }),
+            ),
+          }),
+        );
+      });
+      await act(async () => { await flushMicrotasks(12); });
+
+      assert.equal(coreMethods.some((c) => c.method === "terminal.open"), true, "ConPTY-enabled Windows must open embedded shell");
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "ConPTY-enabled Windows must not render unsupported external-only panel",
+      );
+      assert.equal(summaries.at(-1)?.embeddedSupported, true);
+      assert.equal(summaries.at(-1)?.runningCount, 1);
+
+      // Addendum Rev 4: mid-session ConPTY degradation preserves live TerminalPanel and routes new "+" launch externally
+      let failNextOpen = true;
+      let degradedCaps = false;
+      const origInvoke = bridge.invoke;
+      bridge.invoke = async <T,>(method: string, params?: Record<string, unknown>) => {
+        if (method === "throne.call") {
+          const coreMethod = String(params?.method ?? "");
+          if (coreMethod === "terminal.open" && failNextOpen) {
+            degradedCaps = true;
+            throw { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+          }
+          if (coreMethod === "locations.terminalApps" && degradedCaps) {
+            return {
+              apps: [{ id: "windows-terminal", name: "Windows Terminal", launchable: true }],
+              defaultApp: "windows-terminal",
+              embeddedSupported: false,
+            } as T;
+          }
+          if (coreMethod === "terminal.openExternal") {
+            coreMethods.push({ method: coreMethod, params: params?.params as Record<string, unknown> | undefined });
+            return { opened: true, mode: "external" } as T;
+          }
+        }
+        return origInvoke(method, params);
+      };
+      const newBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.className.includes("sp-term-add-btn"),
+      )[0];
+      assert.ok(newBtn, "expected + new terminal button inside TerminalPanel");
+      await act(async () => {
+        (getReactProps(newBtn)?.onClick as (() => void) | undefined)?.();
+        await flushMicrotasks(10);
+      });
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "Rev 4: live embedded session must remain visible after mid-session ConPTY degradation",
+      );
+      assert.equal(summaries.at(-1)?.embeddedSupported, false);
+      assert.equal(summaries.at(-1)?.runningCount, 1);
+      // Clicking + again now routes directly to external terminal
+      failNextOpen = false;
+      await act(async () => {
+        (getReactProps(newBtn)?.onClick as (() => void) | undefined)?.();
+        await flushMicrotasks(10);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.openExternal"),
+        true,
+        "Rev 4: new terminal action after degradation must route to terminal.openExternal",
+      );
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("skyChrome terminal button follows terminalSummary.embeddedSupported instead of hardcoding win32", async () => {
+    const { useSkyChrome } = await loadDockModule();
+    await withFakeDom(async ({ document, container }) => {
+      const termBtn = document.createElement("button");
+      termBtn.id = "btn-sky-terminal";
+      document.body.appendChild(termBtn);
+      const winBridge: UiBridge = {
+        nodeId: "local",
+        platform: "win32",
+        invoke: async <T,>() => ({} as T),
+        onEvent: () => () => {},
+        getPreferences: async () => DEFAULT_UI_PREFERENCES,
+        setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+        onPreferencesChange: () => () => {},
+      };
+      function ChromeHarness({ embeddedSupported }: { embeddedSupported: boolean }) {
+        useSkyChrome({
+          activePageId: "catalog",
+          activePageRef: { current: "catalog" },
+          tools: [],
+          toolsRef: { current: [] },
+          locale: "zh-CN",
+          resolvedTheme: "day",
+          windowFrame: "book",
+          windowFrameRef: { current: "book" },
+          bridge: winBridge,
+          setPreferences: async () => DEFAULT_UI_PREFERENCES,
+          terminalSummary: { open: false, runningCount: 0, tuiCount: 0, embeddedSupported },
+          onError: () => {},
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(createElement(ChromeHarness, { embeddedSupported: true }));
+      });
+      assert.match(termBtn.getAttribute("aria-label") ?? "", /内嵌终端/);
+      await act(async () => {
+        root.render(createElement(ChromeHarness, { embeddedSupported: false }));
+      });
+      assert.match(termBtn.getAttribute("aria-label") ?? "", /外部终端/);
+      await act(async () => { root.unmount(); });
     });
   });
 

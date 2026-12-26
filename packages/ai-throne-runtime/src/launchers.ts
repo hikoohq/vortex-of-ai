@@ -52,10 +52,14 @@ export async function openExternalBrowser(
     }
   }
   const execute = run ?? runProcess;
-  if (args.length > 0) return execute(platform === "darwin" ? "/usr/bin/open" : "open", [...args, url]);
+  const lifecycle = platform === "win32" ? { independentLifecycle: true } : undefined;
+  if (args.length > 0) {
+    const command = platform === "darwin" ? "/usr/bin/open" : "open";
+    return lifecycle ? execute(command, [...args, url], lifecycle) : execute(command, [...args, url]);
+  }
   const command = platform === "darwin" ? "/usr/bin/open" : platform === "win32" ? "rundll32" : "xdg-open";
   const commandArgs = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  return execute(command, commandArgs);
+  return lifecycle ? execute(command, commandArgs, lifecycle) : execute(command, commandArgs);
 }
 export async function writeLauncher(privateRoot: string, body: string, platform = process.platform) {
   const dir = join(privateRoot, "launchers");

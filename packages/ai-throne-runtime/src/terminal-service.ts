@@ -2,12 +2,12 @@ import { homedir } from "node:os";
 import { basename } from "node:path";
 import {
   busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
-  TERMINAL_TUI_EXITED_EVENT, VortexError,
+  supportsOsWorkspaceWriteBoundary, TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
   type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
-import { readCatalog } from "@hikoo-core/ai-scroll-spec";
+import { probeWorkspaceSandbox, readCatalog } from "@hikoo-core/ai-scroll-spec";
 import { parseWithSchema, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CORE_TERMINAL_POLICY } from "./core-policy.js";
 import { prepareHarnessEgress } from "./harness-egress.js";
@@ -15,7 +15,7 @@ import { prepareWorkspaceSandbox } from "./harness-workspace-sandbox.js";
 import { openExternalAt, resolveTerminalCwd } from "./locations.js";
 import { defaultLogger } from "./plugin-logger.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
-import { defaultTerminalShell, terminalPlatformUnsupported } from "./pty-session.js";
+import { defaultTerminalShell, defaultTerminalShellArgs } from "./pty-session.js";
 import { resolveWorkspaceSandbox, type Services as SessionServices } from "./session-helpers.js";
 import type { SessionPlanner } from "./sessions.js";
 import { discoverTerminalApps, openExternalTui, resolveTerminalApp, terminalAppsResult } from "./terminal-apps.js";
@@ -218,10 +218,25 @@ export class TerminalService {
 
   private listTerminalApps() {
     if (this.closing) throw failedPrecondition("Terminal service is shutting down.");
+    return this.withTerminalCapabilities();
+  }
+
+  private async withTerminalCapabilities(): Promise<TerminalAppsResult> {
+    const { pty } = this.services;
+    const probe = pty.platform === "win32" ? await probeWorkspaceSandbox(pty.platform) : undefined;
+    const workspaceSandbox = probe && {
+      supported: probe.supported, writeBoundary: probe.writeBoundaryLevel, processTreeIsolated: probe.processTreeIsolated,
+      proxyEnforced: probe.proxyEnforced, ...(probe.reason && { reason: probe.reason }),
+    };
     const cached = this.terminalAppsCache;
-    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.result);
+    if (cached && cached.expiresAt > Date.now() && cached.result.embeddedSupported === pty.supported &&
+        cached.result.workspaceSandbox?.processTreeIsolated === workspaceSandbox?.processTreeIsolated) return cached.result;
+    this.terminalAppsCache = undefined;
     return this.terminalAppsInFlight ??= this.discoverApps().then(apps => {
-      const result = terminalAppsResult(apps);
+      const result = terminalAppsResult(apps, pty.platform, {
+        embeddedSupported: pty.supported, ...(pty.unavailableReason && { embeddedUnavailableReason: pty.unavailableReason }),
+        ...(workspaceSandbox && { workspaceSandbox }),
+      });
       if (!this.closing) this.terminalAppsCache = { result, expiresAt: Date.now() + TERMINAL_APPS_TTL_MS };
       return result;
     }).finally(() => { this.terminalAppsInFlight = undefined; });
@@ -256,18 +271,19 @@ export class TerminalService {
     caller: RpcCallContext,
   ) {
     const { pty, shellSandbox } = this.services;
-    if (!pty.supported) throw terminalPlatformUnsupported();
+    pty.assertSupported();
     const cwd = await resolveTerminalCwd(input.cwd ?? homedir());
     const meta = { workbench: true as const, ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }),
       ...(workspaceIsolation && { workspaceIsolation }) };
     const options = { ...input, cwd, kind: "shell" as const, focus: false, meta };
     if (!workspaceIsolation) return pty.open(options);
-    if (!shellSandbox) throw failedPrecondition("The shell workspace sandbox is unavailable.", { code: "WORKSPACE_SANDBOX_UNAVAILABLE" });
+    if (!shellSandbox || !supportsOsWorkspaceWriteBoundary(pty.platform))
+      throw failedPrecondition("The shell workspace sandbox is unavailable.", { code: "WORKSPACE_SANDBOX_UNAVAILABLE" });
 
     const { home, network, runtimeDir, listWorkspacePorts } = shellSandbox;
     const scope = await resolveWorkspaceSandbox(home, cwd, (await readCatalog(home, ["workspace"])).resources);
-    const command = input.command ?? defaultTerminalShell();
-    const args = input.args ?? (input.command ? [] : ["-l"]);
+    const command = input.command ?? defaultTerminalShell(pty.platform);
+    const args = input.args ?? (input.command ? [] : defaultTerminalShellArgs(command, pty.platform));
     const workspace = await prepareWorkspaceSandbox(scope.root, scope.workspace, "shell", undefined, { env: input.env },
       home, this.privateRoot, "cli", false, false, undefined, { ...scope, ephemeralTemp: true, runtimeDir });
     const egress = await prepareHarnessEgress(network, command, "cli", workspace.environment, this.privateRoot, {
@@ -306,7 +322,7 @@ export class TerminalService {
 
   private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string } &
     Pick<WorkbenchOpenTuiInput, "cliGroupId" | "cliPaneId" | "workspaceIsolation">, caller: RpcCallContext, workbench = false) {
-    if (!this.services.pty.supported) throw terminalPlatformUnsupported();
+    this.services.pty.assertSupported();
     const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode,
       sandbox, workspaceIsolation, cliGroupId, cliPaneId, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
