@@ -232,9 +232,16 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     const pop = popoverRef.current;
     if (!anchor || !pop) return;
     const rect = anchor.getBoundingClientRect();
-    const viewW = document.documentElement.clientWidth;
-    const viewH = window.innerHeight;
-    const pad = 8;
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const viewW = Math.min(
+      document.documentElement.clientWidth || window.innerWidth,
+      vv?.width && vv.width > 0 ? Math.floor(vv.width) : Infinity,
+    );
+    const viewH = Math.min(
+      window.innerHeight,
+      vv?.height && vv.height > 0 ? Math.floor(vv.height) : Infinity,
+    );
+    const pad = viewH <= 260 ? 4 : 8;
     const viewMaxW = Math.max(160, viewW - pad * 2);
 
     let effectiveCapW = viewMaxW;
@@ -293,26 +300,30 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
         ? spaceAbove >= Math.min(naturalH || 120, 140) || spaceAbove >= spaceBelow
         : naturalH > spaceBelow && spaceAbove > spaceBelow;
     const availableHeight = openAbove ? spaceAbove : spaceBelow;
-    const cappedMaxH = Math.max(120, Math.floor(Math.min(availableHeight, viewH * 0.68)));
+    const hardCeiling = Math.max(32, Math.floor(maxBottom - minTop));
+    const maxBudget = Math.max(32, Math.floor(Math.min(availableHeight > 48 ? availableHeight : hardCeiling, hardCeiling)));
+    const cappedMaxH = Math.min(maxBudget, Math.max(Math.min(120, maxBudget), Math.floor(viewH * 0.72)));
     pop.style.maxHeight = `${cappedMaxH}px`;
 
     const width = inBody ? pop.offsetWidth : pop.getBoundingClientRect().width;
     const height = inBody ? pop.offsetHeight : pop.getBoundingClientRect().height;
+    const clampedH = Math.min(height, cappedMaxH);
     let left = align === "end" ? rect.right - width : rect.left;
     left = Math.min(Math.max(pad, left), Math.max(pad, viewW - width - pad));
     pop.style.left = `${Math.round(left - originLeft)}px`;
 
     if (placement === "top" && openAbove && inBody) {
-      const bottom = Math.min(
-        Math.max(viewH - maxBottom, viewH - rect.top + offset),
-        Math.max(pad, viewH - minTop - height),
-      );
+      const layoutViewH = window.innerHeight;
+      const desiredBottom = layoutViewH - rect.top + offset;
+      const maxAllowedBottom = Math.max(pad, layoutViewH - minTop - clampedH);
+      const minAllowedBottom = Math.max(pad, layoutViewH - maxBottom);
+      const bottom = Math.min(Math.max(minAllowedBottom, desiredBottom), maxAllowedBottom);
       pop.style.top = "";
       pop.style.bottom = `${Math.round(bottom)}px`;
     } else {
       pop.style.bottom = "";
-      let top = openAbove ? rect.top - height - offset : rect.bottom + offset;
-      top = Math.min(Math.max(minTop, top), Math.max(minTop, maxBottom - height));
+      let top = openAbove ? rect.top - clampedH - offset : rect.bottom + offset;
+      top = Math.min(Math.max(minTop, top), Math.max(minTop, maxBottom - clampedH));
       pop.style.top = `${Math.round(top - originTop)}px`;
     }
     pop.style.transformOrigin = `${align === "end" ? "right" : "left"} ${openAbove ? "bottom" : "top"}`;
@@ -403,6 +414,8 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     document.addEventListener("pointerdown", onPointer, true);
     document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", place);
+    window.visualViewport?.addEventListener?.("resize", place);
+    window.visualViewport?.addEventListener?.("scroll", place);
     return () => {
       if (popRaf) window.cancelAnimationFrame(popRaf);
       ro?.disconnect();
@@ -412,6 +425,8 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
       document.removeEventListener("pointerdown", onPointer, true);
       document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener?.("resize", place);
+      window.visualViewport?.removeEventListener?.("scroll", place);
     };
   }, [effectiveOpen, place]);
 
@@ -508,9 +523,16 @@ export function PaperTooltip({
     const tip = tipRef.current;
     if (!anchor || !tip) return;
     const rect = anchor.getBoundingClientRect();
-    const viewW = document.documentElement.clientWidth;
-    const viewH = window.innerHeight;
-    const pad = 8;
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const viewW = Math.min(
+      document.documentElement.clientWidth || window.innerWidth,
+      vv?.width && vv.width > 0 ? Math.floor(vv.width) : Infinity,
+    );
+    const viewH = Math.min(
+      window.innerHeight,
+      vv?.height && vv.height > 0 ? Math.floor(vv.height) : Infinity,
+    );
+    const pad = viewH <= 260 ? 4 : 8;
     const offset = 7;
 
     tip.style.left = "0px";

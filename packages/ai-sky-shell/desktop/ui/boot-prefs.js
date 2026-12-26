@@ -11,7 +11,15 @@
   if (initial.density === "compact" || initial.density === "comfortable") {
     root.dataset.spDensity = initial.density;
   }
-  if (initial.mobileShell === true) {
+  const isMobileShell = initial.mobileShell === true;
+  if (isMobileShell) {
     root.dataset.spMobileShell = "true";
+  }
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  if (w > 0) {
+    const isMobileCompact =
+      w <= 768 || (h > 0 && h <= 540 && (isMobileShell || w <= 1024));
+    root.dataset.spViewport = isMobileCompact ? "mobile" : w < 1024 ? "tablet" : "desktop";
   }
 })();

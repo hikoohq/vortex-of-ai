@@ -1983,8 +1983,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [activePageId]);
 
   useEffect(() => {
-    if (effectiveMobileDetail) setMobileDrawerOpen(false);
-  }, [effectiveMobileDetail]);
+    if (isMobileCompact && mobileDetailState.active) {
+      setMobileDrawerOpen(false);
+    }
+  }, [isMobileCompact, mobileDetailState.active]);
 
   // Register hierarchical host back handlers (overlay phase -> non-root bookmark navigation phase)
   useEffect(() => {
@@ -2027,22 +2029,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const rail = document.getElementById("capability-rail") as (HTMLElement & { inert?: boolean }) | null;
     if (workspace) workspace.dataset.mobileDrawer = mobileDrawerOpen ? "open" : "closed";
     if (scrim) scrim.dataset.open = mobileDrawerOpen ? "true" : "false";
-    const syncRailInert = () => {
-      if (!rail) return;
-      const isMobileShell =
-        shellCapabilities.container === "capacitor" ||
-        document.documentElement.dataset.spMobileShell === "true";
-      const isNarrow =
-        typeof window !== "undefined"
-          ? isMobileCompactViewport(window.innerWidth, window.innerHeight, isMobileShell)
-          : isMobileCompact;
-      const hiddenOffscreen = isNarrow && !mobileDrawerOpen;
+    if (rail) {
+      const hiddenOffscreen = isMobileCompact && !mobileDrawerOpen;
       rail.inert = hiddenOffscreen;
       if (hiddenOffscreen) rail.setAttribute("aria-hidden", "true");
       else rail.removeAttribute("aria-hidden");
-    };
-    syncRailInert();
-    window.addEventListener?.("resize", syncRailInert);
+    }
 
     const drawerThemeIcon = document.getElementById("sky-drawer-theme-icon")?.querySelector("use");
     const drawerThemeLabel = document.getElementById("sky-drawer-theme-label");
@@ -2079,9 +2071,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         void syncActive(activePageRef.current, toolsRef.current);
       }
     }
-    return () => {
-      window.removeEventListener?.("resize", syncRailInert);
-    };
   }, [mobileDrawerOpen, isMobileCompact, locale, resolvedTheme, shellCapabilities.container, hideAll, syncActive]);
 
   useEffect(() => {

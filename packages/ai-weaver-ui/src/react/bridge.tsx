@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -815,8 +816,9 @@ export function useViewportTier(): ViewportTier {
   const { container } = useShellCapabilities();
   const isMobileShell = isBrowserMobileShell(container);
   const [tier, setTier] = useState<ViewportTier>(() => readBrowserTier(isMobileShell));
+  const useSyncEffect = isBrowser() ? useLayoutEffect : useEffect;
 
-  useEffect(() => {
+  useSyncEffect(() => {
     if (!isBrowser()) return;
     if (isMobileShell) {
       document.documentElement.dataset.spMobileShell = "true";

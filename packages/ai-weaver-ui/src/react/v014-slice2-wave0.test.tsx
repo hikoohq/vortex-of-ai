@@ -516,6 +516,136 @@ describe("Wave 0 shared UI regressions", () => {
     assert.equal(escapedTop.spaceAbove, 520 - 6 - 48);
   });
 
+  it("clamps upward popovers inside short landscape/IME viewports so top never goes negative (UX-01)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const win = globalThis.window as unknown as {
+        innerWidth: number;
+        innerHeight: number;
+        dispatchEvent: (ev: { type: string }) => void;
+      };
+      // Simulate landscape mobile viewport shrunk by soft keyboard: 865x180 with anchor near bottom (top=128)
+      win.innerWidth = 865;
+      win.innerHeight = 180;
+      document.documentElement.clientWidth = 865;
+      let capturedAnchor: FakeElement | null = null;
+      let capturedPopover: FakeElement | null = null;
+      let forcePlace: (() => void) | null = null;
+
+      function Demo() {
+        const { anchorRef, popoverRef, place } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
+          true,
+          () => {},
+          { placement: "top", offset: 6 },
+        );
+        forcePlace = place;
+        return createElement(
+          "div",
+          null,
+          createElement("button", {
+            ref: (el: unknown) => {
+              anchorRef.current = el as HTMLButtonElement | null;
+              capturedAnchor = el as FakeElement | null;
+            },
+          }, "@"),
+          createElement("div", {
+            ref: (el: unknown) => {
+              popoverRef.current = el as HTMLDivElement | null;
+              capturedPopover = el as FakeElement | null;
+            },
+          }, "MentionList"),
+        );
+      }
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => { root.render(createElement(Demo)); });
+      assert.ok(capturedAnchor && capturedPopover && forcePlace);
+      const anchor = capturedAnchor as FakeElement;
+      const popover = capturedPopover as FakeElement;
+      document.body.appendChild(popover);
+      anchor.rect = { top: 128, bottom: 156, left: 40, right: 72, width: 32, height: 28 };
+      popover.offsetHeight = 220;
+      popover.offsetWidth = 260;
+
+      // Reposition after wiring realistic geometry
+      await act(async () => { forcePlace?.(); });
+      const maxH180 = Number.parseInt(popover.style.maxHeight || "0", 10);
+      const bottom180 = Number.parseInt(popover.style.bottom || "0", 10);
+      assert.ok(maxH180 > 0 && maxH180 <= 118, `expected maxHeight <= 118 in 180px viewport, got ${popover.style.maxHeight}`);
+      assert.ok(180 - bottom180 - maxH180 >= 4, `expected computed top >= 4px, got ${180 - bottom180 - maxH180}`);
+
+      // Even tighter 96px IME viewport (spaceAbove < 48): top still must never go negative!
+      win.innerHeight = 96;
+      anchor.rect = { top: 56, bottom: 84, left: 40, right: 72, width: 32, height: 28 };
+      await act(async () => { forcePlace?.(); });
+      const maxH96 = Number.parseInt(popover.style.maxHeight || "0", 10);
+      const bottom96 = Number.parseInt(popover.style.bottom || "0", 10);
+      assert.ok(maxH96 > 0 && maxH96 <= 88, `expected maxHeight <= 88 in 96px viewport, got ${popover.style.maxHeight}`);
+      assert.ok(96 - bottom96 - maxH96 >= 4, `expected computed top >= 4px in 96px viewport, got ${96 - bottom96 - maxH96}`);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("hides message action bars by default on touchscreens and reveals only the tapped message (UX-03)", async () => {
+    const transcriptCss = readStyle("transcript.css");
+    assert.doesNotMatch(
+      transcriptCss,
+      /@media\s*\(hover:\s*none\)\s*\{\s*\.spt-root\s+\.spt-actions\s*\{\s*opacity:\s*1;/,
+      "touchscreen media rule must NOT permanently reveal every .spt-actions bar",
+    );
+    const { TranscriptMessage } = await import("./transcript-message.js");
+    await withFakeDom(async ({ document, container }) => {
+      document.documentElement.dataset.spViewport = "mobile";
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          createElement(
+            "div",
+            null,
+            createElement(TranscriptMessage, {
+              role: "assistant",
+              dataMsgId: "m1",
+              actions: createElement("button", null, "Reply"),
+              children: "First message",
+            }),
+            createElement(TranscriptMessage, {
+              role: "assistant",
+              dataMsgId: "m2",
+              actions: createElement("button", null, "Reply"),
+              children: "Second message",
+            }),
+          ),
+        );
+      });
+      const articles = container.findAll((el) => el.tagName === "ARTICLE");
+      assert.equal(articles.length, 2);
+      assert.equal(articles[0].getAttribute("data-actions-open"), null);
+      assert.equal(articles[1].getAttribute("data-actions-open"), null);
+
+      const bubbles = container.findAll((el) => el.className.includes("spt-bubble"));
+      await act(async () => {
+        (getReactProps(bubbles[0])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[0] });
+      });
+      assert.equal(articles[0].getAttribute("data-actions-open"), "true");
+      assert.equal(articles[1].getAttribute("data-actions-open"), null);
+
+      // Tapping message 2 switches open toolbar strictly to message 2 (only 1 visible at a time)
+      await act(async () => {
+        (getReactProps(bubbles[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[1] });
+      });
+      assert.equal(articles[0].getAttribute("data-actions-open"), null);
+      assert.equal(articles[1].getAttribute("data-actions-open"), "true");
+
+      // Tapping message 2 again dismisses its action bar cleanly
+      await act(async () => {
+        (getReactProps(bubbles[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[1] });
+      });
+      assert.equal(articles[1].getAttribute("data-actions-open"), null);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
   it("re-exports extracted page-draft-state pure helpers from page-save-bar", () => {
     assert.equal(PageSaveBarModule.deepEqualSlice, deepEqualSlice);
     assert.equal(PageSaveBarModule.reconcilePageDraftSync, reconcilePageDraftSync);

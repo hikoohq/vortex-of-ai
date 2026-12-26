@@ -1169,11 +1169,10 @@
   transform: translate3d(0, 0, 0) scale(1);
 }
 
-@media (hover: none) {
-  .spt-root .spt-actions {
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
+@media (hover: none), (pointer: coarse) {
+  .spt-root .spt-action-btn {
+    width: 28px;
+    height: 28px;
   }
 }
 

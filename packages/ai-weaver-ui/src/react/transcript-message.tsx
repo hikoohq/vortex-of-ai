@@ -1,4 +1,4 @@
-import { memo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useEffect, useId, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { TranscriptLayout } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { useUiLocale, useUiPreferences } from "./bridge.js";
@@ -231,6 +231,51 @@ function roleClassName(role: TranscriptMessageRole): string {
   return "is-unknown";
 }
 
+let activeTouchActionsKey: string | null = null;
+const touchActionsListeners = new Set<() => void>();
+let touchOutsideBound = false;
+
+function notifyTouchActions() {
+  for (const listener of touchActionsListeners) listener();
+}
+
+function handleTouchOutsidePointerDown(ev: Event) {
+  if (!activeTouchActionsKey) return;
+  const target = ev.target as { closest?: (sel: string) => unknown } | null;
+  if (target?.closest?.('[data-actions-open="true"]')) return;
+  activeTouchActionsKey = null;
+  notifyTouchActions();
+}
+
+function setActiveTouchActionsKey(next: string | null) {
+  if (activeTouchActionsKey === next) return;
+  activeTouchActionsKey = next;
+  if (typeof document !== "undefined") {
+    if (next && !touchOutsideBound) {
+      document.addEventListener("pointerdown", handleTouchOutsidePointerDown, true);
+      touchOutsideBound = true;
+    } else if (!next && touchOutsideBound) {
+      document.removeEventListener("pointerdown", handleTouchOutsidePointerDown, true);
+      touchOutsideBound = false;
+    }
+  }
+  notifyTouchActions();
+}
+
+function isTouchLikeViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.spViewport === "mobile") {
+    return true;
+  }
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia("(hover: none), (pointer: coarse)").matches;
+  }
+  return false;
+}
+
+const INTERACTIVE_ACTION_TARGET_SEL =
+  'a, button, input, textarea, select, summary, label, [role="button"], .spt-actions';
+
 export const TranscriptMessage = memo(function TranscriptMessage({
   role,
   day,
@@ -256,15 +301,46 @@ export const TranscriptMessage = memo(function TranscriptMessage({
   footer,
 }: TranscriptMessageProps) {
   const [expanded, setExpanded] = useState(false);
+  const touchKey = useId();
+  const [touchActionsOpen, setTouchActionsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!actions) {
+      if (activeTouchActionsKey === touchKey) setActiveTouchActionsKey(null);
+      setTouchActionsOpen(false);
+      return;
+    }
+    const sync = () => setTouchActionsOpen(activeTouchActionsKey === touchKey);
+    touchActionsListeners.add(sync);
+    sync();
+    return () => {
+      touchActionsListeners.delete(sync);
+      if (activeTouchActionsKey === touchKey) setActiveTouchActionsKey(null);
+    };
+  }, [actions, touchKey]);
+
+  const handleBubbleClick = (ev: MouseEvent<HTMLDivElement>) => {
+    if (!actions || !isTouchLikeViewport()) return;
+    const selectedText = typeof window !== "undefined" ? window.getSelection?.()?.toString().trim() : "";
+    if (selectedText) return;
+    const target = ev.target as { closest?: (sel: string) => unknown } | null;
+    if (target?.closest?.(INTERACTIVE_ACTION_TARGET_SEL)) return;
+    setActiveTouchActionsKey(activeTouchActionsKey === touchKey ? null : touchKey);
+  };
+
   const canFold = Boolean(collapsible && collapsible.textLength > (collapsible.maxChars ?? 600));
   const isUser = role === "user";
   const isSystem = role === "system";
   const renderByline = showByline ?? (!isSystem && Boolean(author || meta));
   const renderAvatar = !isUser && !isSystem && Boolean(avatar);
   const content = typeof children === "function" ? children(!canFold || expanded) : children;
+  const effectiveActionsOpen = Boolean(actionsOpen || touchActionsOpen);
 
   const bubble = (
-    <div className={`spt-bubble${bubbleClassName ? ` ${bubbleClassName}` : ""}`}>
+    <div
+      className={`spt-bubble${bubbleClassName ? ` ${bubbleClassName}` : ""}`}
+      onClick={actions ? handleBubbleClick : undefined}
+    >
       {actions && (
         <div className="spt-actions" role="toolbar" aria-label="消息操作">
           {actions}
@@ -306,7 +382,7 @@ export const TranscriptMessage = memo(function TranscriptMessage({
       <article
         data-msg-id={dataMsgId}
         data-spt-role={role}
-        data-actions-open={actionsOpen ? "true" : undefined}
+        data-actions-open={effectiveActionsOpen ? "true" : undefined}
         className={`spt-message ${roleClassName(role)}${continued ? " is-continued" : ""}${highlighted ? " is-reply-highlighted" : ""}${quoteFlashed ? " is-quote-flash" : ""}${live ? " spt-message--live" : ""}${className ? ` ${className}` : ""}`}
       >
         {renderAvatar && avatar}

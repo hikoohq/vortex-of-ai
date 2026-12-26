@@ -3312,296 +3312,197 @@ body {
   display: none;
 }
 
-@media (max-width: 768px), (max-height: 540px) and (max-width: 1024px) {
-  html,
-  body,
-  :root:not([data-sp-frame="borderless"]),
-  :root:not([data-sp-frame="borderless"]) body {
-    background: var(--sp-paper-deep);
-  }
-
-  .sky-runtime-item-check {
-    min-width: 36px;
-    min-height: 36px;
-    justify-content: center;
-  }
-
-  .sky-runtime-item-check input[type="checkbox"] {
-    width: 20px;
-    height: 20px;
-  }
-
-  .sky-runtime-item-controls .sp-button,
-  .sky-runtime-popover-actions .sp-button,
-  .sky-runtime-mode-btn {
-    min-height: 36px;
-  }
-
-  .sky-nc-fallback-popover {
-    top: calc(46px + env(safe-area-inset-top, 0px));
-    height: min(560px, calc(100dvh - 58px));
-  }
-
-  .sky-mobile-drawer-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 2px 0 10px;
-    margin-bottom: 6px;
-    border-bottom: 1px solid var(--sp-line);
-    flex: none;
-  }
-
-  .sky-mobile-drawer-quick {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  #sky-mobile-drawer-head .sky-utility-btn {
-    padding: 0 11px;
-    gap: 5px;
-  }
-
-  #sky-mobile-drawer-head .sky-utility-btn > span {
-    display: inline;
-  }
-
-  .sky-mobile-drawer-close {
-    min-width: 36px;
-    padding: 0 8px;
-  }
-
-  .capability-rail-footer {
-    display: none;
-  }
-
-  .capability-tabs button .sky-bookmark-dot {
-    position: static;
-    margin-left: auto;
-    flex: none;
-  }
-
-  .capability-tabs button .sky-bookmark-count {
-    position: static;
-    margin-left: auto;
-    flex: none;
-  }
-
-  .sky-utility-bar,
-  :root:not([data-sp-frame="borderless"]) .sky-utility-bar,
-  :root[data-sp-frame="borderless"] .sky-utility-bar {
-    top: env(safe-area-inset-top, 0px);
-    right: 8px;
-    height: 44px;
-    z-index: var(--sp-z-header);
-    gap: 5px;
-  }
-
-  .workspace[data-mobile-detail="true"] > .sky-utility-bar,
-  :root:not([data-sp-frame="borderless"]) .workspace[data-mobile-detail="true"] > .sky-utility-bar,
-  :root[data-sp-frame="borderless"] .workspace[data-mobile-detail="true"] > .sky-utility-bar {
-    display: none;
-  }
-
-  .sky-utility-btn,
-  :root:not([data-sp-frame="borderless"]) .sky-utility-btn,
-  :root[data-sp-frame="borderless"] .sky-utility-btn {
-    min-height: 36px;
-    padding: 0 9px;
-    border-color: var(--sp-line-strong);
-    background: var(--sp-paper-raised);
-    color: var(--sp-ink);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-
-  .sky-utility-btn .icon,
-  :root:not([data-sp-frame="borderless"]) .sky-utility-btn .icon,
-  :root[data-sp-frame="borderless"] .sky-utility-btn .icon {
-    color: var(--sp-ink-2);
-  }
-
-  .sky-utility-btn--overflowable,
-  #sky-notifications-label {
-    display: none;
-  }
-
-  .sky-utility-more-slot,
-  .sky-utility-bar > .catalog-return,
-  :root:not([data-sp-frame="borderless"]) .sky-utility-bar > .catalog-return,
-  :root[data-sp-frame="borderless"] .sky-utility-bar > .catalog-return {
-    display: none;
-  }
-
-  .sky-runtime-pill,
-  :root:not([data-sp-frame="borderless"]) .sky-runtime-pill,
-  :root[data-sp-frame="borderless"] .sky-runtime-pill {
-    max-width: 146px;
-    padding: 0 7px;
-    gap: 4px;
-    font-size: 0.72rem;
-  }
-
-  :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title,
-  :root[data-sp-frame="borderless"] .workspace .sp-window-title,
-  :root:not([data-sp-frame="borderless"]):lang(en) .workspace .sp-window-title,
-  :root[data-sp-frame="borderless"]:lang(en) .workspace .sp-window-title,
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime) .sp-window-title,
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime) .sp-window-title,
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
-  :root[data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
-  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
-  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title {
-    right: 256px;
-    max-width: calc(100% - 266px);
-  }
-
-  .sky-runtime-pill > .sky-runtime-dot {
-    display: inline-block;
-  }
-
-  .sky-runtime-pill > .sky-runtime-name {
-    display: inline;
-  }
-
-  .sky-runtime-pill.is-remote,
-  :root:not([data-sp-frame="borderless"]) .sky-runtime-pill.is-remote,
-  :root[data-sp-frame="borderless"] .sky-runtime-pill.is-remote {
-    border-color: var(--sp-tone-info-border);
-    background: var(--sp-tone-info-soft);
-    color: var(--sp-tone-info-ink);
-  }
-
-  .sky-runtime-tier {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 4px;
-    font-size: 0.625rem;
-    line-height: 1.25;
-  }
-
-  .sky-runtime-pill.is-remote .sky-runtime-tier,
-  :root:not([data-sp-frame="borderless"]) .sky-runtime-pill.is-remote .sky-runtime-tier,
-  :root[data-sp-frame="borderless"] .sky-runtime-pill.is-remote .sky-runtime-tier {
-    border-color: var(--sp-tone-info-border);
-    color: var(--sp-tone-info-ink);
-  }
-
-  .sky-mobile-menu-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 36px;
-    min-height: 36px;
-    padding: 0 8px;
-  }
-
-  .hikoo-catalog-stage {
-    padding-left: 8px;
-    padding-right: 8px;
-  }
-
-  .hikoo-catalog-pillar,
-  .hikoo-catalog-showcase {
-    display: none;
-  }
-
-  .hikoo-codex-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-  }
+/* Single unified mobile compact shell rule set keyed by :root[data-sp-viewport="mobile"]
+   (stamped synchronously by boot-prefs.js + synced by useViewportTier(), eliminating duplicated media blocks & specificity drift) */
+:root[data-sp-viewport="mobile"],
+:root[data-sp-viewport="mobile"] body,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]),
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) body {
+  background: var(--sp-paper-deep);
 }
 
-@media (max-height: 540px) {
-  :root[data-sp-mobile-shell="true"],
-  :root[data-sp-mobile-shell="true"] body {
-    background: var(--sp-paper-deep);
-  }
+:root[data-sp-viewport="mobile"] .sky-runtime-item-check {
+  min-width: 36px;
+  min-height: 36px;
+  justify-content: center;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-mobile-drawer-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 2px 0 10px;
-    margin-bottom: 6px;
-    border-bottom: 1px solid var(--sp-line);
-    flex: none;
-  }
+:root[data-sp-viewport="mobile"] .sky-runtime-item-check input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-mobile-drawer-quick {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
+:root[data-sp-viewport="mobile"] .sky-runtime-item-controls .sp-button,
+:root[data-sp-viewport="mobile"] .sky-runtime-popover-actions .sp-button,
+:root[data-sp-viewport="mobile"] .sky-runtime-mode-btn {
+  min-height: 36px;
+}
 
-  :root[data-sp-mobile-shell="true"] #sky-mobile-drawer-head .sky-utility-btn {
-    padding: 0 11px;
-    gap: 5px;
-  }
+:root[data-sp-viewport="mobile"] .sky-nc-fallback-popover {
+  top: calc(46px + env(safe-area-inset-top, 0px));
+  height: min(560px, calc(100dvh - 58px));
+}
 
-  :root[data-sp-mobile-shell="true"] #sky-mobile-drawer-head .sky-utility-btn > span {
-    display: inline;
-  }
+:root[data-sp-viewport="mobile"] .sky-mobile-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--sp-line);
+  flex: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-mobile-drawer-close {
-    min-width: 36px;
-    padding: 0 8px;
-  }
+:root[data-sp-viewport="mobile"] .sky-mobile-drawer-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 
-  :root[data-sp-mobile-shell="true"] .capability-rail-footer,
-  :root[data-sp-mobile-shell="true"] .sky-utility-btn--overflowable,
-  :root[data-sp-mobile-shell="true"] #sky-notifications-label,
-  :root[data-sp-mobile-shell="true"] .sky-utility-more-slot,
-  :root[data-sp-mobile-shell="true"] .sky-utility-bar > .catalog-return {
-    display: none;
-  }
+:root[data-sp-viewport="mobile"] #sky-mobile-drawer-head .sky-utility-btn {
+  padding: 0 11px;
+  gap: 5px;
+}
 
-  :root[data-sp-mobile-shell="true"] .capability-tabs button .sky-bookmark-dot,
-  :root[data-sp-mobile-shell="true"] .capability-tabs button .sky-bookmark-count {
-    position: static;
-    margin-left: auto;
-    flex: none;
-  }
+:root[data-sp-viewport="mobile"] #sky-mobile-drawer-head .sky-utility-btn > span {
+  display: inline;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-utility-bar {
-    top: env(safe-area-inset-top, 0px);
-    right: 8px;
-    height: 44px;
-    z-index: var(--sp-z-header);
-    gap: 5px;
-  }
+:root[data-sp-viewport="mobile"] .sky-mobile-drawer-close {
+  min-width: 36px;
+  padding: 0 8px;
+}
 
-  :root[data-sp-mobile-shell="true"] .workspace[data-mobile-detail="true"] > .sky-utility-bar {
-    display: none;
-  }
+:root[data-sp-viewport="mobile"] .capability-rail-footer,
+:root[data-sp-viewport="mobile"] .sky-utility-btn--overflowable,
+:root[data-sp-viewport="mobile"] #sky-notifications-label,
+:root[data-sp-viewport="mobile"] .sky-utility-more-slot,
+:root[data-sp-viewport="mobile"] .sky-utility-bar > .catalog-return,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-utility-bar > .catalog-return,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-utility-bar > .catalog-return {
+  display: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-utility-btn {
-    min-height: 36px;
-    padding: 0 9px;
-    border-color: var(--sp-line-strong);
-    background: var(--sp-paper-raised);
-    color: var(--sp-ink);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
+:root[data-sp-viewport="mobile"] .capability-tabs button .sky-bookmark-dot,
+:root[data-sp-viewport="mobile"] .capability-tabs button .sky-bookmark-count {
+  position: static;
+  margin-left: auto;
+  flex: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-utility-btn .icon {
-    color: var(--sp-ink-2);
-  }
+:root[data-sp-viewport="mobile"] .sky-utility-bar,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-utility-bar,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-utility-bar {
+  top: env(safe-area-inset-top, 0px);
+  right: 8px;
+  height: 44px;
+  z-index: var(--sp-z-header);
+  gap: 5px;
+}
 
-  :root[data-sp-mobile-shell="true"] .sky-mobile-menu-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 36px;
-    min-height: 36px;
-    padding: 0 8px;
-  }
+:root[data-sp-viewport="mobile"] .workspace[data-mobile-detail="true"] > .sky-utility-bar,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace[data-mobile-detail="true"] > .sky-utility-bar,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace[data-mobile-detail="true"] > .sky-utility-bar {
+  display: none;
+}
+
+:root[data-sp-viewport="mobile"] .sky-utility-btn,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-utility-btn,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-utility-btn {
+  min-height: 36px;
+  padding: 0 9px;
+  border-color: var(--sp-line-strong);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-sp-viewport="mobile"] .sky-utility-btn .icon,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-utility-btn .icon,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-utility-btn .icon {
+  color: var(--sp-ink-2);
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-pill,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-runtime-pill,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-runtime-pill {
+  max-width: 146px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 0.72rem;
+}
+
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace .sp-window-title,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]):lang(en) .workspace .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"]:lang(en) .workspace .sp-window-title,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime) .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime) .sp-window-title,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title {
+  right: 256px;
+  max-width: calc(100% - 266px);
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-pill > .sky-runtime-dot {
+  display: inline-block;
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-pill > .sky-runtime-name {
+  display: inline;
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-pill.is-remote,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-runtime-pill.is-remote,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-runtime-pill.is-remote {
+  border-color: var(--sp-tone-info-border);
+  background: var(--sp-tone-info-soft);
+  color: var(--sp-tone-info-ink);
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-tier {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  font-size: 0.625rem;
+  line-height: 1.25;
+}
+
+:root[data-sp-viewport="mobile"] .sky-runtime-pill.is-remote .sky-runtime-tier,
+:root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .sky-runtime-pill.is-remote .sky-runtime-tier,
+:root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .sky-runtime-pill.is-remote .sky-runtime-tier {
+  border-color: var(--sp-tone-info-border);
+  color: var(--sp-tone-info-ink);
+}
+
+:root[data-sp-viewport="mobile"] .sky-mobile-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+}
+
+:root[data-sp-viewport="mobile"] .hikoo-catalog-stage {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+:root[data-sp-viewport="mobile"] .hikoo-catalog-pillar,
+:root[data-sp-viewport="mobile"] .hikoo-catalog-showcase {
+  display: none;
+}
+
+:root[data-sp-viewport="mobile"] .hikoo-codex-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }
 
 /* Remote Access Settings Tab (100% --sp-* tokens, 0 hex, 0 transition:all, day/night + narrow screen safe) */

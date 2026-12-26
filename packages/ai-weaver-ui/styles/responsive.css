@@ -77,113 +77,59 @@
   }
 }
 
-/* Mobile compact tier (<= 768px portrait OR short landscape <= 540px & <= 1024px): single-pane list/detail, touch-friendly >= 36px controls, zero overflow. */
-@media (max-width: 768px), (max-height: 540px) and (max-width: 1024px) {
-  .sp-instrument {
-    padding: 0;
-  }
-
-  .sp-instrument::before,
-  .sp-instrument::after {
-    display: none;
-  }
-
-  .sld-root .sld-list-inner,
-  .sld-root .sld-detail-inner,
-  .sld-root[data-sld-mode="detail"] .sld-detail-inner {
-    min-width: 0;
-    padding: 0;
-  }
-
-  .sld-root .sld-rail {
-    display: none;
-  }
-
-  .sld-root[data-sld-mode="list"],
-  .sld-root[data-sld-mode="detail"] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .sld-root[data-sld-mode="list"] .sld-detail-panel,
-  .sld-root[data-sld-mode="detail"] .sld-list-panel {
-    display: none;
-  }
-
-  .sp-bar .sp-bar-back.sp-button.sp-button--small {
-    min-width: 36px;
-    min-height: 36px;
-  }
-
-  .sp-bar .sp-bar-actions .sp-button.sp-button--small {
-    min-height: 36px;
-  }
-
-  .sp-responsive-aside {
-    width: 100vw;
-  }
-
-  .sp-confirm,
-  .sp-confirm--modal {
-    left: auto;
-    right: auto;
-    width: calc(100vw - 16px);
-    max-width: none;
-  }
-
-  .sp-page {
-    padding-inline: 12px;
-  }
+/* Mobile compact tier (single source of truth via :root[data-sp-viewport="mobile"],
+   synced by boot-prefs.js + useViewportTier()): single-pane list/detail, touch-friendly >= 36px controls, zero overflow. */
+:root[data-sp-viewport="mobile"] .sp-instrument {
+  padding: 0;
 }
 
-@media (max-height: 540px) {
-  :root[data-sp-mobile-shell="true"] .sp-instrument {
-    padding: 0;
-  }
+:root[data-sp-viewport="mobile"] .sp-instrument::before,
+:root[data-sp-viewport="mobile"] .sp-instrument::after {
+  display: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sp-instrument::before,
-  :root[data-sp-mobile-shell="true"] .sp-instrument::after {
-    display: none;
-  }
+:root[data-sp-viewport="mobile"] .sld-root .sld-list-inner,
+:root[data-sp-viewport="mobile"] .sld-root .sld-detail-inner,
+:root[data-sp-viewport="mobile"] .sld-root[data-sld-mode="detail"] .sld-detail-inner {
+  min-width: 0;
+  padding: 0;
+}
 
-  :root[data-sp-mobile-shell="true"] .sld-root .sld-list-inner,
-  :root[data-sp-mobile-shell="true"] .sld-root .sld-detail-inner,
-  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="detail"] .sld-detail-inner {
-    min-width: 0;
-    padding: 0;
-  }
+:root[data-sp-viewport="mobile"] .sld-root .sld-rail {
+  display: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sld-root .sld-rail {
-    display: none;
-  }
+:root[data-sp-viewport="mobile"] .sld-root[data-sld-mode="list"],
+:root[data-sp-viewport="mobile"] .sld-root[data-sld-mode="detail"] {
+  grid-template-columns: minmax(0, 1fr);
+}
 
-  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="list"],
-  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="detail"] {
-    grid-template-columns: minmax(0, 1fr);
-  }
+:root[data-sp-viewport="mobile"] .sld-root[data-sld-mode="list"] .sld-detail-panel,
+:root[data-sp-viewport="mobile"] .sld-root[data-sld-mode="detail"] .sld-list-panel {
+  display: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="list"] .sld-detail-panel,
-  :root[data-sp-mobile-shell="true"] .sld-root[data-sld-mode="detail"] .sld-list-panel {
-    display: none;
-  }
+:root[data-sp-viewport="mobile"] .sp-bar .sp-bar-back.sp-button.sp-button--small {
+  min-width: 36px;
+  min-height: 36px;
+}
 
-  :root[data-sp-mobile-shell="true"] .sp-bar .sp-bar-back.sp-button.sp-button--small {
-    min-width: 36px;
-    min-height: 36px;
-  }
+:root[data-sp-viewport="mobile"] .sp-bar .sp-bar-actions .sp-button.sp-button--small {
+  min-height: 36px;
+}
 
-  :root[data-sp-mobile-shell="true"] .sp-bar .sp-bar-actions .sp-button.sp-button--small {
-    min-height: 36px;
-  }
+:root[data-sp-viewport="mobile"] .sp-responsive-aside {
+  width: 100vw;
+}
 
-  :root[data-sp-mobile-shell="true"] .sp-responsive-aside {
-    width: 100vw;
-  }
+:root[data-sp-viewport="mobile"] .sp-confirm,
+:root[data-sp-viewport="mobile"] .sp-confirm--modal {
+  left: auto;
+  right: auto;
+  width: calc(100vw - 16px);
+  max-width: none;
+}
 
-  :root[data-sp-mobile-shell="true"] .sp-confirm,
-  :root[data-sp-mobile-shell="true"] .sp-confirm--modal {
-    left: auto;
-    right: auto;
-    width: calc(100vw - 16px);
-    max-width: none;
-  }
+:root[data-sp-viewport="mobile"] .sp-page {
+  padding-inline: 12px;
 }
