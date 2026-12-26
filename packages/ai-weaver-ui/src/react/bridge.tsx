@@ -12,6 +12,7 @@ import {
 import {
   DEFAULT_CHAT_IMAGE_LIMIT,
   normalizeAiContextBadgeIcon,
+  SHELL_MOBILE_DETAIL_CHANGED_EVENT,
   SHELL_NODE_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
   uiPreferencesEqual,
@@ -384,11 +385,22 @@ export function UiBridgeProvider({
         })
         .catch(() => undefined);
     }
+    if (isBrowser()) {
+      const initPrefs = (window as unknown as Record<string, unknown>).__hikooInitialPrefs as
+        | { mobileShell?: unknown }
+        | undefined;
+      if (capabilities.container === "capacitor" || initPrefs?.mobileShell === true) {
+        document.documentElement.dataset.spMobileShell = "true";
+      }
+    }
     const unsubscribeRuntime = bridge.onEvent(SHELL_RUNTIME_CHANGED_EVENT, (payload) => {
       if (!active || !payload || typeof payload !== "object") return;
       const ev = payload as Partial<ShellRuntimeChanged>;
       if (ev.capabilities && typeof ev.capabilities === "object") {
         const nextCaps = ev.capabilities;
+        if (isBrowser() && nextCaps.container === "capacitor") {
+          document.documentElement.dataset.spMobileShell = "true";
+        }
         setCapabilities((prev) => (shellCapabilitiesEqual(prev, nextCaps) ? prev : nextCaps));
       }
       if (ev.activeTarget && typeof ev.activeTarget === "object") {
@@ -610,6 +622,7 @@ function isShellHostPassthroughMethod(method: string): boolean {
     method === "shell.node.invoke" ||
     method === "shell.setBookmarkPage" ||
     method === "shell.setMainSection" ||
+    method === "shell.setMobileDetailState" ||
     method === "shell.dispatchFocus" ||
     method === "shell.syncHostContext" ||
     method.startsWith("shell.runtime.") ||
@@ -622,6 +635,7 @@ function isShellHostPassthroughTopic(topic: string): boolean {
   return (
     topic === SHELL_RUNTIME_CHANGED_EVENT ||
     topic === SHELL_NODE_EVENT ||
+    topic === SHELL_MOBILE_DETAIL_CHANGED_EVENT ||
     topic === "shell.visibility" ||
     topic === "shell.focus" ||
     topic === "shell.section" ||
@@ -751,37 +765,84 @@ export function NodeScopedBridgeProvider({
   );
 }
 
-export function resolveViewportTier(width: number): ViewportTier {
-  if (width <= 768) return "mobile";
+export const MOBILE_COMPACT_MAX_WIDTH = 768;
+export const MOBILE_COMPACT_LANDSCAPE_MAX_HEIGHT = 540;
+export const MOBILE_COMPACT_LANDSCAPE_MAX_WIDTH = 1024;
+
+export function isMobileCompactViewport(
+  width: number,
+  height: number = Infinity,
+  isMobileShell = false,
+): boolean {
+  if (width <= MOBILE_COMPACT_MAX_WIDTH) return true;
+  if (
+    height <= MOBILE_COMPACT_LANDSCAPE_MAX_HEIGHT &&
+    (width <= MOBILE_COMPACT_LANDSCAPE_MAX_WIDTH || Boolean(isMobileShell))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveViewportTier(
+  width: number,
+  height: number = Infinity,
+  isMobileShell = false,
+): ViewportTier {
+  if (isMobileCompactViewport(width, height, isMobileShell)) return "mobile";
   if (width < 1024) return "tablet";
   return "desktop";
 }
 
-function readBrowserTier(): ViewportTier {
+function isBrowserMobileShell(container?: string): boolean {
+  if (container === "capacitor") return true;
+  if (!isBrowser()) return false;
+  if (document.documentElement.dataset.spMobileShell === "true") return true;
+  const initPrefs = (window as unknown as Record<string, unknown>).__hikooInitialPrefs as
+    | { mobileShell?: unknown }
+    | undefined;
+  return initPrefs?.mobileShell === true;
+}
+
+function readBrowserTier(isMobileShell: boolean): ViewportTier {
   if (!isBrowser()) return "desktop";
-  return resolveViewportTier(window.innerWidth);
+  const width = typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 1280;
+  const height = typeof window.innerHeight === "number" && window.innerHeight > 0 ? window.innerHeight : Infinity;
+  return resolveViewportTier(width, height, isMobileShell);
 }
 
 export function useViewportTier(): ViewportTier {
-  const [tier, setTier] = useState<ViewportTier>(readBrowserTier);
+  const { container } = useShellCapabilities();
+  const isMobileShell = isBrowserMobileShell(container);
+  const [tier, setTier] = useState<ViewportTier>(() => readBrowserTier(isMobileShell));
 
   useEffect(() => {
-    if (!isBrowser() || typeof window.matchMedia !== "function") return;
-    const mobileQuery = window.matchMedia("(max-width: 768px)");
-    const tabletQuery = window.matchMedia("(max-width: 1023px)");
+    if (!isBrowser()) return;
+    if (isMobileShell) {
+      document.documentElement.dataset.spMobileShell = "true";
+    }
     const update = () => {
-      setTier(
-        mobileQuery.matches ? "mobile" : tabletQuery.matches ? "tablet" : "desktop",
-      );
+      const next = readBrowserTier(isMobileShell);
+      document.documentElement.dataset.spViewport = next;
+      setTier((prev) => (prev === next ? prev : next));
     };
     update();
-    mobileQuery.addEventListener?.("change", update);
-    tabletQuery.addEventListener?.("change", update);
+    const queries =
+      typeof window.matchMedia === "function"
+        ? [
+            window.matchMedia("(max-width: 768px)"),
+            window.matchMedia("(max-height: 540px) and (max-width: 1024px)"),
+            window.matchMedia("(max-height: 540px)"),
+            window.matchMedia("(max-width: 1023px)"),
+          ]
+        : [];
+    for (const mq of queries) mq.addEventListener?.("change", update);
+    window.addEventListener?.("resize", update);
     return () => {
-      mobileQuery.removeEventListener?.("change", update);
-      tabletQuery.removeEventListener?.("change", update);
+      for (const mq of queries) mq.removeEventListener?.("change", update);
+      window.removeEventListener?.("resize", update);
     };
-  }, []);
+  }, [isMobileShell]);
 
   return tier;
 }

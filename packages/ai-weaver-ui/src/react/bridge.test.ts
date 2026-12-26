@@ -21,6 +21,7 @@ import {
   createShellUiBridge,
   detectOperatorPlatform,
   formatHikooHomeDisplay,
+  isMobileCompactViewport,
   isOperatorMacPlatform,
   NodeScopedBridgeProvider,
   resolveViewportTier,
@@ -106,12 +107,73 @@ test("createShellUiBridge degrades cleanly when absent and strips Electron views
   assert.equal(remoteBridge.chooseDirectoryTarget, undefined);
 });
 
-test("resolveViewportTier maps mobile/tablet/desktop breakpoints", () => {
+test("resolveViewportTier maps mobile/tablet/desktop breakpoints and protects wide short desktop panes", () => {
+  // Single-arg backward compatibility
   assert.equal(resolveViewportTier(375), "mobile");
   assert.equal(resolveViewportTier(768), "mobile");
   assert.equal(resolveViewportTier(769), "tablet");
   assert.equal(resolveViewportTier(1023), "tablet");
   assert.equal(resolveViewportTier(1024), "desktop");
+
+  // Portrait & landscape phone (e.g. Redmi K60 Ultra 904x406dp, iPhone Pro Max 956x440dp)
+  assert.equal(isMobileCompactViewport(406, 904, false), true);
+  assert.equal(resolveViewportTier(406, 904, false), "mobile");
+  assert.equal(isMobileCompactViewport(904, 406, false), true);
+  assert.equal(resolveViewportTier(904, 406, false), "mobile");
+  assert.equal(resolveViewportTier(956, 440, false), "mobile");
+  assert.equal(resolveViewportTier(1024, 540, false), "mobile");
+
+  // 001 §4.2 mandatory negative case: desktop Electron pane shortened by terminal dock (1180x420) must stay desktop
+  assert.equal(isMobileCompactViewport(1180, 420, false), false);
+  assert.equal(resolveViewportTier(1180, 420, false), "desktop");
+  assert.equal(resolveViewportTier(1280, 800, false), "desktop");
+  assert.equal(resolveViewportTier(1440, 900, false), "desktop");
+  assert.equal(resolveViewportTier(900, 600, false), "tablet");
+
+  // Capacitor mobile shell honors short height even above 1024px width
+  assert.equal(isMobileCompactViewport(1180, 420, true), true);
+  assert.equal(resolveViewportTier(1180, 420, true), "mobile");
+});
+
+test("createNodeScopedBridge passes shell.setMobileDetailState and shell.mobileDetail.changed directly to host bridge", async () => {
+  const invoked: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const subscribedTopics: string[] = [];
+  const listeners = new Map<string, (payload: unknown) => void>();
+  const baseBridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+      invoked.push({ method, params });
+      return { active: true } as T;
+    },
+    onEvent: (topic, fn) => {
+      subscribedTopics.push(topic);
+      listeners.set(topic, fn);
+      return () => listeners.delete(topic);
+    },
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+  };
+  const target: RuntimeTargetSnapshot = {
+    kind: "remote",
+    hostId: "hk_host_remote",
+    hostAlias: "Remote",
+    platform: "linux",
+    status: "connected",
+  };
+  const { bridge: scoped } = createNodeScopedBridge(baseBridge, target);
+  await scoped.invoke("shell.setMobileDetailState", { active: true, pageId: "written-chat" });
+  assert.deepEqual(invoked, [
+    { method: "shell.setMobileDetailState", params: { active: true, pageId: "written-chat" } },
+  ]);
+
+  const received: unknown[] = [];
+  const unsub = scoped.onEvent("shell.mobileDetail.changed", (payload) => received.push(payload));
+  assert.deepEqual(subscribedTopics, ["shell.mobileDetail.changed"]);
+  listeners.get("shell.mobileDetail.changed")?.({ active: true, pageId: "written-chat" });
+  assert.deepEqual(received, [{ active: true, pageId: "written-chat" }]);
+  unsub();
 });
 
 test("formatVortexError maps standard VortexError codes, Zod issues, and domain overrides", () => {

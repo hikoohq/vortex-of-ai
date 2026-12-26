@@ -4,10 +4,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
-  SHELL_BACK_PHASES,
+  SHELL_BACK_PHASES, SHELL_MOBILE_DETAIL_CHANGED_EVENT,
   formatSecretaryNotificationBody, formatSecretaryNotificationTitle,
   isMarketBrowseMethod, isMarketScopedMethod, parseExternalHttpUrl, resolveQuickSwitchModifier, sanitizeUiPreferences, uiPreferencesEqual,
 } from "../dist/index.js";
+
+test("mobile detail state exposes the host event topic", () => {
+  assert.equal(SHELL_MOBILE_DETAIL_CHANGED_EVENT, "shell.mobileDetail.changed");
+});
 
 test("shell back phases are overlay and navigation in order", () => {
   assert.deepEqual(SHELL_BACK_PHASES, ["overlay", "navigation"]);

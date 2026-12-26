@@ -148,9 +148,14 @@ export interface ShellFocusPayload extends ShellNavigatePayload {
 
 export const HOST_MCP_STALE_EVENT = "hostMcp.stale.changed" as const;
 export const HOST_PREFERENCES_CHANGED_EVENT = "host.preferences.changed" as const;
+export const SHELL_MOBILE_DETAIL_CHANGED_EVENT = "shell.mobileDetail.changed" as const;
 export const MARKET_CATALOG_REFRESHED_EVENT = "market.catalog.refreshed" as const;
 export const SECRETARY_REPLY_COMPLETED_EVENT = "hikoo.as-ai-has-written.secretary.replyCompleted" as const;
 export const FEEDBACK_PREFILL_EVENT = "feedback.prefill" as const;
+
+export interface ShellMobileDetailState {
+  active: boolean;
+}
 
 function notificationLine(value: unknown): string {
   return typeof value === "string"

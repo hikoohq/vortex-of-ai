@@ -11,4 +11,7 @@
   if (initial.density === "compact" || initial.density === "comfortable") {
     root.dataset.spDensity = initial.density;
   }
+  if (initial.mobileShell === true) {
+    root.dataset.spMobileShell = "true";
+  }
 })();

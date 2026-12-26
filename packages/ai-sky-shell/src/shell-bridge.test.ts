@@ -10,7 +10,7 @@ import { RemoteThroneClient, type PluginInventory } from "@hikoo-core/ai-throne-
 import { generateMobileSigningKey, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import {
   callerKey, CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, SECRETARY_REPLY_COMPLETED_EVENT,
-  SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
+  SHELL_MOBILE_DETAIL_CHANGED_EVENT, SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
   VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences, unavailable,
   type BoundHostProfile, type RuntimeTargetSnapshot, type ShellRuntimeState,
   type EmbeddedViewBounds, type FeedbackDiagnostics, type FeedbackExportResult, type FeedbackPrefillPayload,
@@ -31,6 +31,8 @@ import { launchSkyShell } from "./shell.js";
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
 const official = "hikoo.path-of-ai";
 const community = "example.community";
+const mobileDetailMethod = "shell.setMobileDetailState";
+const mobileDetailEvent = SHELL_MOBILE_DETAIL_CHANGED_EVENT;
 
 function setEnv(t: TestContext, key: string, value?: string) {
   const before = process.env[key];
@@ -331,6 +333,116 @@ test("quickSwitchIndex travels through host navigation only as a chat digit", as
   await assert.rejects(host.invoke("shell.navigate", {
     pageId: "written-secretary", quickSwitchIndex: 1,
   }), { code: "INVALID_ARGUMENT" });
+});
+
+test("mobile detail state rejects callers outside an official embed in the main shell", async t => {
+  const f = await fixture(t);
+  const options = { electron: f.electron, throne: f.throne, userDataDir: f.root };
+  const shell = await launchSkyShell({ ...options, entry });
+  t.after(() => shell.close());
+  const popOut = await launchSkyShell({
+    ...options, entry: { ...entry, mode: "standalone", pluginId: official }, navigateHost: async () => {},
+  });
+  t.after(() => popOut.close());
+  const mainWindow = f.asWindow(shell.window);
+  const popOutWindow = f.asWindow(popOut.window);
+  const host = f.bridge(mainWindow);
+  assert.ok(host.views);
+  const writtenId = "hikoo.as-ai-has-written";
+  const written = await f.mount(shell, writtenId);
+  const callers = {
+    "embedded community plugin": await f.mount(shell, community),
+    "official pop-out": f.bridge(popOutWindow),
+    "official plugin embedded outside the main shell": await f.mount(popOut, writtenId),
+    "main host": host,
+  };
+  const events = () => mainWindow.webContents.sent.filter(([, topic]) => topic === mobileDetailEvent);
+  for (const [caller, bridge] of Object.entries(callers)) {
+    await assert.rejects(bridge.invoke(mobileDetailMethod, { active: true }), { code: "FORBIDDEN" }, caller);
+  }
+  assert.deepEqual(events(), []);
+
+  assert.deepEqual(await written.invoke(mobileDetailMethod, { active: true }), { active: true });
+  for (const [caller, bridge] of Object.entries(callers)) {
+    await assert.rejects(bridge.invoke(mobileDetailMethod, { active: false }), { code: "FORBIDDEN" }, caller);
+  }
+  assert.equal(popOutWindow.webContents.sent.some(([, topic]) => topic === mobileDetailEvent), false);
+  await host.views.dispose(community);
+  assert.deepEqual(events(), [[SKY_IPC.EVENT, mobileDetailEvent, { active: true }]]);
+  await host.views.dispose(writtenId);
+  assert.deepEqual(events(), [
+    [SKY_IPC.EVENT, mobileDetailEvent, { active: true }],
+    [SKY_IPC.EVENT, mobileDetailEvent, { active: false }],
+  ]);
+});
+
+test("mobile detail state requires a boolean and resets synchronously when the bookmark changes", async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  assert.ok(host.views);
+  const writtenId = "hikoo.as-ai-has-written";
+  const written = await f.mount(shell, writtenId);
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" });
+  const start = window.webContents.sent.length;
+  const events = () => window.webContents.sent.slice(start).filter(([, topic]) => topic === mobileDetailEvent);
+
+  assert.deepEqual(await written.invoke(mobileDetailMethod, { active: true }), { active: true });
+  for (const params of [{}, { active: "false" }, { active: 0 }, { active: null }]) {
+    await assert.rejects(written.invoke(mobileDetailMethod, params), { code: "INVALID_ARGUMENT" });
+  }
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" });
+  assert.deepEqual(events(), [[SKY_IPC.EVENT, mobileDetailEvent, { active: true }]]);
+
+  const switched = host.invoke("shell.setBookmarkPage", { pageId: "settings" });
+  const expected = [
+    [SKY_IPC.EVENT, mobileDetailEvent, { active: true }],
+    [SKY_IPC.EVENT, mobileDetailEvent, { active: false }],
+  ];
+  assert.deepEqual(events(), expected);
+  assert.equal(await switched, true);
+  await host.views.dispose(writtenId);
+  assert.deepEqual(events(), expected);
+});
+
+test("a pending mobile detail request cannot restore detail after a bookmark switch", { timeout: 3_000 }, async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const writtenId = "hikoo.as-ai-has-written";
+  const written = await f.mount(shell, writtenId);
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" });
+  let entered!: () => void, release!: () => void;
+  const lookup = new Promise<void>(resolve => { entered = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const getManifest = f.throne.getPluginManifest;
+  t.mock.method(f.throne, "getPluginManifest", async (id: string) => {
+    entered();
+    await resume;
+    return getManifest(id);
+  });
+  shell.emitEvent("throne.plugin.updated", { pluginId: writtenId });
+  const rejected = assert.rejects(written.invoke(mobileDetailMethod, { active: true }), { code: "FORBIDDEN" });
+  try {
+    await lookup;
+    await host.invoke("shell.setBookmarkPage", { pageId: "settings" });
+  } finally {
+    release();
+  }
+  await rejected;
+  const states = () => window.webContents.sent.filter(([, topic]) => topic === mobileDetailEvent).map(([, , state]) => state);
+  assert.deepEqual(states(), [{ active: false }, { active: false }]);
+
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" });
+  assert.deepEqual(await Promise.all([
+    written.invoke(mobileDetailMethod, { active: true }),
+    written.invoke(mobileDetailMethod, { active: false }),
+  ]), [{ active: true }, { active: false }]);
+  assert.deepEqual(states().slice(2), [{ active: false }, { active: true }, { active: false }]);
 });
 
 test("hidden workbench can read focus and show a bounded notification that restores its secretary", async t => {

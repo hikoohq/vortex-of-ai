@@ -12,6 +12,7 @@ import {
   FEEDBACK_PREFILL_EVENT,
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
+  SHELL_MOBILE_DETAIL_CHANGED_EVENT,
   type FeedbackOriginPageId,
   type FeedbackPrefillPayload,
   type HarnessAccountSummary,
@@ -41,6 +42,7 @@ import {
   SurfaceScopeProvider,
   dialogStack,
   formatVortexError,
+  isMobileCompactViewport,
   isSafeHttpsUrl,
   useOverlayFocusAndEscape,
   usePaperToast,
@@ -49,6 +51,7 @@ import {
   useUiEvent,
   useUiLocale,
   useUiPreferences,
+  useViewportTier,
   type ActionMenuItem,
   type HarnessEntry,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -258,6 +261,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const mobileDrawerOpenRef = useRef(mobileDrawerOpen);
   mobileDrawerOpenRef.current = mobileDrawerOpen;
+  const viewportTier = useViewportTier();
+  const isMobileCompact = viewportTier === "mobile";
+  const [mobileDetailState, setMobileDetailState] = useState<{ active: boolean; pageId?: string }>({
+    active: false,
+  });
   const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const resolvedTheme = useSyncExternalStore(subscribeTheme, getResolvedTheme, getResolvedTheme);
   const windowFrame: "book" | "borderless" =
@@ -1021,6 +1029,23 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           (!updateState.version || dismissedUpdateVersion !== updateState.version))),
   );
 
+  const effectiveMobileDetail = Boolean(
+    isMobileCompact &&
+      mobileDetailState.active &&
+      activePageId.startsWith("written-") &&
+      activePageId !== "written-usage" &&
+      (!mobileDetailState.pageId || mobileDetailState.pageId === activePageId) &&
+      !mobileDrawerOpen,
+  );
+
+  useLayoutEffect(() => {
+    if (typeof document === "undefined") return;
+    const workspace = document.getElementById("workspace");
+    if (workspace) {
+      workspace.dataset.mobileDetail = effectiveMobileDetail ? "true" : "false";
+    }
+  }, [effectiveMobileDetail]);
+
   const {
     embedErrors,
     staleViewIds,
@@ -1039,7 +1064,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     bridge,
     activePageRef,
     pendingFocusRef,
-    `${windowFrame}:${slots ? 1 : 0}:${updateBannerVisible ? 1 : 0}`,
+    `${windowFrame}:${slots ? 1 : 0}:${updateBannerVisible ? 1 : 0}:${effectiveMobileDetail ? 1 : 0}:${isMobileCompact ? 1 : 0}`,
     toolsRef,
     snapshotContextRef,
   );
@@ -1938,9 +1963,23 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (!payload || typeof payload !== "object") return;
     syncUpdateNotification(payload as ShellUpdateEventPayload);
   });
-  // Narrow-screen (<= 768px) bookmark navigation drawer lifecycle, inert guard & quick theme/locale controls
+  useUiEvent<{ active?: unknown; pageId?: unknown }>(SHELL_MOBILE_DETAIL_CHANGED_EVENT, (payload) => {
+    if (!payload || typeof payload !== "object" || typeof payload.active !== "boolean") return;
+    const active = payload.active;
+    const pageId = typeof payload.pageId === "string" && payload.pageId.trim() ? payload.pageId.trim() : undefined;
+    setMobileDetailState((prev) =>
+      prev.active === active && prev.pageId === pageId
+        ? prev
+        : { active, ...(pageId ? { pageId } : {}) },
+    );
+  });
+
+  // Mobile compact bookmark navigation drawer lifecycle, inert guard & quick theme/locale controls
   useEffect(() => {
     setMobileDrawerOpen(false);
+    if (!activePageId.startsWith("written-") || activePageId === "written-usage") {
+      setMobileDetailState((prev) => (prev.active ? { active: false } : prev));
+    }
   }, [activePageId]);
 
   // Register hierarchical host back handlers (overlay phase -> non-root bookmark navigation phase)
@@ -1986,21 +2025,20 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (scrim) scrim.dataset.open = mobileDrawerOpen ? "true" : "false";
     const syncRailInert = () => {
       if (!rail) return;
+      const isMobileShell =
+        shellCapabilities.container === "capacitor" ||
+        document.documentElement.dataset.spMobileShell === "true";
       const isNarrow =
-        typeof window !== "undefined" && typeof window.matchMedia === "function"
-          ? window.matchMedia("(max-width: 768px)").matches
-          : false;
+        typeof window !== "undefined"
+          ? isMobileCompactViewport(window.innerWidth, window.innerHeight, isMobileShell)
+          : isMobileCompact;
       const hiddenOffscreen = isNarrow && !mobileDrawerOpen;
       rail.inert = hiddenOffscreen;
       if (hiddenOffscreen) rail.setAttribute("aria-hidden", "true");
       else rail.removeAttribute("aria-hidden");
     };
     syncRailInert();
-    const mq =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(max-width: 768px)")
-        : null;
-    mq?.addEventListener?.("change", syncRailInert);
+    window.addEventListener?.("resize", syncRailInert);
 
     const drawerThemeIcon = document.getElementById("sky-drawer-theme-icon")?.querySelector("use");
     const drawerThemeLabel = document.getElementById("sky-drawer-theme-label");
@@ -2038,9 +2076,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       }
     }
     return () => {
-      mq?.removeEventListener?.("change", syncRailInert);
+      window.removeEventListener?.("resize", syncRailInert);
     };
-  }, [mobileDrawerOpen, locale, resolvedTheme, shellCapabilities.container, hideAll, syncActive]);
+  }, [mobileDrawerOpen, isMobileCompact, locale, resolvedTheme, shellCapabilities.container, hideAll, syncActive]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;

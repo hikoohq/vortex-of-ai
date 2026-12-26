@@ -34,6 +34,7 @@ import {
   resolveQuickSwitchModifier,
   SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_BOOKMARK_PAGE_IDS,
+  SHELL_MOBILE_DETAIL_CHANGED_EVENT,
   SHELL_NODE_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
   type MarketPage,
@@ -52,6 +53,7 @@ import {
   type ShellEntryConfig,
   type ShellFocusPayload,
   type ShellInvokeEnvelope,
+  type ShellMobileDetailState,
   type ShellNavigatePayload,
   type ShellNodeEvent,
   type UiPreferences,
@@ -499,6 +501,7 @@ export async function launchSkyShell(
   const pages = new Map<number, { id: string; version: string; mountKey: string; documentId: string; secretaryNotifyReady?: boolean }>();
   let hostDocument = randomUUID();
   let activeBookmark = "catalog", activeFeedbackPageId = "catalog", bookmarkRevision = 0;
+  let mobileDetailOwner: number | undefined;
   let preview: PreviewViewManager | undefined;
   let overlayViews: ShellOverlayViewsController | undefined;
   let quickFeedbackOpen = false;
@@ -516,6 +519,12 @@ export async function launchSkyShell(
     if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.EVENT, topic, payload);
     }
+  };
+  const setMobileDetailOwner = (webContentsId?: number): ShellMobileDetailState => {
+    mobileDetailOwner = webContentsId;
+    const state = { active: webContentsId !== undefined };
+    sendMainEvent(SHELL_MOBILE_DETAIL_CHANGED_EVENT, state);
+    return state;
   };
   const closeQuickFeedback = () => {
     pendingQuickFeedbackCapture = undefined;
@@ -705,6 +714,7 @@ export async function launchSkyShell(
 
   function watchPage(contents: Electron.WebContents, context: SkyInvokeContext) {
     const release = () => {
+      if (mobileDetailOwner === context.webContentsId) setMobileDetailOwner();
       preview?.releaseOwner(context.webContentsId);
       releaseScopedTerminals(context.webContentsId);
       if (terminalOverlayWindows.delete(context.webContentsId)) {
@@ -1668,6 +1678,15 @@ export async function launchSkyShell(
       if (hostRoute === "navigate") return navigateFromTool(params, invokeContext, overlayLayer);
       if (hostRoute === "focus") return focusTerminalFromTool(params);
       if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
+      if (hostRoute === "shell.setMobileDetailState") {
+        const { webContentsId } = invokeContext;
+        if (pendingRuntimeReset || !expectedPage || pages.get(webContentsId) !== expectedPage ||
+            requestBookmarkRevision !== bookmarkRevision) {
+          throw forbidden("Mobile detail state requires the current embedded plugin document.");
+        }
+        if (typeof params.active !== "boolean") throw invalidArgument("Expected a boolean active value.");
+        return setMobileDetailOwner(params.active ? webContentsId : undefined);
+      }
       if (hostRoute === "shell.windowFocusState" || hostRoute === "shell.nativeNotify" ||
           hostRoute === "shell.secretaryNotifyReady") {
         if (!expectedPage || pages.get(invokeContext.webContentsId) !== expectedPage)
@@ -1721,6 +1740,8 @@ export async function launchSkyShell(
         return delegate(coreMethod ? "vortex.core" : invokeContext.pluginId, coreMethod ?? method, params, invokeContext);
       }
     }
+    if (method === "shell.setMobileDetailState")
+      throw forbidden("Mobile detail state requires an official plugin embedded in the main shell.");
     if (method === "shell.secretaryNotifyReady")
       throw forbidden("Only the embedded workbench can handle secretary notifications.");
     if (method === "shell.windowFocusState" || method === "shell.nativeNotify")
@@ -1764,6 +1785,7 @@ export async function launchSkyShell(
         void overlayViews?.setMarketPublish({ open: false });
         activeBookmark = page as string;
         bookmarkRevision++;
+        setMobileDetailOwner();
       }
       return true;
     }

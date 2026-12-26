@@ -120,8 +120,10 @@ export function pluginHostRoute(
   { inMainShell, popOutWithHost, canReadIdentityReferences }: {
     inMainShell: boolean; popOutWithHost: boolean; canReadIdentityReferences: boolean;
   },
-): "navigate" | "focus" | "identityReferences" | "shell.windowFocusState" | "shell.nativeNotify" | "shell.secretaryNotifyReady" | undefined {
+): "navigate" | "focus" | "identityReferences" | "shell.windowFocusState" | "shell.nativeNotify" |
+   "shell.secretaryNotifyReady" | "shell.setMobileDetailState" | undefined {
   if (!isOfficialPluginId(pluginId)) return;
+  if (method === "shell.setMobileDetailState") return inMainShell && windowKind === "embedded" ? method : undefined;
   if (method === "shell.windowFocusState" || method === "shell.nativeNotify" || method === "shell.secretaryNotifyReady") {
     if (inMainShell && windowKind === "embedded" && pluginId === "hikoo.as-ai-has-written") return method;
     return;
