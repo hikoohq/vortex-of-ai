@@ -720,6 +720,18 @@ body {
   transform: none;
 }
 
+/* Fixed-width top-bar quota forecast slot (leftmost in #sky-utility-bar, preceding #catalog-return).
+ * Declared BEFORE narrow-viewport media queries so <=64rem / <=55rem cleanly yield. */
+.sky-quota-forecast-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.sky-quota-forecast-slot:empty {
+  display: none;
+}
+
 /* Desktop (>55rem) top-bar button spacing, strictly isolated from <=55rem narrow rules */
 @media (min-width: 55.01rem) {
   :root:not([data-sp-frame="borderless"]) .sky-utility-bar {
@@ -794,6 +806,38 @@ body {
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 49rem);
   }
+
+  /* Reserve 220px + gap for the fixed-width top-bar quota burn forecast capsule */
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 47.5rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 49.5rem);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 52rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 52.5rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+    max-width: calc(100% - 49.5rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast) .sp-window-title {
+    max-width: calc(100% - 51rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 54rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 54.5rem);
+  }
+}
+
+@media (max-width: 64rem) {
+  .sky-quota-forecast-slot {
+    display: none;
+  }
 }
 
 @media (max-width: 70rem) {
@@ -827,6 +871,10 @@ body {
   :root:not([data-sp-frame="borderless"]) .sky-utility-btn {
     min-height: 24px;
   }
+  :root:not([data-sp-frame="borderless"]) .sp-qf-capsule {
+    min-height: 24px;
+    height: 24px;
+  }
   :root:not([data-sp-frame="borderless"]) .sky-update-pill {
     min-height: 24px;
     padding: 0 9px;
@@ -841,6 +889,9 @@ body {
 }
 
 @media (max-width: 55rem) {
+  .sky-quota-forecast-slot {
+    display: none;
+  }
   .workspace { --sky-bar-right: max(10px, calc(var(--book-end) - var(--frame-edge) + 6px)); }
   .sky-utility-bar {
     top: max(8px, calc((var(--book-top) - var(--frame-edge)) / 2 - 14px));

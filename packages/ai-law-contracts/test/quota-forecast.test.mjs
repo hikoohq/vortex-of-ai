@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  computeQuotaLinearForecast, DEFAULT_QUOTA_FORECAST_LOOKBACK, formatQuotaForecastDuration, formatQuotaLinearBurnRate,
+  projectQuotaForBuckets, quotaWindowSeriesKey, QUOTA_BALANCE_SERIES_KEY, QUOTA_FORECAST_LOOKBACK_MS, QUOTA_FORECAST_LOOKBACKS,
+  QUOTA_SAMPLE_BUCKET_MS, QUOTA_SAMPLE_MAX_POINTS, QUOTA_SAMPLE_RETENTION_MS, recordQuotaSnapshotSamples,
+  sanitizeQuotaSampleHistory, sanitizeUiPreferences, uiPreferencesEqual,
+} from "../dist/index.js";
+
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+const now = Date.UTC(2026, 10, 1);
+const iso = time => new Date(time).toISOString();
+const snapshot = (t, windows, values = {}) => ({
+  scope: "harness", scopeId: "local", state: "ok", source: "harness-event", checkedAt: iso(t), windows, ...values,
+});
+const periodic = (usedPercent, values = {}) => ({ key: "5h", usedPercent, ...values });
+const points = (values, kind = "percent") => ({ kind, points: values.map(([t, v]) => ({ t, v })) });
+const forecast = (series, values = {}) => computeQuotaLinearForecast({ series, lookback: "1h", nowMs: now, ...values });
+
+test("linear forecast uses only the measured endpoints in each of the seven lookbacks", () => {
+  const series = points([
+    [now - 25 * hour, 0],
+    ...[...QUOTA_FORECAST_LOOKBACKS].reverse().map(option => {
+      const span = QUOTA_FORECAST_LOOKBACK_MS[option];
+      return [now - span, 60 - span / hour];
+    }),
+    [now - minute, 99],
+    [now, 60],
+    [now + minute, 98],
+  ]);
+  for (const lookback of QUOTA_FORECAST_LOOKBACKS) {
+    const calculated = forecast(series, { lookback, currentUsedPercent: 60 });
+    assert.equal(calculated.ratePerHour, 1, lookback);
+    assert.equal(calculated.etaMs, 40 * hour, lookback);
+    assert.equal(calculated.spanMs, QUOTA_FORECAST_LOOKBACK_MS[lookback], lookback);
+  }
+  const balance = forecast({ ...points([[now - hour, 60], [now - minute, 10], [now, 50]], "balance"), unit: "usd" });
+  assert.equal(balance.rateText, "$10/H");
+  assert.equal(balance.etaText, "5H");
+});
+
+test("forecasts distinguish absent measurements, zero burn, depletion, and elapsed cycles", () => {
+  for (const series of [undefined, points([]), points([[now, 20]]), points([[now - 59_000, 10], [now, 20]])]) {
+    const result = forecast(series);
+    assert.deepEqual([result.status, result.rateText, result.etaText], ["insufficient-samples", "--", "--"]);
+  }
+  const zero = forecast(points([[now - minute, 0], [now, 0]]), { currentUsedPercent: 0 });
+  assert.deepEqual([zero.status, zero.rateText, zero.etaText], ["zero-burn", "0%/H", "--"]);
+  const exhausted = forecast(points([[now - minute, 99], [now, 100]]));
+  assert.deepEqual([exhausted.status, exhausted.rateText, exhausted.etaText], ["exhausted", "60%/H", "0M"]);
+  assert.equal(forecast(undefined, { currentRemaining: 0 }).etaText, "0M");
+  assert.equal(forecast(undefined, { exhausted: true }).etaText, "0M");
+  assert.equal(forecast(undefined, { exhausted: true, resetElapsed: true }).etaText, "--");
+  assert.equal(forecast({ ...points([[now - minute, 99], [now, 100]]), resetsAt: iso(now) }).status, "reset-elapsed");
+});
+
+test("durations remain concrete past reset and round across unit boundaries", () => {
+  const resetsAt = iso(now + hour);
+  const series = { ...points([[now - hour, 98.5], [now, 98.5 + 1 / 225]]), resetsAt };
+  assert.equal(forecast(series).etaText, "14D");
+  assert.equal(forecast({ ...points([[now - hour, 0], [now, 0.001]]), resetsAt }).etaText, ">99D");
+  for (const [ms, text] of [
+    [undefined, "--"], [null, "--"], [NaN, "--"], [-1, "--"], [0, "0M"], [1, "1M"], [45 * minute, "45M"],
+    [59.5 * minute, "1H"], [4.2 * hour, "4.2H"], [9.99 * hour, "10H"], [18 * hour, "18H"], [23.6 * hour, "1D"],
+    [2.3 * day, "2.3D"], [9.99 * day, "10D"], [99 * day, "99D"], [99 * day + 1, ">99D"],
+  ]) assert.equal(formatQuotaForecastDuration(ms), text);
+  assert.equal(formatQuotaLinearBurnRate(0.45, "percent"), "0.45%/H");
+  assert.equal(formatQuotaLinearBurnRate(0, "balance", "cny"), "¥0/H");
+});
+
+test("observations start fresh when a cycle advances, elapses, drops, or is topped up", () => {
+  const start = now - 2 * minute;
+  const end = now - minute;
+  const nearReset = iso(now + hour);
+  for (const [before, after] of [
+    [periodic(30, { resetsAt: nearReset }), periodic(35, { resetsAt: iso(now + hour + 5 * minute + 1) })],
+    [periodic(30, { resetsAt: iso(end) }), periodic(35)],
+    [periodic(30), periodic(28.9)],
+    [periodic(0.5), periodic(0)],
+  ]) {
+    const first = recordQuotaSnapshotSamples(undefined, snapshot(start, [before]), now);
+    const next = recordQuotaSnapshotSamples(first, snapshot(end, [after]), now);
+    assert.deepEqual(next["5h"].points, [{ t: end, v: after.usedPercent }]);
+    assert.equal(forecast(next["5h"]).etaText, "--");
+  }
+  const first = recordQuotaSnapshotSamples(undefined, snapshot(start, [periodic(30, { resetsAt: nearReset })]), now);
+  const during = recordQuotaSnapshotSamples(first, snapshot(end, [
+    periodic(29, { resetsAt: iso(now + hour + 5 * minute) }),
+  ]), now);
+  assert.equal(during["5h"].points.length, 2);
+  assert.equal(forecast(during["5h"]).status, "zero-burn");
+
+  const balance = recordQuotaSnapshotSamples(undefined, snapshot(start, [], { remaining: 20, unit: "usd" }), now);
+  const toppedUp = recordQuotaSnapshotSamples(balance, snapshot(end, [], { remaining: 30, unit: "usd" }), now);
+  assert.deepEqual(toppedUp[QUOTA_BALANCE_SERIES_KEY].points, [{ t: end, v: 30 }]);
+});
+
+test("sampling uses measured window times, ignores invalid reports and filters projected buckets", () => {
+  const start = now - minute;
+  const gemini = periodic(10, { bucket: "gemini" });
+  const other = periodic(40, { bucket: "3p" });
+  const initial = recordQuotaSnapshotSamples(undefined, snapshot(start, [gemini, other]), now);
+  const update = snapshot(now, [{ ...gemini, usedPercent: 20 }, other]);
+  const sampleHistory = recordQuotaSnapshotSamples(initial, update, now, win => win === other ? start : update.checkedAt);
+  assert.equal(quotaWindowSeriesKey({ key: "5h", bucket: " gemini " }), "gemini:5h");
+  assert.deepEqual(sampleHistory["gemini:5h"].points, [{ t: start, v: 10 }, { t: now, v: 20 }]);
+  assert.deepEqual(sampleHistory["3p:5h"].points, [{ t: start, v: 40 }]);
+  const projected = projectQuotaForBuckets({ ...update, sampleHistory }, ["gemini"]);
+  assert.deepEqual(projected.sampleHistory, { "gemini:5h": sampleHistory["gemini:5h"] });
+  const legacy = projectQuotaForBuckets({ ...update, sampleHistory: { "5h": initial["gemini:5h"] } }, ["gemini"]);
+  assert.deepEqual(legacy.sampleHistory, { "5h": initial["gemini:5h"] });
+  assert.equal(projectQuotaForBuckets({ ...update, windows: [gemini], sampleHistory }, ["gemini"]).sampleHistory["3p:5h"], undefined);
+
+  for (const values of [{ errorKind: "transient" }, { stale: true }, { state: "unknown" }, { state: "unsupported" },
+    { source: "runtime-error", state: "exhausted" }]) {
+    assert.deepEqual(recordQuotaSnapshotSamples(initial, snapshot(now, [gemini], values), now), initial);
+  }
+  const valid = recordQuotaSnapshotSamples(undefined, snapshot(now, [
+    { key: "rpm", windowMinutes: 1, usedPercent: 30 }, { key: "7d", remaining: 50, limit: 200 },
+  ]), now);
+  assert.deepEqual(Object.keys(valid), ["7d"]);
+  assert.deepEqual(valid["7d"].points, [{ t: now, v: 75 }]);
+});
+
+test("only bursts under 30 seconds coalesce, and retention and the hard limit are enforced", () => {
+  assert.equal(QUOTA_SAMPLE_BUCKET_MS, 30_000);
+  assert.equal(QUOTA_SAMPLE_MAX_POINTS, 2048);
+  const start = now - 4 * minute;
+  let history;
+  for (const [time, value] of [[0, 0], [10_000, 1], [29_999, 2], [30_000, 3], [29_000, 80], [30_000, 4], [60_000, 5]]) {
+    history = recordQuotaSnapshotSamples(history, snapshot(start + time, [periodic(value)]), now);
+  }
+  assert.deepEqual(history["5h"].points, [
+    { t: start, v: 0 }, { t: start + 29_999, v: 2 }, { t: start + 30_000, v: 4 }, { t: start + minute, v: 5 },
+  ]);
+
+  for (const interval of [minute, 5 * minute]) {
+    let regular;
+    for (let t = now - QUOTA_SAMPLE_RETENTION_MS; t <= now; t += interval) {
+      regular = recordQuotaSnapshotSamples(regular, snapshot(t, [periodic(0)]), now);
+    }
+    assert.equal(regular["5h"].points.length, QUOTA_SAMPLE_RETENTION_MS / interval + 1);
+    assert.equal(regular["5h"].points[0].t, now - QUOTA_SAMPLE_RETENTION_MS);
+  }
+  let frequent;
+  for (let t = now - QUOTA_SAMPLE_RETENTION_MS; t <= now; t += QUOTA_SAMPLE_BUCKET_MS) {
+    frequent = recordQuotaSnapshotSamples(frequent, snapshot(t, [periodic(0)]), now);
+  }
+  assert.equal(frequent["5h"].points.length, QUOTA_SAMPLE_MAX_POINTS);
+  assert.equal(frequent["5h"].points[0].t, now - (QUOTA_SAMPLE_MAX_POINTS - 1) * QUOTA_SAMPLE_BUCKET_MS);
+
+  const restored = sanitizeQuotaSampleHistory({
+    "5h": { kind: "percent", unit: "invalid", resetsAt: "invalid", points: [
+      { t: now, v: 20 }, { t: now - minute, v: 10 }, { t: now, v: 21 }, { t: now, v: Infinity },
+      { t: now - QUOTA_SAMPLE_RETENTION_MS - 1, v: 5 },
+    ] },
+    "7d": { kind: "percent", points: [{ t: now - QUOTA_SAMPLE_RETENTION_MS - 1, v: 5 }] },
+  }, now);
+  assert.deepEqual(restored, { "5h": points([[now - minute, 10], [now, 21]]) });
+  const past = { "5h": points([[start, 10]]) };
+  assert.equal(recordQuotaSnapshotSamples(past, snapshot(start, []), now + QUOTA_SAMPLE_RETENTION_MS), undefined);
+});
+
+test("forecast preferences preserve explicit false and support clearing a pinned item over JSON", () => {
+  const defaults = sanitizeUiPreferences(undefined);
+  assert.deepEqual([
+    defaults.quotaForecastLookback, defaults.quotaForecastCapsuleVisible, defaults.quotaForecastWindowPolicy,
+    defaults.quotaForecastPinnedItemId, defaults.quotaForecastDisabledItemIds,
+  ], [DEFAULT_QUOTA_FORECAST_LOOKBACK, true, "auto", undefined, []]);
+  const saved = sanitizeUiPreferences({
+    quotaForecastLookback: "24h", quotaForecastCapsuleVisible: false, quotaForecastWindowPolicy: "7d",
+    quotaForecastPinnedItemId: " item ", quotaForecastDisabledItemIds: [" a ", "", true, "a", "b", "c\n", "d".repeat(201)],
+  });
+  assert.deepEqual([
+    saved.quotaForecastLookback, saved.quotaForecastCapsuleVisible, saved.quotaForecastWindowPolicy,
+    saved.quotaForecastPinnedItemId, saved.quotaForecastDisabledItemIds,
+  ], ["24h", false, "7d", "item", ["a", "b"]]);
+  assert(uiPreferencesEqual(saved, sanitizeUiPreferences({ quotaForecastDisabledItemIds: ["a", "b"], quotaForecastLookback: "5h" }, saved)));
+  for (const patch of [
+    { quotaForecastLookback: "12h" }, { quotaForecastCapsuleVisible: true }, { quotaForecastWindowPolicy: "auto" },
+    { quotaForecastPinnedItemId: "a" }, { quotaForecastDisabledItemIds: ["b", "a"] },
+  ]) assert(!uiPreferencesEqual(saved, sanitizeUiPreferences(patch, saved)));
+  for (const value of [undefined, null, "", " "]) {
+    const cleared = sanitizeUiPreferences({ quotaForecastPinnedItemId: value }, saved);
+    assert.equal(cleared.quotaForecastPinnedItemId, undefined);
+    assert(!uiPreferencesEqual(saved, cleared));
+  }
+  const ids = Array.from({ length: 201 }, (_, index) => String(index));
+  assert.deepEqual(sanitizeUiPreferences({ quotaForecastDisabledItemIds: ids }).quotaForecastDisabledItemIds, ids.slice(0, 200));
+});

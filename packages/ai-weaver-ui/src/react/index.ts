@@ -55,6 +55,7 @@ export * from "./quick-derive-identity-dialog.js";
 export * from "./quota-window-labels.js";
 export * from "./quota-display.js";
 export * from "./quota-components/index.js";
+export * from "./quota-forecast/index.js";
 export * from "./account-auth-dialog.js";
 export * from "./account-display.js";
 export * from "./harness-accounts-panel.js";

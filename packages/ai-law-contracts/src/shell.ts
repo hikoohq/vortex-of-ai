@@ -1,6 +1,10 @@
 import { invalidArgument } from "./errors.js";
 import { isValidPluginId } from "./plugin.js";
 import type { ScenarioRef } from "./platform.js";
+import {
+  DEFAULT_QUOTA_FORECAST_LOOKBACK, isQuotaForecastLookback, isQuotaForecastWindowPolicy,
+  type QuotaForecastLookback, type QuotaForecastWindowPolicy,
+} from "./quota-forecast.js";
 import { EXTERNAL_TERMINAL_APP_IDS, type DefaultTerminalApp } from "./terminal.js";
 
 export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
@@ -170,6 +174,11 @@ export interface UiPreferences {
   showCommunityExecutablePlugins?: boolean;
   externalMcpEnabled?: boolean;
   quotaAutoRefresh?: boolean;
+  quotaForecastLookback?: QuotaForecastLookback;
+  quotaForecastCapsuleVisible?: boolean;
+  quotaForecastWindowPolicy?: QuotaForecastWindowPolicy;
+  quotaForecastPinnedItemId?: string;
+  quotaForecastDisabledItemIds?: string[];
   /**
    * Whether installing market content sends the anonymous install count (the item ID only). On unless
    * set to false; `HIKOO_DISABLE_INSTALL_PING=1` also turns it off.
@@ -207,6 +216,10 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   showCommunityExecutablePlugins: false,
   externalMcpEnabled: false,
   quotaAutoRefresh: true,
+  quotaForecastLookback: DEFAULT_QUOTA_FORECAST_LOOKBACK,
+  quotaForecastCapsuleVisible: true,
+  quotaForecastWindowPolicy: "auto",
+  quotaForecastDisabledItemIds: [],
   marketInstallPing: true,
   confirmBeforeSave: false,
   feedbackOrb: true,
@@ -229,6 +242,22 @@ export function resolveQuickSwitchModifier(
   if (preference === "off") return null;
   if (preference === "alt" || preference === "ctrl") return preference;
   return isMac ? "meta" : "ctrl";
+}
+
+function sanitizeQuotaForecastItemId(value: unknown): string | undefined {
+  if (typeof value !== "string" || /\p{Cc}/u.test(value)) return;
+  const id = value.trim();
+  if (id.length > 0 && id.length <= 200) return id;
+}
+
+function sanitizeQuotaForecastDisabledIds(values: readonly unknown[]): string[] {
+  const ids = new Set<string>();
+  for (const value of values) {
+    const id = sanitizeQuotaForecastItemId(value);
+    if (id) ids.add(id);
+    if (ids.size === 200) break;
+  }
+  return [...ids];
 }
 
 export function sanitizeUiPreferences(
@@ -297,6 +326,22 @@ export function sanitizeUiPreferences(
   const quotaAutoRefresh = typeof input?.quotaAutoRefresh === "boolean"
     ? input.quotaAutoRefresh
     : base.quotaAutoRefresh !== false;
+  const quotaForecastLookback = isQuotaForecastLookback(input?.quotaForecastLookback)
+    ? input.quotaForecastLookback : base.quotaForecastLookback ?? DEFAULT_QUOTA_FORECAST_LOOKBACK;
+  const quotaForecastCapsuleVisible = typeof input?.quotaForecastCapsuleVisible === "boolean"
+    ? input.quotaForecastCapsuleVisible : base.quotaForecastCapsuleVisible !== false;
+  const quotaForecastWindowPolicy = isQuotaForecastWindowPolicy(input?.quotaForecastWindowPolicy)
+    ? input.quotaForecastWindowPolicy : base.quotaForecastWindowPolicy ?? "auto";
+  const pin = input?.quotaForecastPinnedItemId;
+  let quotaForecastPinnedItemId = base.quotaForecastPinnedItemId;
+  if (input && Object.hasOwn(input, "quotaForecastPinnedItemId")) {
+    quotaForecastPinnedItemId = pin == null || (typeof pin === "string" && !pin.trim())
+      ? undefined : sanitizeQuotaForecastItemId(pin) ?? quotaForecastPinnedItemId;
+  }
+  const disabledIds = input?.quotaForecastDisabledItemIds;
+  const quotaForecastDisabledItemIds = Array.isArray(disabledIds)
+    ? sanitizeQuotaForecastDisabledIds(disabledIds)
+    : [...(base.quotaForecastDisabledItemIds ?? [])];
   const marketInstallPing = typeof input?.marketInstallPing === "boolean"
     ? input.marketInstallPing
     : base.marketInstallPing !== false;
@@ -325,6 +370,8 @@ export function sanitizeUiPreferences(
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
     externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
+    quotaForecastLookback, quotaForecastCapsuleVisible, quotaForecastWindowPolicy, quotaForecastDisabledItemIds,
+    ...(quotaForecastPinnedItemId !== undefined && { quotaForecastPinnedItemId }),
     ...(lastPageId ? { lastPageId } : {}),
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
@@ -332,6 +379,8 @@ export function sanitizeUiPreferences(
 }
 
 export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
+  const aDisabledIds = a.quotaForecastDisabledItemIds ?? [];
+  const bDisabledIds = b.quotaForecastDisabledItemIds ?? [];
   return a.locale === b.locale && a.theme === b.theme && a.density === b.density &&
     a.motion === b.motion && a.sound === b.sound && a.startupLanding === b.startupLanding &&
     a.secretaryCompleteSound === b.secretaryCompleteSound &&
@@ -347,6 +396,11 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
     a.externalMcpEnabled === b.externalMcpEnabled &&
     a.quotaAutoRefresh === b.quotaAutoRefresh &&
+    a.quotaForecastLookback === b.quotaForecastLookback &&
+    a.quotaForecastCapsuleVisible === b.quotaForecastCapsuleVisible &&
+    a.quotaForecastWindowPolicy === b.quotaForecastWindowPolicy &&
+    a.quotaForecastPinnedItemId === b.quotaForecastPinnedItemId &&
+    aDisabledIds.length === bDisabledIds.length && aDisabledIds.every((id, index) => id === bDisabledIds[index]) &&
     a.marketInstallPing === b.marketInstallPing &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&

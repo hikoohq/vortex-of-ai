@@ -4,7 +4,9 @@ import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
   accountQuotaUsesSharedBaseline, busy, canKeepQuotaLowState, canUsePaidQuotaFallback, classifyQuotaState, isPeriodicQuotaWindow, isQuotaWindowShortLabel, isRuntimeQuotaCooldown,
-  isValidAccountFingerprint, isValidQuotaBucket, primaryQuotaWindowKey, projectQuotaSnapshot, quotaScopeKey, quotaWindowResetAt, runtimeQuotaCooldownEndsAt,
+  isValidAccountFingerprint, isValidQuotaBucket, primaryQuotaWindowKey, projectQuotaSnapshot, quotaScopeKey, quotaWindowResetAt,
+  MIN_QUOTA_FORECAST_SPAN_MS, QUOTA_BALANCE_SERIES_KEY, QUOTA_SAMPLE_RETENTION_MS,
+  recordQuotaSnapshotSamples, runtimeQuotaCooldownEndsAt, sanitizeQuotaSampleHistory,
   type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaWindow, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { readJsonFile, redactLogText, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -45,6 +47,7 @@ const snapshotSchema = z.object({
   paidCreditsAvailable: z.literal(true).optional(),
   paidCreditsFallback: z.boolean().optional(),
   accountFingerprint: z.string().refine(isValidAccountFingerprint).optional(),
+  sampleHistory: z.unknown().optional(),
   burnRate: z.object({ windowKey: windowKey.optional(), percentPerHour: z.number().positive(),
     projectedExhaustedAt: timestamp.optional(), confidence: z.enum(["medium", "high"]) }).optional(),
   balanceBreakdown: z.array(z.object({ label, amount: z.number(), unit,
@@ -60,13 +63,13 @@ function preserveWindowReset(window: QuotaWindow, snapshot: UnifiedQuotaSnapshot
   return Number.isNaN(reset.getTime()) ? window : { ...window, resetsAt: reset.toISOString() };
 }
 
-function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, restoring = false) {
+function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, restoreTime?: number) {
   const parsed = snapshotSchema.safeParse(input);
   if (!parsed.success) return null;
-  const { state, message, windows: reported, ...snapshot } = parsed.data;
+  const { state, message, windows: reported, sampleHistory: rawHistory, ...snapshot } = parsed.data;
   const windows = reported?.map(({ observedAt, ...window }) => {
-    const sampledAt = restoring && observedAt && observedAt < snapshot.checkedAt ? observedAt : snapshot.checkedAt;
-    const restored = sampledAt === snapshot.checkedAt ? window : preserveWindowReset(window, parsed.data, sampledAt);
+    const sampledAt = restoreTime !== undefined && observedAt && observedAt < snapshot.checkedAt ? observedAt : snapshot.checkedAt;
+    const restored = sampledAt === snapshot.checkedAt ? window : preserveWindowReset(window, { ...snapshot, state }, sampledAt);
     windowTimes.set(restored, sampledAt);
     return restored;
   });
@@ -81,13 +84,32 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
     else delete snapshot.paidCreditsFallback;
   }
   const safeMessage = message && Array.from(redactLogText(message).replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim()).slice(0, 160).join("");
+  const sampleHistory = restoreTime === undefined ? undefined : sanitizeQuotaSampleHistory(rawHistory, restoreTime);
   return { ...snapshot,
     state: useSharedBaseline ? snapshot.paidCreditsFallback ? "low" : classified : keepState ? state : classified,
     ...(windows?.length && { windows }), ...(safeMessage && { message: safeMessage }),
+    ...(sampleHistory && { sampleHistory }),
   };
 }
 
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
+
+function projectSampleHistory(snapshot: UnifiedQuotaSnapshot, now: number): UnifiedQuotaSnapshot {
+  if (!snapshot.sampleHistory) return snapshot;
+  const entries = Object.entries(snapshot.sampleHistory);
+  const cutoff = now - QUOTA_SAMPLE_RETENTION_MS;
+  const visible = entries.flatMap(([key, series]) => {
+    const index = series.points.findIndex(point => point.t >= cutoff);
+    if (index < 0) return [];
+    // Standalone balances keep the existing response shape until there is a measurable interval.
+    if (key === QUOTA_BALANCE_SERIES_KEY && series.points.at(-1)!.t - series.points[index].t < MIN_QUOTA_FORECAST_SPAN_MS) return [];
+    const kept = index === 0 ? series : { ...series, points: series.points.slice(index) };
+    return [[key, kept] as const];
+  });
+  if (visible.length === entries.length && visible.every(([, series], index) => series === entries[index][1])) return snapshot;
+  const { sampleHistory: _history, ...quota } = snapshot;
+  return visible.length ? { ...quota, sampleHistory: Object.fromEntries(visible) } : quota;
+}
 
 export function isActiveRuntimeQuotaCooldown(snapshot: UnifiedQuotaSnapshot, now: number): boolean {
   if (snapshot.runtimeErrorBuckets?.length) return Boolean(projectQuotaSnapshot(snapshot, now).runtimeErrorBuckets?.length);
@@ -227,14 +249,20 @@ export class QuotaStore {
     for (const [id, at] of Object.entries(cache.data.invalidatedAt ?? {})) {
       if (at > (this.invalidatedAt.get(id) ?? -Infinity)) this.invalidatedAt.set(id, at);
     }
+    const now = this.now();
     for (const value of cache.data.items) {
-      const snapshot = sanitize(value, this.windowTimes, true);
+      const snapshot = sanitize(value, this.windowTimes, now);
       if (!snapshot || !this.isAfterInvalidation(snapshot.scope, snapshot.scopeId, snapshot)) continue;
       delete snapshot.message;
       const id = key(snapshot.scope, snapshot.scopeId, snapshot.bucket);
       const cooldown = this.runtimeCooldowns.get(id);
       const previous = isUnscopedCooldown(snapshot) ? cooldown : this.items.get(id);
-      if (canReplaceObservation(previous, snapshot, cooldown, this.now())) {
+      if (canReplaceObservation(previous, snapshot, cooldown, now)) {
+        if (!snapshot.sampleHistory) {
+          const sampleHistory = recordQuotaSnapshotSamples(undefined, snapshot, now,
+            win => this.windowTimes.get(win) ?? snapshot.checkedAt);
+          if (sampleHistory) snapshot.sampleHistory = sampleHistory;
+        }
         this.setObservation(id, snapshot, true);
         this.lastEmittedAt.set(id, Date.parse(snapshot.checkedAt));
         this.lastEmittedSnapshot.set(id, snapshot);
@@ -281,7 +309,7 @@ export class QuotaStore {
         if (latest && this.lastEmittedSnapshot.get(id) !== latest) {
           this.emitPersisted(scope, scopeId, latest);
         }
-        return { snapshot: this.get(scope, scopeId, bucket), observation: latest ?? result.observation };
+        return { snapshot: this.get(scope, scopeId, bucket), observation: latest ? projectSampleHistory(latest, this.now()) : result.observation };
       }
       // The automatic flight is closed before its manual waiters start a shared retry.
       return this.refresh(scope, scopeId, read, bucket);
@@ -320,7 +348,8 @@ export class QuotaStore {
           this.emitPersisted(scope, scopeId, observation);
         }
         flight.completed = current();
-        return { snapshot: this.get(scope, scopeId, bucket), observation: flight.completed ? observation : undefined };
+        return { snapshot: this.get(scope, scopeId, bucket),
+          observation: flight.completed && observation ? projectSampleHistory(observation, this.now()) : undefined };
       } finally {
         if (current()) this.flights.delete(id);
       }
@@ -348,6 +377,14 @@ export class QuotaStore {
       !base.errorKind && !base.stale ? base : undefined;
     const snapshot = !globalLimit && !report.errorKind && updatedWindowBucket !== undefined && (mergeBase || scopedLimit)
       ? mergeWindowUpdate(report, mergeBase, updatedWindowBucket, now, this.windowTimes) : report;
+    if (!globalLimit) {
+      const history = base?.accountFingerprint === report.accountFingerprint && report.errorKind !== "auth" && report.errorKind !== "retired"
+        ? base?.sampleHistory : undefined;
+      const observed = scopedLimit ? report : partial && mergeBase ? { ...snapshot, remaining: undefined } : snapshot;
+      const sampleHistory = recordQuotaSnapshotSamples(history, observed, now,
+        win => this.windowTimes.get(win) ?? snapshot.checkedAt);
+      if (sampleHistory) snapshot.sampleHistory = sampleHistory;
+    }
     const previous = globalLimit ? cooldown : base;
     const keepCooldown = partial || report.errorKind === "auth";
     if (previous && isDeepStrictEqual(previous, snapshot) && (!cooldown || globalLimit || keepCooldown)) {
@@ -361,8 +398,8 @@ export class QuotaStore {
     this.setObservation(id, snapshot, keepCooldown);
     if (!scopedLimit && previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
       isSuccessfulQuotaRead(previous) && isSuccessfulQuotaRead(snapshot)) this.emitTransitions(previous, snapshot);
-    const { checkedAt: _checkedAt, ...payload } = snapshot;
-    const { checkedAt: _previousCheckedAt, ...previousPayload } = previous ?? {};
+    const { checkedAt: _checkedAt, sampleHistory: _sampleHistory, ...payload } = snapshot;
+    const { checkedAt: _previousCheckedAt, sampleHistory: _previousHistory, ...previousPayload } = previous ?? {};
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
     const checkedAtAdvanced = !previous || Date.parse(snapshot.checkedAt) > Date.parse(previous.checkedAt);
     const manualFreshEmit = Boolean(options?.forceEmit && checkedAtAdvanced && isSuccessfulQuotaRead(snapshot));
@@ -452,7 +489,7 @@ export class QuotaStore {
   get(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string): UnifiedQuotaSnapshot | null {
     const now = Date.now();
     const snapshot = this.getObservation(scope, scopeId, bucket, expectedFingerprint, now);
-    return snapshot && projectQuotaSnapshot(snapshot, now);
+    return snapshot && projectSampleHistory(projectQuotaSnapshot(snapshot, now), this.now());
   }
 
   getObservation(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string, now = Date.now()): UnifiedQuotaSnapshot | null {

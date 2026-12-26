@@ -23,11 +23,48 @@ import { pluginPage, type SkyThrone } from "./plugin-page.js";
 import { registerStaticProtocol } from "./protocol.js";
 import { PreferencesStore } from "./preferences.js";
 import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
-import { launchSkyShell } from "./shell.js";
+import { canMainWindowReceiveEvent, launchSkyShell } from "./shell.js";
 
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
 const official = "hikoo.path-of-ai";
 const community = "example.community";
+
+test("the main shell accepts quota changes only from the Gate plugin owner", () => {
+  const topic = "hikoo.gate-of-ai.quota.changed";
+  const gate = "hikoo.gate-of-ai";
+  const owner = callerKey({ callerKind: "plugin", callerId: gate });
+  assert.equal(canMainWindowReceiveEvent(topic, owner, false), true);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, true, gate), true);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, true), false);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, false, official), false);
+  assert.equal(canMainWindowReceiveEvent(topic, undefined, false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "host:host", false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "plugin:example.community", false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "plugin:hikoo.gate-of-ai-copy", false), false);
+  assert.equal(canMainWindowReceiveEvent("hikoo.gate-of-ai.other.changed", owner, false), false);
+});
+
+test("forecast preferences persist under desktop and serialize consecutive patches", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-forecast-preferences-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const filePath = join(root, "desktop", "ui-preferences.json");
+  await mkdir(join(root, "desktop"));
+  await writeFile(filePath, JSON.stringify({ locale: "en" }), { mode: 0o600 });
+  const store = new PreferencesStore({ filePath });
+  const changes: Array<string | undefined> = [];
+  store.subscribe(prefs => changes.push(prefs.quotaForecastPinnedItemId));
+  const first = store.update({ quotaForecastLookback: "4h", quotaForecastCapsuleVisible: false, quotaForecastPinnedItemId: "gate" });
+  const second = store.update({ quotaForecastPinnedItemId: "", quotaForecastDisabledItemIds: ["gate"], quotaForecastWindowPolicy: "5h" });
+  await Promise.all([first, second]);
+  assert.deepEqual(changes, ["gate", undefined]);
+  assert.equal((await lstat(filePath)).mode & 0o777, 0o600);
+  const reopened = new PreferencesStore({ filePath });
+  const prefs = await reopened.load();
+  assert.deepEqual([
+    prefs.locale, prefs.quotaForecastLookback, prefs.quotaForecastCapsuleVisible, prefs.quotaForecastPinnedItemId,
+    prefs.quotaForecastDisabledItemIds, prefs.quotaForecastWindowPolicy,
+  ], ["en", "4h", false, undefined, ["gate"], "5h"]);
+});
 
 function setEnv(t: TestContext, key: string, value?: string) {
   const before = process.env[key];

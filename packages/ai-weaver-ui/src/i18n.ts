@@ -1,6 +1,7 @@
 import { hasOwn, isBrowser } from "./html.js";
 import { LOCAL_MEDIA_MESSAGES } from "./local-media-messages.js";
 import { QUOTA_COMPONENTS_MESSAGES } from "./quota-components-messages.js";
+import { QUOTA_FORECAST_MESSAGES } from "./quota-forecast-messages.js";
 import { USAGE_MESSAGES } from "./usage-messages.js";
 import { WORKSPACE_SERVICES_MESSAGES } from "./workspace-services-messages.js";
 
@@ -2042,6 +2043,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.pageSaveBar.resetConfirmTitle": { "zh-CN": "确认放弃未保存的改动？", en: "Discard unsaved changes?" },
   "shared.pageSaveBar.resetConfirmText": { "zh-CN": "将丢弃当前未保存的修改并恢复为上次已保存的状态。", en: "This will discard your unsaved edits and restore the last saved state." },
   ...QUOTA_COMPONENTS_MESSAGES,
+  ...QUOTA_FORECAST_MESSAGES,
   ...USAGE_MESSAGES,
   ...WORKSPACE_SERVICES_MESSAGES,
   ...LOCAL_MEDIA_MESSAGES,

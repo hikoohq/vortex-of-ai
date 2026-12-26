@@ -10,6 +10,7 @@ export * from "./usage.js";
 export * from "./model-context.js";
 export * from "./harness-accounts.js";
 export * from "./quota.js";
+export * from "./quota-forecast.js";
 export * from "./notifications.js";
 export * from "./gateway.js";
 export * from "./channel.js";

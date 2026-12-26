@@ -39,6 +39,7 @@ import {
   ActionMenu,
   Button,
   NotificationCenterPanel,
+  QuotaForecastCapsule,
   SurfaceScopeProvider,
   dialogStack,
   formatVortexError,
@@ -111,6 +112,7 @@ import {
   type ToolEntry,
 } from "./types.js";
 import { useEmbeddedViews } from "./useEmbeddedViews.js";
+import { useShellQuotaForecast } from "./useShellQuotaForecast.js";
 
 const subscribeTheme = (onChange: () => void) => theme.subscribe(() => onChange());
 /** Rapid browsing writes the landing page once it settles, not once per page turned. */
@@ -2192,8 +2194,32 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     windowFrame,
   ]);
 
+  const quotaForecast = useShellQuotaForecast({
+    enabled: Boolean(slots?.quotaForecastSlot) && preferences.quotaForecastCapsuleVisible !== false,
+    runtimeKey: "local",
+    resources,
+    preferences,
+    locale,
+  });
+
   return (
     <>
+      {slots?.quotaForecastSlot &&
+        quotaForecast.capsuleVisible &&
+        quotaForecast.items.length > 0 &&
+        createPortal(
+          <QuotaForecastCapsule
+            items={quotaForecast.items}
+            lookback={quotaForecast.lookback}
+            windowPolicy={quotaForecast.windowPolicy}
+            capsuleVisible={quotaForecast.capsuleVisible}
+            pinnedItemId={quotaForecast.pinnedItemId}
+            disabledItemIds={quotaForecast.disabledItemIds}
+            onUpdatePreferences={setPreferences}
+          />,
+          slots.quotaForecastSlot,
+        )}
+
       {slots?.utilityMoreSlot &&
         createPortal(
           <ActionMenu

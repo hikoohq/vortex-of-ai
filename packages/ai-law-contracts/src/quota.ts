@@ -1,3 +1,5 @@
+import type { QuotaSampleHistory } from "./quota-forecast.js";
+
 export type QuotaScopeKind = "gateway" | "account" | "harness";
 export interface QuotaScopeRef { scope: QuotaScopeKind; id: string; bucket?: string }
 export type QuotaModelFamily = "gemini" | "claude" | "openai" | "deepseek" | "other";
@@ -43,6 +45,13 @@ export interface QuotaWindow {
   resetsAt?: string;
   /** Set on read when the observed reset has elapsed. Omitted from persisted observations. */
   resetElapsed?: boolean;
+}
+
+export const QUOTA_BALANCE_SERIES_KEY = "__balance__" as const;
+
+export function quotaWindowSeriesKey(win: Pick<QuotaWindow, "key" | "bucket">): string {
+  const bucket = win.bucket?.trim();
+  return bucket ? `${bucket}:${win.key}` : win.key;
 }
 
 export interface QuotaConsumptionWindowSummary {
@@ -115,6 +124,7 @@ export interface QuotaMetadata {
   paidCreditsFallback?: boolean;
   rateLimited?: boolean;
   accountFingerprint?: string;
+  sampleHistory?: QuotaSampleHistory;
   burnRate?: {
     windowKey?: string;
     percentPerHour: number;
@@ -376,19 +386,37 @@ export function projectQuotaForModel(snapshot: UnifiedQuotaSnapshot, buckets?: r
 function projectQuotaWindows(snapshot: UnifiedQuotaSnapshot, buckets: readonly string[]): UnifiedQuotaSnapshot {
   if (snapshot.state === "unsupported" || snapshot.errorKind === "auth") return snapshot;
   const { bucket, windows = [], runtimeErrorBuckets, state: originalState, resetsAt: originalReset, burnRate, paidCreditsFallback,
-    message, rateLimited, cooldownUntil, remaining, limit, unit, balanceBreakdown, ...rest } = snapshot;
+    message, rateLimited, cooldownUntil, remaining, limit, unit, balanceBreakdown, sampleHistory, ...rest } = snapshot;
   const scopedError = Boolean(runtimeErrorBuckets?.length);
   const kept = windows.filter(window => !window.bucket || buckets.includes(window.bucket));
-  if (!scopedError && kept.length === windows.length && (originalState === "exhausted" || !accountQuotaUsesSharedBaseline(snapshot))) return snapshot;
-
   const fromRuntime = snapshot.source === "runtime-error";
+  const balance = fromRuntime && !scopedError ? {} : { remaining, limit, unit, balanceBreakdown };
+  let projectedHistory = sampleHistory;
+  if (sampleHistory) {
+    const seriesKeys = new Set(kept.map(quotaWindowSeriesKey));
+    for (const window of kept) {
+      if (window.bucket && !Object.hasOwn(sampleHistory, quotaWindowSeriesKey(window))) seriesKeys.add(window.key);
+    }
+    if (balance.remaining !== undefined) seriesKeys.add(QUOTA_BALANCE_SERIES_KEY);
+    const entries = Object.entries(sampleHistory);
+    const keptSeries = entries.filter(([key]) => seriesKeys.has(key));
+    if (keptSeries.length < entries.length) projectedHistory = keptSeries.length ? Object.fromEntries(keptSeries) : undefined;
+  }
+  if (!scopedError && kept.length === windows.length && (originalState === "exhausted" || !accountQuotaUsesSharedBaseline(snapshot))) {
+    if (projectedHistory === sampleHistory) return snapshot;
+    const projected = { ...snapshot };
+    if (projectedHistory) projected.sampleHistory = projectedHistory;
+    else delete projected.sampleHistory;
+    return projected;
+  }
+
   const matchingErrors = runtimeErrorBuckets?.filter(value => buckets.includes(value));
   const scopedCooldown = Boolean(matchingErrors?.length);
   const runtimeCooldown = scopedCooldown || (!scopedError && isRuntimeQuotaCooldown(snapshot) && (bucket === undefined || buckets.includes(bucket)));
   const source = scopedCooldown ? "runtime-error" : snapshot.source;
-  const balance = fromRuntime && !scopedError ? {} : { remaining, limit, unit, balanceBreakdown };
   const paidMessage = /当前消耗付费积分|using paid credits/i.test(message ?? "");
-  const common = { ...rest, source, ...balance, ...(bucket !== undefined && buckets.includes(bucket) && { bucket }),
+  const common = { ...rest, source, ...balance, ...(projectedHistory && { sampleHistory: projectedHistory }),
+    ...(bucket !== undefined && buckets.includes(bucket) && { bucket }),
     ...(matchingErrors?.length && { runtimeErrorBuckets: matchingErrors }) };
   if (!kept.length) {
     return { ...common, state: runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState : classifyQuotaState(balance),

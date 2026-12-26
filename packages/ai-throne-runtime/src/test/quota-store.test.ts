@@ -3,7 +3,8 @@ import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, callerKey, nativeHarnessAccountId, projectQuotaForBuckets,
+import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, QUOTA_BALANCE_SERIES_KEY, callerKey, computeQuotaLinearForecast,
+  nativeHarnessAccountId, projectQuotaForBuckets,
   resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
   type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult, type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
   type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
@@ -17,6 +18,140 @@ import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAcc
 import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
 import { sandbox, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
+
+test("forecast cache upgrades a v1 observation and returns only the point measured after rollover", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-forecast-");
+  const cache = join(root, "home", "cache"), file = join(cache, "quota-snapshots.json");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000, hour = 60 * minute;
+  const iso = (time: number) => new Date(time).toISOString();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const original = {
+    scope: "account", scopeId: "work", state: "ok", source: "adapter-query", checkedAt: iso(start),
+    windows: [{ key: "5h", usedPercent: 92, resetsAt: iso(start + minute) }],
+  } as const;
+  await mkdir(cache, { recursive: true });
+  await writeFile(file, JSON.stringify({ version: 1, items: [original] }));
+  const store = new QuotaStore(join(root, "home"), join(root, "private"));
+  await store.load();
+  assert.deepEqual(store.get("account", "work")?.sampleHistory?.["5h"].points, [{ t: start, v: 92 }]);
+
+  t.mock.timers.tick(minute);
+  const rollover = store.record("account", "work", {
+    source: "adapter-query", state: "ok", checkedAt: iso(Date.now()),
+    windows: [{ key: "5h", usedPercent: 0, resetsAt: iso(Date.now() + 5 * hour) }],
+  })!;
+  const series = rollover.sampleHistory?.["5h"];
+  assert.deepEqual(series?.points, [{ t: start + minute, v: 0 }]);
+  const result = computeQuotaLinearForecast({ series, currentUsedPercent: 0, lookback: "1h", nowMs: Date.now() });
+  assert.deepEqual([result.rateText, result.etaText], ["--", "--"]);
+
+  await store.dispose();
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).items[0].sampleHistory, rollover.sampleHistory);
+  const reopened = new QuotaStore(join(root, "home"), join(root, "private"));
+  await reopened.load();
+  assert.deepEqual(reopened.list().map(row => row.sampleHistory), [rollover.sampleHistory]);
+  await reopened.invalidate("account", "work", undefined, { loggedOut: true });
+  assert.equal(reopened.get("account", "work"), null);
+  const loggedOut = new QuotaStore(join(root, "home"), join(root, "private"));
+  await loggedOut.load();
+  assert.deepEqual(loggedOut.list(), []);
+});
+
+test("quota responses distinguish missing measurements, an explicit zero burn, and exhaustion", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-values-");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const store = new QuotaStore(join(root, "home"), join(root, "private"));
+  const record = (id: string, usedPercent: number, checkedAt = Date.now()) => store.record("harness", id, {
+    source: "harness-event", state: "ok", checkedAt: new Date(checkedAt).toISOString(), windows: [{ key: "5h", usedPercent }],
+  });
+  record("missing", 20, start - 26 * 60 * minute);
+  record("single", 20);
+  record("zero", 0);
+  record("depleted", 99);
+  t.mock.timers.tick(minute);
+  record("zero", 0);
+  record("depleted", 100);
+  const rows = store.list().map(snapshot => {
+    const series = snapshot.sampleHistory?.["5h"];
+    const currentUsedPercent = snapshot.windows?.[0].usedPercent;
+    const { rateText, etaText } = computeQuotaLinearForecast({ series, currentUsedPercent, lookback: "1h", nowMs: Date.now() });
+    return [snapshot.scopeId, snapshot.state, currentUsedPercent, series?.points.map(point => point.v), rateText, etaText];
+  });
+  assert.deepEqual(rows, [
+    ["missing", "ok", 20, undefined, "--", "--"],
+    ["single", "ok", 20, [20], "--", "--"],
+    ["zero", "ok", 0, [0, 0], "0%/H", "--"],
+    ["depleted", "exhausted", 100, [99, 100], "60%/H", "0M"],
+  ]);
+  await store.dispose();
+});
+
+test("a standalone balance preserves its first observation on disk until the interval is measurable", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-balance-");
+  const home = join(root, "home"), privateRoot = join(root, "private"), start = Date.UTC(2026, 10, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const read = (remaining: number) => ({ source: "adapter-query", state: "ok", checkedAt: new Date().toISOString(), remaining } as const);
+  const store = new QuotaStore(home, privateRoot);
+  assert.equal(store.record("account", "balance", read(60))?.sampleHistory, undefined);
+  await store.dispose();
+  const cache = JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8"));
+  assert.deepEqual(cache.items[0].sampleHistory[QUOTA_BALANCE_SERIES_KEY].points, [{ t: start, v: 60 }]);
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  t.mock.timers.tick(60_000);
+  const measured = reopened.record("account", "balance", read(50));
+  assert.deepEqual(measured?.sampleHistory?.[QUOTA_BALANCE_SERIES_KEY].points, [{ t: start, v: 60 }, { t: Date.now(), v: 50 }]);
+  await reopened.dispose();
+});
+
+test("same-name bucket forecasts preserve their measured clocks across reload and account switch", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-buckets-");
+  const home = join(root, "home"), privateRoot = join(root, "private");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const firstFingerprint = "a".repeat(16), nextFingerprint = "b".repeat(16);
+  const base = { state: "ok", source: "adapter-query", accountFingerprint: firstFingerprint } as const;
+  const gemini = { key: "5h", bucket: "gemini", usedPercent: 10 };
+  const claude = { key: "5h", bucket: "3p", usedPercent: 40 };
+  const store = new QuotaStore(home, privateRoot);
+  store.record("account", "work", { ...base, checkedAt: new Date().toISOString(), windows: [gemini, claude] });
+  t.mock.timers.tick(minute);
+  store.record("account", "work", { ...base, checkedAt: new Date().toISOString(),
+    updatedWindowBucket: "gemini", windows: [{ ...gemini, usedPercent: 20 }] });
+  await store.dispose();
+
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const reopened = new QuotaStore(home, privateRoot, emit);
+  await reopened.load();
+  t.mock.timers.tick(minute);
+  const refreshed = reopened.record("account", "work", { ...base, checkedAt: new Date().toISOString(),
+    updatedWindowBucket: "gemini", windows: [{ ...gemini, usedPercent: 25 }] })!;
+  assert.deepEqual(refreshed.sampleHistory?.["3p:5h"].points, [{ t: start, v: 40 }]);
+  assert.deepEqual(refreshed.sampleHistory?.["gemini:5h"].points, [
+    { t: start, v: 10 }, { t: start + minute, v: 20 }, { t: start + 2 * minute, v: 25 },
+  ]);
+  assert.deepEqual(emit.mock.calls[0].arguments[0].snapshot?.sampleHistory, refreshed.sampleHistory);
+  assert.deepEqual(Object.keys(projectQuotaForBuckets(refreshed, ["3p"]).sampleHistory ?? {}), ["3p:5h"]);
+
+  let finish!: (value: HarnessQuotaUpdate) => void, startRead!: () => void;
+  const waiting = new Promise<HarnessQuotaUpdate>(resolve => { finish = resolve; });
+  const started = new Promise<void>(resolve => { startRead = resolve; });
+  const pending = reopened.refresh("account", "work", async () => {
+    startRead();
+    return waiting;
+  });
+  await started;
+  await reopened.setActiveFingerprint("account", "work", nextFingerprint);
+  finish({ ...base, checkedAt: new Date().toISOString(), windows: [{ ...gemini, usedPercent: 99 }] });
+  assert.deepEqual(await pending, { snapshot: null, observation: undefined });
+  const changed = reopened.record("account", "work", { ...base, accountFingerprint: nextFingerprint,
+    checkedAt: new Date().toISOString(), windows: [{ ...gemini, usedPercent: 0 }] })!;
+  assert.deepEqual(Object.keys(changed.sampleHistory ?? {}), ["gemini:5h"]);
+  assert.deepEqual(changed.sampleHistory?.["gemini:5h"].points, [{ t: Date.now(), v: 0 }]);
+  await reopened.dispose();
+});
 
 test("quota updates checkedAt in memory and emits a heartbeat on the next newer observation", async t => {
   const { home, privateRoot } = await setupSessions(t), start = Date.UTC(2026, 0, 1);

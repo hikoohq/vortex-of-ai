@@ -1,0 +1,715 @@
+import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  DEFAULT_UI_PREFERENCES,
+  QUOTA_BALANCE_SERIES_KEY,
+  QUOTA_FORECAST_LOOKBACKS,
+  quotaWindowSeriesKey,
+  type QuotaForecastLookback,
+  type UiPreferences,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n, QUOTA_FORECAST_MESSAGES } from "../index.js";
+import {
+  buildQuotaForecastItems,
+  QuotaBurnForecastBoard,
+  QuotaForecastCapsule,
+  selectPrimaryForecastWindow,
+} from "./quota-forecast/index.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = join(__dirname, "..", "..");
+
+const FORBIDDEN_COPY_RE = /可撑到重置|safe\s+until\s+reset|剩|(?<![a-z])left(?![a-z])|remaining/i;
+const NOW = Date.parse("2026-12-27T10:00:00.000Z");
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+
+function makeLinearSnapshot(): UnifiedQuotaSnapshot {
+  // 5h window: 30m ago used 30%, 45m ago used 25% (spike 95% in middle to prove strict linear 2-point slope!),
+  // 2h ago used 10%, now used 40% (60% water level).
+  // - 30m lookback: 30% -> 40% over 0.5h = 20%/H -> 60 / 20 = 3H
+  // - 1h lookback:  25% -> 40% over 0.75h = 20%/H -> 3H
+  // - 2h lookback:  10% -> 40% over 2h = 15%/H -> 60 / 15 = 4H
+  // 7d window: slow burn 1% -> 2% over 2h = 0.5%/H -> 98 / 0.5 = 196H = 8.2D (FAR later than 5h/7d reset -> MUST render "8.2D", NEVER "可撑到重置"!)
+  return {
+    scope: "harness",
+    scopeId: "codex-native",
+    state: "ok",
+    source: "adapter-query",
+    checkedAt: new Date(NOW).toISOString(),
+    windows: [
+      {
+        key: "5h",
+        label: "5h",
+        windowMinutes: 300,
+        usedPercent: 40,
+        resetsAt: new Date(NOW + 2 * HOUR).toISOString(),
+      },
+      {
+        key: "7d",
+        label: "7d",
+        windowMinutes: 10_080,
+        usedPercent: 2,
+        resetsAt: new Date(NOW + 5 * 24 * HOUR).toISOString(),
+      },
+    ],
+    sampleHistory: {
+      "5h": {
+        kind: "percent",
+        resetsAt: new Date(NOW + 2 * HOUR).toISOString(),
+        points: [
+          { t: NOW - 2 * HOUR, v: 10 },
+          { t: NOW - 45 * MIN, v: 25 },
+          { t: NOW - 30 * MIN, v: 30 },
+          // Deliberate mid-window spike — pure linear slope must ignore intermediate noise completely.
+          { t: NOW - 15 * MIN, v: 95 },
+          { t: NOW, v: 40 },
+        ],
+      },
+      "7d": {
+        kind: "percent",
+        resetsAt: new Date(NOW + 5 * 24 * HOUR).toISOString(),
+        points: [
+          { t: NOW - 2 * HOUR, v: 1 },
+          { t: NOW, v: 2 },
+        ],
+      },
+    },
+  };
+}
+
+describe("quota-forecast model, components, redlines, and CSS contract", () => {
+  it("deduplicates isNative mirror accounts, filters group/external gateways, and splits multi-bucket snapshots", () => {
+    const codexHarness = makeLinearSnapshot();
+    const nativeMirrorAccount: UnifiedQuotaSnapshot = {
+      ...codexHarness,
+      scope: "account",
+      scopeId: "native-codex",
+    };
+    const secondaryAccount: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-team-pro",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      windows: [{ key: "5h", windowMinutes: 300, usedPercent: 10 }],
+    };
+    const antigravityMultiBucket: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "antigravity-native",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      windows: [
+        {
+          key: "5h",
+          label: "Gemini 5H",
+          bucket: "gemini",
+          windowMinutes: 300,
+          usedPercent: 7,
+          resetsAt: new Date(NOW + 3 * HOUR).toISOString(),
+        },
+        {
+          key: "7d",
+          label: "Gemini 7D",
+          bucket: "gemini",
+          windowMinutes: 10_080,
+          usedPercent: 35,
+          resetsAt: new Date(NOW + 4 * 24 * HOUR).toISOString(),
+        },
+        {
+          key: "5h",
+          label: "3P 5H",
+          bucket: "3p",
+          windowMinutes: 300,
+          usedPercent: 20,
+          resetsAt: new Date(NOW + 3 * HOUR).toISOString(),
+        },
+      ],
+      sampleHistory: {
+        [quotaWindowSeriesKey({ key: "5h", bucket: "gemini" })]: {
+          kind: "percent",
+          points: [
+            { t: NOW - HOUR, v: 4 },
+            { t: NOW, v: 7 },
+          ],
+        },
+        [quotaWindowSeriesKey({ key: "5h", bucket: "3p" })]: {
+          kind: "percent",
+          points: [
+            { t: NOW - HOUR, v: 10 },
+            { t: NOW, v: 20 },
+          ],
+        },
+      },
+    };
+    const gwProvider: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-opencode-caelus",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      windows: [
+        {
+          key: "7d",
+          windowMinutes: 10_080,
+          usedPercent: 1,
+          resetsAt: new Date(NOW + 6 * 24 * HOUR).toISOString(),
+        },
+      ],
+      sampleHistory: {
+        "7d": {
+          kind: "percent",
+          points: [
+            { t: NOW - HOUR, v: 0.7 },
+            { t: NOW, v: 1 },
+          ],
+        },
+      },
+    };
+    const gwGroup: UnifiedQuotaSnapshot = {
+      ...gwProvider,
+      scopeId: "gw-model-group",
+    };
+    const gwExternal: UnifiedQuotaSnapshot = {
+      ...gwProvider,
+      scopeId: "gw-external-shell",
+    };
+
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      const items = buildQuotaForecastItems({
+        snapshots: [
+          codexHarness,
+          nativeMirrorAccount,
+          secondaryAccount,
+          antigravityMultiBucket,
+          gwProvider,
+          gwGroup,
+          gwExternal,
+        ],
+        accounts: [
+          { id: "native-codex", targetId: "codex", label: "本机 Codex", isNative: true, enabled: true, lastAuthState: "logged-in" },
+          { id: "acc-team-pro", targetId: "codex", label: "Team Pro", enabled: true, lastAuthState: "logged-in" },
+        ],
+        harnesses: [
+          { id: "codex-native", targetId: "codex", label: "Codex" },
+          { id: "antigravity-native", targetId: "antigravity", label: "Antigravity" },
+        ],
+        gateways: [
+          { id: "gw-opencode-caelus", name: "OpenCode Go (caelusecho)", entryKind: "provider" },
+          { id: "gw-model-group", name: "聚合分组", entryKind: "group" },
+          { id: "gw-external-shell", name: "外部网关", entryKind: "external" },
+        ],
+        lookback: "1h",
+        windowPolicy: "auto",
+        nowMs: NOW,
+      });
+
+      const ids = items.map((item) => item.id);
+      assert.equal(ids.includes("account:native-codex"), false, "native mirror account must be deduplicated when harness exists");
+      assert.equal(ids.includes("gateway:gw-model-group"), false, "group gateway must be filtered out");
+      assert.equal(ids.includes("gateway:gw-external-shell"), false, "external gateway must be filtered out");
+      assert.equal(ids.includes("harness:codex-native"), true);
+      assert.equal(ids.includes("account:acc-team-pro"), true);
+      assert.equal(ids.includes("harness:antigravity-native:gemini"), true, "Antigravity gemini bucket split");
+      assert.equal(ids.includes("harness:antigravity-native:3p"), true, "Antigravity 3p bucket split");
+      assert.equal(ids.includes("gateway:gw-opencode-caelus"), true);
+
+      const gemini = items.find((item) => item.id === "harness:antigravity-native:gemini")!;
+      assert.equal(gemini.capsuleName, "Gemini");
+      assert.equal(gemini.name, "Antigravity · Gemini");
+      assert.equal(gemini.primaryWindow.levelText, "5H 93%");
+      // 3%/H burn on 93% -> 31H = 1.3D (NEVER "可撑到重置"!)
+      assert.equal(gemini.primaryWindow.forecast.etaText, "1.3D");
+
+      // Same raw key "5h" on 3p bucket must use distinct composite key "3p:5h" (10%/H -> 8H, NOT gemini's 3%/H)
+      const thirdParty = items.find((item) => item.id === "harness:antigravity-native:3p")!;
+      assert.equal(thirdParty.primaryWindow.levelText, "5H 80%");
+      assert.equal(thirdParty.primaryWindow.forecast.etaText, "8H");
+
+      // Account-only native fallback (no primary harness snapshot for targetId) MUST keep the native account visible!
+      const fallbackItems = buildQuotaForecastItems({
+        snapshots: [nativeMirrorAccount],
+        accounts: [{ id: "native-codex", targetId: "codex", label: "本机 Codex", isNative: true, enabled: true, lastAuthState: "logged-in" }],
+        lookback: "1h",
+        nowMs: NOW,
+      });
+      assert.equal(fallbackItems.length, 1);
+      assert.equal(fallbackItems[0]?.id, "account:native-codex");
+
+      const opencode = items.find((item) => item.id === "gateway:gw-opencode-caelus")!;
+      assert.equal(opencode.name, "OpenCode Go (caelusecho)");
+      assert.equal(opencode.primaryWindow.levelText, "7D 99%");
+      // 0.3%/H burn on 99% -> 330H = 13.75D -> "14D" (far beyond 6d reset -> NEVER "可撑到重置"!)
+      assert.equal(opencode.primaryWindow.forecast.etaText, "14D");
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("recalculates strictly linearly across all 7 lookbacks and honors auto / 5h / 7d window policies", () => {
+    const snap = makeLinearSnapshot();
+
+    const byLookback: Record<QuotaForecastLookback, string> = {} as Record<QuotaForecastLookback, string>;
+    for (const lb of QUOTA_FORECAST_LOOKBACKS) {
+      const [item] = buildQuotaForecastItems({
+        snapshots: [snap],
+        harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
+        lookback: lb,
+        windowPolicy: "auto",
+        nowMs: NOW,
+      });
+      assert.ok(item, `item expected for lookback ${lb}`);
+      byLookback[lb] = item.primaryWindow.forecast.etaText;
+    }
+
+    assert.equal(byLookback["30m"], "3H");
+    assert.equal(byLookback["1h"], "3H");
+    assert.equal(byLookback["2h"], "4H");
+    assert.equal(byLookback["24h"], "4H");
+
+    // Policy "7d" must explicitly pick 7D window (8.2D even though resets in 5D!)
+    const [policy7d] = buildQuotaForecastItems({
+      snapshots: [snap],
+      harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
+      lookback: "2h",
+      windowPolicy: "7d",
+      nowMs: NOW,
+    });
+    assert.equal(policy7d.primaryWindow.key, "7d");
+    assert.equal(policy7d.primaryWindow.levelText, "7D 98%");
+    assert.equal(policy7d.primaryWindow.forecast.etaText, "8.2D");
+
+    // Verify selectPrimaryForecastWindow fallback when all ETAs are "--" picks lowest water level
+    const chosen = selectPrimaryForecastWindow([
+      {
+        key: "5h",
+        periodLabel: "5H",
+        levelText: "5H 80%",
+        levelPercent: 80,
+        windowKind: "5h",
+        forecast: { status: "insufficient-samples", kind: "percent", ratePerHour: null, etaMs: null, etaText: "--", rateText: "--", sampleCount: 1, spanMs: 0 },
+        resetText: null,
+        tone: "ok",
+      },
+      {
+        key: "7d",
+        periodLabel: "7D",
+        levelText: "7D 25%",
+        levelPercent: 25,
+        windowKind: "7d",
+        forecast: { status: "zero-burn", kind: "percent", ratePerHour: 0, etaMs: null, etaText: "--", rateText: "0%/H", sampleCount: 2, spanMs: HOUR },
+        resetText: null,
+        tone: "ok",
+      },
+    ], "auto");
+    assert.equal(chosen.key, "7d");
+  });
+
+  it("handles Counterexamples A & B cleanly and strictly refuses legacy OLS snapshot.burnRate fallback", () => {
+    const legacyNoHistory: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "legacy-cli",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      windows: [{ key: "5h", windowMinutes: 300, usedPercent: 20 }],
+      // Legacy OLS burnRate MUST be ignored completely by the linear forecast pipeline!
+      burnRate: { windowKey: "5h", percentPerHour: 50, projectedExhaustedAt: new Date(NOW + HOUR).toISOString(), confidence: "high" },
+    };
+    const explicitZeroBurn: UnifiedQuotaSnapshot = {
+      scope: "account",
+      scopeId: "acc-idle",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      windows: [{ key: "5h", windowMinutes: 300, usedPercent: 0 }],
+      sampleHistory: {
+        "5h": {
+          kind: "percent",
+          points: [
+            { t: NOW - 20 * MIN, v: 0 },
+            { t: NOW, v: 0 },
+          ],
+        },
+      },
+    };
+    const explicitExhausted: UnifiedQuotaSnapshot = {
+      scope: "gateway",
+      scopeId: "gw-empty",
+      state: "exhausted",
+      source: "adapter-query",
+      checkedAt: new Date(NOW).toISOString(),
+      remaining: 0,
+      unit: "usd",
+      sampleHistory: {
+        [QUOTA_BALANCE_SERIES_KEY]: {
+          kind: "balance",
+          unit: "usd",
+          points: [
+            { t: NOW - 30 * MIN, v: 2 },
+            { t: NOW, v: 0 },
+          ],
+        },
+      },
+    };
+
+    const items = buildQuotaForecastItems({
+      snapshots: [legacyNoHistory, explicitZeroBurn, explicitExhausted],
+      lookback: "1h",
+      nowMs: NOW,
+    });
+
+    const missing = items.find((i) => i.id === "harness:legacy-cli")!;
+    assert.equal(missing.primaryWindow.forecast.rateText, "--");
+    assert.equal(missing.primaryWindow.forecast.etaText, "--");
+
+    const zero = items.find((i) => i.id === "account:acc-idle")!;
+    assert.equal(zero.primaryWindow.levelText, "5H 100%");
+    assert.equal(zero.primaryWindow.forecast.rateText, "0%/H");
+    assert.equal(zero.primaryWindow.forecast.etaText, "--");
+
+    const exhausted = items.find((i) => i.id === "gateway:gw-empty")!;
+    assert.equal(exhausted.primaryWindow.forecast.etaText, "0M");
+    assert.equal(exhausted.primaryWindow.tone, "error");
+  });
+
+  it("enforces zero forbidden copy (可撑到重置 / 剩 / left / remaining) across zh-CN & en bundles and rendered UI", () => {
+    for (const [key, bundle] of Object.entries(QUOTA_FORECAST_MESSAGES)) {
+      for (const [lang, raw] of Object.entries(bundle)) {
+        const values = typeof raw === "string" ? [raw] : Object.values(raw).filter((v): v is string => typeof v === "string");
+        for (const text of values) {
+          assert.doesNotMatch(
+            text,
+            FORBIDDEN_COPY_RE,
+            `Forbidden copy found in QUOTA_FORECAST_MESSAGES[${key}][${lang}]: "${text}"`,
+          );
+        }
+      }
+    }
+
+    const snap = makeLinearSnapshot();
+    const prevLocale = i18n.get();
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        const items = buildQuotaForecastItems({
+          snapshots: [snap],
+          harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
+          lookback: "2h",
+          windowPolicy: "auto",
+          nowMs: NOW,
+          locale,
+        });
+
+        const noopUpdate = (_patch: Partial<UiPreferences>) => undefined;
+        const capsuleHtml = renderToStaticMarkup(
+          createElement(QuotaForecastCapsule, {
+            items,
+            lookback: "2h",
+            windowPolicy: "auto",
+            capsuleVisible: true,
+            onUpdatePreferences: noopUpdate,
+          }),
+        );
+        const boardHtml = renderToStaticMarkup(
+          createElement(QuotaBurnForecastBoard, {
+            items,
+            lookback: "2h",
+            capsuleVisible: true,
+            onUpdatePreferences: noopUpdate,
+          }),
+        );
+
+        assert.ok(capsuleHtml.includes("btn-sky-quota-forecast"));
+        assert.ok(capsuleHtml.includes("5H 60%"));
+        assert.ok(capsuleHtml.includes("4H"));
+        assert.ok(boardHtml.includes("7D 98%"));
+        assert.ok(boardHtml.includes("8.2D"));
+        for (const lb of QUOTA_FORECAST_LOOKBACKS) {
+          assert.ok(boardHtml.includes(`data-lookback-option="${lb}"`), `board missing lookback ${lb}`);
+        }
+
+        // Strip HTML tags & attribute names/values? Check full visible text AND aria-labels!
+        const strippedCapsule = capsuleHtml.replace(/<[^>]+>/g, " ");
+        const strippedBoard = boardHtml.replace(/<[^>]+>/g, " ");
+        assert.doesNotMatch(strippedCapsule, FORBIDDEN_COPY_RE, `capsule visible text violated redline in ${locale}`);
+        assert.doesNotMatch(strippedBoard, FORBIDDEN_COPY_RE, `board visible text violated redline in ${locale}`);
+
+        for (const html of [capsuleHtml, boardHtml]) {
+          for (const match of html.matchAll(/(?:aria-label|title)="([^"]*)"/g)) {
+            assert.doesNotMatch(
+              match[1] ?? "",
+              FORBIDDEN_COPY_RE,
+              `accessible attribute violated redline in ${locale}: ${match[0]}`,
+            );
+          }
+        }
+      }
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("enforces strict 220px fixed-width zero-jitter CSS contract with 0 hardcoded hex and 0 transition:all", () => {
+    const css = readFileSync(join(pkgRoot, "styles", "quota-forecast.css"), "utf8");
+    assert.match(css, /\.sp-qf-capsule\s*\{[^}]*width:\s*220px;/s, "capsule must enforce width: 220px");
+    assert.match(css, /\.sp-qf-capsule\s*\{[^}]*min-width:\s*220px;/s, "capsule must enforce min-width: 220px");
+    assert.match(css, /\.sp-qf-capsule\s*\{[^}]*max-width:\s*220px;/s, "capsule must enforce max-width: 220px");
+    assert.match(css, /\.sp-qf-capsule\s*\{[^}]*flex:\s*0\s+0\s+220px;/s, "capsule must enforce flex: 0 0 220px");
+    assert.match(css, /font-variant-numeric:\s*tabular-nums;/, "must enforce tabular-nums");
+    assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, "quota-forecast.css must contain 0 hardcoded hex colors");
+    assert.doesNotMatch(css, /transition\s*:\s*all\b/i, "quota-forecast.css must contain 0 transition: all");
+
+    // Sanity check default preferences stay compatible
+    assert.equal(DEFAULT_UI_PREFERENCES.quotaForecastLookback, "1h");
+    assert.equal(DEFAULT_UI_PREFERENCES.quotaForecastCapsuleVisible, true);
+  });
+
+  it("supports hover pause + full multi-period hover card and click config popover interactions with zero forbidden copy", async () => {
+    class SimpleNode {
+      nodeType: number;
+      nodeName: string;
+      ownerDocument: SimpleDoc | null;
+      parentNode: SimpleNode | null = null;
+      childNodes: SimpleNode[] = [];
+      private _text = "";
+      constructor(t: number, n: string, d: SimpleDoc | null, text = "") {
+        this.nodeType = t;
+        this.nodeName = n;
+        this.ownerDocument = d;
+        this._text = text;
+      }
+      get firstChild(): SimpleNode | null { return this.childNodes[0] ?? null; }
+      get lastChild(): SimpleNode | null { return this.childNodes.at(-1) ?? null; }
+      get nextSibling(): SimpleNode | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+      }
+      get nodeValue(): string { return this._text; }
+      set nodeValue(v: string) { this._text = String(v ?? ""); }
+      get textContent(): string {
+        return this.nodeType === 3 || this.nodeType === 8 ? this._text : this.childNodes.map((c) => c.textContent).join("");
+      }
+      set textContent(v: string) {
+        if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(v ?? ""); return; }
+        this.childNodes = v ? [new SimpleNode(3, "#text", this.ownerDocument, String(v))] : [];
+        if (this.childNodes[0]) this.childNodes[0].parentNode = this;
+      }
+      appendChild(c: SimpleNode): SimpleNode {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        this.childNodes.push(c);
+        return c;
+      }
+      insertBefore(c: SimpleNode, ref: SimpleNode | null): SimpleNode {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) this.childNodes.push(c);
+        else this.childNodes.splice(idx, 0, c);
+        return c;
+      }
+      removeChild(c: SimpleNode): SimpleNode {
+        const i = this.childNodes.indexOf(c);
+        if (i >= 0) this.childNodes.splice(i, 1);
+        c.parentNode = null;
+        return c;
+      }
+      contains(other: SimpleNode | null): boolean {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      }
+    }
+    class SimpleEl extends SimpleNode {
+      tagName: string;
+      attributes = new Map<string, string>();
+      listeners = new Map<string, Set<(e: unknown) => void>>();
+      style: Record<string, string> = {};
+      checked = false;
+      constructor(tag: string, doc: SimpleDoc) { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
+      get className(): string { return this.attributes.get("class") ?? ""; }
+      set className(v: string) { this.attributes.set("class", v); }
+      get id(): string { return this.attributes.get("id") ?? ""; }
+      set id(v: string) { this.attributes.set("id", v); }
+      setAttribute(k: string, v: string): void { this.attributes.set(k, String(v)); }
+      removeAttribute(k: string): void { this.attributes.delete(k); }
+      getAttribute(k: string): string | null { return this.attributes.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attributes.has(k); }
+      focus(): void {}
+      querySelectorAll(): SimpleEl[] { return []; }
+      querySelector(): SimpleEl | null { return null; }
+      getBoundingClientRect() { return { left: 700, top: 12, right: 920, bottom: 40, width: 220, height: 28 }; }
+      addEventListener(t: string, fn: (e: unknown) => void): void {
+        const s = this.listeners.get(t) ?? new Set();
+        s.add(fn);
+        this.listeners.set(t, s);
+      }
+      removeEventListener(t: string, fn: (e: unknown) => void): void { this.listeners.get(t)?.delete(fn); }
+      dispatchEvent(ev: Record<string, unknown>): boolean {
+        const type = String(ev.type ?? "");
+        const payload = { bubbles: true, cancelable: true, defaultPrevented: false, preventDefault() {}, stopPropagation() {}, ...ev, target: ev.target ?? this, currentTarget: this };
+        for (const fn of this.listeners.get(type) ?? []) fn(payload);
+        if (payload.bubbles && this.parentNode instanceof SimpleEl) this.parentNode.dispatchEvent(payload);
+        return !payload.defaultPrevented;
+      }
+      findAll(pred: (el: SimpleEl) => boolean, out: SimpleEl[] = []): SimpleEl[] {
+        if (pred(this)) out.push(this);
+        for (const c of this.childNodes) if (c instanceof SimpleEl) c.findAll(pred, out);
+        return out;
+      }
+    }
+    class SimpleDoc extends SimpleNode {
+      documentElement: SimpleEl;
+      body: SimpleEl;
+      activeElement: SimpleEl | null = null;
+      defaultView: unknown = null;
+      constructor() {
+        super(9, "#document", null);
+        this.documentElement = new SimpleEl("html", this);
+        this.body = new SimpleEl("body", this);
+        this.documentElement.appendChild(this.body);
+        this.appendChild(this.documentElement);
+      }
+      createElement(tag: string) { return new SimpleEl(tag, this); }
+      createElementNS(_ns: string, tag: string) { return new SimpleEl(tag, this); }
+      createTextNode(text: string) { return new SimpleNode(3, "#text", this, text); }
+      createComment(text: string) { return new SimpleNode(8, "#comment", this, text); }
+      addEventListener() {}
+      removeEventListener() {}
+      querySelectorAll() { return []; }
+    }
+
+    const doc = new SimpleDoc();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    class SimpleIFrame extends SimpleEl {}
+    const win = {
+      document: doc,
+      innerWidth: 1280,
+      innerHeight: 800,
+      HTMLIFrameElement: SimpleIFrame,
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    doc.defaultView = win;
+
+    const prevGlobals = {
+      document: globalThis.document,
+      window: globalThis.window,
+      Element: globalThis.Element,
+      HTMLElement: globalThis.HTMLElement,
+      HTMLIFrameElement: globalThis.HTMLIFrameElement,
+      Node: globalThis.Node,
+      IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+    };
+    Object.assign(globalThis, {
+      document: doc,
+      window: win,
+      Element: SimpleEl,
+      HTMLElement: SimpleEl,
+      HTMLIFrameElement: SimpleIFrame,
+      Node: SimpleNode,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const items = buildQuotaForecastItems({
+      snapshots: [
+        makeLinearSnapshot(),
+        {
+          scope: "gateway",
+          scopeId: "gw-caelus",
+          state: "ok",
+          source: "adapter-query",
+          checkedAt: new Date(NOW).toISOString(),
+          windows: [{ key: "7d", windowMinutes: 10_080, usedPercent: 1, resetsAt: new Date(NOW + 6 * 24 * HOUR).toISOString() }],
+          sampleHistory: {
+            "7d": { kind: "percent", points: [{ t: NOW - HOUR, v: 0.7 }, { t: NOW, v: 1 }] },
+          },
+        },
+      ],
+      harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
+      gateways: [{ id: "gw-caelus", name: "OpenCode Go (caelusecho)", entryKind: "provider" }],
+      lookback: "2h",
+      windowPolicy: "auto",
+      nowMs: NOW,
+    });
+
+    const patches: Partial<UiPreferences>[] = [];
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(QuotaForecastCapsule, {
+            items,
+            lookback: "2h",
+            windowPolicy: "auto",
+            capsuleVisible: true,
+            onUpdatePreferences: (patch) => { patches.push(patch); },
+          }),
+        );
+      });
+
+      const btn = doc.body.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0]!;
+      assert.ok(btn);
+
+      // Hover pauses carousel & opens hover card with all items and multi-period breakdown
+      await act(async () => {
+        btn.dispatchEvent({ type: "pointerover", pointerType: "mouse" });
+        await new Promise((r) => setTimeout(r, 120));
+      });
+      assert.equal(btn.getAttribute("data-paused"), "true");
+      const hoverCard = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover"))[0];
+      assert.ok(hoverCard, "hovering capsule must open Portal hover card");
+      assert.match(hoverCard.textContent, /Codex/);
+      assert.match(hoverCard.textContent, /OpenCode Go \(caelusecho\)/);
+      assert.match(hoverCard.textContent, /8\.2D/);
+      assert.match(hoverCard.textContent, /14D/);
+      assert.doesNotMatch(hoverCard.textContent, FORBIDDEN_COPY_RE, "hover card must contain 0 forbidden words");
+
+      // Click opens config popover and closes hover card
+      await act(async () => {
+        btn.dispatchEvent({ type: "click" });
+      });
+      assert.equal(doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover")).length, 0);
+      const config = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-config"))[0];
+      assert.ok(config, "clicking capsule must open config popover");
+      assert.doesNotMatch(config.textContent, FORBIDDEN_COPY_RE, "config popover must contain 0 forbidden words");
+
+      // Pinning an item emits quotaForecastPinnedItemId; auto-rotate clears it with ""
+      const pinBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-pin-item")[0]!;
+      await act(async () => { pinBtn.dispatchEvent({ type: "click" }); });
+      assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, items[0]!.id);
+
+      const autoBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-auto-rotate")[0]!;
+      await act(async () => { autoBtn.dispatchEvent({ type: "click" }); });
+      assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, "");
+
+      // Policy button emits quotaForecastWindowPolicy
+      const policy5h = config.findAll((el) => el.getAttribute("data-policy-option") === "5h")[0]!;
+      await act(async () => { policy5h.dispatchEvent({ type: "click" }); });
+      assert.equal(patches.at(-1)?.quotaForecastWindowPolicy, "5h");
+    } finally {
+      await act(async () => { root.unmount(); });
+      i18n.set(prevLocale);
+      Object.assign(globalThis, prevGlobals);
+    }
+  });
+});

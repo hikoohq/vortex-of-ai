@@ -1,0 +1,934 @@
+/* Hikoo Quota Linear Burn Forecast UI
+   - Top-bar fixed-width (220px) zero-jitter rotating capsule + hover multi-period card + click config popover
+   - Usage page global burn forecast board
+   100% semantic --sp-* tokens (Day parchment & Night indigo AA contrast).
+   Zero hardcoded hex colors, explicit property transitions only, tabular-nums throughout. */
+
+/* ==========================================================================
+   1. Top-Bar Fixed-Width Capsule (Strictly 220px, Zero Layout Shift)
+   ========================================================================== */
+
+@keyframes sp-qf-swap-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.sp-qf-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 220px;
+  min-width: 220px;
+  max-width: 220px;
+  flex: 0 0 220px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--sp-sky-ink) 24%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sp-sky-bg) 68%, transparent);
+  color: var(--sp-sky-ink);
+  font-family: var(--sp-font-body);
+  font-size: 0.72rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition:
+    border-color var(--sp-dur-micro, 140ms) ease,
+    background-color var(--sp-dur-micro, 140ms) ease,
+    color var(--sp-dur-micro, 140ms) ease;
+}
+
+.sp-qf-capsule:hover {
+  border-color: color-mix(in srgb, var(--sp-sky-gold) 62%, transparent);
+  background: color-mix(in srgb, var(--sp-sky-bg) 82%, var(--sp-action));
+  color: var(--sp-sky-ink-strong);
+}
+
+.sp-qf-capsule[aria-expanded="true"] {
+  border-color: var(--sp-sky-gold);
+  background: color-mix(in srgb, var(--sp-sky-gold) 20%, var(--sp-sky-bg));
+  color: var(--sp-sky-ink-strong);
+}
+
+.sp-qf-capsule:focus-visible {
+  outline: 2px solid var(--sp-sky-gold);
+  outline-offset: 2px;
+}
+
+.sp-qf-capsule.is-warn {
+  border-color: color-mix(in srgb, var(--sp-tone-waiting) 55%, var(--sp-sky-gold));
+}
+
+.sp-qf-capsule.is-error {
+  border-color: color-mix(in srgb, var(--sp-tone-error) 78%, var(--sp-sky-ink-strong));
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule {
+  border-color: var(--sp-line-strong);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule:hover {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-raised-hover);
+  color: var(--sp-ink);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule[aria-expanded="true"] {
+  border-color: var(--sp-gold);
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule.is-warn {
+  border-color: var(--sp-tone-waiting-border);
+  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 50%, var(--sp-paper-raised));
+  color: var(--sp-tone-waiting-ink);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule.is-error {
+  border-color: var(--sp-tone-error-border);
+  background: color-mix(in srgb, var(--sp-tone-error-soft) 52%, var(--sp-paper-raised));
+  color: var(--sp-tone-error-ink);
+}
+
+.sp-qf-capsule-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  animation: sp-qf-swap-in 180ms ease both;
+}
+
+.sp-qf-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sp-tone-ok);
+}
+
+.sp-qf-dot.is-warn {
+  background: var(--sp-tone-waiting);
+}
+
+.sp-qf-dot.is-error {
+  background: var(--sp-tone-error);
+}
+
+.sp-qf-dot.is-idle {
+  background: var(--sp-tone-idle);
+}
+
+.sp-qf-capsule-pin {
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--sp-sky-gold);
+  transform: rotate(45deg);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule-pin {
+  background: var(--sp-gold);
+}
+
+.sp-qf-capsule-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
+}
+
+.sp-qf-capsule-sep {
+  flex: none;
+  opacity: 0.56;
+}
+
+.sp-qf-capsule-level {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-qf-capsule-eta {
+  flex: none;
+  white-space: nowrap;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--sp-sky-gold);
+}
+
+.sp-qf-capsule.is-error .sp-qf-capsule-eta {
+  color: color-mix(in srgb, var(--sp-tone-error) 35%, var(--sp-sky-ink-strong));
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule-eta {
+  color: var(--sp-ink);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule.is-warn .sp-qf-capsule-eta {
+  color: var(--sp-tone-waiting-ink);
+}
+
+:root[data-sp-frame="borderless"] .sp-qf-capsule.is-error .sp-qf-capsule-eta {
+  color: var(--sp-tone-error-ink);
+}
+
+/* ==========================================================================
+   2. Portal Hover Card (All Monitored Items & Full Multi-Period Breakdown)
+   ========================================================================== */
+
+@keyframes sp-qf-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.sp-qf-hover-card {
+  position: fixed;
+  z-index: 2600;
+  width: min(460px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: min(480px, calc(100dvh - 68px));
+  overflow-y: auto;
+  padding: 11px 13px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: var(--sp-shadow-pop);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-small);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: sp-qf-pop-in 140ms var(--sp-ease-out-fast, ease-out) both;
+}
+
+.sp-qf-hover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-qf-hover-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-qf-hover-title {
+  font-weight: 600;
+  color: var(--sp-ink);
+  white-space: nowrap;
+}
+
+.sp-qf-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--sp-line);
+  border-radius: 999px;
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.sp-qf-badge.is-gold {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+}
+
+.sp-qf-hover-hint {
+  flex: none;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+  white-space: nowrap;
+}
+
+.sp-qf-hover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-qf-hover-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+}
+
+.sp-qf-hover-item.is-active {
+  border-color: var(--sp-line-gold);
+  background: color-mix(in srgb, var(--sp-selected) 65%, var(--sp-paper));
+}
+
+.sp-qf-hover-item.is-muted {
+  opacity: 0.62;
+}
+
+.sp-qf-hover-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-qf-hover-item-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+
+.sp-qf-hover-item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-qf-col-head,
+.sp-qf-win-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 1.35fr) minmax(62px, 0.85fr) minmax(56px, 0.7fr) minmax(54px, 0.7fr);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-qf-col-head {
+  padding: 0 9px;
+  font-size: 0.66rem;
+  font-weight: 600;
+  color: var(--sp-ink-3);
+}
+
+.sp-qf-col-num {
+  text-align: end;
+  white-space: nowrap;
+}
+
+.sp-qf-win-row {
+  font-size: var(--sp-text-data-tiny);
+}
+
+.sp-qf-win-level-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-qf-win-level {
+  font-weight: 600;
+  color: var(--sp-ink);
+  white-space: nowrap;
+}
+
+.sp-qf-win-level.is-ok {
+  color: var(--sp-tone-ok-ink);
+}
+
+.sp-qf-win-level.is-warn {
+  color: var(--sp-tone-waiting-ink);
+}
+
+.sp-qf-win-level.is-error {
+  color: var(--sp-tone-error-ink);
+}
+
+.sp-qf-mini-bar {
+  flex: 1 1 28px;
+  min-width: 20px;
+  max-width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--sp-track);
+  overflow: hidden;
+}
+
+.sp-qf-mini-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--sp-tone-ok);
+  transform-origin: left center;
+}
+
+.sp-qf-win-row.is-warn .sp-qf-mini-fill {
+  background: var(--sp-tone-waiting);
+}
+
+.sp-qf-win-row.is-error .sp-qf-mini-fill {
+  background: var(--sp-tone-error);
+}
+
+.sp-qf-win-rate {
+  text-align: end;
+  color: var(--sp-ink-2);
+  white-space: nowrap;
+}
+
+.sp-qf-win-eta {
+  text-align: end;
+  font-weight: 700;
+  color: var(--sp-ink);
+  white-space: nowrap;
+}
+
+.sp-qf-win-eta.is-warn {
+  color: var(--sp-tone-waiting-ink);
+}
+
+.sp-qf-win-eta.is-error {
+  color: var(--sp-tone-error-ink);
+}
+
+.sp-qf-win-eta.is-muted {
+  font-weight: 500;
+  color: var(--sp-ink-3);
+}
+
+.sp-qf-win-reset {
+  text-align: end;
+  color: var(--sp-ink-3);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   3. Click Configuration Popover (7-tier Lookback, Policy, Pin, Visibility)
+   ========================================================================== */
+
+.sp-qf-config-popover {
+  position: fixed;
+  z-index: var(--sp-z-popover, 2100);
+  width: min(380px, calc(100vw - 20px));
+  max-width: calc(100vw - 20px);
+  max-height: min(540px, calc(100dvh - 64px));
+  overflow-y: auto;
+  padding: 13px 14px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: var(--sp-shadow-pop);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-small);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  animation: sp-qf-pop-in 140ms var(--sp-ease-out-fast, ease-out) both;
+}
+
+.sp-qf-config-popover:focus {
+  outline: none;
+}
+
+.sp-qf-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-qf-config-title {
+  font-size: var(--sp-text-control);
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+
+.sp-qf-config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-qf-config-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-qf-config-label {
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  color: var(--sp-ink-2);
+}
+
+.sp-qf-seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sp-qf-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    border-color var(--sp-dur-micro, 130ms) ease,
+    background-color var(--sp-dur-micro, 130ms) ease,
+    color var(--sp-dur-micro, 130ms) ease;
+}
+
+.sp-qf-seg-btn:hover {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-raised-hover);
+  color: var(--sp-ink);
+}
+
+.sp-qf-seg-btn[aria-pressed="true"] {
+  border-color: var(--sp-gold);
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+}
+
+.sp-qf-seg-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
+.sp-qf-config-items {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 264px;
+  overflow-y: auto;
+}
+
+.sp-qf-config-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+
+.sp-qf-config-row.is-pinned {
+  border-color: var(--sp-line-gold);
+  background: color-mix(in srgb, var(--sp-selected) 65%, var(--sp-paper));
+}
+
+.sp-qf-config-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.sp-qf-config-check input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--sp-gold);
+}
+
+.sp-qf-config-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sp-qf-config-row-name {
+  font-weight: 600;
+  color: var(--sp-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-qf-config-row-sub {
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-qf-pin-btn {
+  flex: none;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    border-color var(--sp-dur-micro, 130ms) ease,
+    background-color var(--sp-dur-micro, 130ms) ease,
+    color var(--sp-dur-micro, 130ms) ease;
+}
+
+.sp-qf-pin-btn:hover {
+  border-color: var(--sp-line-gold);
+  color: var(--sp-ink);
+}
+
+.sp-qf-pin-btn.is-pinned {
+  border-color: var(--sp-gold);
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+  font-weight: 600;
+}
+
+.sp-qf-pin-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
+.sp-qf-config-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--sp-line);
+}
+
+.sp-qf-switch-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  cursor: pointer;
+  color: var(--sp-ink);
+  font-weight: 500;
+}
+
+.sp-qf-switch-row input {
+  margin: 0;
+  accent-color: var(--sp-gold);
+}
+
+.sp-qf-foot-hint {
+  margin: 0;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+}
+
+/* ==========================================================================
+   4. Usage Page Global Quota Burn Forecast Board
+   ========================================================================== */
+
+.sp-qf-board {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 15px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  font-family: var(--sp-font-body);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.sp-qf-board-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.sp-qf-board-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.sp-qf-board-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-qf-board-title {
+  margin: 0;
+  font-size: var(--sp-text-body);
+  font-weight: 600;
+  color: var(--sp-ink);
+  line-height: 1.3;
+}
+
+.sp-qf-board-subtitle {
+  margin: 0;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+  line-height: 1.45;
+}
+
+.sp-qf-board-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.sp-qf-lookback-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sp-qf-lookback-caption {
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  color: var(--sp-ink-3);
+  white-space: nowrap;
+}
+
+.sp-qf-capsule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  background: var(--sp-paper);
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    border-color var(--sp-dur-micro, 130ms) ease,
+    background-color var(--sp-dur-micro, 130ms) ease,
+    color var(--sp-dur-micro, 130ms) ease;
+}
+
+.sp-qf-capsule-toggle:hover {
+  border-color: var(--sp-line-gold);
+  color: var(--sp-ink);
+}
+
+.sp-qf-capsule-toggle[aria-checked="true"] {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+}
+
+.sp-qf-capsule-toggle:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.sp-qf-toggle-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--sp-tone-idle);
+}
+
+.sp-qf-capsule-toggle[aria-checked="true"] .sp-qf-toggle-dot {
+  background: var(--sp-tone-ok);
+}
+
+.sp-qf-board-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.sp-qf-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+
+.sp-qf-card.is-warn {
+  border-color: var(--sp-tone-waiting-border);
+}
+
+.sp-qf-card.is-error {
+  border-color: var(--sp-tone-error-border);
+}
+
+.sp-qf-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-qf-card-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-qf-card-name {
+  font-size: var(--sp-text-data);
+  font-weight: 600;
+  color: var(--sp-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-qf-card-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.sp-qf-card-table {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sp-qf-card-col-head {
+  padding: 0;
+}
+
+.sp-qf-board-empty {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.5;
+}
+
+@media (max-width: 639px) {
+  .sp-qf-board {
+    padding: 10px 11px;
+  }
+
+  .sp-qf-board-controls {
+    justify-content: flex-start;
+  }
+
+  .sp-qf-col-head,
+  .sp-qf-win-row {
+    grid-template-columns: minmax(76px, 1.2fr) minmax(56px, 0.85fr) minmax(48px, 0.7fr) minmax(48px, 0.7fr);
+    gap: 5px;
+  }
+
+  .sp-qf-mini-bar {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-qf-capsule,
+  .sp-qf-capsule-track,
+  .sp-qf-hover-card,
+  .sp-qf-config-popover,
+  .sp-qf-seg-btn,
+  .sp-qf-pin-btn,
+  .sp-qf-capsule-toggle {
+    animation: none;
+    transition: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-qf-capsule,
+:root[data-sp-reduced-motion="true"] .sp-qf-capsule-track,
+:root[data-sp-reduced-motion="true"] .sp-qf-hover-card,
+:root[data-sp-reduced-motion="true"] .sp-qf-config-popover,
+:root[data-sp-reduced-motion="true"] .sp-qf-seg-btn,
+:root[data-sp-reduced-motion="true"] .sp-qf-pin-btn,
+:root[data-sp-reduced-motion="true"] .sp-qf-capsule-toggle {
+  animation: none;
+  transition: none;
+}

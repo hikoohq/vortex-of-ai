@@ -313,6 +313,9 @@ export function canMainWindowReceiveEvent(
 ): boolean {
   const platformAccount = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
   if (topic === NOTIFICATIONS_CHANGED_EVENT) return !ownerCallerId && !standalone && !pluginId;
+  if (topic === "hikoo.gate-of-ai.quota.changed") {
+    return ownerCallerId === "plugin:hikoo.gate-of-ai" && ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai");
+  }
   if (topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT)
     return !ownerCallerId && (!pluginId || isOfficialPluginId(pluginId));
   if (!ownerCallerId) return !platformAccount;

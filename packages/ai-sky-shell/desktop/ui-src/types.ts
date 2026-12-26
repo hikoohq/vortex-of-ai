@@ -73,6 +73,7 @@ export interface ResourceItem {
   id: string;
   name?: string;
   label?: string;
+  entryKind?: string;
   targetId?: string;
   harness?: string;
   accountId?: string;
