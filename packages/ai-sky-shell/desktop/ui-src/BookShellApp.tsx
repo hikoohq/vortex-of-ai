@@ -1982,6 +1982,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   }, [activePageId]);
 
+  useEffect(() => {
+    if (effectiveMobileDetail) setMobileDrawerOpen(false);
+  }, [effectiveMobileDetail]);
+
   // Register hierarchical host back handlers (overlay phase -> non-root bookmark navigation phase)
   useEffect(() => {
     if (!bridge?.registerBackHandler) return;
