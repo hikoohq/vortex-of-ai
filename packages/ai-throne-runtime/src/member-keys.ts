@@ -5,7 +5,7 @@ import { forbidden, HOST_MCP_BY_SCOPE, isVortexError, unavailable, type RpcCallC
 import { checkId } from "@hikoo-core/ai-scroll-spec";
 import { workspaceMember } from "./session-records.js";
 
-export type MemberBinding = NonNullable<RpcCallContext["member"]>;
+export type MemberBinding = NonNullable<RpcCallContext["member"]> & { remoteBridge?: true };
 interface Entry { binding: MemberBinding; token: string; file: string; root?: string }
 /** One random token per host-MCP session record, handed to its bridge in a private file. */
 export class MemberKeys {
@@ -19,7 +19,8 @@ export class MemberKeys {
     const hostMcpName = HOST_MCP_BY_SCOPE[scope];
     if (binding.hostMcpName !== undefined && binding.hostMcpName !== hostMcpName)
       throw forbidden("Host MCP does not match the session scope.");
-    const normalized: MemberBinding = { ...binding, scope, hostMcpName };
+    const normalized: MemberBinding = { ...binding, scope, hostMcpName,
+      ...(scope === "member" && binding.ownerPluginId === "vortex.core" && { remoteBridge: true }) };
     const directory = join(this.privateRoot, "members"), file = join(directory, binding.recordId + ".key");
     const token = randomBytes(32).toString("hex");
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -63,4 +64,7 @@ export class MemberKeys {
     return { callerId: "member:" + recordId, callerKind: "member", member };
   }
   async close() { await Promise.all([...this.entries.keys()].map((id) => this.revoke(id))); }
+  async revokeWorkspace(workspaceId: string) {
+    await Promise.all([...this.entries].filter(([, entry]) => entry.binding.workspaceId === workspaceId).map(([id]) => this.revoke(id)));
+  }
 }

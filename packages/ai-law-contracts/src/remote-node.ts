@@ -1,3 +1,7 @@
+import type { SandboxPolicy } from "./sandbox.js";
+import type { ExecutionPermissionMode } from "./harness.js";
+import type { WorkspacePortRange, WorkspaceServiceSpec } from "./workspace-services.js";
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_PEER_INFLIGHT_RPCS = 64;
@@ -5,6 +9,7 @@ export const REMOTE_ASSET_CHUNK_BYTES = 256 * 1024;
 
 // These identifiers are shared with clients using the original wire protocol.
 export const MOBILE_PAIRING_TTL_MS = 180_000;
+export const MOBILE_MUTUAL_OFFER_TTL_MS = 60_000;
 export const MOBILE_DIRECT_PATH = "/hikoo/v1";
 export const MOBILE_DEVICE_REVOKED_CLOSE = 4403;
 export const MOBILE_WAKE_TOPIC = "hikoo.as-ai-has-written.mobile.wake";
@@ -13,6 +18,87 @@ export const MOBILE_DEVICE_ID = /^hk_dev_[0-9a-f]{32}$/;
 export const MOBILE_SESSION_ID = /^[0-9a-f]{32}$/;
 
 export type ConnectionTier = "lan" | "private" | "relay";
+export const REMOTE_NODES_CHANGED_EVENT = "core.remoteNodes.changed";
+
+export interface RemoteNodeHarnessSummary {
+  id: string;
+  name: string;
+  targets: { targetId: string; displayName: string; available: boolean }[];
+}
+
+export interface RemoteNodeIdentitySummary {
+  id: string;
+  name: string;
+  harnessId?: string;
+  targetId?: string;
+  avatar?: string;
+  available: boolean;
+  default?: boolean;
+}
+
+export interface NodeCapabilitiesProfile {
+  os: string;
+  arch: string;
+  platformTag: string;
+  osRelease: string;
+  harnesses: RemoteNodeHarnessSummary[];
+  identities: RemoteNodeIdentitySummary[];
+  toolTags: string[];
+  customTags?: string[];
+}
+
+export interface PairedRemoteNodeSnapshot {
+  hostId: string;
+  hostAlias: string;
+  connectionStatus: "connected" | "probing" | "offline" | "revoked";
+  tier?: ConnectionTier;
+  capabilities?: NodeCapabilitiesProfile;
+  pairedAt: string;
+  lastOnlineAt?: string;
+}
+
+export interface RepoBaselinePin {
+  repoId: string;
+  relativePath: string;
+  branch: string;
+  hubHeadOid: string;
+  dispatchBaseOid: string;
+  isDirtySnapshot: boolean;
+}
+
+export interface DispatchBaselineManifest {
+  workspaceId: string;
+  memberId: string;
+  dispatchId: string;
+  repos: RepoBaselinePin[];
+}
+
+type RemoteToolSelection = { id: string; kind: "skill" | "mcp" | "combination"; version?: string };
+
+export interface RemoteExecutionContext {
+  workspaceId: string;
+  workspaceName: string;
+  leaseId: string;
+  adoptLease?: boolean;
+  member: {
+    id: string;
+    name: string;
+    role: string;
+    identity?: string;
+    harness?: string;
+    cwd?: string;
+    instructions?: string;
+    tools?: RemoteToolSelection[];
+    permissionMode?: ExecutionPermissionMode;
+    fallbackOrigin?: { identity?: string; harness?: string };
+  };
+  repos: { id: string; relativePath: string; defaultBranch?: string }[];
+  sandbox?: SandboxPolicy;
+  portRange?: WorkspacePortRange;
+  services?: WorkspaceServiceSpec[];
+  sharedTools?: RemoteToolSelection[];
+  rules: string;
+}
 
 export interface HostEndpointCandidates {
   lan: string[];
@@ -74,7 +160,7 @@ export const REMOTE_MUTUAL_PAIRED_EVENT = "remote.mutual.paired";
 
 export function isLocalRemotePairingMethod(method: string): boolean {
   return method.startsWith("remote.client.") ||
-    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual";
+    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual" || method === "remote.nodes.upsert";
 }
 
 export interface RemotePairingResult {
@@ -91,6 +177,7 @@ export interface RemoteGatewayConfig {
   privateNet: string[];
   relayUrl?: string;
   allowSecretReveal: boolean;
+  customTags?: string[];
 }
 
 export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl">> & {
@@ -165,6 +252,8 @@ export interface RemoteSessionInfo {
   hostAlias: string;
   version: string;
   platform: string;
+  arch?: string;
+  duplex?: true;
   homeDir: string;
   hikooHome: string;
   tier: ConnectionTier;

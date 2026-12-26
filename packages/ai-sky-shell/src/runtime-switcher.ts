@@ -2,15 +2,17 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isLocalRemotePairingMethod,
   isMarketScopedMethod, isValidPluginId, isVortexError, MAX_SELECTED_RUNTIME_NODES, MOBILE_DEVICE_ID, MOBILE_HOST_ID,
-  notFound, REMOTE_MUTUAL_PAIRED_EVENT, SECRETARY_REPLY_COMPLETED_EVENT, SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT, unavailable,
+  notFound, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, SECRETARY_REPLY_COMPLETED_EVENT,
+  SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT, unavailable,
   type BoundHostProfile, type MultiNodeViewMode, type MutualPairingAccept, type MutualPairingOffer,
   type MutualPairingResult, type RemoteGatewayStatus, type RpcCallContext, type RuntimeTargetSnapshot,
   type ShellRuntimePairResult, type ShellRuntimeState, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import { isCoreMethod, RemoteThroneClient } from "@hikoo-core/ai-throne-runtime";
+import { isCoreMethod, readRemoteClientKey, RemoteThroneClient, servicePaths } from "@hikoo-core/ai-throne-runtime";
 import {
   decodeMobilePairingCode, generateMobileSigningKey, mobileIdentityId, mobileMutualAcceptTranscript, mobilePublicKey, mobileVerify,
   parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z,
@@ -81,6 +83,7 @@ const boundNodes = z.array(z.object({
   endpoints: z.object({ lan: z.array(z.string()), privateNet: z.array(z.string()), relayUrl: z.string().optional() }),
   pairedAt: z.string(), lastOnlineAt: z.string().optional(), lastActiveTier: z.enum(["lan", "private", "relay"]).optional(),
 }));
+const poolBindings = z.object({ bindings: boundNodes, legacyImported: z.boolean() });
 
 const localCaller = { callerId: "host", callerKind: "host", windowKind: "host" } as const;
 const selectionSchema = z.object({
@@ -100,6 +103,7 @@ type Selection = z.infer<typeof selectionSchema>;
 type PairingAttempt = ReturnType<RuntimeSwitcher["begin"]>;
 type NodeCaller = RpcCallContext & { pluginId?: string; webContentsId: number };
 type RemoteSlot = {
+  deviceId: string;
   snapshot: RuntimeTargetSnapshot;
   controller: AbortController;
   preferences: PreferencesStore;
@@ -134,6 +138,12 @@ function savedClientKey(encoded: string) {
   } finally { der.fill(0); }
 }
 
+function encodeClientKey(key: KeyObject) {
+  const bytes = key.export({ type: "pkcs8", format: "der" });
+  try { return bytes.toString("base64"); }
+  finally { bytes.fill(0); }
+}
+
 class RuntimeBindings {
   private readonly file: string;
   private readonly keyFile: string;
@@ -143,53 +153,111 @@ class RuntimeBindings {
   nodes: BoundHostProfile[] = [];
   private identities?: ReturnType<RuntimeBindings["loadIdentities"]>;
   private offEvents?: () => void;
+  private poolBacked = false;
+  private disposed = false;
 
-  constructor(userDataDir: string, private readonly local: SkyThrone) {
+  constructor(userDataDir: string, private readonly hikooHome: string, private readonly local: SkyThrone) {
     this.file = join(userDataDir, "remote-nodes.json");
     this.keyFile = join(userDataDir, "remote-client-key.json");
-    this.loaded = readJsonFile(this.file).then(value => {
+    this.loaded = this.queue.run(async () => {
+      const value = await readJsonFile(this.file);
       if (value !== undefined) this.nodes = boundNodes.parse(value);
+      await this.clientIdentities();
+      await this.synchronize(true);
     });
-    this.offEvents = local.onEvent?.(topic => {
-      if (topic === REMOTE_MUTUAL_PAIRED_EVENT || topic === "throne.reconnected") void this.drain().catch(() => {});
+    this.offEvents = local.onEvent?.((topic, _payload, owner) => {
+      if (owner !== undefined) return;
+      const claimMutual = topic === REMOTE_MUTUAL_PAIRED_EVENT || topic === "throne.reconnected";
+      if (claimMutual || topic === REMOTE_NODES_CHANGED_EVENT) void this.queue.run(() => this.synchronize(claimMutual)).catch(() => {});
     });
-    void this.drain().catch(() => {});
   }
 
-  dispose() { this.offEvents?.(); }
+  dispose() { this.disposed = true; this.offEvents?.(); }
 
-  async save(nodes: BoundHostProfile[]) {
+  private async save(nodes: BoundHostProfile[]) {
+    if (this.disposed || isDeepStrictEqual(nodes, this.nodes)) return;
     await writeJsonAtomic(this.file, nodes, { mode: 0o600 });
     this.nodes = nodes;
     for (const listener of this.listeners) listener();
   }
 
-  merge(profile: BoundHostProfile, nodes = this.nodes): BoundHostProfile[] {
+  private merge(profile: BoundHostProfile, nodes = this.nodes): BoundHostProfile[] {
     const old = nodes.find(node => node.hostId === profile.hostId);
     if (!old) return [...nodes, profile];
     return nodes.map(node => node === old ? { ...old, ...profile, pairedAt: old.pairedAt } : node);
   }
 
-  private async drain() {
-    await this.loaded;
-    await this.loadKey();
-    await this.queue.run(async () => {
-      const pending = await this.local.call("vortex.core", "remote.client.drainMutualNodes", {}, localCaller) as
-        { receipt: string; profile: BoundHostProfile }[] | undefined;
-      if (!Array.isArray(pending) || !pending.length) return;
-      let nodes = this.nodes;
-      for (const { profile } of pending) nodes = this.merge(profile, nodes);
-      await this.save(boundNodes.parse(nodes));
+  async upsert(profile: BoundHostProfile, updateOnly = false) {
+    if (!this.poolBacked) return this.save(this.merge(profile));
+    await this.local.call("vortex.core", "remote.nodes.upsert", { binding: profile, updateOnly }, localCaller);
+    if (!updateOnly) await this.synchronize(false);
+  }
+
+  async remove(hostId: string) {
+    if (!this.poolBacked) return this.save(this.nodes.filter(node => node.hostId !== hostId));
+    await this.local.call("vortex.core", "remote.nodes.remove", { hostId }, localCaller);
+    await this.synchronize(false);
+  }
+
+  private async callCompatible(method: string, params: Record<string, unknown>) {
+    try { return await this.local.call("vortex.core", method, params, localCaller); }
+    catch (error) {
+      const code = errorCode(error);
+      if (code !== "NOT_FOUND" && code !== "NOT_SUPPORTED") throw error;
+      return undefined;
+    }
+  }
+
+  private async listPool() {
+    const result = poolBindings.safeParse(await this.callCompatible("remote.nodes.list", { includeBindings: true }));
+    return result.success ? result.data : undefined;
+  }
+
+  private async synchronize(claimMutual: boolean) {
+    if (this.disposed) return;
+    const [pool, inbox] = await Promise.all([
+      this.listPool(), claimMutual ? this.callCompatible("remote.client.drainMutualNodes", {}) : undefined,
+    ]);
+    if (this.disposed) return;
+    const pending = Array.isArray(inbox) ? inbox as { receipt: string; profile: BoundHostProfile }[] : [];
+    if (!pool && this.poolBacked) throw unavailable("Remote node pool is unavailable.");
+    if (pool) this.poolBacked = true;
+
+    let nodes = pool?.bindings ?? this.nodes;
+    if (pool?.legacyImported === false) {
+      const candidates = pending.reduce((merged, { profile }) => this.merge(profile, merged), this.nodes);
+      const { legacy } = await this.clientIdentities();
+      await this.local.call("vortex.core", "remote.nodes.importLegacy", {
+        nodes: boundNodes.parse(candidates), ...(legacy && { key: encodeClientKey(legacy.key) }),
+      }, localCaller);
+      const imported = await this.listPool();
+      if (!imported) throw unavailable("Remote node pool is unavailable.");
+      nodes = imported.bindings;
+    } else if (!pool) {
+      nodes = pending.reduce((merged, { profile }) => this.merge(profile, merged), nodes);
+    }
+
+    await this.save(boundNodes.parse(nodes));
+    if (!this.disposed && pending.length) {
       await this.local.call("vortex.core", "remote.client.drainMutualNodes", { claimed: pending.map(node => node.receipt) }, localCaller);
-    });
+    }
   }
 
   async loadKey(deviceId?: string): Promise<KeyObject> {
-    const { key, legacy } = await (this.identities ??= this.loadIdentities().catch(error => {
+    const { key, legacy } = await this.clientIdentities();
+    if (legacy && legacy.deviceId === deviceId) return legacy.key;
+    if (this.poolBacked && deviceId && mobileIdentityId("dev", mobilePublicKey(key)) !== deviceId) {
+      const { privateRoot } = await servicePaths(this.hikooHome, { create: false });
+      return readRemoteClientKey(privateRoot, deviceId);
+    }
+    return key;
+  }
+
+  private clientIdentities() {
+    return this.identities ??= this.loadIdentities().catch(error => {
       this.identities = undefined;
       throw error;
-    }));
-    return legacy && legacy.deviceId === deviceId ? legacy.key : key;
+    });
   }
 
   private async loadIdentities() {
@@ -204,18 +272,12 @@ class RuntimeBindings {
       if (typeof encoded !== "string") throw failedPrecondition("Invalid remote client key.");
       legacyKey = savedClientKey(encoded);
     }
-    const result = await this.local.call("vortex.core", "remote.client.ensureKey", encoded === undefined ? {} : { key: encoded }, localCaller)
-      .catch(error => {
-        if (errorCode(error) !== "NOT_FOUND") throw error;
-      }) as { key?: string } | undefined;
+    const result = await this.callCompatible("remote.client.ensureKey", encoded === undefined ? {} : { key: encoded }) as { key?: string } | undefined;
     const key = typeof result?.key === "string" && result.key !== encoded
       ? savedClientKey(result.key)
       : legacyKey ?? generateMobileSigningKey();
     if (!info || (info.mode & 0o777) !== 0o600) {
-      const bytes = (legacyKey ?? key).export({ type: "pkcs8", format: "der" });
-      try {
-        await writeJsonAtomic(this.keyFile, { key: bytes.toString("base64") }, { mode: 0o600 });
-      } finally { bytes.fill(0); }
+      await writeJsonAtomic(this.keyFile, { key: encodeClientKey(legacyKey ?? key) }, { mode: 0o600 });
     }
     // Bindings made before the upgrade may still require the identity from the desktop file.
     const legacy = legacyKey && legacyKey !== key
@@ -263,7 +325,7 @@ export class RuntimeSwitcher {
     windowTarget?: { hostId: string; parent: RuntimeSwitcher };
   }) {
     const { windowTarget } = options;
-    const bindings = this.bindings = windowTarget?.parent.bindings ?? new RuntimeBindings(options.userDataDir, options.local);
+    const bindings = this.bindings = windowTarget?.parent.bindings ?? new RuntimeBindings(options.userDataDir, options.hikooHome, options.local);
     this.selectionFile = windowTarget ? undefined : join(options.userDataDir, "remote-selection.json");
     this.prefs = options.localPreferences;
     this.localTarget = { kind: "local", hostId: "local", hostAlias: hostname(), platform: process.platform,
@@ -353,14 +415,14 @@ export class RuntimeSwitcher {
         break;
       }
       case "shell.runtime.remove": {
-        if (typeof params.hostId !== "string") throw invalidArgument("A remote host ID is required.");
+        const { hostId } = params;
+        if (typeof hostId !== "string") throw invalidArgument("A remote host ID is required.");
         const attempt = this.begin();
         await this.loaded;
         await this.bindings.queue.run(async () => {
           attempt.check();
-          const next = this.bindings.nodes.filter(node => node.hostId !== params.hostId);
-          if (next.length === this.bindings.nodes.length) return;
-          await this.bindings.save(next);
+          if (!this.bindings.nodes.some(node => node.hostId === hostId)) return;
+          await this.bindings.remove(hostId);
           await this.persistSelection(this.selection);
         });
         break;
@@ -487,7 +549,7 @@ export class RuntimeSwitcher {
         attempt.check();
         if (client.target.status !== "connected") throw unavailable("Remote runtime disconnected during pairing.");
         const id = client.profile.hostId;
-        await this.bindings.save(this.bindings.merge(client.profile));
+        await this.bindings.upsert(client.profile);
         attempt.check();
         await this.commitSelection({ ...this.selection, selectedNodeIds: [id], primaryNodeId: id }, client);
         adopted = true;
@@ -596,15 +658,19 @@ export class RuntimeSwitcher {
   };
 
   private applySelection(next: Selection, paired?: RemoteThroneClient) {
-    const activeChanged = this.selection.primaryNodeId !== next.primaryNodeId || paired !== undefined;
+    const replaced = new Set([...this.remoteClients].filter(([id, slot]) =>
+      this.bindings.nodes.some(node => node.hostId === id && node.deviceId !== slot.deviceId)).map(([id]) => id));
+    const activeChanged = this.selection.primaryNodeId !== next.primaryNodeId || paired !== undefined || replaced.has(next.primaryNodeId);
     if (activeChanged) this.options.beforeSwitch();
     this.selection = next;
     for (const id of this.remoteClients.keys()) {
-      if (!next.selectedNodeIds.includes(id) || id === paired?.profile.hostId) this.closeSlot(id);
+      if (!next.selectedNodeIds.includes(id) || id === paired?.profile.hostId || replaced.has(id)) this.closeSlot(id);
     }
     for (const id of next.selectedNodeIds) {
       if (id === "local" || this.remoteClients.has(id)) continue;
-      const slot = this.createSlot(id);
+      const profile = this.bindings.nodes.find(node => node.hostId === id);
+      if (!profile) continue;
+      const slot = this.createSlot(profile);
       this.remoteClients.set(id, slot);
       if (id === paired?.profile.hostId) this.attachClient(id, slot, paired);
       else void this.connectSlot(id, slot);
@@ -613,10 +679,10 @@ export class RuntimeSwitcher {
     this.broadcast(activeChanged);
   }
 
-  private createSlot(id: string): RemoteSlot {
-    const snapshot = { ...this.snapshot(id), status: "probing" } as const;
+  private createSlot(profile: BoundHostProfile): RemoteSlot {
+    const snapshot = { ...this.snapshot(profile.hostId), status: "probing" } as const;
     const slot: RemoteSlot = {
-      snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
+      deviceId: profile.deviceId, snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
       preferences: new PreferencesStore({
         defaults: { locale: this.options.localPreferences.get().locale }, writeThroughReturnsFullSnapshot: true,
         writeThrough: patch => slot.client?.request("preferences.update", patch as Record<string, unknown>) ??
@@ -702,7 +768,7 @@ export class RuntimeSwitcher {
   private saveProfile(id: string, slot: RemoteSlot, client: RemoteThroneClient) {
     void this.bindings.queue.run(async () => {
       if (this.remoteClients.get(id) !== slot || client.target.status !== "connected" || !this.isBound(id)) return;
-      await this.bindings.save(this.bindings.merge(client.profile));
+      await this.bindings.upsert(client.profile, true);
     }).catch(() => {});
   }
 

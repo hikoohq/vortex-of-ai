@@ -109,6 +109,9 @@ import { usageAccountBindings } from "./usage-merge.js";
 import type { NativeUsageReader } from "./usage-native-scanner.js";
 import { Notifications } from "./notifications.js";
 import type { RemoteNodeGateway } from "./remote-node-gateway.js";
+import type { RemoteNodePool } from "./remote-node-pool.js";
+import { RemoteNodeCapabilities } from "./remote-node-capabilities.js";
+import { remoteMemberOwner } from "./remote-member-host.js";
 import type { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { WorkspaceServiceSupervisor } from "./workspace-service-supervisor.js";
 
@@ -508,7 +511,7 @@ export class OpenResources {
         finally { lease?.release(); }
       },
       nativeQuotaTarget: async (targetId, harnessId) => await this.nativeQuotaTarget(targetId) ?? { scope: "harness", scopeId: harnessId },
-      canOpenMember: (c) => c.callerKind === "host" ||
+      canOpenMember: (c) => c.callerKind === "host" || c.callerId === remoteMemberOwner ||
         (c.callerKind === "plugin" && this.authority.hasPrivilege(c.callerId, "groups")),
       canOpenAssessment: (c) => c.callerKind === "plugin" && this.authority.hasPrivilege(c.callerId, "evaluation"),
       confirm: (harness, tools, resume) => this.confirmSession(harness, tools, resume),
@@ -1586,11 +1589,27 @@ export class OpenResources {
 
   activeWorkspaceServiceCount(): number { return this.workspaceServices.activeServiceCount(); }
 
+  remoteCapabilities(customTags: () => string[]) {
+    return new RemoteNodeCapabilities(() => this.harnesses.list(), () => this.identities["identities.list"]({}), customTags);
+  }
+
   plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>,
-    remote?: RemoteNodeGateway, activity?: RuntimeActivityMonitor): PluginModule {
+    remote?: RemoteNodeGateway, activity?: RuntimeActivityMonitor, remoteTeams?: {
+      pool?: RemoteNodePool;
+      capabilities: RemoteNodeCapabilities;
+      invoke(method: string, params: Record<string, unknown>): Promise<unknown>;
+    }): PluginModule {
     const gateway = () => {
       if (!remote) throw notSupported("Remote access requires the Hikoo daemon and readable private settings.");
       return remote;
+    };
+    const pool = () => {
+      if (!remoteTeams?.pool) throw notSupported("The remote node pool is unavailable.");
+      return remoteTeams.pool;
+    };
+    const remoteCall = (method: string, params: Record<string, unknown>) => {
+      if (!remoteTeams) throw notSupported("Remote teams require the Hikoo daemon.");
+      return remoteTeams.invoke(method, params);
     };
     const baseHandlers = {
       "remote.config.get": () => gateway().configGet(),
@@ -1615,6 +1634,21 @@ export class OpenResources {
       "remote.client.drainMutualNodes": p => gateway().drainMutualNodes(p),
       "remote.devices.list": () => gateway().listDevices(),
       "remote.devices.revoke": p => gateway().revokeDevice(p),
+      "remote.nodes.list": p => pool().list(p),
+      "remote.nodes.pair": p => pool().pair(p),
+      "remote.nodes.upsert": p => pool().upsert(p),
+      "remote.nodes.remove": p => pool().remove(p),
+      "remote.nodes.refresh": p => pool().refresh(p),
+      "remote.nodes.importLegacy": p => pool().importLegacy(p),
+      "remote.node.capabilities": p => {
+        if (!remoteTeams) throw notSupported("Remote node capabilities are unavailable.");
+        return remoteTeams.capabilities.read(p.force === true);
+      },
+      "remote.workspace.prepareContext": p => remoteCall("remote.workspace.prepareContext", p),
+      "remote.workspace.sync": p => remoteCall("remote.workspace.sync", p),
+      "remote.workspace.collect": p => remoteCall("remote.workspace.collect", p),
+      "remote.workspace.cleanup": p => pool().cleanup(p),
+      "remote.member.call": p => remoteCall("remote.member.call", p),
       "activity.status": () => activity?.status() ?? { hasActiveWork: false, activeSessions: 0, updatedAt: new Date().toISOString() },
       ...this.network.methods(),
       ...this.tags.methods(),

@@ -1,8 +1,8 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ import {
   errorRef, MOBILE_DIRECT_PATH, REMOTE_ASSET_CHUNK_BYTES, supportsEmbeddedTerminal, type RemoteGatewayStatus,
   type TerminalAttachResult, type TerminalDataEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { writeResource, writeSessionIndex } from "@hikoo-core/ai-scroll-spec";
 import { decodeMobilePairingCode, generateMobileSigningKey } from "@hikoo-core/ai-tide-core";
 import { PtyManager } from "../pty-manager.js";
 import type { TerminalPeer } from "../pty-session.js";
@@ -19,11 +19,79 @@ import { RemoteAssetCache } from "../remote-asset-cache.js";
 import { RemoteAssetStore } from "../remote-assets.js";
 import { assertRemoteRuntimeAccess, RemoteNodeGateway, type RemoteNodeGatewayOptions } from "../remote-node-gateway.js";
 import { RemoteThroneClient } from "../remote-throne-client.js";
+import { RemoteMemberHost } from "../remote-member-host.js";
+import { RemoteNodePool } from "../remote-node-pool.js";
 import { TerminalService } from "../terminal-service.js";
 import { temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
 
 const secretDenied = { code: "FORBIDDEN", details: { code: "REMOTE_SECRET_REVEAL_DISABLED" } };
 const pluginId = "hikoo.fixture";
+const workerId = "hk_host_" + "b".repeat(32);
+const hubDevice = "hk_dev_" + "a".repeat(32);
+const workerCaps = { os: process.platform, arch: process.arch, osRelease: "", platformTag: process.platform,
+  toolTags: [], identities: [], harnesses: [] };
+const workerContext = () => ({ workspaceId: "group", workspaceName: "Remote group", leaseId: randomUUID(), rules: "Team rules", repos: [],
+  member: { id: "qa", name: "QA", role: "QA", identity: "worker-qa" } });
+
+test("reconnect drains pending cleanup before a restored workspace can prepare while capabilities are delayed", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Pending remote cleanup "));
+  const home = join(root, "Worker"), privateRoot = join(root, "Hub");
+  await Promise.all([mkdir(home), mkdir(privateRoot)]);
+  const worker = new RemoteMemberHost({ home, call: async () => [], reverse: async () => { throw Error("Unexpected reverse call"); },
+    event() {}, revokeWorkspaceKeys: async () => {} });
+  const context = workerContext();
+  const seat = join(home, "remote-workspaces", hubDevice.replace("hk_dev_", "hk_host_"), context.workspaceId, "seats", "qa");
+  await worker.invoke(hubDevice, "remote.workspace.prepareContext", context);
+  const pool = await RemoteNodePool.open({ privateRoot, local: async () => workerCaps, changed() {}, event() {},
+    hostMcp: async () => ({}), warn: (message, error) => assert.fail(message + " " + String(error)) });
+  t.after(() => { pool.close(); worker.close(); });
+  assert.deepEqual(await pool.cleanup({ hostId: workerId, workspaceId: context.workspaceId }), { pending: true });
+  let releaseCapabilities!: (value: typeof workerCaps) => void;
+  const capabilitiesGate = new Promise<typeof workerCaps>(resolve => { releaseCapabilities = resolve; });
+  const requests: string[] = [];
+  const client = { target: { status: "connected" }, close() {},
+    request: async (method: string, params: Record<string, unknown>) => {
+      requests.push(method);
+      if (method === "remote.node.capabilities") return capabilitiesGate;
+      return worker.invoke(hubDevice, method, params);
+    },
+  } as unknown as RemoteThroneClient;
+  pool["clients"].set(workerId, client);
+  const updating = pool["update"](workerId, client);
+  await assert.rejects(pool.request(workerId, "remote.member.call", {
+    workspaceId: context.workspaceId, memberId: "qa", method: "harness.listSessions", params: {},
+  }), { code: "NOT_FOUND" });
+  await pool.request(workerId, "remote.workspace.prepareContext", { ...context, leaseId: randomUUID() });
+  await writeFile(join(seat, "restored.txt"), "The new dispatch is active.");
+  releaseCapabilities(workerCaps);
+  await updating;
+  assert.deepEqual(requests, ["remote.node.capabilities", "remote.workspace.cleanup", "remote.member.call", "remote.workspace.prepareContext"]);
+  assert.equal(await readFile(join(seat, "restored.txt"), "utf8"), "The new dispatch is active.");
+});
+
+test("the Worker merges its own identity prompt and returns only the portable session lineage", async t => {
+  const home = await realpath(await temporaryDirectory(t, "Worker identity "));
+  const context = workerContext();
+  await writeResource(home, "identity", "worker-qa", { name: "Worker QA", harness: "test-cli", systemPrompt: "Worker identity instructions." });
+  const seat = join(home, "remote-workspaces", hubDevice.replace("hk_dev_", "hk_host_"), context.workspaceId, "seats", "qa");
+  let prompt: unknown;
+  const worker = new RemoteMemberHost({ home, call: async (_plugin, method, params) => {
+    if (method !== "sessions.openMember") return [];
+    prompt = (params.extra as { systemPrompt?: string })?.systemPrompt;
+    await writeSessionIndex(seat, "qa", { specVersion: "1", current: "second", records: [{ id: "second", identity: "worker-qa",
+      harnessId: "test-cli", targetId: "test-cli", harnessDir: home, nativeSessionId: "new-native", createdAt: new Date().toISOString(),
+      "x-vortex": { predecessorRecordId: "first", extra: { systemPrompt: prompt } } }] });
+    return { id: "s", recordId: "second" };
+  }, reverse: async () => { throw Error("Unexpected reverse call"); }, event() {}, revokeWorkspaceKeys: async () => {} });
+  t.after(() => worker.close());
+  await worker.invoke(hubDevice, "remote.workspace.prepareContext", context);
+  const result = await worker.invoke(hubDevice, "remote.member.call", { workspaceId: "group", memberId: "qa",
+    method: "sessions.openMember", params: { extra: { systemPrompt: "Team instructions." } } });
+  assert.equal(prompt, "Worker identity instructions.\n\nTeam instructions.");
+  assert.doesNotMatch(JSON.stringify(result), /instructions/);
+  const { records } = result as { records: { records: Record<string, unknown>[] } };
+  assert.deepEqual(records.records[0]["x-vortex"], { predecessorRecordId: "first" });
+});
 
 async function fixture(t: TestContext) {
   const root = await temporaryDirectory(t, "remote-node-");
@@ -94,7 +162,8 @@ test("remote policy covers delegated plaintext reads and protects the node contr
   }
   assert.throws(() => assertRemoteRuntimeAccess(true, "preferences.update", { externalMcpEnabled: true }), { code: "FORBIDDEN" });
   assert.doesNotThrow(() => assertRemoteRuntimeAccess(false, "throne.call", { method: "mcp.secrets.status" }));
-  for (const method of ["remote.client.ensureKey", "remote.client.drainMutualNodes", "remote.pairing.prepareMutual", "remote.pairing.commitMutual"]) {
+  for (const method of ["remote.client.ensureKey", "remote.client.drainMutualNodes", "remote.pairing.prepareMutual", "remote.pairing.commitMutual",
+    "remote.nodes.upsert"]) {
     assert.throws(() => assertRemoteRuntimeAccess(true, method, {}), { code: "FORBIDDEN" });
     assert.throws(() => assertRemoteRuntimeAccess(true, "throne.callCapability", {
       method: "secretary.delegate", params: { target: "core", method },
@@ -127,6 +196,36 @@ test("an ordinary pairing has no mutual eligibility on its encrypted pair channe
   });
   assert.equal(client.target.status, "connected");
   assert.equal(gateway.listDevices().length, 1);
+});
+
+test("remote gateway retries a pending reverse MCP response after reconnect without invoking the tool twice", async t => {
+  const f = await fixture(t);
+  const gateway = await f.open(async method => method);
+  t.after(() => gateway.stop());
+  const port = process.env.HIKOO_TEST_GATEWAY_PORT;
+  const listener = await gateway.configUpdate({ enabled: true, listenHost: "127.0.0.1", ...(port && { port: Number(port) }) });
+  await gateway.configUpdate({ privateNet: [`ws://127.0.0.1:${listener.port}${MOBILE_DIRECT_PATH}`] });
+  const { code } = await gateway.createPairing();
+  let began!: () => void, complete!: () => void;
+  const invoked = new Promise<void>(resolve => { began = resolve; });
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  let calls = 0;
+  const client = await RemoteThroneClient.pair(code, {
+    identity: generateMobileSigningKey(), cacheRoot: f.root,
+    async onHostMcp(input) { calls++; began(); await pending; return input; },
+  });
+  t.after(() => client.close());
+  const call = gateway.callPeer(client.profile.deviceId, "remote.hostMcp.invoke", { probe: "reverse" });
+  await invoked;
+  assert.equal(await client.request("remote.node.test"), "remote.node.test");
+  const disconnected = new Promise<void>(resolve => client.onStateChanged(state => { if (state.status === "offline") resolve(); }));
+  await gateway.configUpdate({ enabled: false });
+  await disconnected;
+  complete();
+  await gateway.configUpdate({ enabled: true });
+  await client.retry();
+  assert.deepEqual(await call, { probe: "reverse" });
+  assert.equal(calls, 1);
 });
 
 test("real asset roots with spaces reject traversal and external symlinks", async t => {

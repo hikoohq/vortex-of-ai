@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   errorRef, MOBILE_DEVICE_REVOKED_CLOSE, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
-  type BoundHostProfile, type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type ShellRuntimeState,
+  type BoundHostProfile, type MutualPairingAccept, type MutualPairingOffer, type PairedRemoteNodeSnapshot,
+  type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type ShellRuntimeState,
 } from "@hikoo-core/ai-law-contracts";
 import { RemoteThroneClient, servicePaths, startThroneDaemon, ThroneClient } from "@hikoo-core/ai-throne-runtime";
 import { generateMobileSigningKey, MobileWebSocket, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
@@ -83,7 +85,8 @@ function waitForRuntimeState(runtime: RuntimeSwitcher, predicate: (state: ShellR
 }
 
 async function daemonNodes(t: TestContext) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "mutual-nodes-")));
+  const temp = await mkdtemp(join(tmpdir(), "mutual-nodes-"));
+  const root = await realpath(temp);
   const privateHome = process.env.HIKOO_PRIVATE_HOME;
   process.env.HIKOO_PRIVATE_HOME = join(root, "Application Support", "Hikoo Private");
   const daemons: NonNullable<Awaited<ReturnType<typeof startThroneDaemon>>>[] = [];
@@ -101,7 +104,7 @@ async function daemonNodes(t: TestContext) {
   async function launch(name: string) {
     const home = join(root, "Open Data", "Hikoo " + name);
     await mkdir(join(home, "Desktop Data"), { recursive: true });
-    const alias = join(root, "Node " + name + " Link");
+    const alias = join(temp, "Node " + name + " Link");
     await symlink(home, alias, process.platform === "win32" ? "junction" : "dir");
     const daemon = await startThroneDaemon({ home: alias });
     assert.ok(daemon);
@@ -164,6 +167,8 @@ test("real daemons enforce B opt-in before consuming the code and isolate 4403 i
   const paired = await runtimeB.invoke("shell.runtime.pair", { code: codeA.code, mutual: true });
   assert.deepEqual(paired.mutualResult, { requested: true, completed: true });
   assert.equal(paired.activeTarget.hostId, statusA.hostId);
+  assert.deepEqual((await b.call<{ bindings: BoundHostProfile[] }>("remote.nodes.list", { includeBindings: true }))
+    .bindings.map(node => node.hostId), [statusA.hostId]);
   assert.equal(paired.boundNodes[0].deviceId, mobileIdentityId("dev", mobilePublicKey(legacy)));
   assert.equal((await a.call<RemoteDeviceStatus[]>("remote.devices.list"))[0].deviceId, paired.boundNodes[0].deviceId);
   assert.equal((await b.call<{ key: string }>("remote.client.ensureKey")).key, encoded);
@@ -261,6 +266,90 @@ test("CLI mutual pairing before the first desktop launch preserves both register
     const reply = await runtimeA.callNode(hostId, "remote.config.get", {}, host) as RemoteGatewayStatus;
     assert.equal(reply.hostId, hostId);
   }
+});
+
+test("the headless daemon adopts a reciprocal binding before the initiator commits or any desktop claims it", { timeout: 35_000 }, async t => {
+  const launch = await daemonNodes(t);
+  const a = await launch("A"), b = await launch("B");
+  const statusA = await a.enable(process.env.HIKOO_TEST_MUTUAL_A_PORT);
+  const statusB = await b.enable(process.env.HIKOO_TEST_MUTUAL_B_PORT);
+  const { code } = await a.call<RemotePairingResult>("remote.pairing.create", { allowMutual: true });
+  const { key } = await b.call<{ key: string }>("remote.client.ensureKey");
+  const identity = createPrivateKey({ key: Buffer.from(key, "base64"), format: "der", type: "pkcs8" });
+  const paired = await RemoteThroneClient.pair(code, { identity, cacheRoot: b.userDataDir });
+  t.after(() => paired.close());
+  const offer = await b.call<MutualPairingOffer>("remote.pairing.prepareMutual", {
+    peerHostId: statusA.hostId, peerDeviceId: paired.profile.deviceId,
+  });
+  const accept = await paired.request<MutualPairingAccept>("remote.pairing.mutualExchange", { ...offer });
+
+  const readPool = () => a.call<{ nodes: PairedRemoteNodeSnapshot[]; bindings: BoundHostProfile[] }>(
+    "remote.nodes.list", { includeBindings: true });
+  const { bindings } = await readPool();
+  assert.deepEqual(bindings.map(node => [node.hostId, node.deviceId]), [[statusB.hostId, accept.deviceId]]);
+  assert.deepEqual(await b.call("remote.devices.list"), []);
+  const firstProbe = AbortSignal.timeout(10_000);
+  for (;;) {
+    const [node] = (await readPool()).nodes;
+    if (node.connectionStatus !== "probing") {
+      assert.equal(node.connectionStatus, "offline");
+      break;
+    }
+    await delay(25, undefined, { signal: firstProbe });
+  }
+
+  assert.equal(await b.call("remote.pairing.commitMutual", { nonce: offer.nonce, accept }), true);
+  const afterCommit = AbortSignal.timeout(10_000);
+  for (;;) {
+    const [node] = (await readPool()).nodes;
+    if (node.connectionStatus === "connected") break;
+    await delay(25, undefined, { signal: afterCommit });
+  }
+  const pathsA = await servicePaths(a.alias);
+  const inbox = JSON.parse(await readFile(join(pathsA.privateRoot, "remote-gateway.json"), "utf8")).mutualNodes;
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].profile.hostId, statusB.hostId);
+  await assert.rejects(lstat(join(a.userDataDir, "remote-nodes.json")), { code: "ENOENT" });
+
+  assert.deepEqual(await a.call("remote.nodes.remove", { hostId: statusB.hostId }), { removed: true });
+  const desktop = a.startRuntime();
+  assert.deepEqual((await desktop.invoke("shell.runtime.getState", {})).boundNodes, []);
+  assert.deepEqual(JSON.parse(await readFile(join(pathsA.privateRoot, "remote-gateway.json"), "utf8")).mutualNodes, []);
+});
+
+test("a closed desktop discards a stale binding deleted from the daemon before restart", { timeout: 35_000 }, async t => {
+  const launch = await daemonNodes(t);
+  const a = await launch("A"), b = await launch("B");
+  const statusB = await b.enable(process.env.HIKOO_TEST_MUTUAL_B_PORT);
+  const file = join(a.userDataDir, "remote-nodes.json");
+  const { code } = await b.call<RemotePairingResult>("remote.pairing.create");
+  await a.call("remote.nodes.pair", { code });
+  const { bindings } = await a.call<{ bindings: BoundHostProfile[] }>("remote.nodes.list", { includeBindings: true });
+  assert.deepEqual(bindings.map(node => node.hostId), [statusB.hostId]);
+  await writeFile(file, JSON.stringify(bindings), { mode: 0o600 });
+  const runtime = a.startRuntime();
+  assert.equal((await runtime.invoke("shell.runtime.getState", {})).boundNodes[0].hostId, statusB.hostId);
+  await runtime.invoke("shell.runtime.switch", { target: statusB.hostId });
+  runtime.dispose();
+
+  assert.deepEqual(await a.call("remote.nodes.remove", { hostId: statusB.hostId }), { removed: true });
+  assert.deepEqual(await a.call("remote.nodes.upsert", { binding: bindings[0], updateOnly: true }), { saved: false });
+  assert.equal(JSON.parse(await readFile(file, "utf8"))[0].hostId, statusB.hostId);
+  const restarted = a.startRuntime();
+  const state = await restarted.invoke("shell.runtime.getState", {});
+  assert.deepEqual(state.boundNodes, []);
+  assert.deepEqual(state.selectedNodeIds, ["local"]);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), []);
+  assert.deepEqual((await a.call<{ bindings: BoundHostProfile[] }>("remote.nodes.list", { includeBindings: true })).bindings, []);
+
+  const next = await b.call<RemotePairingResult>("remote.pairing.create");
+  const mirrored = waitForRuntimeState(restarted, state => state.boundNodes.some(node => node.hostId === statusB.hostId));
+  void mirrored.catch(() => {});
+  await a.call("remote.nodes.pair", { code: next.code });
+  await mirrored;
+  assert.equal(JSON.parse(await readFile(file, "utf8"))[0].hostId, statusB.hostId);
+  assert.deepEqual((await restarted.invoke("shell.runtime.remove", { hostId: statusB.hostId })).boundNodes, []);
+  assert.deepEqual((await a.call<{ bindings: BoundHostProfile[] }>("remote.nodes.list", { includeBindings: true })).bindings, []);
 });
 
 test("node colors use paired time and host ID ties, with a fixed local slot", () => {

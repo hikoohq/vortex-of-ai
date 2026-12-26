@@ -1,0 +1,264 @@
+import * as assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import type { DispatchBaselineManifest } from "@hikoo-core/ai-law-contracts";
+import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { RemoteMemberHost } from "../remote-member-host.js";
+import { RemoteWorkspaceSync, remoteRepoRelativePath } from "../remote-workspace-sync.js";
+import { temporaryDirectory } from "./daemon-fixture.js";
+
+const run = promisify(execFile);
+const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd })).stdout.trim();
+
+test("remote paths preserve Windows and macOS repository topology", () => {
+  const root = "C:\\Work Space\\Hub";
+  assert.equal(remoteRepoRelativePath(root, "c:\\Work Space\\Hub\\parent\\repo", "win32"), "parent/repo");
+  assert.equal(remoteRepoRelativePath("/Volumes/Work Space/Hub", "/Volumes/Work Space/Hub/parent/repo", "darwin"), "parent/repo");
+  assert.equal(remoteRepoRelativePath(root, "c:\\Work Space\\Hub\\apps\\docs", "win32"), "apps/docs");
+  assert.throws(() => remoteRepoRelativePath(root, root, "win32"), /subdirectory of the workspace/);
+  for (const path of ["D:\\outside", "C:\\Work Space\\Elsewhere", "docs\\repo", "node_modules\\repo", "CON\\repo"])
+    assert.throws(() => remoteRepoRelativePath(root, path, "win32"), { code: "INVALID_ARGUMENT" });
+});
+
+test("bundle snapshots preserve the live index and send back only changes relative to the dispatch", async t => {
+  const root = await temporaryDirectory(t, "Bundle Paths ");
+  const hub = join(root, "Hub"), worker = join(root, "Worker"), cache = join(root, "Git Objects");
+  const repos = ["repo-app", "repo-lib"].map(id => ({ id, path: join(hub, id) }));
+  await Promise.all([worker, cache, ...repos.map(repo => repo.path)].map(path => mkdir(path, { recursive: true })));
+  for (const { path } of repos) {
+    await git(path, "init", "-b", "work");
+    await writeFile(join(path, "code.txt"), "base\n");
+    await writeFile(join(path, ".gitignore"), "node_modules/\nignored.txt\n");
+    await git(path, "add", ".");
+    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", "initial");
+  }
+  await writeFile(join(repos[0].path, "code.txt"), "staged\n");
+  await git(repos[0].path, "add", "code.txt");
+  await writeFile(join(repos[0].path, "code.txt"), "dirty\n");
+  await writeFile(join(repos[0].path, "local.txt"), "untracked\n");
+  await writeFile(join(repos[0].path, "ignored.txt"), "intentionally tracked\n");
+  await git(repos[0].path, "add", "-f", "ignored.txt");
+  await mkdir(join(repos[0].path, "node_modules"));
+  await writeFile(join(repos[0].path, "node_modules", "local"), "excluded\n");
+  await git(repos[0].path, "add", "-f", "node_modules/local");
+  const index = await readFile(join(repos[0].path, ".git", "index"));
+  const sync = new RemoteWorkspaceSync(), incoming = new RemoteWorkspaceSync();
+  const workspace = { id: "group", name: "Group", specVersion: "1", repos };
+  let baseline: DispatchBaselineManifest | undefined;
+  let bytes = 0;
+  const call = async <T>(method: string, params: Record<string, unknown>) => {
+    if (method === "remote.workspace.applyBaseline") {
+      const next = params as unknown as DispatchBaselineManifest;
+      await incoming.checkout(cache, worker, next, baseline, async () => { baseline = next; });
+      return next as T;
+    }
+    if (method === "remote.workspace.bundle.write") bytes += (params.chunk as { data: string }).data.length;
+    return await incoming.bundle(cache, worker, method.slice("remote.workspace.bundle.".length), params, baseline) as T;
+  };
+  const manifest = await sync.sync(hub, workspace, "qa", "dispatch-one", call);
+  assert.equal(manifest.repos[0].isDirtySnapshot, true);
+  assert.ok(bytes > 0);
+  assert.deepEqual(await readFile(join(repos[0].path, ".git", "index")), index);
+  assert.equal(await readFile(join(worker, "repo-app", "local.txt"), "utf8"), "untracked\n");
+  assert.equal(await readFile(join(worker, "repo-app", "ignored.txt"), "utf8"), "intentionally tracked\n");
+  await assert.rejects(lstat(join(worker, "repo-app", "node_modules", "local")), { code: "ENOENT" });
+  const marker = join(worker, "repo-lib", "node_modules", ".keep-cache");
+  await mkdir(join(worker, "repo-lib", "node_modules"));
+  await writeFile(marker, "retained");
+  bytes = 0;
+  await sync.sync(hub, workspace, "qa", "dispatch-two", call);
+  assert.equal(bytes, 0);
+  assert.equal(await readFile(marker, "utf8"), "retained");
+  await writeFile(join(worker, "repo-lib", "code.txt"), "base\nworker fix\n");
+  const returned = await sync.collect(hub, workspace, "qa", call);
+  assert.deepEqual(returned.map(({ repoId, trackingRef, changedFiles }) => ({ repoId, trackingRef, changedFiles })), [
+    { repoId: "repo-lib", trackingRef: "refs/remotes/hikoo/qa/work", changedFiles: 1 },
+  ]);
+  assert.match(await git(repos[1].path, "diff", returned[0].dispatchBaseOid, returned[0].trackingRef), /\+worker fix/);
+  assert.equal(await readFile(join(repos[1].path, "code.txt"), "utf8"), "base\n");
+  assert.deepEqual(await readFile(join(repos[0].path, ".git", "index")), index);
+});
+
+async function workerFixture(t: TestContext, runTurn: () => Promise<unknown> = async () => []) {
+  const root = await realpath(await temporaryDirectory(t, "Wave Five "));
+  const hub = join(root, "Hub"), home = join(root, "Worker");
+  const repos = ["repo-app", "repo-lib"].map(id => ({ id, path: join(hub, id) }));
+  const commit = async (path: string, text: string) => {
+    await writeFile(join(path, "code.txt"), text + "\n");
+    await git(path, "add", ".");
+    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", text);
+  };
+  await mkdir(home);
+  for (const { path } of repos) {
+    await mkdir(path, { recursive: true });
+    await git(path, "init", "-b", "work");
+    await writeFile(join(path, ".gitignore"), "node_modules/\n");
+    await commit(path, "base");
+  }
+  const device = "hk_dev_" + "a".repeat(32);
+  const base = join(home, "remote-workspaces", "hk_host_" + "a".repeat(32), "group");
+  const host = new RemoteMemberHost({ home, call: async (_plugin, method) => method === "harness.send" ? runTurn() : [],
+    reverse: async () => { throw Error("Unexpected reverse call"); },
+    event() {}, revokeWorkspaceKeys: async () => {} });
+  t.after(() => host.close());
+  const workspace = { id: "group", name: "Group", specVersion: "1", repos };
+  const sync = new RemoteWorkspaceSync();
+  const call = (memberId: string) => async <T>(method: string, params: Record<string, unknown>) =>
+    await host.invoke(device, method, { workspaceId: workspace.id, memberId, ...params }) as T;
+  async function seat(memberId: string, binding: Record<string, unknown> = { harness: "test-cli" }) {
+    const invoke = call(memberId);
+    await invoke("remote.workspace.prepareContext", { leaseId: randomUUID(), workspaceName: workspace.name,
+      member: { id: memberId, name: memberId, role: "", ...binding },
+      repos: repos.map(({ id }) => ({ id, relativePath: id })), rules: "" });
+    return {
+      root: join(base, "seats", memberId),
+      invoke,
+      sync: (dispatchId: string) => sync.sync(hub, workspace, memberId, dispatchId, invoke),
+      collect: () => sync.collect(hub, workspace, memberId, invoke),
+      worktree: <T>(params: Record<string, unknown>) =>
+        invoke<T>("remote.member.call", { method: "worktree.manage", params }),
+    };
+  }
+  return { home, repos, commit, seat, cache: join(base, "cache", "repos") };
+}
+
+test("collecting a running seat rejects the sync even if the turn ends before checkout", async t => {
+  let startTurn!: () => void;
+  let finishTurn!: () => void;
+  const started = new Promise<void>(resolve => { startTurn = resolve; });
+  const finished = new Promise<void>(resolve => { finishTurn = resolve; });
+  const messageId = "dirty-turn";
+  const { repos, seat } = await workerFixture(t, async () => {
+    startTurn();
+    await finished;
+    return { messageId, accepted: true, complete: true };
+  });
+  const qa = await seat("qa");
+  const initial = await qa.sync("one");
+  const workerFile = join(qa.root, "repo-lib", "code.txt");
+  const workerEdit = "base\nworker fix\n";
+  const sent = qa.invoke("remote.member.call", { method: "harness.send", params: { messageId } });
+  await started;
+  await assert.rejects(async () => {
+    try {
+      await writeFile(workerFile, workerEdit);
+      await qa.collect();
+    } finally {
+      finishTurn();
+      await sent;
+    }
+    await qa.sync("two");
+  }, { code: "BUSY" });
+  assert.deepEqual(JSON.parse(await readFile(join(qa.root, ".hikoo", "dispatch.json"), "utf8")), initial);
+  assert.equal(await readFile(workerFile, "utf8"), workerEdit);
+  const [returned] = await qa.collect();
+  assert.equal(returned.repoId, "repo-lib");
+  await qa.sync("two");
+  assert.equal(await git(repos[1].path, "show", returned.trackingRef + ":code.txt"), workerEdit.trimEnd());
+  assert.equal(await readFile(workerFile, "utf8"), "base\n");
+});
+
+test("a conflicting later repository leaves the whole dispatch intact and a confirmed return permits retry", async t => {
+  const { repos, commit, seat, cache } = await workerFixture(t);
+  const qa = await seat("qa"), initial = await qa.sync("one");
+  const app = join(qa.root, "repo-app"), lib = join(qa.root, "repo-lib");
+  const libChange = join(lib, "worker.txt");
+  const marker = join(lib, "node_modules", ".keep");
+  await mkdir(join(lib, "node_modules"));
+  await writeFile(marker, "retained");
+  await writeFile(libChange, "worker fix\n");
+  for (const repo of repos) await commit(repo.path, "Hub changes " + repo.id);
+  await assert.rejects(qa.sync("two"), { code: "FAILED_PRECONDITION" });
+  assert.equal(await git(app, "rev-parse", "HEAD"), initial.repos[0].dispatchBaseOid);
+  assert.equal(await readFile(join(app, "code.txt"), "utf8"), "base\n");
+  assert.deepEqual(JSON.parse(await readFile(join(qa.root, ".hikoo", "dispatch.json"), "utf8")), initial);
+  await assert.rejects(git(join(cache, "repo-app"), "rev-parse", "--verify", "refs/hikoo/dispatch/qa/two"));
+  const returned = await qa.collect();
+  assert.deepEqual(returned.map(row => row.repoId), ["repo-lib"]);
+  await assert.rejects(git(repos[0].path, "rev-parse", "--verify", "refs/remotes/hikoo/qa/work"));
+  const next = await qa.sync("two");
+  assert.equal(await git(app, "rev-parse", "HEAD"), next.repos[0].dispatchBaseOid);
+  assert.equal(await git(lib, "rev-parse", "HEAD"), next.repos[1].dispatchBaseOid);
+  assert.equal(await readFile(marker, "utf8"), "retained");
+  await assert.rejects(lstat(libChange), { code: "ENOENT" });
+  assert.deepEqual(await qa.collect(), []);
+  await qa.sync("three");
+  assert.equal(await git(join(cache, "repo-lib"), "rev-parse", "refs/hikoo/dispatch/qa/three"), next.repos[1].dispatchBaseOid);
+});
+
+test("a mounted branch starts at its own seat pin and returns edits from that tree", async t => {
+  const { repos, commit, seat } = await workerFixture(t);
+  const qa = await seat("qa"), dev = await seat("dev");
+  const qaBaseline = await qa.sync("one");
+  await commit(repos[0].path, "later Hub commit");
+  await dev.sync("two");
+  const { path } = await qa.worktree<{ path: string }>({ action: "create", repoId: "repo-app", branch: "fix/qa" });
+  assert.equal(await git(path, "rev-parse", "HEAD"), qaBaseline.repos[0].dispatchBaseOid);
+  await writeFile(join(path, "fix.txt"), "from the mounted tree\n");
+  const returned = await qa.collect();
+  assert.deepEqual(returned.map(row => [row.repoId, row.trackingRef]), [["repo-app", "refs/remotes/hikoo/qa/fix/qa"]]);
+  assert.match(await git(repos[0].path, "show", returned[0].trackingRef + ":fix.txt"), /from the mounted tree/);
+});
+
+test("Git refusing a later checkout restores earlier checkouts and preserves the ignored file", async t => {
+  const { repos, commit, seat, cache } = await workerFixture(t);
+  const qa = await seat("qa");
+  await appendFile(join(repos[1].path, ".gitignore"), "private-*.txt\n");
+  await commit(repos[1].path, "Add ignored cache pattern");
+  const initial = await qa.sync("one");
+  const app = join(qa.root, "repo-app");
+  const cacheFile = join(qa.root, "repo-lib", "private-cache.txt");
+  await writeFile(cacheFile, "Worker cache");
+  await commit(repos[0].path, "new app baseline");
+  await writeFile(join(repos[1].path, "private-cache.txt"), "now part of the Hub tree");
+  await git(repos[1].path, "add", "-f", "private-cache.txt");
+  await commit(repos[1].path, "new lib baseline");
+  await assert.rejects(qa.sync("two"), /would be overwritten by checkout/i);
+  assert.equal(await git(app, "rev-parse", "HEAD"), initial.repos[0].dispatchBaseOid);
+  assert.deepEqual(JSON.parse(await readFile(join(qa.root, ".hikoo", "dispatch.json"), "utf8")), initial);
+  assert.equal(await readFile(cacheFile, "utf8"), "Worker cache");
+  await assert.rejects(git(join(cache, "repo-app"), "rev-parse", "--verify", "refs/hikoo/dispatch/qa/two"));
+  const movedCache = join(qa.root, "repo-lib", "private-retained.txt");
+  await rename(cacheFile, movedCache);
+  const next = await qa.sync("two");
+  assert.equal(await git(app, "rev-parse", "HEAD"), next.repos[0].dispatchBaseOid);
+  assert.equal(await readFile(movedCache, "utf8"), "Worker cache");
+  assert.deepEqual(await qa.collect(), []);
+});
+
+test("a return confirmed by the Hub is preserved while the next dispatch starts clean at the same pin", async t => {
+  const { repos, seat } = await workerFixture(t);
+  const qa = await seat("qa");
+  await qa.sync("one");
+  const fix = join(qa.root, "repo-app", "fix.txt");
+  await writeFile(fix, "confirmed fix\n");
+  const [returned] = await qa.collect();
+  await qa.sync("two");
+  assert.match(await git(repos[0].path, "show", returned.trackingRef + ":fix.txt"), /confirmed fix/);
+  await assert.rejects(lstat(fix), { code: "ENOENT" });
+  assert.deepEqual(await qa.collect(), []);
+});
+
+test("remote worktree and return operations honor inherited and explicit read-only seat permissions", async t => {
+  const { home, seat } = await workerFixture(t);
+  await writeResource(home, "identity", "reader", { name: "Reader", harness: "test-cli", permissionMode: "read-only" });
+  const inherited = await seat("inherited", { identity: "reader" });
+  const explicit = await seat("explicit", { harness: "test-cli", permissionMode: "read-only" });
+  const writer = await seat("writer", { identity: "reader", permissionMode: "edits" });
+  for (const [id, member] of [["inherited", inherited], ["explicit", explicit]] as const) {
+    await member.sync("one");
+    assert.deepEqual(await member.worktree({ action: "list" }), { action: "list", worktrees: [] });
+    await assert.rejects(member.worktree({ action: "create", repoId: "repo-app", branch: "fix/" + id }), { code: "FORBIDDEN" });
+    await writeFile(join(member.root, "repo-app", "code.txt"), "a local change\n");
+    assert.equal(await member.invoke("remote.workspace.bundle.collect", { repoId: "repo-app", includeMounted: true }), null);
+    assert.deepEqual(await member.collect(), []);
+  }
+  await writer.sync("one");
+  const { path } = await writer.worktree<{ path: string }>({ action: "create", repoId: "repo-app", branch: "fix/writer" });
+  await writeFile(join(path, "code.txt"), "writer change\n");
+  assert.equal((await writer.collect()).length, 1);
+});
