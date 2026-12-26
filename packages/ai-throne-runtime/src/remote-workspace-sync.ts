@@ -18,8 +18,8 @@ const transferId = z.string().uuid();
 const workspaceId = z.string().refine(isValidHikooId);
 const ignoredPaths = [":(glob)**/.hikoo/**", ":(glob)**/node_modules/**"];
 const exclusions = [".", ...ignoredPaths.map(spec => spec.replace(":(glob)", ":(exclude,glob)"))];
-const gitIdentity = { GIT_AUTHOR_NAME: "Hikoo", GIT_AUTHOR_EMAIL: "runtime@hikoo.local",
-  GIT_COMMITTER_NAME: "Hikoo", GIT_COMMITTER_EMAIL: "runtime@hikoo.local" };
+const gitIdentity = { GIT_AUTHOR_NAME: "Hikoo", GIT_AUTHOR_EMAIL: "runtime@hikoo.invalid",
+  GIT_COMMITTER_NAME: "Hikoo", GIT_COMMITTER_EMAIL: "runtime@hikoo.invalid" };
 
 async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv) {
   const overrides = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...env };

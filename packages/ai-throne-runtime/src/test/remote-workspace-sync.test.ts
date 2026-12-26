@@ -34,7 +34,7 @@ test("bundle snapshots preserve the live index and send back only changes relati
     await writeFile(join(path, "code.txt"), "base\n");
     await writeFile(join(path, ".gitignore"), "node_modules/\nignored.txt\n");
     await git(path, "add", ".");
-    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.local", "commit", "-m", "initial");
+    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", "initial");
   }
   await writeFile(join(repos[0].path, "code.txt"), "staged\n");
   await git(repos[0].path, "add", "code.txt");
@@ -90,7 +90,7 @@ async function workerFixture(t: TestContext, runTurn: () => Promise<unknown> = a
   const commit = async (path: string, text: string) => {
     await writeFile(join(path, "code.txt"), text + "\n");
     await git(path, "add", ".");
-    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.local", "commit", "-m", text);
+    await git(path, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", text);
   };
   await mkdir(home);
   for (const { path } of repos) {
