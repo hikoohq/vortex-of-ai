@@ -46,7 +46,8 @@ import {
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
-import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, KeyedSerialQueue, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, KeyedSerialQueue, LineTransport,
+  mobileIdentityId, mobilePublicKey, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords, workspaceMember } from "./session-records.js";
@@ -769,6 +770,7 @@ export async function startThroneDaemon(
     offRemoteMembers = chase.onSessionEvent((sessionId, event, owner) => remoteMembers?.observe(owner, sessionId, event));
     remotePool = await RemoteNodePool.open({
       privateRoot: paths.privateRoot,
+      localHostId: async () => mobileIdentityId("host", mobilePublicKey(await vault.getMobileSigningKey())),
       clientSigningKey: () => vault.ensureMobileClientSigningKey(),
       local: force => remoteCapabilities.read(force),
       changed: (hostId, removed) => runtime.emitEvent(REMOTE_NODES_CHANGED_EVENT, { hostId, ...(removed && { removed }) }),

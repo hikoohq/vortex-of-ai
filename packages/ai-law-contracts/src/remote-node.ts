@@ -160,7 +160,11 @@ export const REMOTE_MUTUAL_PAIRED_EVENT = "remote.mutual.paired";
 
 export function isLocalRemotePairingMethod(method: string): boolean {
   return method.startsWith("remote.client.") ||
-    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual" || method === "remote.nodes.upsert";
+    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual";
+}
+
+export function isLocalRemotePoolMethod(method: string): boolean {
+  return method === "remote.nodes.upsert" || method === "remote.nodes.importLegacy";
 }
 
 export interface RemotePairingResult {

@@ -217,20 +217,22 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   let mainWindow: SkyShellInstance | undefined;
   let runtime: RuntimeSwitcher | undefined;
   const nativeNotifications = createNativeNotifications(electron.Notification);
+  const localSecretaryReplyWindow = () => windows.has("app") && (runtime?.target.hostId ?? "local") === "local" ? "app" : "node:local";
   const deliverSecretaryReply = (payload: unknown) => {
-    const pending = windows.get("app");
+    const id = localSecretaryReplyWindow();
+    const pending = windows.get(id);
     if (pending) {
       const onWindowChanged = () => {
-        if (windows.get("app") !== pending) deliverSecretaryReply(payload);
+        if (localSecretaryReplyWindow() !== id || windows.get(id) !== pending) deliverSecretaryReply(payload);
       };
       void pending.then(view => {
-        if (runtime?.remote && windows.has("app")) return;
-        if (windows.get("app") === pending && !view.window.isDestroyed())
+        if (localSecretaryReplyWindow() === id && windows.get(id) === pending && !view.window.isDestroyed())
           view.emitEvent(SECRETARY_REPLY_COMPLETED_EVENT, payload, SECRETARY_REPLY_EVENT_OWNER);
         else onWindowChanged();
       }, onWindowChanged).catch(error => logShell("warn", "Could not deliver the secretary completion: " + String(error)));
       return;
     }
+    if (windows.has("app")) return;
     const prefs = preferences.get();
     if (prefs.secretaryCompleteNotification === false) return;
     const notice = secretaryReplyNotice(payload, prefs);
@@ -282,8 +284,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     };
     const unsubscribe = throne.onEvent?.((topic, payload, owner) => {
       if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
-        if (!options.defaultTool && owner === SECRETARY_REPLY_EVENT_OWNER && (!runtime?.remote || !windows.has("app")))
-          deliverSecretaryReply(payload);
+        if (!options.defaultTool && owner === SECRETARY_REPLY_EVENT_OWNER) deliverSecretaryReply(payload);
       } else if (topic === "throne.plugin.updated") {
         const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
         invalidatePluginPages(throne, isValidPluginId(id) ? id : undefined);
@@ -434,7 +435,14 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     try {
       const view = await launch({ ...options, entry, throne: windowRuntime?.throne ?? throne,
         runtime: windowRuntime, runtimeWindowId, electron, preferences, userDataDir: dataDir, hikooHome: realHome, avatarsDir,
-        desktopRoutesSecretaryReplies: id === "app",
+        desktopRoutesSecretaryReplies: id === "app" || runtimeWindowId === "local",
+        shouldReceiveSecretaryReply: () => {
+          const source = windowRuntime?.target;
+          if (source?.kind !== "remote") return true;
+          if (mainWindow && !mainWindow.window.isDestroyed() && runtime?.target.hostId === source.hostId) return id === "app";
+          const childId = "node:" + source.hostId;
+          return id === (windows.has(childId) ? childId : "app");
+        },
         openRuntimeWindow: async target => { await open("node:" + target); return true; },
         getShellLogPath: () => shellLogPath,
         staticRootDir: id === "app" || id === "harness" || isNodeWindow(id) ? options.staticRootDir : undefined,

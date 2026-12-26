@@ -2,7 +2,7 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  failedPrecondition, forbidden, isValidHikooId, MOBILE_DEVICE_ID, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, notFound, unavailable,
+  failedPrecondition, forbidden, invalidArgument, isValidHikooId, MOBILE_DEVICE_ID, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, notFound, unavailable,
   type BoundHostProfile, type NodeCapabilitiesProfile, type PairedRemoteNodeSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { generateMobileSigningKey, KeyedSerialQueue, mobileIdentityId, mobilePublicKey, parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -74,6 +74,7 @@ export async function readRemoteClientKey(root: string, id: string): Promise<Key
 
 interface PoolOptions {
   privateRoot: string;
+  localHostId(): Promise<string>;
   clientSigningKey?(): Promise<KeyObject>;
   local(force?: boolean): Promise<NodeCapabilitiesProfile>;
   changed(hostId: string, removed?: true): void;
@@ -186,13 +187,13 @@ export class RemoteNodePool {
   }
 
   async list(params: Record<string, unknown> = {}) {
-    const { includeBindings } = parseWithSchema(z.strictObject({ includeBindings: z.boolean().optional() }), params);
+    const { includeBindings, bindingsOnly } = parseWithSchema(z.strictObject({
+      includeBindings: z.boolean().optional(), bindingsOnly: z.boolean().optional(),
+    }), params);
+    const bindings = () => ({ bindings: this.state.nodes.map(row => this.binding(row)), legacyImported: this.state.legacyImported === true });
+    if (bindingsOnly) return bindings();
     const local = await this.options.local();
-    return { local, nodes: this.state.nodes.map(row => this.snapshot(row)),
-      ...(includeBindings && {
-        bindings: this.state.nodes.map(row => this.binding(row)),
-        legacyImported: this.state.legacyImported === true,
-      }) };
+    return { local, nodes: this.state.nodes.map(row => this.snapshot(row)), ...(includeBindings && bindings()) };
   }
 
   async pair(params: Record<string, unknown>) {
@@ -200,6 +201,8 @@ export class RemoteNodePool {
     const { hid: id } = parseRemotePairingCode(code);
     const client = await this.queue.run(async () => {
       if (this.stopped) throw unavailable("Remote node pool is stopping.");
+      if (id === await this.options.localHostId())
+        throw invalidArgument("A runtime node cannot pair with itself.", { code: "REMOTE_MUTUAL_SELF_PAIR" });
       const client = await RemoteThroneClient.pair(code, this.clientOptions(id, await this.clientIdentity()));
       try {
         const existing = this.state.nodes.find(node => node.binding.hostId === id);
@@ -231,7 +234,7 @@ export class RemoteNodePool {
     const old = this.state.nodes.find(row => row.binding.hostId === id);
     if (updateOnly && (!old || old.revoked || old.binding.deviceId !== binding.deviceId)) return { saved: false };
     if (mobileIdentityId("host", binding.hostSigningPublicKey) !== id) throw failedPrecondition("Invalid remote host binding.");
-    const nextBinding = { ...binding, pairedAt: old?.binding.pairedAt ?? binding.pairedAt };
+    const nextBinding = { ...binding, pairedAt: old && (updateOnly || !old.revoked) ? old.binding.pairedAt : binding.pairedAt };
     if (updateOnly && old && (old.binding.lastOnlineAt ?? "") > (binding.lastOnlineAt ?? "")) return { saved: true };
     const row = updateOnly ? { ...old, binding: nextBinding } : { binding: nextBinding, capabilities: old?.capabilities, registrationDeadline };
     if (updateOnly && isDeepStrictEqual(row, old)) return { saved: true };

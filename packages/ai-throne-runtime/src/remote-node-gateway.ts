@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
-  busy, failedPrecondition, forbidden, invalidArgument, isLocalRemotePairingMethod, isPlaintextSecretReadMethod, isValidPluginId,
+  busy, failedPrecondition, forbidden, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod, isPlaintextSecretReadMethod, isValidPluginId,
   MOBILE_DEVICE_ID, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_DIRECT_PATH, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, MOBILE_PAIRING_TTL_MS,
   MAX_PEER_INFLIGHT_RPCS, MOBILE_SESSION_ID, PUSH_EVENT_KINDS, REMOTE_MAX_FRAME_BYTES, REMOTE_PROTOCOL_VERSION,
   toJsonRpcError, unavailable, mobileClientTranscript, type ConnectionTier, type MobileClientHello,
@@ -193,7 +193,7 @@ export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: st
   if (method === "preferences.update" && Object.hasOwn(params, "externalMcpEnabled")) {
     throw forbidden("Change external MCP access on the runtime node.");
   }
-  if (method === "remote.nodes.importLegacy") throw forbidden("Import legacy node credentials from the local desktop.");
+  if (isLocalRemotePoolMethod(method)) throw forbidden("Change the local node pool from its runtime node.");
 }
 
 function json(text: string): unknown {

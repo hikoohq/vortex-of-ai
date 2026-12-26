@@ -4,7 +4,7 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isLocalRemotePairingMethod,
+  failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod,
   isMarketScopedMethod, isValidPluginId, isVortexError, MAX_SELECTED_RUNTIME_NODES, MOBILE_DEVICE_ID, MOBILE_HOST_ID,
   notFound, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT, unavailable,
@@ -104,6 +104,7 @@ type PairingAttempt = ReturnType<RuntimeSwitcher["begin"]>;
 type NodeCaller = RpcCallContext & { pluginId?: string; webContentsId: number };
 type RemoteSlot = {
   deviceId: string;
+  pairedAt: string;
   snapshot: RuntimeTargetSnapshot;
   controller: AbortController;
   preferences: PreferencesStore;
@@ -155,6 +156,8 @@ class RuntimeBindings {
   private offEvents?: () => void;
   private poolBacked = false;
   private disposed = false;
+  private pendingSync?: boolean;
+  private syncQueued = false;
 
   constructor(userDataDir: string, private readonly hikooHome: string, private readonly local: SkyThrone) {
     this.file = join(userDataDir, "remote-nodes.json");
@@ -168,11 +171,28 @@ class RuntimeBindings {
     this.offEvents = local.onEvent?.((topic, _payload, owner) => {
       if (owner !== undefined) return;
       const claimMutual = topic === REMOTE_MUTUAL_PAIRED_EVENT || topic === "throne.reconnected";
-      if (claimMutual || topic === REMOTE_NODES_CHANGED_EVENT) void this.queue.run(() => this.synchronize(claimMutual)).catch(() => {});
+      if (claimMutual || topic === REMOTE_NODES_CHANGED_EVENT) this.scheduleSync(claimMutual);
     });
   }
 
   dispose() { this.disposed = true; this.offEvents?.(); }
+
+  get authoritative() { return this.poolBacked; }
+
+  private scheduleSync(claimMutual: boolean) {
+    if (this.disposed) return;
+    this.pendingSync = this.pendingSync === true || claimMutual;
+    if (this.syncQueued) return;
+    this.syncQueued = true;
+    void this.queue.run(async () => {
+      try {
+        if (this.pendingSync !== undefined) await this.synchronize(false);
+      } finally {
+        this.syncQueued = false;
+        if (this.pendingSync !== undefined) this.scheduleSync(this.pendingSync);
+      }
+    }).catch(() => {});
+  }
 
   private async save(nodes: BoundHostProfile[]) {
     if (this.disposed || isDeepStrictEqual(nodes, this.nodes)) return;
@@ -209,14 +229,20 @@ class RuntimeBindings {
   }
 
   private async listPool() {
-    const result = poolBindings.safeParse(await this.callCompatible("remote.nodes.list", { includeBindings: true }));
+    const value = await this.callCompatible("remote.nodes.list", { bindingsOnly: true }).catch(error => {
+      if (errorCode(error) !== "INVALID_ARGUMENT") throw error;
+      return this.callCompatible("remote.nodes.list", { includeBindings: true });
+    });
+    const result = poolBindings.safeParse(value);
     return result.success ? result.data : undefined;
   }
 
   private async synchronize(claimMutual: boolean) {
     if (this.disposed) return;
+    const drainMutual = claimMutual || this.pendingSync === true;
+    this.pendingSync = undefined;
     const [pool, inbox] = await Promise.all([
-      this.listPool(), claimMutual ? this.callCompatible("remote.client.drainMutualNodes", {}) : undefined,
+      this.listPool(), drainMutual ? this.callCompatible("remote.client.drainMutualNodes", {}) : undefined,
     ]);
     if (this.disposed) return;
     const pending = Array.isArray(inbox) ? inbox as { receipt: string; profile: BoundHostProfile }[] : [];
@@ -657,9 +683,14 @@ export class RuntimeSwitcher {
     this.applySelection(this.availableSelection(this.selection));
   };
 
+  private needsNewConnection(id: string, slot: RemoteSlot) {
+    const node = this.bindings.nodes.find(binding => binding.hostId === id);
+    return node !== undefined && (node.deviceId !== slot.deviceId ||
+      (this.bindings.authoritative && node.pairedAt !== slot.pairedAt && (slot.client?.target ?? slot.snapshot).status === "revoked"));
+  }
+
   private applySelection(next: Selection, paired?: RemoteThroneClient) {
-    const replaced = new Set([...this.remoteClients].filter(([id, slot]) =>
-      this.bindings.nodes.some(node => node.hostId === id && node.deviceId !== slot.deviceId)).map(([id]) => id));
+    const replaced = new Set([...this.remoteClients].filter(([id, slot]) => this.needsNewConnection(id, slot)).map(([id]) => id));
     const activeChanged = this.selection.primaryNodeId !== next.primaryNodeId || paired !== undefined || replaced.has(next.primaryNodeId);
     if (activeChanged) this.options.beforeSwitch();
     this.selection = next;
@@ -682,7 +713,7 @@ export class RuntimeSwitcher {
   private createSlot(profile: BoundHostProfile): RemoteSlot {
     const snapshot = { ...this.snapshot(profile.hostId), status: "probing" } as const;
     const slot: RemoteSlot = {
-      deviceId: profile.deviceId, snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
+      deviceId: profile.deviceId, pairedAt: profile.pairedAt, snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
       preferences: new PreferencesStore({
         defaults: { locale: this.options.localPreferences.get().locale }, writeThroughReturnsFullSnapshot: true,
         writeThrough: patch => slot.client?.request("preferences.update", patch as Record<string, unknown>) ??
@@ -712,6 +743,7 @@ export class RuntimeSwitcher {
     const profile = this.bindings.nodes.find(node => node.hostId === id);
     if (!profile || slot.controller.signal.aborted) return Promise.resolve();
     const { signal } = slot.controller;
+    slot.pairedAt = profile.pairedAt;
     slot.snapshot = { ...slot.snapshot, status: "probing", errorCode: undefined };
     const pending = (async () => {
       try {
@@ -728,7 +760,10 @@ export class RuntimeSwitcher {
         const code = errorCode(error);
         slot.snapshot = { ...slot.snapshot, status: code === "MOBILE_DEVICE_REVOKED" ? "revoked" : "offline", errorCode: code };
         this.broadcast();
-        if (slot.snapshot.status === "revoked") return;
+        if (slot.snapshot.status === "revoked") {
+          if (this.needsNewConnection(id, slot)) this.onBindingsChanged();
+          return;
+        }
         const delay = Math.min(30_000, 1_000 * 2 ** Math.min(slot.failures++, 5));
         slot.timer = setTimeout(() => { void this.connectSlot(id, slot); }, delay);
         slot.timer.unref();
@@ -748,6 +783,10 @@ export class RuntimeSwitcher {
     };
     client.onStateChanged(state => {
       if (this.remoteClients.get(id) !== slot) return;
+      if (state.status === "revoked" && this.needsNewConnection(id, slot)) {
+        this.onBindingsChanged();
+        return;
+      }
       if (state.status !== "connected") slot.pluginVersions.clear();
       if (state.status === "connected") {
         refresh();
@@ -832,7 +871,7 @@ export class RuntimeSwitcher {
 }
 
 function assertScopedMethod(method: string) {
-  if (method.startsWith("shell.") || method.startsWith("throne.") || isLocalRemotePairingMethod(method) ||
+  if (method.startsWith("shell.") || method.startsWith("throne.") || isLocalRemotePairingMethod(method) || isLocalRemotePoolMethod(method) ||
       isMarketScopedMethod(method) || method.startsWith("market.community."))
     throw forbidden("The scoped runtime call is unavailable to this document.");
 }

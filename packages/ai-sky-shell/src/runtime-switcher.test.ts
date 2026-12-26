@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createPrivateKey } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,13 +10,14 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  errorRef, MOBILE_DEVICE_REVOKED_CLOSE, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
+  errorRef, MOBILE_DEVICE_REVOKED_CLOSE, REMOTE_MUTUAL_PAIRED_EVENT, REMOTE_NODES_CHANGED_EVENT, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
   type BoundHostProfile, type MutualPairingAccept, type MutualPairingOffer, type PairedRemoteNodeSnapshot,
-  type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type ShellRuntimeState,
+  type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type RuntimeTargetSnapshot, type ShellRuntimeState,
 } from "@hikoo-core/ai-law-contracts";
 import { RemoteThroneClient, servicePaths, startThroneDaemon, ThroneClient } from "@hikoo-core/ai-throne-runtime";
 import { generateMobileSigningKey, MobileWebSocket, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import { PreferencesStore } from "./preferences.js";
+import type { SkyThrone } from "./plugin-page.js";
 import { RuntimeSwitcher } from "./runtime-switcher.js";
 
 test("a pairing response arriving after returning to local cannot replace the active runtime", async t => {
@@ -83,6 +85,117 @@ function waitForRuntimeState(runtime: RuntimeSwitcher, predicate: (state: ShellR
     });
   });
 }
+
+test("an authoritative same-device re-pair reconnects a selected revoked node and keeps the healthy connection", async t => {
+  const root = await mkdtemp(join(tmpdir(), "Runtime re-pair "));
+  const key = generateMobileSigningKey();
+  const deviceId = mobileIdentityId("dev", mobilePublicKey(key));
+  const pairedAt = "2026-01-01T00:00:00.000Z";
+  const profiles = ["Revoked", "Healthy"].map(hostAlias => {
+    const hostSigningPublicKey = mobilePublicKey(generateMobileSigningKey());
+    return { hostId: mobileIdentityId("host", hostSigningPublicKey), hostSigningPublicKey, hostAlias, deviceId, pairedAt,
+      endpoints: { lan: [], privateNet: [] } };
+  });
+  const [revoked, healthy] = profiles;
+  let bindings = profiles;
+  const events = new EventEmitter();
+  const local: SkyThrone = {
+    listPlugins: () => [], listCapabilities: () => [], getPluginManifest: () => undefined, getPluginBaseDir: () => undefined,
+    call: async (_plugin, method) => {
+      if (method === "remote.nodes.list") return { bindings, legacyImported: true };
+      if (method === "remote.client.ensureKey") return { key: key.export({ format: "der", type: "pkcs8" }).toString("base64") };
+    },
+    callCapability: async () => undefined,
+    onEvent(listener) { events.on("event", listener); return () => { events.off("event", listener); }; },
+  };
+  const attempts: Array<{ hostId: string; revoke(): void; close: ReturnType<typeof t.mock.fn> }> = [];
+  t.mock.method(RemoteThroneClient, "connect", async (profile: BoundHostProfile) => {
+    const state = new EventEmitter();
+    let target: RuntimeTargetSnapshot = {
+      kind: "remote", hostId: profile.hostId, hostAlias: profile.hostAlias, platform: process.platform, status: "connected",
+    };
+    const close = t.mock.fn();
+    attempts.push({ hostId: profile.hostId, close, revoke() {
+      target = { ...target, status: "revoked", errorCode: "MOBILE_DEVICE_REVOKED" };
+      state.emit("change", target);
+    } });
+    return { ...local, profile, get target() { return target; }, close, request: async () => ({}),
+      onStateChanged(listener: (next: RuntimeTargetSnapshot) => void) { state.on("change", listener); return () => {}; } };
+  });
+  const runtime = new RuntimeSwitcher({ userDataDir: root, hikooHome: root, local, localPreferences: new PreferencesStore(),
+    powerSaveBlocker: false, beforeSwitch() {} });
+  t.after(async () => { runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  const nodeIds = ["local", revoked.hostId, healthy.hostId];
+  await runtime.invoke("shell.runtime.setSelection", { nodeIds });
+  await waitForRuntimeState(runtime, state => state.selectedTargets.every(target => target.status === "connected"));
+  const oldRevoked = attempts.find(attempt => attempt.hostId === revoked.hostId)!;
+  const oldHealthy = attempts.find(attempt => attempt.hostId === healthy.hostId)!;
+  oldRevoked.revoke();
+  const newPairedAt = "2026-01-02T00:00:00.000Z";
+  bindings = bindings.map(node => ({ ...node, pairedAt: newPairedAt }));
+  const mirrored = waitForRuntimeState(runtime, state => state.boundNodes.every(node => node.pairedAt === newPairedAt));
+  events.emit("event", REMOTE_NODES_CHANGED_EVENT, { hostId: revoked.hostId });
+  await mirrored;
+  await delay(0);
+  const state = await runtime.invoke("shell.runtime.getState", {});
+  assert.deepEqual(state.selectedNodeIds, nodeIds);
+  assert.deepEqual(state.selectedTargets.map(target => target.status), ["connected", "connected", "connected"]);
+  assert.equal(oldRevoked.close.mock.callCount(), 1);
+  assert.equal(oldHealthy.close.mock.callCount(), 0);
+  assert.equal(attempts.filter(attempt => attempt.hostId === revoked.hostId).length, 2);
+  assert.equal(attempts.filter(attempt => attempt.hostId === healthy.hostId).length, 1);
+});
+
+test("binding events coalesce queued reads and retain a mutual claim during a read", async t => {
+  const root = await mkdtemp(join(tmpdir(), "Binding event burst "));
+  const events = new EventEmitter();
+  const requests: Record<string, unknown>[] = [];
+  const claim = t.mock.fn();
+  let readStarted!: () => void, finishRead!: () => void;
+  const started = new Promise<void>(resolve => { readStarted = resolve; });
+  const release = new Promise<void>(resolve => { finishRead = resolve; });
+  let bindings: BoundHostProfile[] = [];
+  let blockNext = false;
+  const local: SkyThrone = {
+    listPlugins: () => [], listCapabilities: () => [], getPluginManifest: () => undefined, getPluginBaseDir: () => undefined,
+    call: async (_plugin, method, params) => {
+      if (method === "remote.client.drainMutualNodes") { claim(); return []; }
+      if (method !== "remote.nodes.list") return;
+      requests.push(params);
+      const response = { bindings, legacyImported: true };
+      if (blockNext) {
+        blockNext = false;
+        readStarted();
+        await release;
+      }
+      return response;
+    },
+    callCapability: async () => undefined,
+    onEvent(listener) { events.on("event", listener); return () => { events.off("event", listener); }; },
+  };
+  const runtime = new RuntimeSwitcher({ userDataDir: root, hikooHome: root, local, localPreferences: new PreferencesStore(),
+    powerSaveBlocker: false, beforeSwitch() {} });
+  t.after(async () => { finishRead(); runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  await runtime.ready();
+  requests.length = 0;
+  claim.mock.resetCalls();
+  blockNext = true;
+  for (let event = 0; event < 5; event++) events.emit("event", REMOTE_NODES_CHANGED_EVENT, {});
+  await started;
+  const hostSigningPublicKey = mobilePublicKey(generateMobileSigningKey());
+  const hostId = mobileIdentityId("host", hostSigningPublicKey);
+  bindings = [{ hostId, hostSigningPublicKey, hostAlias: "Worker", deviceId: "hk_dev_" + "a".repeat(32),
+    endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-01-01T00:00:00.000Z" }];
+  const mirrored = waitForRuntimeState(runtime, state => state.boundNodes.some(node => node.hostId === hostId));
+  events.emit("event", REMOTE_MUTUAL_PAIRED_EVENT, {});
+  for (let event = 0; event < 5; event++) events.emit("event", REMOTE_NODES_CHANGED_EVENT, {});
+  finishRead();
+  await mirrored;
+  await runtime.invoke("shell.runtime.setSelection", { nodeIds: ["local"] });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests, [{ bindingsOnly: true }, { bindingsOnly: true }]);
+  assert.equal(claim.mock.callCount(), 1);
+});
 
 async function daemonNodes(t: TestContext) {
   const temp = await mkdtemp(join(tmpdir(), "mutual-nodes-"));

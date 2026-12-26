@@ -224,8 +224,9 @@ export interface LaunchSkyShellOptions {
   preloadPath?: string;
   /** Optional ThroneRuntime to automatically route scoped plugin/host calls and events. */
   throne?: SkyThrone;
-  /** Desktop routes completions to the main window even while it is opening. */
+  /** Desktop routes local completions even while the owning window is opening. */
   desktopRoutesSecretaryReplies?: boolean;
+  shouldReceiveSecretaryReply?: () => boolean;
   runtime?: RuntimeSwitcher;
   runtimeWindowId?: string;
   openRuntimeWindow?: (target: string) => Promise<boolean>;
@@ -2128,7 +2129,8 @@ export async function launchSkyShell(
     updatePoller?.start();
   });
   const unsubscribeEvents = options.throne?.onEvent?.((topic, payload, owner, terminalWebContentsId) => {
-    if (topic === SECRETARY_REPLY_COMPLETED_EVENT && options.desktopRoutesSecretaryReplies && !options.runtime?.remote) return;
+    if (topic === SECRETARY_REPLY_COMPLETED_EVENT &&
+        ((options.desktopRoutesSecretaryReplies && options.runtime?.target.kind !== "remote") || options.shouldReceiveSecretaryReply?.() === false)) return;
     emitEvent(topic, payload, owner, terminalWebContentsId);
   });
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));

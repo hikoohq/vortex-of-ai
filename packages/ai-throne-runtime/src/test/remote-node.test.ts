@@ -12,7 +12,7 @@ import {
   type TerminalAttachResult, type TerminalDataEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { writeResource, writeSessionIndex } from "@hikoo-core/ai-scroll-spec";
-import { decodeMobilePairingCode, generateMobileSigningKey } from "@hikoo-core/ai-tide-core";
+import { decodeMobilePairingCode, generateMobileSigningKey, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import { PtyManager } from "../pty-manager.js";
 import type { TerminalPeer } from "../pty-session.js";
 import { RemoteAssetCache } from "../remote-asset-cache.js";
@@ -33,6 +33,47 @@ const workerCaps = { os: process.platform, arch: process.arch, osRelease: "", pl
 const workerContext = () => ({ workspaceId: "group", workspaceName: "Remote group", leaseId: randomUUID(), rules: "Team rules", repos: [],
   member: { id: "qa", name: "QA", role: "QA", identity: "worker-qa" } });
 
+test("the node pool rejects its own pairing code before creating a client", async t => {
+  const privateRoot = await temporaryDirectory(t, "Self pairing pool ");
+  const hpub = mobilePublicKey(generateMobileSigningKey()), hid = mobileIdentityId("host", hpub);
+  const code = "HIKOO1-" + Buffer.from(JSON.stringify({
+    v: 1, hid, hpub, alias: "Local", pid: randomBytes(16).toString("hex"), tok: randomBytes(32).toString("base64url"),
+    exp: Date.now() + 60_000, lan: [], vpn: [],
+  })).toString("base64url");
+  const options = { privateRoot, localHostId: async () => hid, local: async () => workerCaps, changed: t.mock.fn(), event() {},
+    hostMcp: async () => ({}), warn() {} };
+  const pool = await RemoteNodePool.open(options);
+  t.after(() => pool.close());
+  const pair = t.mock.method(RemoteThroneClient, "pair", async () => { throw Error("Unexpected pairing dial"); });
+  await assert.rejects(pool.pair({ code }), { code: "INVALID_ARGUMENT", details: { code: "REMOTE_MUTUAL_SELF_PAIR" } });
+  assert.equal(pair.mock.callCount(), 0);
+  assert.equal(options.changed.mock.callCount(), 0);
+  assert.deepEqual(await pool.list({ includeBindings: true }), { local: workerCaps, nodes: [], bindings: [], legacyImported: false });
+  await assert.rejects(lstat(join(privateRoot, "remote-client-key.json")), { code: "ENOENT" });
+  await assert.rejects(lstat(join(privateRoot, "remote-nodes.json")), { code: "ENOENT" });
+});
+
+test("the pool can list bindings without loading local capabilities", async t => {
+  const privateRoot = await temporaryDirectory(t, "Bindings only pool ");
+  const local = t.mock.fn(async () => workerCaps);
+  const options = { privateRoot, localHostId: async () => workerId, local, changed() {}, event() {}, hostMcp: async () => ({}), warn() {} };
+  const pool = await RemoteNodePool.open(options);
+  t.after(() => pool.close());
+  assert.deepEqual(await pool.list({ bindingsOnly: true }), { bindings: [], legacyImported: false });
+  assert.equal(local.mock.callCount(), 0);
+  assert.deepEqual(await pool.list({ includeBindings: true }), { local: workerCaps, nodes: [], bindings: [], legacyImported: false });
+  assert.equal(local.mock.callCount(), 1);
+});
+
+test("remote pool writes are guarded as local node-pool operations", () => {
+  for (const method of ["remote.nodes.upsert", "remote.nodes.importLegacy"]) {
+    assert.throws(() => assertRemoteRuntimeAccess(true, method, {}), { code: "FORBIDDEN", message: /local node pool/i });
+    assert.throws(() => assertRemoteRuntimeAccess(true, "throne.callCapability", {
+      method: "secretary.delegate", params: { target: "core", method },
+    }), { code: "FORBIDDEN", message: /local node pool/i });
+  }
+});
+
 test("reconnect drains pending cleanup before a restored workspace can prepare while capabilities are delayed", async t => {
   const root = await realpath(await temporaryDirectory(t, "Pending remote cleanup "));
   const home = join(root, "Worker"), privateRoot = join(root, "Hub");
@@ -42,7 +83,7 @@ test("reconnect drains pending cleanup before a restored workspace can prepare w
   const context = workerContext();
   const seat = join(home, "remote-workspaces", hubDevice.replace("hk_dev_", "hk_host_"), context.workspaceId, "seats", "qa");
   await worker.invoke(hubDevice, "remote.workspace.prepareContext", context);
-  const pool = await RemoteNodePool.open({ privateRoot, local: async () => workerCaps, changed() {}, event() {},
+  const pool = await RemoteNodePool.open({ privateRoot, localHostId: async () => "hk_host_" + "a".repeat(32), local: async () => workerCaps, changed() {}, event() {},
     hostMcp: async () => ({}), warn: (message, error) => assert.fail(message + " " + String(error)) });
   t.after(() => { pool.close(); worker.close(); });
   assert.deepEqual(await pool.cleanup({ hostId: workerId, workspaceId: context.workspaceId }), { pending: true });

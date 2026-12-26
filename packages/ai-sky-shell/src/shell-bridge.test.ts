@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
 import { RemoteThroneClient, type PluginInventory } from "@hikoo-core/ai-throne-runtime";
+import { generateMobileSigningKey, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import {
   callerKey, CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
@@ -834,6 +835,75 @@ test("desktop runtime windows use isolated state and reuse their target key in t
   assert.equal(await host.invoke("shell.runtime.openWindow", { target: "local" }), true);
   assert.equal(shells.length, 3);
   await assert.rejects(host.invoke("shell.runtime.openWindow", { target: "unknown" }), { code: "NOT_FOUND" });
+});
+
+test("desktop routes each secretary completion to one window for its source node", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const localEvents = new EventEmitter(), remoteEvents = new EventEmitter();
+  const subscribe = (events: EventEmitter): NonNullable<SkyThrone["onEvent"]> => listener => {
+    events.on("event", listener);
+    return () => { events.off("event", listener); };
+  };
+  const key = generateMobileSigningKey(), hostSigningPublicKey = mobilePublicKey(generateMobileSigningKey());
+  const remote: BoundHostProfile = {
+    hostId: mobileIdentityId("host", hostSigningPublicKey), hostAlias: "Remote", hostSigningPublicKey,
+    deviceId: mobileIdentityId("dev", mobilePublicKey(key)), endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-01-01T00:00:00.000Z",
+  };
+  f.throne.onEvent = subscribe(localEvents);
+  const original = f.throne.call.bind(f.throne);
+  f.throne.call = async (...args) => {
+    if (args[1] === "remote.nodes.list") return { bindings: [remote], legacyImported: true };
+    if (args[1] === "remote.client.ensureKey") return { key: key.export({ format: "der", type: "pkcs8" }).toString("base64") };
+    return original(...args);
+  };
+  t.mock.method(RemoteThroneClient, "connect", async () => ({
+    ...f.throne, profile: remote, target: { kind: "remote", hostId: remote.hostId, hostAlias: remote.hostAlias,
+      platform: process.platform, status: "connected" } satisfies RuntimeTargetSnapshot,
+    request: async () => ({}), onEvent: subscribe(remoteEvents), onStateChanged: () => () => {}, close() {},
+  }));
+  const shells: Awaited<ReturnType<typeof launchSkyShell>>[] = [];
+  const desktop = await launchSkyDesktop({
+    entry, electron: f.electron, throne: f.throne, home: join(f.root, "Open Data"), argv: ["--background"],
+    staticRootDir: join(f.root, "ui"), launchShell: async opts => {
+      const view = await launchSkyShell(opts);
+      shells.push(view);
+      return view;
+    },
+  });
+  assert.ok(desktop);
+  t.after(async () => {
+    for (const view of shells) await view.close();
+    f.electron.app.emit("before-quit");
+  });
+  const main = await desktop.openMain(), mainWindow = f.asWindow(main.window), host = f.bridge(mainWindow);
+  await host.invoke("shell.runtime.openWindow", { target: "local" });
+  await host.invoke("shell.runtime.openWindow", { target: remote.hostId });
+  const [, localChild, remoteChild] = shells;
+  const cues = (view: typeof main) => f.asWindow(view.window).webContents.sent.filter(([, topic]) => topic === "shell.sound.cue").length;
+  const written = "hikoo.as-ai-has-written";
+  const owner = callerKey({ callerKind: "plugin", callerId: written });
+  const emit = async (events: EventEmitter, messageId: string) => {
+    events.emit("event", SECRETARY_REPLY_COMPLETED_EVENT, { secretaryId: "sec", secretaryName: "Secretary", messageId, text: "Done" }, owner);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  await emit(localEvents, "local-cold");
+  assert.deepEqual(shells.map(cues), [1, 0, 0]);
+  const page = await pluginPage(f.throne, written);
+  assert.ok(page);
+  await main.views.mount({ id: written, pluginId: written, url: page.url });
+  const workbench = mainWindow.contentView.children.find(view => view.webContents.getURL() === page.url);
+  assert.ok(workbench);
+  await f.bridge(workbench).invoke("shell.secretaryNotifyReady", { ready: true });
+  await emit(localEvents, "local-ready");
+  assert.equal(workbench.webContents.sent.filter(([, topic]) => topic === SECRETARY_REPLY_COMPLETED_EVENT).length, 1);
+  assert.deepEqual(shells.map(cues), [1, 0, 0]);
+  await emit(remoteEvents, "other-node");
+  assert.equal(cues(remoteChild), 1);
+  await main.close();
+  await emit(localEvents, "local-child");
+  assert.equal(cues(localChild), 1);
 });
 
 test("native context menus use the selected view, live locale, editor flags and safe links", async t => {
