@@ -31,6 +31,7 @@ export interface SkyUpdateChromeSummary {
   totalBytes: number;
   installState: "idle" | "installing" | "error";
   canAutoInstall?: boolean;
+  installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
 }
 
@@ -146,10 +147,10 @@ export function useSkyChrome({
         const ver = updateSummary.version.replace(/^v/i, "");
         const isRequired = updateSummary.status === "update-required";
         const isManualChannel = Boolean(updateSummary.manualChannelUpgradeOnly);
-        const isError = !isManualChannel && (updateSummary.downloadState === "error" || updateSummary.installState === "error");
-        const isInstalling = !isManualChannel && updateSummary.installState === "installing";
-        const isReady = !isManualChannel && !isError && !isInstalling && updateSummary.downloadState === "verified";
-        const isDownloading = !isManualChannel && !isError && !isInstalling && updateSummary.downloadState === "downloading";
+        const isError = updateSummary.downloadState === "error" || updateSummary.installState === "error";
+        const isInstalling = updateSummary.installState === "installing";
+        const isReady = !isError && !isInstalling && updateSummary.downloadState === "verified";
+        const isDownloading = !isError && !isInstalling && updateSummary.downloadState === "downloading";
         const pct = computeUpdateDownloadPercent(updateSummary.downloadedBytes, updateSummary.totalBytes);
 
         let phase: "available" | "required" | "downloading" | "ready" | "installing" | "error";
@@ -157,31 +158,7 @@ export function useSkyChrome({
         let shortText: string;
         let titleText: string;
 
-        if (isError) {
-          phase = "error";
-          fullText = tr("sky.update.pillError", "更新失败 · 查看详情");
-          shortText = tr("sky.update.pillErrorShort", "更新失败");
-          titleText = tr("sky.update.pillErrorTitle", "更新失败，点击前往「设置 → 系统与更新」查看详情并重试");
-        } else if (isInstalling) {
-          phase = "installing";
-          fullText = tr("sky.update.pillInstalling", "正在安装…");
-          shortText = fullText;
-          titleText = fullText;
-        } else if (isReady) {
-          phase = "ready";
-          fullText = tr("sky.update.pillRestart", "重启更新");
-          shortText = tr("sky.update.pillRestartShort", "重启更新");
-          titleText = tr("sky.update.pillRestartTitle", "Hikoo v{version} 已校验完成，点击立即重启更新", { version: ver });
-        } else if (isDownloading) {
-          phase = "downloading";
-          fullText = pct !== null
-            ? tr("sky.update.pillDownloadingPct", "下载中 {percent}%", { percent: pct })
-            : tr("sky.update.pillDownloading", "下载中…");
-          shortText = pct !== null
-            ? tr("sky.update.pillDownloadingPctShort", "下载中 {percent}%", { percent: pct })
-            : tr("sky.update.pillDownloading", "下载中…");
-          titleText = tr("sky.update.pillDownloadingTitle", "正在后台下载并校验 Hikoo v{version}，完成后可一键重启更新", { version: ver });
-        } else if (isManualChannel) {
+        if (isManualChannel) {
           phase = isRequired ? "required" : "available";
           fullText = isRequired
             ? tr("sky.update.pillManualChannelRequired", "强制更新 v{version} · 查看升级指引", { version: ver })
@@ -192,6 +169,50 @@ export function useSkyChrome({
           titleText = tr("sky.update.pillManualChannelTitle", "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）", {
             version: ver,
           });
+        } else if (isError) {
+          phase = "error";
+          fullText = tr("sky.update.pillError", "更新失败 · 查看详情");
+          shortText = tr("sky.update.pillErrorShort", "更新失败");
+          titleText = tr("sky.update.pillErrorTitle", "更新失败，点击前往「设置 → 系统与更新」查看详情并重试");
+        } else if (isInstalling) {
+          phase = "installing";
+          fullText = updateSummary.canAutoInstall
+            ? tr("sky.update.pillInstalling", "正在安装…")
+            : tr("sky.update.pillOpening", "正在打开…");
+          shortText = fullText;
+          titleText = fullText;
+        } else if (isReady) {
+          phase = "ready";
+          if (updateSummary.canAutoInstall) {
+            fullText = tr("sky.update.pillRestart", "重启更新");
+            shortText = tr("sky.update.pillRestartShort", "重启更新");
+            titleText = tr("sky.update.pillRestartTitle", "Hikoo v{version} 已校验完成，点击立即重启更新", { version: ver });
+          } else if (updateSummary.installFormat === "tar.gz") {
+            fullText = tr("sky.update.pillOpenArchive", "打开更新包 · 运行 install.sh");
+            shortText = tr("sky.update.pillOpenInstallerShort", "打开安装包");
+            titleText = tr(
+              "sky.update.pillOpenArchiveTitle",
+              "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级",
+              { version: ver },
+            );
+          } else {
+            fullText = tr("sky.update.pillOpenInstaller", "打开安装包");
+            shortText = tr("sky.update.pillOpenInstallerShort", "打开安装包");
+            titleText = tr(
+              "sky.update.pillOpenInstallerTitle",
+              "Hikoo v{version} 已校验完成，点击打开安装包并退出完成升级",
+              { version: ver },
+            );
+          }
+        } else if (isDownloading) {
+          phase = "downloading";
+          fullText = pct !== null
+            ? tr("sky.update.pillDownloadingPct", "下载中 {percent}%", { percent: pct })
+            : tr("sky.update.pillDownloading", "下载中…");
+          shortText = pct !== null
+            ? tr("sky.update.pillDownloadingPctShort", "下载中 {percent}%", { percent: pct })
+            : tr("sky.update.pillDownloading", "下载中…");
+          titleText = tr("sky.update.pillDownloadingTitle", "正在后台下载并校验 Hikoo v{version}，完成后可一键重启更新", { version: ver });
         } else {
           phase = isRequired ? "required" : "available";
           fullText = isRequired
@@ -205,7 +226,7 @@ export function useSkyChrome({
             : tr("sky.update.pillAvailableTitle", "点击立即下载并校验 Hikoo v{version}", { version: ver });
         }
 
-        const busy = isDownloading || isInstalling;
+        const busy = !isManualChannel && (isDownloading || isInstalling);
         updateBtn.hidden = false;
         updateBtn.removeAttribute("hidden");
         updateBtn.disabled = busy;

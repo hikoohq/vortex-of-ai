@@ -29,7 +29,6 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
-  isSafeHttpsUrl,
   useDefaultWorkspacesDirDraft,
   usePageDraftState,
   usePaperToast,
@@ -57,7 +56,12 @@ import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
-import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
+import {
+  formatManualChannelCopy,
+  formatUpdateFailureReason,
+  parseReleaseNotesBlocks,
+  resolveManualUpgradeUrl,
+} from "./update-ui-helpers.js";
 
 export type { CredentialsFocusRequest, ExternalMcpFocusRequest };
 
@@ -1569,13 +1573,7 @@ function SystemUpdatesSettingsTab({
               updateInfo.latest && (() => {
                 const latest = updateInfo.latest;
                 const isManualChannel = Boolean(updateInfo.manualChannelUpgradeOnly);
-                const upgradeUrl =
-                  (latest.githubReleaseUrl && isSafeHttpsUrl(latest.githubReleaseUrl)
-                    ? latest.githubReleaseUrl.trim()
-                    : undefined) ??
-                  (updateInfo.downloadPageUrl && isSafeHttpsUrl(updateInfo.downloadPageUrl)
-                    ? updateInfo.downloadPageUrl.trim()
-                    : undefined);
+                const upgradeUrl = resolveManualUpgradeUrl(latest.githubReleaseUrl, updateInfo.downloadPageUrl);
                 const hasDownloadError =
                   !isManualChannel &&
                   (updateInfo.downloadState === "error" ||
@@ -1585,42 +1583,16 @@ function SystemUpdatesSettingsTab({
                   updateInfo.downloadState === "verified" &&
                   (updateInfo.installState === "error" || Boolean(updateInfo.installError));
                 const noteBlocks = latest.notesMd ? parseReleaseNotesBlocks(latest.notesMd) : [];
-                const manualNoticeText =
-                  updateInfo.installFormat === "tar.gz"
-                    ? updateInfo.status === "update-required"
-                      ? tr(
-                          "sky.settings.updateManualChannelRequiredTarGz",
-                          "当前版本低于服务端最低兼容版本（v{min}）。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级至 v{version}。",
-                          {
-                            min: updateInfo.minSupportedVersion ?? latest.version,
-                            version: latest.version,
-                          },
-                        )
-                      : tr(
-                          "sky.settings.updateManualChannelNoticeTarGz",
-                          "发现新版本 v{version}。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级，避免安装 .deb 导致原快捷方式仍启动旧版。",
-                          {
-                            version: latest.version,
-                          },
-                        )
-                    : updateInfo.status === "update-required"
-                      ? tr(
-                          "sky.settings.updateManualChannelRequiredGeneric",
-                          "当前版本低于服务端最低兼容版本（v{min}），且未匹配到本机安装格式（{format}）的直下包，请前往下载页按原安装渠道升级至 v{version}。",
-                          {
-                            min: updateInfo.minSupportedVersion ?? latest.version,
-                            format: updateInfo.installFormat ?? updateInfo.os,
-                            version: latest.version,
-                          },
-                        )
-                      : tr(
-                          "sky.settings.updateManualChannelNoticeGeneric",
-                          "发现新版本 v{version}。当前发布未提供与本机安装格式（{format}）一致的直下包，请前往下载页按原安装渠道升级。",
-                          {
-                            version: latest.version,
-                            format: updateInfo.installFormat ?? updateInfo.os,
-                          },
-                        );
+                const manualNoticeText = isManualChannel
+                  ? formatManualChannelCopy({
+                      required: updateInfo.status === "update-required",
+                      version: latest.version,
+                      minSupportedVersion: updateInfo.minSupportedVersion,
+                      installFormat: updateInfo.installFormat,
+                      os: updateInfo.os,
+                      detailed: true,
+                    })
+                  : "";
                 return (
                 <>
                   {isManualChannel ? (
@@ -1768,7 +1740,9 @@ function SystemUpdatesSettingsTab({
                               : tr("sky.settings.updateInstallRestart", "一键安装并重启")
                             : updateInfo.installState === "installing"
                               ? tr("sky.settings.updateOpeningAndQuitting", "正在打开安装包并退出…")
-                              : tr("sky.settings.updateOpenAndQuit", "打开安装包并退出")}
+                              : updateInfo.installFormat === "tar.gz"
+                                ? tr("sky.settings.updateOpenArchiveAndQuit", "打开压缩包并退出")
+                                : tr("sky.settings.updateOpenAndQuit", "打开安装包并退出")}
                         </Button>
                         <Button
                           size="small"
@@ -1794,9 +1768,15 @@ function SystemUpdatesSettingsTab({
                   </div>
                   {!isManualChannel && updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
                     <p className="paper-settings-status">
-                      {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
-                        path: updateInfo.downloadedPath,
-                      })}
+                      {!updateInfo.canAutoInstall && updateInfo.installFormat === "tar.gz"
+                        ? tr(
+                            "sky.settings.updateVerifiedTarGzHint",
+                            "SHA-256 校验通过：{path}（打开后请解压并运行 install.sh 原地升级）",
+                            { path: updateInfo.downloadedPath },
+                          )
+                        : tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
+                            path: updateInfo.downloadedPath,
+                          })}
                     </p>
                   )}
                 </>

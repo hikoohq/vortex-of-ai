@@ -30,7 +30,6 @@ export interface DesktopUpdateRelease {
   fileSize?: number;
   minSupportedVersion?: string;
   notesMd?: string;
-  format?: DesktopUpdateInstallFormat;
 }
 
 export interface DesktopUpdateStatus {
@@ -54,7 +53,6 @@ export interface DesktopUpdateStatus {
   installError?: string;
   canAutoInstall?: boolean;
   installFormat?: DesktopUpdateInstallFormat;
-  availableFormat?: DesktopUpdateInstallFormat;
   manualChannelUpgradeOnly?: boolean;
 }
 

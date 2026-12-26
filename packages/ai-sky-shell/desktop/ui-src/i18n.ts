@@ -618,6 +618,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateInstallRestart": { "zh-CN": "一键安装并重启", en: "Install & Restart" },
   "sky.settings.updateInstalling": { "zh-CN": "正在安装更新并重启…", en: "Installing update & restarting…" },
   "sky.settings.updateOpenAndQuit": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
+  "sky.settings.updateOpenArchiveAndQuit": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
   "sky.settings.updateOpeningAndQuitting": { "zh-CN": "正在打开安装包并退出…", en: "Opening installer & quitting…" },
   "sky.settings.updateOpenInstallerOnly": { "zh-CN": "仅打开安装包", en: "Open Installer Only" },
   "sky.settings.updateInstallErrorFallback": { "zh-CN": "自动安装更新失败，可重试或改点「打开安装包」手动安装。", en: "Automatic update install failed. Retry or open the installer manually." },
@@ -628,6 +629,10 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateVerifiedHint": {
     "zh-CN": "SHA-256 校验通过：{path}",
     en: "SHA-256 verified: {path}",
+  },
+  "sky.settings.updateVerifiedTarGzHint": {
+    "zh-CN": "SHA-256 校验通过：{path}（打开后请解压并运行 install.sh 原地升级）",
+    en: "SHA-256 verified: {path} (extract the archive and run install.sh to upgrade in place)",
   },
   "sky.update.bannerGoSettings": { "zh-CN": "前往更新", en: "Open Updates" },
   "sky.update.bannerDownloadPage": { "zh-CN": "下载页", en: "Download Page" },
@@ -667,6 +672,14 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "Hikoo v{version} 已准备就绪，点击立即重启更新。",
     en: "Hikoo v{version} is ready. Click to restart and update.",
   },
+  "sky.update.bannerReadyTarGz": {
+    "zh-CN": "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级。",
+    en: "Hikoo v{version} archive is verified. Click to open it and quit, then extract and run install.sh to upgrade in place.",
+  },
+  "sky.update.bannerReadyManual": {
+    "zh-CN": "Hikoo v{version} 安装包已校验完成，点击打开安装包并退出完成升级。",
+    en: "Hikoo v{version} installer is verified. Click to open it and quit to finish upgrading.",
+  },
   "sky.update.bannerFailed": {
     "zh-CN": "Hikoo v{version} 更新失败：{reason}",
     en: "Hikoo v{version} update failed: {reason}",
@@ -693,6 +706,8 @@ export const SKY_MESSAGES: MessageBundle = {
   },
   "sky.update.bannerUpdateNow": { "zh-CN": "立即更新", en: "Update Now" },
   "sky.update.bannerRestartNow": { "zh-CN": "重启更新", en: "Restart to Update" },
+  "sky.update.bannerOpenArchiveNow": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
+  "sky.update.bannerOpenInstallerNow": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
   "sky.update.bannerNotesSettings": { "zh-CN": "更新说明", en: "Release Notes" },
   "sky.update.bannerLater": { "zh-CN": "稍后", en: "Later" },
   "sky.update.bannerDismissAria": {
@@ -708,7 +723,11 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.pillDownloading": { "zh-CN": "下载中…", en: "Downloading…" },
   "sky.update.pillRestart": { "zh-CN": "重启更新", en: "Restart to Update" },
   "sky.update.pillRestartShort": { "zh-CN": "重启更新", en: "Restart" },
+  "sky.update.pillOpenArchive": { "zh-CN": "打开更新包 · 运行 install.sh", en: "Open Archive · Run install.sh" },
+  "sky.update.pillOpenInstaller": { "zh-CN": "打开安装包", en: "Open Installer" },
+  "sky.update.pillOpenInstallerShort": { "zh-CN": "打开安装包", en: "Open Installer" },
   "sky.update.pillInstalling": { "zh-CN": "正在安装…", en: "Installing…" },
+  "sky.update.pillOpening": { "zh-CN": "正在打开…", en: "Opening…" },
   "sky.update.pillError": { "zh-CN": "更新失败 · 查看详情", en: "Update Failed · Details" },
   "sky.update.pillErrorShort": { "zh-CN": "更新失败", en: "Update Failed" },
   "sky.update.pillAvailableTitle": {
@@ -726,6 +745,14 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.pillRestartTitle": {
     "zh-CN": "Hikoo v{version} 已校验完成，点击立即重启更新",
     en: "Hikoo v{version} is verified; click to install and restart",
+  },
+  "sky.update.pillOpenArchiveTitle": {
+    "zh-CN": "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级",
+    en: "Hikoo v{version} archive is verified; click to open it and quit, then extract and run install.sh to upgrade in place",
+  },
+  "sky.update.pillOpenInstallerTitle": {
+    "zh-CN": "Hikoo v{version} 已校验完成，点击打开安装包并退出完成升级",
+    en: "Hikoo v{version} installer is verified; click to open it and quit to finish upgrading",
   },
   "sky.update.pillErrorTitle": {
     "zh-CN": "更新失败，点击前往「设置 → 系统与更新」查看详情并重试",

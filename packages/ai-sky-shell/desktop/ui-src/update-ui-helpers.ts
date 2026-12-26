@@ -1,9 +1,85 @@
 import { tr } from "@hikoo-core/ai-weaver-ui";
+import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
 
 export type ReleaseNoteBlock =
   | { kind: "heading"; text: string }
   | { kind: "list"; items: string[] }
   | { kind: "paragraph"; text: string };
+
+/** Picks the first safe HTTPS manual upgrade URL, preferring the specific GitHub release page. */
+export function resolveManualUpgradeUrl(
+  githubReleaseUrl?: string,
+  downloadPageUrl?: string,
+): string | undefined {
+  if (githubReleaseUrl && isSafeHttpsUrl(githubReleaseUrl)) return githubReleaseUrl.trim();
+  if (downloadPageUrl && isSafeHttpsUrl(downloadPageUrl)) return downloadPageUrl.trim();
+  return undefined;
+}
+
+/** Formats consistent bilingual manual-channel upgrade copy shared by Settings, Banner, and Notifications. */
+export function formatManualChannelCopy({
+  required,
+  version,
+  minSupportedVersion,
+  installFormat,
+  os,
+  detailed = false,
+}: {
+  required: boolean;
+  version: string;
+  minSupportedVersion?: string;
+  installFormat?: string;
+  os?: string;
+  detailed?: boolean;
+}): string {
+  const min = minSupportedVersion ?? version;
+  const format = installFormat ?? os ?? "";
+  if (detailed) {
+    if (installFormat === "tar.gz") {
+      return required
+        ? tr(
+            "sky.settings.updateManualChannelRequiredTarGz",
+            "当前版本低于服务端最低兼容版本（v{min}）。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级至 v{version}。",
+            { min, version },
+          )
+        : tr(
+            "sky.settings.updateManualChannelNoticeTarGz",
+            "发现新版本 v{version}。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级，避免安装 .deb 导致原快捷方式仍启动旧版。",
+            { version },
+          );
+    }
+    return required
+      ? tr(
+          "sky.settings.updateManualChannelRequiredGeneric",
+          "当前版本低于服务端最低兼容版本（v{min}），且未匹配到本机安装格式（{format}）的直下包，请前往下载页按原安装渠道升级至 v{version}。",
+          { min, format, version },
+        )
+      : tr(
+          "sky.settings.updateManualChannelNoticeGeneric",
+          "发现新版本 v{version}。当前发布未提供与本机安装格式（{format}）一致的直下包，请前往下载页按原安装渠道升级。",
+          { version, format },
+        );
+  }
+  if (required) {
+    return tr(
+      "sky.update.bannerManualChannelRequired",
+      "当前客户端低于最低兼容版本（v{min}），请按原安装渠道前往下载页升级至 v{version}。",
+      { min, version },
+    );
+  }
+  if (installFormat === "tar.gz") {
+    return tr(
+      "sky.update.bannerManualChannelTarGz",
+      "发现新版本 v{version}，当前为 Linux tar.gz 安装，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级。",
+      { version },
+    );
+  }
+  return tr(
+    "sky.update.bannerManualChannelAvailable",
+    "发现新版本 v{version}，请按原安装渠道（{format}）前往下载页原地升级。",
+    { version, format },
+  );
+}
 
 /**
  * Classifies an update download/install failure into a sanitized, bilingual user-facing message.

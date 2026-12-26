@@ -412,12 +412,13 @@ async function localUpdates(
   respond: (url: URL, req: IncomingMessage, res: ServerResponse) => void,
   useLocalSocket = false,
 ): Promise<DesktopUpdateServiceOptions & { origin: string }> {
-  const root = await mkdtemp(join(tmpdir(), "hikoo-update-race-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const socketRoot = await mkdtemp(join(tmpdir(), "hikoo-update-race-"));
+  t.after(() => rm(socketRoot, { recursive: true, force: true }));
+  const root = await realpath(socketRoot);
   const downloadsDir = join(root, "Test User", "下载");
   const server = createServer((req, res) => respond(new URL(req.url ?? "/", origin), req, res));
   if (useLocalSocket) {
-    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(root)}` : join(root, "http.sock");
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(socketRoot)}` : join(socketRoot, "http.sock");
     const http = createRequire(import.meta.url)("node:http") as typeof import("node:http");
     const original = http.request;
     const routed = t.mock.method(http, "request", (url: URL, options: HttpRequestOptions, callback: (res: IncomingMessage) => void) =>
@@ -446,6 +447,30 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test("BULL-07 an update under a symlinked temporary directory advertises the canonical download path", async t => {
+  const base = await mkdtemp(join(tmpdir(), "up-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const temp = join(base, "temp");
+  await mkdir(temp);
+  const alias = join(base, "alias");
+  await symlink(temp, alias, "dir");
+  const os = createRequire(import.meta.url)("node:os") as typeof import("node:os");
+  const mockedTmpdir = t.mock.method(os, "tmpdir", () => alias);
+  syncBuiltinESMExports();
+  t.after(() => { mockedTmpdir.mock.restore(); syncBuiltinESMExports(); });
+
+  const bytes = Buffer.from("fixture installer");
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/api/releases/latest") res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+    else res.end(bytes);
+  }, true);
+  const service = new DesktopUpdateService(options);
+  await service.checkForUpdates();
+  const { downloadedPath } = await service.downloadVerifiedUpdate();
+  assert.equal(downloadedPath, join(options.downloadsDir, "hikoo-updates", "Hikoo-0.1.7.dmg"));
+  assert.equal(await realpath(downloadedPath!), downloadedPath);
+});
 
 test("W4-15 Linux package detection follows the XDG installer layout and launcher symlinks", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-linux-install-")));

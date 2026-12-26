@@ -1255,8 +1255,91 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           const refreshedRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0]!;
           assert.match(refreshedRow.textContent, /下载并校验安装包/);
           assert.equal(refreshedRow.findAll((el) => el.className.includes("sky-update-meta")).length, 1);
+
+          // BULL-09: verified Linux tar.gz (canAutoInstall: false) shows archive + install.sh handoff copy instead of auto-restart
+          await act(async () => {
+            emitSettingsEvent(
+              "shell.update.changed",
+              makeUpdatePayload({
+                os: "linux",
+                arch: "x64",
+                status: "update-available",
+                currentVersion: "0.1.11",
+                installFormat: "tar.gz",
+                manualChannelUpgradeOnly: false,
+                downloadState: "verified",
+                downloadedBytes: 80 * 1024 * 1024,
+                totalBytes: 80 * 1024 * 1024,
+                downloadedPath: "/tmp/Hikoo-0.1.12-linux-x64-installer.tar.gz",
+                canAutoInstall: false,
+                latest: {
+                  version: "0.1.12",
+                  downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+                  sha256: "e".repeat(64),
+                  fileSize: 80 * 1024 * 1024,
+                },
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          const verifiedRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0]!;
+          assert.match(verifiedRow.textContent, /打开压缩包并退出/);
+          assert.match(verifiedRow.textContent, /install\.sh/);
+          assert.doesNotMatch(verifiedRow.textContent, /一键安装并重启/);
         } finally {
           await act(async () => { root.unmount(); });
+        }
+      });
+
+      // 5) BULL-09 in BookShellApp topbar capsule & banner: verified Linux tar.gz (canAutoInstall: false) must NOT promise "重启更新"
+      await withFakeDom(async ({ document, container }) => {
+        const verifiedTarGz = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          manualChannelUpgradeOnly: false,
+          downloadState: "verified",
+          downloadedBytes: 2048,
+          totalBytes: 2048,
+          canAutoInstall: false,
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+            sha256: "e".repeat(64),
+          },
+        });
+        const { dom, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: verifiedTarGz,
+        });
+        try {
+          await act(async () => {
+            i18n.set("zh-CN");
+            emit("shell.update.changed", verifiedTarGz);
+            await flushMicrotasks(4);
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
+          assert.match(dom.updateLabelFull.textContent, /打开更新包.*install\.sh/);
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /重启更新/);
+          const bannerZh = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
+          assert.match(bannerZh.textContent, /打开压缩包并退出/);
+          assert.match(bannerZh.textContent, /install\.sh/);
+          assert.doesNotMatch(bannerZh.textContent, /重启更新/);
+
+          // Verify English locale too
+          await act(async () => {
+            i18n.set("en");
+            emit("shell.update.changed", verifiedTarGz);
+            await flushMicrotasks(4);
+          });
+          assert.match(dom.updateLabelFull.textContent, /Open Archive.*install\.sh/);
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /Restart to Update/);
+          const bannerEn = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
+          assert.match(bannerEn.textContent, /Open Archive & Quit/);
+          assert.match(bannerEn.textContent, /install\.sh/);
+        } finally {
+          await unmount();
         }
       });
     } finally {
