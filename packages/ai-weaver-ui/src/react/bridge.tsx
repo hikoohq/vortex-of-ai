@@ -254,6 +254,12 @@ export function createShellUiBridge(source?: ShellHostBridge | null): UiBridge |
             raw.setViewKeepAlive!(keepAlive, reason, modalOpen, blockingModalOpen),
         }
       : {}),
+    ...(typeof raw.registerBackHandler === "function"
+      ? {
+          registerBackHandler: (handler, options) =>
+            raw.registerBackHandler!(handler, options),
+        }
+      : {}),
   };
 
   return Object.freeze(bridge);

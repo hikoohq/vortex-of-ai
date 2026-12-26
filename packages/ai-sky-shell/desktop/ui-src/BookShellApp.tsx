@@ -256,6 +256,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const mobileDrawerOpenRef = useRef(mobileDrawerOpen);
+  mobileDrawerOpenRef.current = mobileDrawerOpen;
   const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const resolvedTheme = useSyncExternalStore(subscribeTheme, getResolvedTheme, getResolvedTheme);
   const windowFrame: "book" | "borderless" =
@@ -1940,6 +1942,38 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   useEffect(() => {
     setMobileDrawerOpen(false);
   }, [activePageId]);
+
+  // Register hierarchical host back handlers (overlay phase -> non-root bookmark navigation phase)
+  useEffect(() => {
+    if (!bridge?.registerBackHandler) return;
+    const unregOverlay = bridge.registerBackHandler(
+      () => {
+        if (dialogStack.dismissTop() || dialogStack.size() > 0) return true;
+        if (mobileDrawerOpenRef.current) {
+          setMobileDrawerOpen(false);
+          return true;
+        }
+        return false;
+      },
+      { phase: "overlay" },
+    );
+    const unregNav = bridge.registerBackHandler(
+      () => {
+        const hasWritten = toolsRef.current.some((tool) => tool.id === "hikoo.as-ai-has-written");
+        const rootPageId = hasWritten ? "written-chat" : "catalog";
+        if (activePageRef.current !== rootPageId) {
+          void bookRef.current?.selectPage(rootPageId, true);
+          return true;
+        }
+        return false;
+      },
+      { phase: "navigation" },
+    );
+    return () => {
+      unregOverlay();
+      unregNav();
+    };
+  }, [bridge]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;

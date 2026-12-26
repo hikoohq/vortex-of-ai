@@ -1,9 +1,57 @@
 import assert from "node:assert/strict";
+import { normalize } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import {
+  SHELL_BACK_PHASES,
   formatSecretaryNotificationBody, formatSecretaryNotificationTitle,
   isMarketBrowseMethod, isMarketScopedMethod, parseExternalHttpUrl, resolveQuickSwitchModifier, sanitizeUiPreferences, uiPreferencesEqual,
 } from "../dist/index.js";
+
+test("shell back phases are overlay and navigation in order", () => {
+  assert.deepEqual(SHELL_BACK_PHASES, ["overlay", "navigation"]);
+});
+
+test("shell back handler types preserve legacy bridges and restrict the phase", () => {
+  const fixture = `
+    import type { ShellBackHandler, ShellBackHandlerOptions, ShellBackPhase, ShellHostBridge, UiBridge } from "../dist/index.js";
+
+    declare const legacyBridge: Omit<ShellHostBridge, "registerBackHandler">;
+    const desktopBridge: ShellHostBridge = legacyBridge;
+    desktopBridge.registerBackHandler?.(() => false);
+
+    declare const registerBackHandler: NonNullable<UiBridge["registerBackHandler"]>;
+    const handler: ShellBackHandler = () => true;
+    const overlay: ShellBackPhase = "overlay";
+    const navigation: ShellBackHandlerOptions = { phase: "navigation" };
+
+    const unregister = registerBackHandler(handler);
+    unregister();
+    registerBackHandler(handler, {});
+    registerBackHandler(handler, { phase: overlay });
+    registerBackHandler(async () => false, navigation);
+
+    // @ts-expect-error Only overlay and navigation are valid phases.
+    registerBackHandler(handler, { phase: "root" });
+  `;
+  const filename = fileURLToPath(new URL("shell-back-contract.mts", import.meta.url));
+  const options = {
+    module: ts.ModuleKind.NodeNext,
+    noEmit: true,
+    skipLibCheck: true,
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+  };
+  const host = ts.createCompilerHost(options);
+  const getSourceFile = host.getSourceFile.bind(host);
+  host.getSourceFile = (path, ...args) => normalize(path) === filename
+    ? ts.createSourceFile(path, fixture, options.target)
+    : getSourceFile(path, ...args);
+
+  const program = ts.createProgram([filename], options, host);
+  assert.equal(ts.formatDiagnostics(ts.getPreEmitDiagnostics(program), host), "");
+});
 
 test("secretary notification summaries preserve code and word separators", () => {
   const fallback = "[Image/Attachment reply]";

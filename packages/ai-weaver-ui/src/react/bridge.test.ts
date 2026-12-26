@@ -27,6 +27,7 @@ import {
   useUiBridge,
   useUiEvent,
 } from "./bridge.js";
+import { createDialogStack } from "./dialog-stack.js";
 import {
   expandDirectoryTilde,
   normalizePastedDirectoryPath,
@@ -971,4 +972,116 @@ test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write
   } finally {
     i18n.set(prevLocale);
   }
+});
+
+test("createShellUiBridge forwards registerBackHandler (including through createNodeScopedBridge) and omits when absent", async () => {
+  const registered: Array<{ phase?: string; handler: () => boolean | Promise<boolean> }> = [];
+  const raw: ShellHostBridge = {
+    platform: "darwin",
+    invoke: async <T,>() => ({}) as T,
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+    registerBackHandler: (handler, options) => {
+      const entry = { phase: options?.phase, handler };
+      registered.push(entry);
+      return () => {
+        const idx = registered.indexOf(entry);
+        if (idx >= 0) registered.splice(idx, 1);
+      };
+    },
+  };
+
+  const bridge = createShellUiBridge(raw)!;
+  assert.equal(typeof bridge.registerBackHandler, "function");
+  const unregOverlay = bridge.registerBackHandler!(() => true, { phase: "overlay" });
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].phase, "overlay");
+  assert.equal(await registered[0].handler(), true);
+
+  const scoped = createNodeScopedBridge(bridge, {
+    kind: "remote",
+    hostId: "hk_remote_1",
+    hostAlias: "Remote",
+    platform: "linux",
+    status: "connected",
+  });
+  assert.equal(typeof scoped.bridge.registerBackHandler, "function");
+  const unregNav = scoped.bridge.registerBackHandler!(() => false, { phase: "navigation" });
+  assert.equal(registered.length, 2);
+  assert.equal(registered[1].phase, "navigation");
+  assert.equal(await registered[1].handler(), false);
+
+  unregNav();
+  unregOverlay();
+  assert.equal(registered.length, 0);
+
+  const legacyRaw: ShellHostBridge = { ...raw };
+  delete legacyRaw.registerBackHandler;
+  const legacyBridge = createShellUiBridge(legacyRaw)!;
+  assert.equal(legacyBridge.registerBackHandler, undefined);
+});
+
+test("dialogStack.dismissTop respects interceptor priority, closes non-busy top modal, and refuses busy modal", () => {
+  const fakeDoc = {
+    body: { children: [] },
+    activeElement: null,
+    querySelectorAll: () => [],
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  } as unknown as Document;
+  const stack = createDialogStack(fakeDoc);
+  assert.equal(stack.dismissTop(), false);
+
+  const calls: string[] = [];
+  const lowEl = { isConnected: true, closest: () => null } as unknown as HTMLElement;
+  const highEl = { isConnected: true, closest: () => null } as unknown as HTMLElement;
+  const unregLow = stack.registerEscapeInterceptor(() => lowEl, () => { calls.push("low"); return true; }, 10);
+  const unregHigh = stack.registerEscapeInterceptor(() => highEl, () => { calls.push("high"); return true; }, 20);
+
+  assert.equal(stack.dismissTop(), true);
+  assert.deepEqual(calls, ["high"]);
+  unregHigh();
+
+  assert.equal(stack.dismissTop(), true);
+  assert.deepEqual(calls, ["high", "low"]);
+  unregLow();
+
+  let busy = true;
+  let closeCount = 0;
+  const modalLayer = {
+    style: {},
+    dataset: {},
+    contains: () => false,
+    removeAttribute: () => undefined,
+    setAttribute: () => undefined,
+    focus: () => undefined,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  } as unknown as HTMLElement;
+  const modalId = stack.push({
+    getLayerElement: () => modalLayer,
+    getDialogElement: () => modalLayer,
+    isBusy: () => busy,
+    onRequestClose: () => {
+      closeCount += 1;
+    },
+  });
+
+  // Busy modal must not close
+  assert.equal(stack.dismissTop(), false);
+  assert.equal(closeCount, 0);
+
+  // Non-busy modal closes
+  busy = false;
+  assert.equal(stack.dismissTop(), true);
+  assert.equal(closeCount, 1);
+
+  stack.pop(modalId);
+  assert.equal(stack.dismissTop(), false);
+  stack.destroy();
 });

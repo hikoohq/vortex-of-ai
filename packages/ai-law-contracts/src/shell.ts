@@ -500,6 +500,11 @@ export interface SelectedDirectoryTarget {
   parentIno: string;
 }
 
+export const SHELL_BACK_PHASES = ["overlay", "navigation"] as const;
+export type ShellBackPhase = (typeof SHELL_BACK_PHASES)[number];
+export type ShellBackHandlerOptions = { phase?: ShellBackPhase };
+export type ShellBackHandler = () => boolean | Promise<boolean>;
+
 /** Transport-agnostic UI bridge for desktop, tablet, and future mobile/P2P shells (S-15). */
 export interface UiBridge {
   readonly platform?: string;
@@ -513,6 +518,7 @@ export interface UiBridge {
     params?: Record<string, unknown>,
   ): Promise<TResult>;
   onEvent(topic: string, listener: (payload: unknown) => void): () => void;
+  registerBackHandler?(handler: ShellBackHandler, options?: ShellBackHandlerOptions): () => void;
   getPreferences(): Promise<UiPreferences>;
   setPreferences(patch: Partial<UiPreferences>): Promise<UiPreferences>;
   onPreferencesChange(listener: (prefs: UiPreferences) => void): () => void;

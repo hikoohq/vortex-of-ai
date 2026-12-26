@@ -57,6 +57,7 @@ export interface DialogStackController {
     onEscape: () => boolean,
     priority?: number,
   ): () => void;
+  dismissTop(): boolean;
   destroy(): void;
 }
 
@@ -201,6 +202,34 @@ export function createDialogStack(docArg?: Document): DialogStackController {
     }
   };
 
+  const runEscapeInterceptors = (topLayer: HTMLElement | null): boolean => {
+    const ordered = [...interceptors].sort((a, b) => (b.priority - a.priority) || (b.id - a.id));
+    for (const interceptor of ordered) {
+      const el = interceptor.getElement();
+      if (topLayer) {
+        if (!el || !topLayer.contains(el)) continue;
+      } else if (el && !el.isConnected) {
+        continue;
+      }
+      if (el && typeof el.closest === "function" && el.closest("[hidden], [inert]")) {
+        continue;
+      }
+      if (interceptor.onEscape()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const dismissTop = (): boolean => {
+    const top = entries.length > 0 ? entries[entries.length - 1] : null;
+    const topLayer = top?.getLayerElement() ?? top?.getDialogElement() ?? null;
+    if (runEscapeInterceptors(topLayer)) return true;
+    if (!top || top.isBusy()) return false;
+    top.onRequestClose();
+    return true;
+  };
+
   const handleKeyDown = (event: KeyboardEvent) => {
     const doc = getDoc();
     if (!doc || event.isComposing || event.keyCode === 229) return;
@@ -208,22 +237,10 @@ export function createDialogStack(docArg?: Document): DialogStackController {
     if (event.key === "Escape") {
       const top = entries.length > 0 ? entries[entries.length - 1] : null;
       const topLayer = top?.getLayerElement() ?? top?.getDialogElement() ?? null;
-      const ordered = [...interceptors].sort((a, b) => (b.priority - a.priority) || (b.id - a.id));
-      for (const interceptor of ordered) {
-        const el = interceptor.getElement();
-        if (topLayer) {
-          if (!el || !topLayer.contains(el)) continue;
-        } else if (el && !el.isConnected) {
-          continue;
-        }
-        if (el && typeof el.closest === "function" && el.closest("[hidden], [inert]")) {
-          continue;
-        }
-        if (interceptor.onEscape()) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          return;
-        }
+      if (runEscapeInterceptors(topLayer)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
       }
       if (!top) return;
       event.preventDefault();
@@ -451,6 +468,7 @@ export function createDialogStack(docArg?: Document): DialogStackController {
       return () => { listeners.delete(listener); };
     },
     registerEscapeInterceptor,
+    dismissTop,
     destroy,
   };
 }
