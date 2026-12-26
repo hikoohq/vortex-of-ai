@@ -807,3 +807,134 @@ test("V18-33: NotificationCenterPanel renders managed account label from harness
     for (const k of keys) { if (saved.has(k)) g[k] = saved.get(k); else delete g[k]; }
   }
 });
+
+test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M/windowLabel), removes 剩/remaining, hides bare balance, and separates reset countdown", () => {
+  const nowMs = Date.parse("2026-12-27T00:00:00.000Z");
+  const resetsIn2h = new Date(nowMs + 2 * 3_600_000).toISOString();
+  const cases: Array<{
+    quota: NonNullable<NotificationCenterItem["quota"]>;
+    expectZh: RegExp;
+    expectEn: RegExp;
+    forbid?: RegExp;
+  }> = [
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "5h", remainingPercent: 10, resetsAt: resetsIn2h },
+      expectZh: /网关「OpenCode Go」 · 5H 10% · 2 小时后重置/,
+      expectEn: /Gateway OpenCode Go · 5H 10% · Resets in 2h/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "7d", remainingPercent: 65 },
+      expectZh: /· 7D 65%$/,
+      expectEn: /· 7D 65%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "30d", remainingPercent: 60 },
+      expectZh: /· 30D 60%$/,
+      expectEn: /· 30D 60%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "1m", remainingPercent: 90 },
+      expectZh: /· 1M 90%$/,
+      expectEn: /· 1M 90%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "primary", windowMinutes: 43200, remainingPercent: 5 },
+      expectZh: /· 30D 5%$/,
+      expectEn: /· 30D 5%$/,
+      forbid: /\bprimary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "exhausted", windowKey: "secondary", windowMinutes: 1440, remaining: 0, remainingPercent: 0 },
+      expectZh: /· 1D 0%$/,
+      expectEn: /· 1D 0%$/,
+      forbid: /\bsecondary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-secondary", windowMinutes: 60 },
+      expectZh: /· Extra 1H$/,
+      expectEn: /· Extra 1H$/,
+      forbid: /NaN|undefined|0%/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.9, limit: 10, unit: "usd" },
+      expectZh: /· \$0\.9 \/ \$10$/,
+      expectEn: /· \$0\.9 \/ \$10$/,
+      forbid: /\bbalance\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "primary", windowMinutes: 43200, remainingPercent: 60 },
+      expectZh: /· 30D 60%$/,
+      expectEn: /· 30D 60%$/,
+      forbid: /\bprimary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "secondary", windowMinutes: 1, remainingPercent: 90 },
+      expectZh: /· 1M 90%$/,
+      expectEn: /· 1M 90%$/,
+      forbid: /\bsecondary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-primary", windowMinutes: 43200, remainingPercent: 55 },
+      expectZh: /· Extra 30D 55%$/,
+      expectEn: /· Extra 30D 55%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.5, limit: 10, unit: "usd" },
+      expectZh: /· \$0\.5 \/ \$10/,
+      expectEn: /· \$0\.5 \/ \$10/,
+      forbid: /\bbalance\b/i,
+    },
+    {
+      quota: { scope: "account", scopeId: "acc-1", displayName: "Pro", state: "exhausted", windowKey: "3p-5h", windowLabel: "Claude 5h", remainingPercent: 0 },
+      expectZh: /· Claude 5H 0%$/,
+      expectEn: /· Claude 5H 0%$/,
+    },
+    {
+      quota: { scope: "account", scopeId: "acc-1", displayName: "Pro", state: "low", windowKey: "3p-5h", windowLabel: "3P Models 5h", remainingPercent: 20 },
+      expectZh: /· 第三方 5H 20%$/,
+      expectEn: /· 3P 5H 20%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "rpm", remainingPercent: 5 },
+      expectZh: /· RPM 5%$/,
+      expectEn: /· RPM 5%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "tpmonth", remainingPercent: 15 },
+      expectZh: /· 30D TPM 15%$/,
+      expectEn: /· 30D TPM 15%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.9, unit: "usd" },
+      expectZh: /· \$0\.9/,
+      expectEn: /· \$0\.9/,
+      forbid: /\bbalance\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "reset", windowKey: "30d" },
+      expectZh: /30D 额度窗口已恢复可用/,
+      expectEn: /30D quota window is available again/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "reset", windowKey: "balance" },
+      expectZh: /网关「OpenCode Go」额度已恢复可用/,
+      expectEn: /Gateway OpenCode Go quota is available again/,
+      forbid: /\bbalance\b/i,
+    },
+  ];
+
+  for (const tc of cases) {
+    const item = baseItem({ category: "quota", severity: tc.quota.state === "reset" ? "info" : "warn", quota: tc.quota });
+    i18n.set("zh-CN");
+    const zh = resolveNotificationCopy(item, "zh-CN", nowMs);
+    assert.match(zh.body, tc.expectZh, `zh-CN mismatch for ${tc.quota.windowKey}: ${zh.body}`);
+    assert.doesNotMatch(`${zh.title} ${zh.body}`, /剩|已用|remaining|\bleft\b/i);
+    if (tc.forbid) assert.doesNotMatch(zh.body, tc.forbid);
+
+    i18n.set("en");
+    const en = resolveNotificationCopy(item, "en", nowMs);
+    assert.match(en.body, tc.expectEn, `en mismatch for ${tc.quota.windowKey}: ${en.body}`);
+    assert.doesNotMatch(`${en.title} ${en.body}`, /剩|已用|remaining|\bleft\b/i);
+    if (tc.forbid) assert.doesNotMatch(en.body, tc.forbid);
+  }
+});

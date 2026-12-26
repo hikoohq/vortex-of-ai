@@ -1,10 +1,20 @@
 import type { HarnessRecoveryAction } from "./harness.js";
-import type { QuotaScopeKind, QuotaUnit } from "./quota.js";
+import type { QuotaScopeKind, QuotaUnit, QuotaWindow } from "./quota.js";
 import type { ShellNavigatePayload } from "./shell.js";
 
 export const NOTIFICATIONS_CHANGED_EVENT = "core.notifications.changed" as const;
 export type NotificationCategory = "client-restart" | "quota" | "system";
 export type NotificationSeverity = "info" | "warn" | "error";
+
+export function quotaAlertRemainingPercent(
+  { remaining, limit, usedPercent, unit }: Pick<QuotaWindow, "remaining" | "limit" | "usedPercent" | "unit">,
+): number | undefined {
+  const hasUsedPercent = typeof usedPercent === "number" && Number.isFinite(usedPercent);
+  if (!hasUsedPercent && (unit === "usd" || unit === "cny" || unit === "credits")) return;
+  if (typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 &&
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0) return remaining / limit * 100;
+  if (hasUsedPercent) return 100 - usedPercent;
+}
 
 export type NotificationAction =
   | { kind: "recover-harness"; label: string; targetId: string; action: HarnessRecoveryAction; requiresConfirm: true }
@@ -40,6 +50,8 @@ export interface NotificationCenterItem {
     displayName?: string;
     state: "low" | "exhausted" | "reset";
     windowKey?: string;
+    windowLabel?: string;
+    windowMinutes?: number;
     remainingPercent?: number;
     remaining?: number;
     limit?: number;

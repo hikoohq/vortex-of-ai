@@ -12,7 +12,9 @@
   inset: 0;
   z-index: var(--sp-z-modal, 1200);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
+  box-sizing: border-box;
   padding: 24px 16px;
   background: var(--sp-scrim, rgba(24, 18, 12, 0.36));
 }
@@ -37,7 +39,9 @@
 .sp-confirm--modal {
   position: relative;
   z-index: auto;
+  box-sizing: border-box;
   width: min(380px, calc(100vw - 32px));
+  max-width: 100%;
 }
 
 .sp-tag-chip {
@@ -102,12 +106,24 @@
     width: 100vw;
   }
 
-  .sp-confirm,
+  .sp-confirm-backdrop {
+    padding: 16px 8px;
+  }
+
+  .sp-confirm {
+    left: auto;
+    right: auto;
+    box-sizing: border-box;
+    width: min(380px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+  }
+
   .sp-confirm--modal {
     left: auto;
     right: auto;
-    width: calc(100vw - 16px);
-    max-width: none;
+    box-sizing: border-box;
+    width: min(380px, 100%);
+    max-width: calc(100vw - 16px);
   }
 
   .sp-page {

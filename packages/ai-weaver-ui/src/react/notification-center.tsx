@@ -25,6 +25,7 @@ import {
   isSafeHttpsUrl,
   quotaScopeSourceBadge,
 } from "./quota-display.js";
+import { formatQuotaWindowLabel } from "./quota-window-labels.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 
 export type NotificationFilterCategory = "all" | NotificationCategory;
@@ -186,31 +187,48 @@ export function resolveNotificationCopy(
           tr("shared.notifications.managedAccountFallback", "托管账号")
         : rawName || q.scopeId;
     const scopeLabel = quotaScopeSourceBadge(q.scope).label;
-    const windowPart = q.windowKey ? ` ${q.windowKey}` : "";
+    const rawWindowKey = q.windowKey?.trim() ?? "";
+    const rawWindowLabel = q.windowLabel?.trim() ?? "";
+    const isSyntheticBalance = rawWindowKey.toLowerCase() === "balance" && !rawWindowLabel;
+    const windowTitle =
+      !isSyntheticBalance && (rawWindowKey || rawWindowLabel)
+        ? formatQuotaWindowLabel({
+            key: rawWindowKey || rawWindowLabel,
+            ...(rawWindowLabel ? { label: rawWindowLabel } : {}),
+            ...(typeof q.windowMinutes === "number" ? { windowMinutes: q.windowMinutes } : {}),
+          })
+        : "";
     if (q.state === "reset") {
       return {
         title: tr("shared.notifications.quotaResetTitle", "{name} 额度已重置", { name }),
-        body: tr(
-          "shared.notifications.quotaResetBody",
-          "{scope}「{name}」{window} 额度窗口已恢复可用。",
-          { scope: scopeLabel, name, window: windowPart },
-        ),
+        body: windowTitle
+          ? tr(
+              "shared.notifications.quotaResetBody",
+              "{scope}「{name}」{window} 额度窗口已恢复可用。",
+              { scope: scopeLabel, name, window: ` ${windowTitle}` },
+            )
+          : tr(
+              "shared.notifications.quotaResetBodyNoWindow",
+              "{scope}「{name}」额度已恢复可用。",
+              { scope: scopeLabel, name },
+            ),
         badgeLabel: tr("shared.notifications.catQuota", "额度预警"),
       };
     }
     const parts: string[] = [];
+    let metricText = "";
     if (typeof q.remainingPercent === "number" && Number.isFinite(q.remainingPercent)) {
-      parts.push(
-        tr("shared.notifications.quotaRemainingPct", "剩余 {pct}%", {
-          pct: formatQuotaPercent(q.remainingPercent),
-        }),
-      );
+      metricText = tr("shared.notifications.quotaRemainingPct", "{pct}%", {
+        pct: formatQuotaPercent(q.remainingPercent),
+      });
     } else {
       const amount = formatQuotaAmount(q.remaining, q.limit, q.unit);
       if (amount) {
-        parts.push(tr("shared.notifications.quotaRemainingAmt", "剩余 {amount}", { amount }));
+        metricText = tr("shared.notifications.quotaRemainingAmt", "{amount}", { amount });
       }
     }
+    const quotaSegment = [windowTitle, metricText].filter(Boolean).join(" ");
+    if (quotaSegment) parts.push(quotaSegment);
     const resetText = formatQuotaReset(q.resetsAt, locale, nowMs, "reset");
     if (resetText) parts.push(resetText);
     const detail = parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
@@ -222,7 +240,7 @@ export function resolveNotificationCopy(
       body: tr("shared.notifications.quotaBody", "{scope}「{name}」{window}{detail}", {
         scope: scopeLabel,
         name,
-        window: windowPart,
+        window: "",
         detail,
       }),
       badgeLabel: tr("shared.notifications.catQuota", "额度预警"),

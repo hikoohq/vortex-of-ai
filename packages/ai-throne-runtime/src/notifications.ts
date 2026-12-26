@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  classifyQuotaState, quotaAlertLevel, quotaScopeKey, SHELL_BOOKMARK_PAGE_IDS,
+  classifyQuotaState, quotaAlertLevel, quotaAlertRemainingPercent, quotaScopeKey, SHELL_BOOKMARK_PAGE_IDS,
   type DesktopRestartTarget, type HostMcpStaleStatus, type NotificationAction, type NotificationCenterItem,
   type NotificationCenterSnapshot, type NotificationUpsertInput, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -256,13 +256,15 @@ export class Notifications {
       const key = prefix + window.key;
       const cycle = this.quotaCycle(key);
       const sameCycle = cycle && window.resetsAt && Math.abs(Date.parse(cycle) - Date.parse(window.resetsAt)) <= RESET_ROUNDING_MS;
-      const remainingPercent = typeof window.usedPercent === "number" ? 100 - window.usedPercent
-        : window.remaining !== undefined && window.limit && window.limit > 0 ? window.remaining / window.limit * 100 : undefined;
+      const remainingPercent = quotaAlertRemainingPercent(window);
       changed = this.add({ dedupKey: key, category: "quota", severity: level === "low" ? "warn" : "error",
         fingerprint: sameCycle ? cycle : window.resetsAt, title: level === "low" ? "Quota low" : "Quota exhausted",
-        body: "Check the remaining quota.", actions,
+        body: "Check quota status.", actions,
         quota: { ...quotaScope, windowKey: window.key, state: level,
-          remainingPercent, remaining: window.remaining, limit: window.limit, unit: window.unit, resetsAt: window.resetsAt },
+          ...(window.label && { windowLabel: window.label }),
+          ...(window.windowMinutes !== undefined && { windowMinutes: window.windowMinutes }),
+          ...(remainingPercent !== undefined && { remainingPercent }),
+          remaining: window.remaining, limit: window.limit, unit: window.unit, resetsAt: window.resetsAt },
       }).changed || changed;
     }
     if (allowRecovery && snapshot.state !== "exhausted") {
@@ -272,15 +274,19 @@ export class Notifications {
         if (scope === "harness" && windowKey.includes(":")) continue;
         const current = windows.get(windowKey);
         const cycle = this.quotaCycle(key);
-        const previousReset = this.items.get(key)?.quota?.resetsAt ?? cycle;
+        const previous = this.items.get(key)?.quota;
+        const previousReset = previous?.resetsAt ?? cycle;
         const expired = !previousReset || Date.parse(previousReset) <= Date.now();
         if (current ? current.state !== "ok" : snapshot.state !== "ok" || !expired) continue;
         const dedupKey = "quota-reset:" + scopeKey + ":" + windowKey + ":" + (cycle || snapshot.checkedAt.slice(0, 10));
         changed = this.remove(key) || changed;
         if (!this.state.has(dedupKey)) {
+          const windowLabel = current?.window.label || previous?.windowLabel;
+          const windowMinutes = current?.window.windowMinutes ?? previous?.windowMinutes;
           this.add({ dedupKey, category: "quota", severity: "info", title: "Quota restored",
             body: "Quota is available again.", actions,
-            quota: { ...quotaScope, windowKey, state: "reset", resetsAt: current?.window.resetsAt },
+            quota: { ...quotaScope, windowKey, state: "reset", ...(windowLabel && { windowLabel }),
+              ...(windowMinutes !== undefined && { windowMinutes }), resetsAt: current?.window.resetsAt },
           });
         }
       }
