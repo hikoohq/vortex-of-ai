@@ -1959,7 +1959,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     );
     const unregNav = bridge.registerBackHandler(
       () => {
-        const hasWritten = toolsRef.current.some((tool) => tool.id === "hikoo.as-ai-has-written");
+        const chatSlot = slotForPageId("written-chat");
+        const hasWritten = Boolean(chatSlot && isSlotInstalled(chatSlot, toolsRef.current));
         const rootPageId = hasWritten ? "written-chat" : "catalog";
         if (activePageRef.current !== rootPageId) {
           void bookRef.current?.selectPage(rootPageId, true);
