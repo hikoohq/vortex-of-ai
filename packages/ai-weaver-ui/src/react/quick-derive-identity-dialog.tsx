@@ -4,7 +4,7 @@ import { validateHikooIdInput } from "../hikoo-id.js";
 import { formatHarnessAccountDisplayLabel } from "./account-display.js";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
-import { Button } from "./controls.js";
+import { Button, Notice } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
@@ -75,6 +75,7 @@ export interface DerivedIdentityResult {
   gateway?: string;
   gatewayName?: string;
   accountId?: string;
+  accountPool?: true;
 }
 
 export interface QuickDeriveIdentityDialogProps {
@@ -103,12 +104,13 @@ export function resolveQuickDerivePreviewModel(input: {
   mode: "harness" | "identity";
   model: string;
   supply: "native" | "account" | "gateway";
+  accountPool?: boolean;
   gatewayId: string;
   accountId: string;
   preferredGatewayDefault?: string;
   harnessDefaultModel?: string;
   candidates: readonly { id: string }[];
-  selectedSource?: Pick<DerivedIdentityResult, "model" | "gateway" | "accountId"> | null;
+  selectedSource?: Pick<DerivedIdentityResult, "model" | "gateway" | "accountId" | "accountPool"> | null;
   allowModelOverride?: boolean;
 }): { effectiveModel?: string; inheritedPlaceholderModel?: string } {
   const explicit = input.allowModelOverride !== false ? input.model.trim() : "";
@@ -118,9 +120,11 @@ export function resolveQuickDerivePreviewModel(input: {
     Boolean(input.selectedSource) &&
     (input.selectedSource?.gateway
       ? input.supply === "gateway" && input.gatewayId === input.selectedSource.gateway
-      : input.selectedSource?.accountId
-        ? input.supply === "account" && input.accountId === input.selectedSource.accountId
-        : input.supply === "native");
+      : input.selectedSource?.accountPool === true
+        ? input.supply === "account" && input.accountPool === true
+        : input.selectedSource?.accountId
+          ? input.supply === "account" && !input.accountPool && input.accountId === input.selectedSource.accountId
+          : input.supply === "native");
   const gwDefault = input.supply === "gateway" ? (input.preferredGatewayDefault?.trim() || undefined) : undefined;
   const baseDefault = input.supply !== "gateway" ? (input.harnessDefaultModel?.trim() || undefined) : undefined;
   const inheritedFromDerive = sameRoute ? (sourceModel ?? gwDefault ?? baseDefault) : (gwDefault ?? baseDefault);
@@ -161,6 +165,7 @@ export function QuickDeriveIdentityDialog({
   const [submitted, setSubmitted] = useState(false);
   const [openSeq, setOpenSeq] = useState(0);
   const [supply, setSupply] = useState<"native" | "account" | "gateway">("native");
+  const [accountPool, setAccountPool] = useState(false);
   const [accountId, setAccountId] = useState("");
   const [gatewayId, setGatewayId] = useState("");
   const [model, setModel] = useState("");
@@ -178,7 +183,7 @@ export function QuickDeriveIdentityDialog({
       lastRefreshSeqRef.current = catalogRefreshSeq;
       return;
     }
-    setName(""); setId(""); setIdTouched(false); setSubmitted(false); setOpenSeq((n) => n + 1); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountId(""); setGatewayId("");
+    setName(""); setId(""); setIdTouched(false); setSubmitted(false); setOpenSeq((n) => n + 1); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId("");
     uncertainIdRef.current = null;
     lastRefreshSeqRef.current = catalogRefreshSeq;
     if (!invoke) return;
@@ -231,7 +236,7 @@ export function QuickDeriveIdentityDialog({
   const allowedProtocols =
     activeCapabilities?.supportedModelProtocols ??
     (activeTargetId ? catalog?.adapterProtocols?.[activeTargetId] : undefined);
-  const supportsAccounts = activeCapabilities?.identityLogin !== false;
+  const supportsAccounts = activeCapabilities ? activeCapabilities.identityLogin === true : true;
   const supportsGateway = allowedProtocols === undefined || allowedProtocols.length > 0;
   const compatibleGateways = useMemo(() => {
     if (!catalog) return [];
@@ -272,7 +277,7 @@ export function QuickDeriveIdentityDialog({
   }, [allowedProtocols, compatibleGateways]);
 
   const applySource = (nextId: string, nextMode: "harness" | "identity") => {
-    if (nextMode === "harness") { setHarnessId(nextId); setSupply("native"); setAccountId(""); setGatewayId(""); setContextWindowTokens(""); return; }
+    if (nextMode === "harness") { setHarnessId(nextId); setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId(""); setContextWindowTokens(""); return; }
     setSourceId(nextId);
     const src = catalog?.sources.find((s) => s.id === nextId);
     const srcTargetId = src?.targetId || catalog?.harnesses.find((h) => h.id === src?.harnessId)?.targetId || "";
@@ -290,10 +295,15 @@ export function QuickDeriveIdentityDialog({
     const srcGatewayAllowed =
       Boolean(src?.gateway) &&
       (srcProtocols === undefined || (Boolean(srcGw) && isGatewayCompatibleWithProtocols(srcGw!, srcProtocols)));
-    const srcAccountAllowed = Boolean(src?.accountId) && srcCaps?.identityLogin !== false;
-    if (srcGatewayAllowed && src?.gateway) { setSupply("gateway"); setGatewayId(src.gateway); setAccountId(""); }
-    else if (srcAccountAllowed && src?.accountId) { setSupply("account"); setAccountId(src.accountId); setGatewayId(""); }
-    else { setSupply("native"); setAccountId(""); setGatewayId(""); }
+    if (src?.gateway && srcGatewayAllowed) {
+      setSupply("gateway"); setGatewayId(src.gateway); setAccountPool(false); setAccountId("");
+    } else if (src?.accountPool === true) {
+      setSupply("account"); setAccountPool(true); setAccountId(""); setGatewayId("");
+    } else if (src?.accountId) {
+      setSupply("account"); setAccountPool(false); setAccountId(src.accountId); setGatewayId("");
+    } else {
+      setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId("");
+    }
   };
 
   const handleSubmit = async () => {
@@ -322,9 +332,23 @@ export function QuickDeriveIdentityDialog({
       focusFormField(`${idPrefix}-source`);
       return;
     }
-    if (supply === "account" && !accountId) {
+    if (supply === "account" && !supportsAccounts) {
+      toast.push({
+        tone: "error",
+        text: accountDisabledReason ?? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。"),
+      });
+      return;
+    }
+    if (supply === "account" && !accountPool && !accountId) {
       toast.push({ tone: "error", text: tr("shared.qderive.errAccount", "请选择官方账号。") });
       focusFormField(`${idPrefix}-account`);
+      return;
+    }
+    if (supply === "gateway" && !supportsGateway) {
+      toast.push({
+        tone: "error",
+        text: gatewayDisabledReason ?? tr("shared.identity.gatewayUnsupportedHint", "当前父级引擎暂不支持直挂模型网关。"),
+      });
       return;
     }
     if (supply === "gateway" && !gatewayId) {
@@ -341,7 +365,14 @@ export function QuickDeriveIdentityDialog({
       return;
     }
     setSubmitting(true);
-    const route = supply === "gateway" ? { mode: "gateway" as const, gatewayId } : supply === "account" ? { mode: "account" as const, accountId } : { mode: "native" as const };
+    const route =
+      supply === "gateway"
+        ? { mode: "gateway" as const, gatewayId }
+        : supply === "account"
+          ? accountPool
+            ? { mode: "account-pool" as const }
+            : { mode: "account" as const, accountId }
+          : { mode: "native" as const };
     const allowModelOverride = activeCapabilities?.modelOverride !== false;
     const payload = {
       source: mode === "harness" ? { kind: "harness" as const, harnessId } : { kind: "identity" as const, identityId: sourceId },
@@ -387,10 +418,20 @@ export function QuickDeriveIdentityDialog({
     activeCapabilities?.supportedModelProtocols,
   );
   const modelOverrideUnsupported = activeCapabilities?.modelOverride === false;
+  const probeAccountId =
+    supply === "account"
+      ? accountPool
+        ? (matchingAccounts[0]?.id ?? "")
+        : supportsAccounts
+          ? accountId
+          : ""
+      : "";
+  const probeSupplyMode: "native" | "account" | "gateway" =
+    supply === "account" && accountPool && !probeAccountId ? "native" : supply;
   const modelData = useModelAndEffortData({
-    supplyMode: supply,
+    supplyMode: probeSupplyMode,
     harnessId: open ? activeHarnessId : "",
-    accountId: open ? accountId : "",
+    accountId: open ? probeAccountId : "",
     gateway: selectedGw,
     capabilities: activeCapabilities,
     readOnly: !open || loading || submitting,
@@ -401,6 +442,7 @@ export function QuickDeriveIdentityDialog({
     mode,
     model,
     supply,
+    accountPool,
     gatewayId,
     accountId,
     preferredGatewayDefault: preferredGwDefault,
@@ -468,7 +510,7 @@ export function QuickDeriveIdentityDialog({
             ariaDescribedBy={submitted && ((mode === "harness" && !harnessId) || (mode === "identity" && !sourceId)) ? `${idPrefix}-source-msg` : undefined}
             value={mode === "harness" ? harnessId : sourceId}
             onChange={(val) => applySource(val, mode)}
-            options={mode === "harness" ? (catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.name, description: h.targetId })) : (catalog?.sources ?? []).map((s) => ({ value: s.id, label: s.name, description: [s.targetId ?? s.harnessId, s.model].filter(Boolean).join(" · ") }))}
+            options={mode === "harness" ? (catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.name, description: h.targetId })) : (catalog?.sources ?? []).map((s) => ({ value: s.id, label: s.name, description: [s.targetId ?? s.harnessId, s.accountPool ? tr("shared.identity.override.accountPool", "账号 · 顺序池") : undefined, s.model].filter(Boolean).join(" · ") }))}
           />
           {!loading && catalog && mode === "harness" && catalog.harnesses.length === 0 && onScanHarness && (
             <div className="sp-empty-scan-bar" role="status">
@@ -525,16 +567,22 @@ export function QuickDeriveIdentityDialog({
         >
           <PaperSegmented
             size="small"
+            overflow="wrap"
             ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")}
             value={supply}
-            onChange={(next) => { setSupply(next); }}
+            onChange={(next) => {
+              setSupply(next);
+              if (next === "account" && !accountPool && !accountId) {
+                setAccountPool(true);
+              }
+            }}
             options={[
               { value: "native", label: tr("shared.identity.supplyNative", "本机原生") },
               {
                 value: "account",
                 label: tr("shared.identity.supplyAccount", "官方账号"),
-                disabled: matchingAccounts.length === 0,
-                title: matchingAccounts.length === 0 ? accountDisabledReason : undefined,
+                disabled: !supportsAccounts,
+                title: !supportsAccounts ? accountDisabledReason : undefined,
               },
               {
                 value: "gateway",
@@ -545,7 +593,57 @@ export function QuickDeriveIdentityDialog({
             ]}
           />
         </Field>
-        {supply === "account" && (
+        {supply === "account" && !supportsAccounts && (
+          <Notice
+            tone="error"
+            text={accountDisabledReason ?? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")}
+          />
+        )}
+        {supply === "account" && supportsAccounts && (
+          <Field
+            label={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+            htmlFor={`${idPrefix}-account-mode-pool`}
+            hint={
+              accountPool
+                ? matchingAccounts.length === 0
+                  ? tr("shared.identity.noAccountsHint", "当前引擎尚未添加官方账号，可先在「身份」新增。")
+                  : tr(
+                      "shared.identity.accountPoolDesc",
+                      "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
+                    )
+                : undefined
+            }
+          >
+            <PaperSegmented<"pool" | "fixed">
+              idPrefix={`${idPrefix}-account-mode`}
+              size="small"
+              overflow="wrap"
+              ariaLabel={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+              value={accountPool ? "pool" : "fixed"}
+              onChange={(nextAccountMode) => {
+                if (nextAccountMode === "pool") {
+                  setAccountPool(true);
+                  setAccountId("");
+                } else {
+                  setAccountPool(false);
+                }
+              }}
+              options={[
+                {
+                  value: "pool",
+                  label: tr("shared.identity.accountModePool", "跟随引擎账号顺序池"),
+                },
+                {
+                  value: "fixed",
+                  label: tr("shared.identity.accountModeFixed", "指定固定官方账号"),
+                  disabled: matchingAccounts.length === 0 && !accountId,
+                  title: matchingAccounts.length === 0 && !accountId ? accountDisabledReason : undefined,
+                },
+              ]}
+            />
+          </Field>
+        )}
+        {supply === "account" && supportsAccounts && !accountPool && (
           <Field
             label={tr("shared.identity.fieldAccount", "官方账号")}
             htmlFor={`${idPrefix}-account`}

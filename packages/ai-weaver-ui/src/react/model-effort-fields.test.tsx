@@ -1289,6 +1289,249 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
       }
     });
   });
+
+  it("W5-12: QuickDeriveIdentityDialog recognizes accountPool sources, preserves model inheritance on same route, and honors explicit native switch", async () => {
+    // Pure preview model checks across all 4 routes
+    assert.deepEqual(
+      resolveQuickDerivePreviewModel({
+        mode: "identity",
+        model: "",
+        supply: "account",
+        accountPool: true,
+        gatewayId: "",
+        accountId: "",
+        harnessDefaultModel: "claude-sonnet-4-6",
+        candidates: [],
+        selectedSource: { accountPool: true, model: "claude-opus-4-6" },
+        allowModelOverride: true,
+      }),
+      { effectiveModel: "claude-opus-4-6", inheritedPlaceholderModel: "claude-opus-4-6" },
+    );
+    assert.deepEqual(
+      resolveQuickDerivePreviewModel({
+        mode: "identity",
+        model: "",
+        supply: "native",
+        accountPool: false,
+        gatewayId: "",
+        accountId: "",
+        harnessDefaultModel: "claude-sonnet-4-6",
+        candidates: [],
+        selectedSource: { accountPool: true, model: "claude-opus-4-6" },
+        allowModelOverride: true,
+      }),
+      { effectiveModel: "claude-sonnet-4-6", inheritedPlaceholderModel: "claude-sonnet-4-6" },
+    );
+    assert.deepEqual(
+      resolveQuickDerivePreviewModel({
+        mode: "identity",
+        model: "",
+        supply: "account",
+        accountPool: false,
+        gatewayId: "",
+        accountId: "acc-1",
+        harnessDefaultModel: "claude-sonnet-4-6",
+        candidates: [],
+        selectedSource: { accountPool: true, model: "claude-opus-4-6" },
+        allowModelOverride: true,
+      }),
+      { effectiveModel: "claude-sonnet-4-6", inheritedPlaceholderModel: "claude-sonnet-4-6" },
+    );
+
+    await withFakeDom(async ({ document, container }) => {
+      const derivePayloads: Array<Record<string, unknown>> = [];
+      const catalog: DeriveCatalogResponse = {
+        harnesses: [
+          {
+            id: "claude-native",
+            name: "Claude Code",
+            targetId: "claude-code-cli",
+            defaultModel: "claude-sonnet-4-6",
+          },
+          {
+            id: "no-login-engine",
+            name: "NoLogin CLI",
+            targetId: "nologin-cli",
+            defaultModel: "base-default",
+          },
+        ],
+        gateways: [],
+        accounts: [{ id: "acc-1", label: "Work Pro", harnessId: "claude-native" }],
+        sources: [
+          {
+            id: "claude-pool-src",
+            ref: { identity: "claude-pool-src" },
+            name: "Claude Pool Lead",
+            harnessId: "claude-native",
+            targetId: "claude-code-cli",
+            accountPool: true,
+            model: "claude-opus-4-6",
+          },
+          {
+            id: "nologin-pool-src",
+            ref: { identity: "nologin-pool-src" },
+            name: "Broken Pool",
+            harnessId: "no-login-engine",
+            targetId: "nologin-cli",
+            accountPool: true,
+            model: "custom-model",
+          },
+        ],
+        adapterProtocols: { "claude-code-cli": ["anthropic-messages"], "nologin-cli": [] },
+        adapterCapabilities: {
+          "claude-code-cli": makeCapability({
+            identityLogin: true,
+            supportedModelProtocols: ["anthropic-messages"],
+            modelOverride: true,
+          }),
+          "nologin-cli": makeCapability({
+            identityLogin: false,
+            supportedModelProtocols: [],
+            modelOverride: true,
+          }),
+        },
+      };
+
+      const invoke: ModelDiscoveryInvoker = async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+        if (method === "core.identities.deriveCatalog") return catalog as T;
+        if (method === "harnesses.listModels") {
+          return {
+            models: [{ id: "claude-opus-4-6" }, { id: "claude-sonnet-4-6" }],
+            source: "cli",
+          } as HarnessesListModelsResult as T;
+        }
+        if (method === "core.identities.derive") {
+          derivePayloads.push(params ?? {});
+          const route = params?.route as { mode?: string } | undefined;
+          return {
+            id: String(params?.id ?? "derived"),
+            ref: { identity: String(params?.id ?? "derived") },
+            name: String(params?.name ?? "Derived"),
+            harnessId: "claude-native",
+            ...(route?.mode === "account-pool" ? { accountPool: true as const } : {}),
+            model: typeof params?.model === "string" ? params.model : route?.mode === "account-pool" ? "claude-opus-4-6" : undefined,
+          } as T;
+        }
+        throw new Error(`Unexpected RPC: ${method}`);
+      };
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <PaperToastProvider>
+              <QuickDeriveIdentityDialog
+                open={true}
+                onClose={() => {}}
+                onCreated={() => {}}
+                invoke={invoke as QuickDeriveIdentityDialogPropsInvoke}
+              />
+            </PaperToastProvider>,
+          );
+          await flushMicrotasks();
+        });
+
+        // 1. Switch to fork mode -> picks first source (claude-pool-src with accountPool: true)
+        const forkTabBtn = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.textContent.includes("复制") || el.textContent.includes("Fork"));
+        assert.ok(forkTabBtn, "expected fork identity tab button");
+        await act(async () => {
+          (getReactProps(forkTabBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+
+        // Account pool mode is selected and model placeholder inherits source override claude-opus-4-6
+        const poolModeBtn = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.textContent.includes("顺序池") || el.textContent.includes("Sequential Pool"));
+        assert.ok(poolModeBtn, "expected sequential account-pool mode option");
+        assert.equal(poolModeBtn.getAttribute("aria-checked") ?? poolModeBtn.getAttribute("aria-pressed"), "true");
+
+        const getModelTriggerText = () =>
+          document.body
+            .findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-cmodel-trigger"))[0]
+            ?.textContent ?? "";
+        assert.match(getModelTriggerText(), /claude-opus-4-6/);
+
+        // Fill name and submit -> sends route: { mode: "account-pool" } without explicit model
+        const nameInput = document.body
+          .findAll((el) => el.tagName === "INPUT")
+          .find((el) => el.hasAttribute("data-drawer-autofocus"));
+        assert.ok(nameInput);
+        await act(async () => {
+          (getReactProps(nameInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({
+            target: { value: "Claude Pool Copy" },
+          });
+        });
+
+        const submitBtn = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.className.includes("sp-button--primary"));
+        assert.ok(submitBtn);
+        await act(async () => {
+          (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+
+        assert.equal(derivePayloads.length, 1);
+        assert.deepEqual(derivePayloads[0]?.route, { mode: "account-pool" });
+        assert.equal("model" in (derivePayloads[0] ?? {}), false);
+
+        // 2. Explicitly switch supply to native -> preview stops inheriting pool model and submits route: { mode: "native" }
+        const nativeBtn = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.textContent.includes("本机原生") || el.textContent.includes("继承基类登录") || el.textContent.includes("Base Native"));
+        assert.ok(nativeBtn, "expected native supply button");
+        await act(async () => {
+          (getReactProps(nativeBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        assert.match(getModelTriggerText(), /claude-sonnet-4-6/);
+        assert.doesNotMatch(getModelTriggerText(), /claude-opus-4-6/);
+
+        await act(async () => {
+          (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        assert.equal(derivePayloads.length, 2);
+        assert.deepEqual(derivePayloads[1]?.route, { mode: "native" });
+
+        // 3. Switch source to nologin-pool-src (identityLogin: false) -> does NOT silently switch to native, blocks submit
+        const sourceTrigger = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.textContent.includes("Claude Pool Lead"));
+        assert.ok(sourceTrigger, "expected source identity dropdown trigger");
+        await act(async () => {
+          (getReactProps(sourceTrigger)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        const brokenOpt = document.body
+          .findAll((el) => el.getAttribute("role") === "option")
+          .find((el) => el.textContent.includes("Broken Pool"));
+        assert.ok(brokenOpt, "expected Broken Pool option");
+        await act(async () => {
+          (getReactProps(brokenOpt)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+
+        // Must show error notice and refuse submit without downgrading to native
+        assert.ok(
+          document.body.findAll((el) => el.classList.contains("sp-notice")).length >= 1,
+          "expected error notice when engine lacks identityLogin for account-pool source",
+        );
+        await act(async () => {
+          (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        assert.equal(derivePayloads.length, 2, "must block submit instead of silently submitting native route");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
 });
 
 type QuickDeriveIdentityDialogPropsInvoke = <T = unknown>(method: string, params?: unknown) => Promise<T>;

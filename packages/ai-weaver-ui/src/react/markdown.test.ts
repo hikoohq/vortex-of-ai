@@ -154,4 +154,54 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
       (globalThis as { document?: unknown }).document = prevDoc;
     }
   });
+
+  it("renders Windows backslash local image syntax as safe non-fetching placeholders (W5-16)", () => {
+    type FakeEl = {
+      tag: string;
+      className: string;
+      text: string;
+      children: FakeEl[];
+      appendChild(n: FakeEl): FakeEl;
+    };
+    const mk = (tag: string, text = ""): FakeEl => {
+      const node: FakeEl = {
+        tag,
+        className: "",
+        text,
+        children: [],
+        appendChild(n) { this.children.push(n); return n; },
+      };
+      Object.defineProperty(node, "textContent", {
+        get: () => (node.children.length > 0 ? node.children.map((c) => (c as unknown as { textContent: string }).textContent).join("") : node.text),
+        set: (v: string) => { node.text = v; node.children = []; },
+      });
+      return node;
+    };
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      createDocumentFragment: () => mk("#frag"),
+      createElement: (t: string) => mk(t),
+      createTextNode: (t: string) => mk("#text", t),
+    };
+    try {
+      const md = [
+        String.raw`![截图](C:\dir\file.png)`,
+        String.raw`![括号](C:\dir\foo\(1\).png)`,
+        String.raw`![尖括号](<C:\dir\a b.png>)`,
+      ].join(" ");
+      const frag = renderMarkdownToFragment(md) as unknown as FakeEl;
+      const elems = frag.children[0].children.filter((n) => n.tag !== "#text");
+      assert.deepEqual(
+        elems.map((el) => [el.tag, el.className, el.text]),
+        [
+          ["span", "md-image-placeholder", "[图片：截图]"],
+          ["span", "md-image-placeholder", "[图片：括号]"],
+          ["span", "md-image-placeholder", "[图片：尖括号]"],
+        ],
+      );
+      assert.equal(elems.some((el) => el.tag === "img"), false);
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
 });
