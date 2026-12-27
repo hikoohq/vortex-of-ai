@@ -18,7 +18,7 @@ import {
   type TerminalOpenedEvent,
   type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
-import { stepTerminalDataSeq, tr } from "@hikoo-core/ai-weaver-ui";
+import { classifyTerminalSeq, tr } from "@hikoo-core/ai-weaver-ui";
 import {
   extractVortexErrorCode,
   formatVortexError,
@@ -199,12 +199,7 @@ export function TerminalDock({
         const bytes = ackBytesRef.current.get(targetId);
         if (!bytes) return;
         ackBytesRef.current.delete(targetId);
-        const attachId = attachIdsRef.current.get(targetId);
-        void coreCall(bridge, "terminal.ack", {
-          terminalId: targetId,
-          bytes,
-          ...(attachId ? { attachId } : {}),
-        }).catch(() => {});
+        void coreCall(bridge, "terminal.ack", { terminalId: targetId, bytes }).catch(() => {});
         return;
       }
       if (ackTimerRef.current) {
@@ -212,14 +207,7 @@ export function TerminalDock({
         ackTimerRef.current = null;
       }
       for (const [id, bytes] of ackBytesRef.current) {
-        if (bytes > 0) {
-          const attachId = attachIdsRef.current.get(id);
-          void coreCall(bridge, "terminal.ack", {
-            terminalId: id,
-            bytes,
-            ...(attachId ? { attachId } : {}),
-          }).catch(() => {});
-        }
+        if (bytes > 0) void coreCall(bridge, "terminal.ack", { terminalId: id, bytes }).catch(() => {});
       }
       ackBytesRef.current.clear();
     },
@@ -261,7 +249,6 @@ export function TerminalDock({
       ...attachedSeqRef.current.keys(),
       ...attachingBuffersRef.current.keys(),
     ]);
-    const prevAttachIds = new Map(attachIdsRef.current);
     for (const terminalId of ids) {
       attachEpochsRef.current.set(terminalId, (attachEpochsRef.current.get(terminalId) ?? 0) + 1);
     }
@@ -272,12 +259,7 @@ export function TerminalDock({
     panelRef.current?.markReleased();
     if (bridge) {
       for (const terminalId of ids) {
-        const attachId = prevAttachIds.get(terminalId);
-        void coreCall(bridge, "terminal.ack", {
-          terminalId,
-          release: true,
-          ...(attachId ? { attachId } : {}),
-        }).catch(() => {});
+        void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
       }
     }
   }, [bridge]);
@@ -285,18 +267,13 @@ export function TerminalDock({
   const releaseSessionForResync = useCallback(
     (terminalId: string) => {
       if (!bridge) return;
-      const prevAttachId = attachIdsRef.current.get(terminalId);
       ackBytesRef.current.delete(terminalId);
       attachedSeqRef.current.delete(terminalId);
       attachIdsRef.current.delete(terminalId);
       renderedSeqRef.current.delete(terminalId);
       attachingBuffersRef.current.delete(terminalId);
       panelRef.current?.markReleased(terminalId);
-      void coreCall(bridge, "terminal.ack", {
-        terminalId,
-        release: true,
-        ...(prevAttachId ? { attachId: prevAttachId } : {}),
-      }).catch(() => {});
+      void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
     },
     [bridge],
   );
@@ -306,62 +283,47 @@ export function TerminalDock({
       if (!bridge || !openRef.current) return;
       const epoch = (attachEpochsRef.current.get(terminalId) ?? 0) + 1;
       attachEpochsRef.current.set(terminalId, epoch);
-      const pendingBuffer: TerminalDataEvent[] = [];
-      attachingBuffersRef.current.set(terminalId, pendingBuffer);
+      attachingBuffersRef.current.set(terminalId, []);
       try {
         const res = await coreCall<TerminalAttachResult>(bridge, "terminal.attach", { terminalId });
-        const responseAttachId =
-          typeof res.attachId === "string" && res.attachId.trim() ? res.attachId.trim() : null;
-        const isCurrent = openRef.current && attachEpochsRef.current.get(terminalId) === epoch;
-        if (!isCurrent) {
-          if (attachingBuffersRef.current.get(terminalId) === pendingBuffer) {
-            attachingBuffersRef.current.delete(terminalId);
-          }
-          if (!openRef.current || responseAttachId) {
-            void coreCall(bridge, "terminal.ack", {
-              terminalId,
-              release: true,
-              ...(responseAttachId ? { attachId: responseAttachId } : {}),
-            }).catch(() => {});
+        const isCurrent = attachEpochsRef.current.get(terminalId) === epoch;
+        if (!openRef.current || !isCurrent) {
+          if (isCurrent) attachingBuffersRef.current.delete(terminalId);
+          if (!openRef.current) {
+            void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
           }
           return;
         }
+        const pendingBuffer = attachingBuffersRef.current.get(terminalId) ?? [];
+        attachingBuffersRef.current.delete(terminalId);
         const prevRendered = renderedSeqRef.current.get(terminalId);
         attachedSeqRef.current.set(terminalId, res.seq);
-        attachIdsRef.current.set(terminalId, responseAttachId);
+        attachIdsRef.current.set(terminalId, res.attachId ?? null);
         renderedSeqRef.current.set(terminalId, res.seq);
         if (prevRendered === undefined || res.seq !== prevRendered) {
           panelRef.current?.resetAndWrite(terminalId, res.replay);
         }
-        if (attachingBuffersRef.current.get(terminalId) === pendingBuffer) {
-          attachingBuffersRef.current.delete(terminalId);
-        }
         for (const chunk of pendingBuffer) {
-          const decision = stepTerminalDataSeq(
-            {
-              attachedSeq: attachedSeqRef.current.get(terminalId) ?? null,
-              renderedSeq: renderedSeqRef.current.get(terminalId) ?? null,
-              attachId: attachIdsRef.current.get(terminalId) ?? null,
-            },
-            chunk,
+          const action = classifyTerminalSeq(
+            attachedSeqRef.current.get(terminalId) ?? null,
+            chunk.seq,
+            chunk.resync,
           );
-          if (decision.kind === "ignore") continue;
-          if (decision.kind === "resync") {
+          if (action === "ignore") continue;
+          if (action === "gap") {
             releaseSessionForResync(terminalId);
             void attachSession(terminalId);
             return;
           }
-          attachedSeqRef.current.set(terminalId, decision.state.attachedSeq!);
-          renderedSeqRef.current.set(terminalId, decision.state.renderedSeq!);
-          if (decision.data) writeAndAck(terminalId, decision.data);
+          attachedSeqRef.current.set(terminalId, chunk.seq);
+          renderedSeqRef.current.set(terminalId, chunk.seq);
+          if (chunk.data) writeAndAck(terminalId, chunk.data);
         }
-        panelRef.current?.markAttached(terminalId, responseAttachId);
+        panelRef.current?.markAttached(terminalId, res.attachId ?? null);
       } catch (error) {
-        if (attachingBuffersRef.current.get(terminalId) === pendingBuffer) {
+        if (attachEpochsRef.current.get(terminalId) === epoch) {
           attachingBuffersRef.current.delete(terminalId);
-        }
-        if (openRef.current && attachEpochsRef.current.get(terminalId) === epoch) {
-          reportError(error);
+          if (openRef.current) reportError(error);
         }
       }
     },
@@ -645,22 +607,19 @@ export function TerminalDock({
       buffer.push(ev);
       return;
     }
-    const decision = stepTerminalDataSeq(
-      {
-        attachedSeq: attachedSeqRef.current.get(ev.terminalId) ?? null,
-        renderedSeq: renderedSeqRef.current.get(ev.terminalId) ?? null,
-        attachId: attachIdsRef.current.get(ev.terminalId) ?? null,
-      },
-      ev,
+    const action = classifyTerminalSeq(
+      attachedSeqRef.current.get(ev.terminalId) ?? null,
+      ev.seq,
+      ev.resync,
     );
-    if (decision.kind === "ignore") return;
-    if (decision.kind === "resync") {
+    if (action === "ignore") return;
+    if (action === "gap") {
       resyncSession(ev.terminalId);
       return;
     }
-    attachedSeqRef.current.set(ev.terminalId, decision.state.attachedSeq!);
-    renderedSeqRef.current.set(ev.terminalId, decision.state.renderedSeq!);
-    if (decision.data) writeAndAck(ev.terminalId, decision.data);
+    attachedSeqRef.current.set(ev.terminalId, ev.seq);
+    renderedSeqRef.current.set(ev.terminalId, ev.seq);
+    if (ev.data) writeAndAck(ev.terminalId, ev.data);
   });
 
   useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {

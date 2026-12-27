@@ -205,13 +205,12 @@ export function runIdentityNavigationGuard(
   dirty: boolean,
   action: () => void,
   onRequireConfirm: (pending: () => void) => void,
-): boolean {
+): void {
   if (dirty) {
     onRequireConfirm(action);
-    return false;
+    return;
   }
   action();
-  return true;
 }
 
 export function useIdentityWorkbenchController(options: {
