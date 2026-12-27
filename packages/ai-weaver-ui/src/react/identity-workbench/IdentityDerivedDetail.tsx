@@ -186,7 +186,7 @@ export interface IdentityDerivedDetailProps {
   onBack: () => void;
   onCancelCreate: () => void;
   onDraftChange: (updater: (prev: IdentityDraft) => IdentityDraft) => void;
-  onSaveAll?: () => Promise<IdentityWorkbenchItem | null | void> | void;
+  onSaveAll?: () => Promise<IdentityWorkbenchItem | null>;
   onResetAll?: () => void;
   onCreateSave: () => void;
   onJumpBase: (harnessId: string, subTab?: "install" | "accounts") => void;
@@ -274,16 +274,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const [createSubmitted, setCreateSubmitted] = useState(false);
   const [configToolTarget, setConfigToolTarget] = useState<InlineToolGetInput | null>(null);
   const [confirmSaveBeforeCopy, setConfirmSaveBeforeCopy] = useState(false);
-  const detailMountedRef = useRef(true);
   const supplyBoxRef = useRef<HTMLDivElement | null>(null);
   const lastRequestedSubTabSeqRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    detailMountedRef.current = true;
-    return () => {
-      detailMountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     setCreateSubmitted(false);
@@ -1000,26 +992,23 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   ]);
   const basicIssueCount = creating ? 0 : validationIssues.filter((issue) => issue.tabId === "basic").length;
 
-  const handlePageSave = () => {
-    if (avatarUploading || saving) return;
+  const handlePageSave = (): Promise<IdentityWorkbenchItem | null> | null => {
+    if (avatarUploading || saving) return null;
     setBasicSubmitted(true);
     if (!validateBasicFields()) {
       setSubTab("basic");
-      return;
+      return null;
     }
-    void onSaveAll?.();
+    return onSaveAll?.() ?? null;
   };
 
   const handleConfirmSaveBeforeCopy = async () => {
-    if (avatarUploading || saving) return;
-    setBasicSubmitted(true);
-    if (!validateBasicFields()) {
+    const pending = handlePageSave();
+    if (!pending) {
       setConfirmSaveBeforeCopy(false);
-      setSubTab("basic");
       return;
     }
-    const saved = await onSaveAll?.();
-    if (!detailMountedRef.current) return;
+    const saved = await pending;
     setConfirmSaveBeforeCopy(false);
     if (saved) onCopy(saved);
   };
@@ -2736,7 +2725,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             validationIssues={validationIssues}
             onSwitchTab={(tabId) => setSubTab(tabId as DerivedSubTab)}
             changeToken={draftChangeToken ?? pageDraftState.changeToken}
-            onSave={handlePageSave}
+            onSave={() => { void handlePageSave(); }}
             onReset={handlePageReset}
           />
         )
