@@ -669,12 +669,12 @@ export function WorkspaceTargetsEditor({
   }, [isDirectSingleInPlace, editingStorage]);
 
   useEffect(() => {
-    if (!editingStorage || isDirectSingleInPlace) return;
+    if (!editingStorage) return;
     storageInputRef.current?.focus({ preventScroll: true });
-  }, [editingStorage, isDirectSingleInPlace]);
+  }, [editingStorage]);
 
   useEffect(() => {
-    if (!editingStorage || isDirectSingleInPlace) return;
+    if (!editingStorage) return;
     return dialogStack.registerEscapeInterceptor(
       () => storageEditRef.current,
       () => {
@@ -684,7 +684,7 @@ export function WorkspaceTargetsEditor({
       },
       WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
     );
-  }, [editingStorage, isDirectSingleInPlace, disabled, cancelStorageEdit]);
+  }, [editingStorage, disabled, cancelStorageEdit]);
 
   const handleChooseStorageParent = async () => {
     if (disabled) return;

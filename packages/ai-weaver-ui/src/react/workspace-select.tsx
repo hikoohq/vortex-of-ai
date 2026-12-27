@@ -75,6 +75,7 @@ export interface StorageLike {
 }
 
 export const RECENT_WORKSPACES_STORAGE_KEY = "hikoo.recentWorkspaces.v1";
+export const WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY = ESCAPE_PRIORITY_POPOVER - 1;
 const MAX_RECENT_WORKSPACES = 20;
 const MAX_VISIBLE_ROW_TAGS = 3;
 const MAX_COLLAPSED_FILTER_TAGS = 6;
@@ -557,7 +558,7 @@ export function WorkspaceSelect({
         anchorRef.current?.focus();
         return true;
       },
-      ESCAPE_PRIORITY_POPOVER - 1,
+      WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY,
     );
   }, [createOpen, createBusy, anchorRef]);
 
