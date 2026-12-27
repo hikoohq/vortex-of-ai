@@ -14,6 +14,7 @@ import { PtyManager } from "../pty-manager.js";
 import { TerminalService } from "../terminal-service.js";
 import { WorkspaceLocations } from "../workspace-locations.js";
 import { isLegacyMiniMaxNativeLocation } from "../session-helpers.js";
+import { openAuthTerminal } from "../terminal-auth.js";
 import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, terminalAppsResult } from "../terminal-apps.js";
 import { sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, library, owner, setupSessions } from "./session-fixture.js";
@@ -597,3 +598,27 @@ test("macOS quit requires an observed exit and uses the graceful request", async
     assert.deepEqual([await quitMacApp("example.fixture", { timeoutMs: 0, run }), quit], [after === "false", before === "true"]);
   }
 });
+
+test("Linux standalone auth starts an isolated login, cancels and reports missing terminals",
+  { skip: process.platform === "win32", timeout: 12_000 }, async t => {
+    const root = await temporaryDirectory(t, "auth terminal "), terminal = join(root, "gnome-terminal");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    t.after(() => Object.defineProperty(process, "platform", platform));
+    setTestEnv(t, "PATH", root);
+    setTestEnv(t, "HOME", root);
+    await writeFile(terminal, '#!/bin/sh\nexec "$3"\n', { mode: 0o700 });
+    const env = { GEMINI_CLI_HOME: root }, out = join(root, "login result");
+    let complete!: (success: boolean) => void;
+    const done = new Promise<boolean>(resolve => { complete = resolve; }), exited = t.mock.fn(complete);
+    const stop = await openAuthTerminal(root, process.execPath, env, exited, undefined,
+      ["-e", 'require("node:fs").writeFileSync(process.argv[1], process.env.GEMINI_CLI_HOME)', out]);
+    assert.equal(await done, true);
+    await stop(false);
+    assert.equal(await readFile(out, "utf8"), root);
+    const cancel = await openAuthTerminal(root, process.execPath, env, exited, undefined, ["-e", "setInterval(() => {}, 1000)"]);
+    await cancel(true);
+    assert.equal(exited.mock.callCount(), 1);
+    await rm(terminal);
+    await assert.rejects(openAuthTerminal(root, process.execPath, env, exited), { code: "UNAVAILABLE" });
+  });

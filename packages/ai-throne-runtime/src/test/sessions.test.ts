@@ -4,7 +4,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
+import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessLocationOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, putSkill, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, worktreePath, writeGroup, writeResource, writeSessionIndex, writeWorkspaceFile, type Mcp } from "@hikoo-core/ai-scroll-spec";
 import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
@@ -1217,4 +1217,47 @@ test("sessions and locations accept an executable CLI with a slow version probe 
   await assert.rejects(call("sessions.open", input), { code: "FAILED_PRECONDITION", message: reason });
   await assert.rejects(core("locations.recover", location), { code: "FAILED_PRECONDITION" });
   assert.equal(adapter.opened.length, 1);
+});
+
+test("native offline history and archive honor the original isolated profile after a settings change", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  await f.confirm();
+  const { adapter, call, core, workspace } = f;
+  t.mock.method(adapter, "resolveLocation", async ({ harnessDir, isolatedConfig }: HarnessLocationOptions) =>
+    ({ nativeDir: adapter.nativeDir, environment: { configDir: isolatedConfig ? harnessDir! : adapter.nativeDir } }));
+  const history = t.mock.method(adapter, "readHistory");
+  const archiveSession = t.mock.fn(async (_input: HarnessArchiveSessionOptions) => ({ archived: true }));
+  Object.assign(adapter.capabilities, { archiveSession: true });
+  Object.assign(adapter, { archiveSession });
+  await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: false });
+  const member = await call<Opened>("sessions.openMember", locator, host);
+  const direct = await call<Opened>("sessions.open", { harness: "local", cwd: workspace }, host);
+  for (const { id } of [member, direct]) await call("harness.closeSession", { sessionId: id }, host);
+  await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: true });
+  const target = { ...locator, recordId: member.recordId }, expected = harnessPath(workspace, locator.memberId, adapter.targetId);
+  const read = async (params: Record<string, unknown>) => {
+    await call("sessions.history", params, archive);
+    return history.mock.calls.at(-1)!.arguments[0].environment?.configDir;
+  };
+  assert.equal(await read(target), expected);
+  await core("sessions.archive", target);
+  assert.equal(archiveSession.mock.calls[0].arguments[0].environment?.configDir, expected);
+  const file = join(f.privateRoot, "session-records.json"), records = JSON.parse(await readFile(file, "utf8"));
+  delete records[0]["x-vortex"].isolatedNative;
+  await writeFile(file, JSON.stringify(records));
+  assert.equal(await read({ recordId: direct.recordId }), join(f.home, "runtime", "clean-profiles", adapter.targetId, "local"));
+  const index = (await readSessionIndex(workspace, locator.memberId))!;
+  delete (index.records[0]["x-vortex"] as Record<string, unknown>).isolatedNative;
+  await writeSessionIndex(workspace, locator.memberId, index);
+  assert.equal(await read(target), adapter.nativeDir);
+});
+
+test("CLI pane worktree RPC leaves time for the inner checkout and rollback", async t => {
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  for (const method of ["cliGroups.createPaneWorktree", "cliGroups.list"]) await client.call("hikoo.as-ai-has-written", method, {});
+  assert.deepEqual(rpc.mock.calls.map(c => c.arguments[2]), [720_000, 120_000]);
+  assert.ok(720_000 > hostCallTimeoutMs("worktrees.create", {}));
 });

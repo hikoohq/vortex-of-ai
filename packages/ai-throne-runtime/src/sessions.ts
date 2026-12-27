@@ -915,6 +915,7 @@ export class SessionPlanner {
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),
         ...(!input.record && { attachedNative: Boolean(input.nativeSessionId) }),
+        ...(!input.record && isolatedNative && { isolatedNative: true }),
         ...(input.relayThreadId && { relayThreadId: input.relayThreadId }),
         ...(input.secretaryId && { secretaryId: input.secretaryId }),
         ...(!input.member && !input.profileMember && input.sandbox && { sandbox: input.sandbox }),

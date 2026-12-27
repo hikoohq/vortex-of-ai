@@ -39,3 +39,11 @@ test("Linux GNOME manual mode selects SOCKS when HTTP proxies are unset and hono
   assert.equal(await proxy("https://api.trusted.test"), undefined);
   assert.equal(await proxy("http://10.20.30.40"), undefined);
 });
+
+test("Windows ProxyOverride IPv4 wildcards only match addresses in the given network", async () => {
+  const run = async () => ({ stdout: "ProxyEnable REG_DWORD 0x1\r\nProxyServer REG_SZ proxy.test:8080\r\nProxyOverride REG_SZ 192.168.*" });
+  const proxy = async (host: string) => (await systemProxyFor(new URL("https://" + host), { env: {}, platform: "win32", run }))?.url;
+  assert.equal(await proxy("192.168.1.8"), undefined);
+  assert.equal(await proxy("192.169.1.8"), "http://proxy.test:8080/");
+  assert.equal(await proxy("192.168.example.test"), "http://proxy.test:8080/");
+});

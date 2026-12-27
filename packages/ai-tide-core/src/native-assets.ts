@@ -1,6 +1,7 @@
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { failedPrecondition, invalidArgument, type HarnessNativeAssets, type HarnessSkillMaterial, type NativeMcpAsset, type NativePluginAsset, type NativeSkillAsset } from "@hikoo-core/ai-law-contracts";
+import { parseJsonc } from "./config-edit.js";
 import { KeyedSerialQueue } from "./storage.js";
 
 const absent = (error: NodeJS.ErrnoException): undefined => {
@@ -49,6 +50,7 @@ export function nativeMcpEntries(sourcePath: string, value: unknown): NativeMcpA
 export async function readNativeMcpFile(
   sourcePath: string,
   keys: readonly string[] = ["mcpServers"],
+  format?: "jsonc",
 ): Promise<{ mcps: NativeMcpAsset[]; warning?: string }> {
   let raw: string;
   try {
@@ -60,7 +62,7 @@ export async function readNativeMcpFile(
   }
   if (!raw.trim()) return { mcps: [] };
   try {
-    const doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    const doc = format === "jsonc" ? parseJsonc(raw) : JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { mcps: [] };
     const record = doc as Record<string, unknown>;
     const mcps: NativeMcpAsset[] = [];
@@ -75,7 +77,7 @@ export async function readNativeMcpFile(
 
 export async function discoverStandardNativeAssets(options: {
   skillDirs?: readonly string[];
-  mcpFiles?: readonly (string | { path: string; keys?: readonly string[] })[];
+  mcpFiles?: readonly (string | { path: string; keys?: readonly string[]; format?: "jsonc" })[];
   pluginDirs?: readonly string[];
 }): Promise<HarnessNativeAssets> {
   const skills: NativeSkillAsset[] = [];
@@ -105,21 +107,25 @@ export async function discoverStandardNativeAssets(options: {
       skills.push(skill);
     }
   }
+  const unreadableMcpSources: string[] = [];
   const seenMcpFiles = new Set<string>();
   for (const spec of options.mcpFiles ?? []) {
     const filePath = resolve(typeof spec === "string" ? spec : spec.path);
     if (seenMcpFiles.has(filePath)) continue;
     seenMcpFiles.add(filePath);
-    const keys = typeof spec === "string" ? ["mcpServers"] : (spec.keys ?? ["mcpServers"]);
-    const result = await readNativeMcpFile(filePath, keys);
-    if (result.warning) warnings.push(result.warning);
+    const { keys, format } = typeof spec === "string" ? {} : spec;
+    const result = await readNativeMcpFile(filePath, keys, format);
+    if (result.warning) {
+      warnings.push(result.warning);
+      unreadableMcpSources.push(filePath);
+    }
     for (const mcp of result.mcps) {
       if (seenMcps.has(mcp.name)) continue;
       seenMcps.add(mcp.name);
       mcps.push(mcp);
     }
   }
-  return { skills, mcps, plugins, ...(warnings.length ? { warnings } : {}) };
+  return { skills, mcps, plugins, ...(warnings.length ? { warnings, unreadableMcpSources } : {}) };
 }
 
 export async function syncNativeExtensionLinks(
