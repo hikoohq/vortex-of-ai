@@ -178,6 +178,12 @@ function normalizeAlpn(value: unknown): unknown {
   return entries.length ? entries : undefined;
 }
 
+function shareLinkXhttpMode(network: unknown, mode: unknown) {
+  if (network === "grpc" && mode !== undefined && mode !== "gun")
+    throw new ImportSkip("INVALID_NODE_OPTIONS", "Unsupported gRPC mode.");
+  return network === "xhttp" || network === "splithttp" ? mode : undefined;
+}
+
 function vmessUri(raw: string): Candidate {
   const row = record(JSON.parse(decode64(raw.slice(8))));
   return encrypted("vmess", {
@@ -189,7 +195,7 @@ function vmessUri(raw: string): Candidate {
     alpn: normalizeAlpn(row.alpn),
     path: row.net === "grpc" ? undefined : omitEmpty(row.path), hostHeader: omitEmpty(row.host),
     serviceName: row.net === "grpc" ? omitEmpty(row.path) : undefined,
-    xhttpMode: row.net === "splithttp" || row.net === "xhttp" ? omitEmpty(row.mode) : undefined,
+    xhttpMode: shareLinkXhttpMode(row.net, omitEmpty(row.mode)),
   });
 }
 
@@ -201,9 +207,7 @@ function encryptedUri(protocol: EncryptedProxyProtocol, raw: string): Candidate 
   const get = (key: string) => omitEmpty(query.get(key) ?? undefined);
   const publicKey = get("pbk"), shortId = get("sid"), spiderX = get("spx");
   const value = decodeURIComponent(url.username);
-  const network = get("type"), mode = get("mode");
-  if (network === "grpc" && mode !== undefined && mode !== "gun")
-    throw new ImportSkip("INVALID_NODE_OPTIONS", "Unsupported gRPC mode.");
+  const network = get("type");
   return encrypted(protocol, {
     name: decodeURIComponent(url.hash.slice(1)), server: url.hostname, port: url.port,
     uuid: protocol === "vless" ? value : undefined, password: protocol === "trojan" ? value : undefined,
@@ -214,7 +218,7 @@ function encryptedUri(protocol: EncryptedProxyProtocol, raw: string): Candidate 
       "public-key": publicKey, "short-id": shortId, "spider-x": spiderX,
     } : undefined,
     path: get("path"), hostHeader: get("host"), serviceName: get("serviceName"),
-    xhttpMode: network === "xhttp" || network === "splithttp" ? mode : undefined,
+    xhttpMode: shareLinkXhttpMode(network, get("mode")),
   });
 }
 
