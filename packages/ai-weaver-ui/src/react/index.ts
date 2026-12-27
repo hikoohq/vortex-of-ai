@@ -75,7 +75,6 @@ export { sound, type StudySoundCue } from "../sound.js";
 export * from "./market-model.js";
 export * from "./market-catalog-list.js";
 export * from "./market-install-panel.js";
-export * from "./market-uninstall-helpers.js";
 export * from "./market-preview-model.js";
 export * from "./market-package-fields.js";
 export * from "./market-panel.js";

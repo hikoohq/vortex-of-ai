@@ -273,3 +273,40 @@ test("localizes MARKET_CATALOG_* errors in en with error ref while keeping zh-CN
     "市场目录校验未通过（摘要异常），可能是目录版本不兼容或源目录异常，请刷新或升级 Hikoo 客户端后重试。",
   );
 });
+
+test("formats gateway route/reference and secretary uninstall blocking errors in zh-CN and en", (t) => {
+  const previousLocale = i18n.get();
+  t.after(() => i18n.set(previousLocale));
+
+  const noRoute = failedPrecondition("no route", { code: "GATEWAY_GROUP_NO_READY_ROUTE", modelId: "fast-model" });
+  const inUseModel = failedPrecondition("in use", {
+    code: "GATEWAY_IN_USE",
+    references: [{ modelId: "fast-model", identityId: "coder", name: "编码猫" }],
+  });
+  const identityInUse = failedPrecondition("identity in use", {
+    code: "SECRETARY_IDENTITY_IN_USE",
+    identityId: "neko",
+    secretaries: [
+      { id: "sec-a", name: "大秘书", match: "primary" },
+      { id: "sec-b", name: "副秘书", match: "both" },
+    ],
+  });
+  const channelConfirm = failedPrecondition("channel confirm", {
+    code: "SECRETARY_CHANNEL_CONFIRMATION_REQUIRED",
+    takeoverSecretary: { id: "chief", name: "秘书长" },
+    affectedChannels: [{ pluginId: "hikoo.channel-telegram", accountId: "bot-1", label: "主群 Bot", reassignedToSecretaryId: "chief" }],
+  });
+
+  i18n.set("zh-CN");
+  assert.match(formatVortexError(noRoute), /fast-model/);
+  assert.match(formatVortexError(inUseModel), /fast-model.*编码猫/);
+  assert.match(formatVortexError(identityInUse), /大秘书.*主身份/);
+  assert.match(formatVortexError(identityInUse), /副秘书.*主身份与替补/);
+  assert.match(formatVortexError(channelConfirm), /主群 Bot.*秘书长/);
+
+  i18n.set("en");
+  assert.match(formatVortexError(noRoute), /fast-model/);
+  assert.match(formatVortexError(inUseModel), /fast-model.*编码猫/);
+  assert.match(formatVortexError(identityInUse), /大秘书.*Primary/);
+  assert.match(formatVortexError(channelConfirm), /主群 Bot.*秘书长/);
+});
