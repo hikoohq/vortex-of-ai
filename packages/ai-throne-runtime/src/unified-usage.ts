@@ -92,7 +92,11 @@ export class UnifiedUsageService {
       return { ...row, workspaceId };
     });
     const offline = native.entries.map(labels.scope);
-    const gatewayFree = new Map(resources.flatMap(row => row.kind === "gateway" ? [[row.id, isProviderGateway(row) && isLocalUsageFree(row)]] : []));
+    const gateways = new Map(resources.flatMap(row => row.kind === "gateway" ? [[row.id, row] as const] : []));
+    const gatewayFree = (row: Pick<UnifiedUsageLedgerEntry, "gatewayId" | "model" | "upstreamModel">) => {
+      const gateway = row.gatewayId === undefined ? undefined : gateways.get(row.gatewayId);
+      return gateway && isProviderGateway(gateway) && isLocalUsageFree(gateway, row.upstreamModel ?? row.model);
+    };
     await pause();
     const attribution = { secretaryId: query.secretaryId, recordId: query.recordId };
     const { local: merged, gateway, gatewayBilling, ledgerWindowStart, dedupedNativeCount } = mergeUsageSources(
@@ -103,7 +107,7 @@ export class UnifiedUsageService {
       .catch(() => console.warn("[throne:usage] Failed to save gateway billing evidence."));
     await pause();
     const local = merged.map(row => {
-      const isLocalFree = row.localFree ?? (row.gatewayId !== undefined && gatewayFree.get(row.gatewayId) === true);
+      const isLocalFree = row.localFree ?? gatewayFree(row) ?? false;
       return priceLocalUsage(row, feed?.customRules, isLocalFree);
     });
     const nativeMeta = { ...native.meta, ledgerWindowStart, dedupedNativeCount,

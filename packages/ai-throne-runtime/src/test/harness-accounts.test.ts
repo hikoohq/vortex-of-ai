@@ -1450,3 +1450,21 @@ test("fixed-account 2-level profiles are scanned only for identities bound to th
   assert.ok(seen.at(-1)?.includes(fixedDir), "bound fixed identity 2-level profile must be scanned");
   assert.equal(seen.at(-1)?.includes(otherDir), false, "other account's 2-level profile must not be swept");
 });
+
+test("W10-35 refresh leaves a browser re-login pending until the fingerprint changes", async t => {
+  const { adapter, confirm, core } = await setupSessions(t);
+  let accountFingerprint = "a".repeat(16);
+  const cancelled = t.mock.fn(async () => ({ cancelled: true }));
+  Object.assign(adapter, { authStart: async () => ({ flowId: "again", kind: "browser" }), authCancel: cancelled,
+    loginStatus: async () => ({ state: "logged-in", accountFingerprint }) });
+  await confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const status = (refresh: boolean) => core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh });
+  await status(true);
+  await core(method("auth.start"), account);
+  assert.equal((await status(true)).pendingFlow?.flowId, "again");
+  assert.equal(cancelled.mock.callCount(), 0);
+  assert.equal((await status(false)).state, "logged-in");
+  accountFingerprint = "b".repeat(16);
+  assert.equal((await status(true)).pendingFlow, undefined);
+});

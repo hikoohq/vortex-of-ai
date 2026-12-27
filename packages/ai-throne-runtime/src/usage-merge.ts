@@ -234,7 +234,7 @@ export function mergeUsageSources(
   accounts: ReadonlyMap<string, string>, recordDirs: ReadonlyMap<string, string> | undefined,
   previousGatewayBilling: ReadonlyMap<string, RecordedUsageBilling>,
   hasQueriedAttribution: (row: GatewayUsageFeed["buckets"][number] | UnifiedUsageLedgerEntry) => boolean,
-  gatewayFree: ReadonlyMap<string, boolean>,
+  gatewayFree: (row: GatewayRoute) => boolean | undefined,
 ) {
   const turns = runtime.map(turn => {
     const entry = runtimeEntry(turn);
@@ -448,7 +448,7 @@ export function mergeUsageSources(
     const accountId = previous?.accountId ?? (uniformBilling ? first.accountId : undefined);
     const known = evidence.filter(item => item.priceSource !== undefined);
     const localFree = known.length ? known.every(item => item.priceSource === "ollama-free")
-      : previous?.localFree ?? (row.gatewayId === undefined ? undefined : gatewayFree.get(row.gatewayId));
+      : previous?.localFree ?? gatewayFree(row);
     const requests = previous?.requests ?? matches?.map(recordedRequest);
     if (requests?.length || localFree !== undefined || billing || accountId) gatewayBilling.set(row.id, { billing, accountId, localFree, requests });
   };
