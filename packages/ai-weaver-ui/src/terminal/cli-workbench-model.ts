@@ -271,13 +271,7 @@ export function mergeWorkbenchSessionList(
   return [...byId.values()];
 }
 
-export {
-  classifyTerminalSeq,
-  stepTerminalDataSeq,
-  type TerminalDataSeqDecision,
-  type TerminalDataSeqState,
-  type TerminalSeqAction,
-} from "../terminal-seq.js";
+export { classifyTerminalSeq, type TerminalSeqAction } from "../terminal-seq.js";
 
 export function extractMigrationRetryRecordId(error: unknown, fallbackRecordId?: string): string | null {
   const details = (error as { details?: Record<string, unknown> } | null)?.details;
