@@ -424,7 +424,7 @@ export function formatCompactResetSlot(
 export function formatExactTimestamp(checkedAt?: string, locale?: string): string | null {
   if (!checkedAt) return null;
   const ts = Date.parse(checkedAt);
-  if (!Number.isFinite(ts)) return null;
+  if (!Number.isFinite(ts) || ts <= 0) return null;
   const d = new Date(ts);
   try {
     return new Intl.DateTimeFormat(locale || "zh-CN", {
@@ -444,7 +444,7 @@ export function formatExactTimestamp(checkedAt?: string, locale?: string): strin
 export function formatFreshnessAgo(checkedAt?: string, nowMs = Date.now()): string | null {
   if (!checkedAt) return null;
   const ts = Date.parse(checkedAt);
-  if (!Number.isFinite(ts)) return null;
+  if (!Number.isFinite(ts) || ts <= 0) return null;
   const diffMs = Math.max(0, nowMs - ts);
   if (diffMs < 60_000) return tr("shared.quota.freshJustNow", "刚刚更新");
   const mins = Math.floor(diffMs / 60_000);

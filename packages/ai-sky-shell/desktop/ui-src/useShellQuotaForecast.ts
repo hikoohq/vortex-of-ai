@@ -15,14 +15,17 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import {
   buildQuotaForecastItems,
+  buildSubscriptionExpirySubjects,
   createQuotaOverlayTracker,
   mergeQuotaOverlayList,
   recordQuotaOverlay,
+  selectUrgentSubscriptionSubjects,
   useQuotaLocalClock,
   useUiBridge,
   useUiEvent,
   type QuotaForecastItem,
   type QuotaOverlayTracker,
+  type SubscriptionExpirySubject,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { ResourceItem } from "./types.js";
 
@@ -42,7 +45,9 @@ function isExplicitGatewayInvalidation(
     snapshot.remaining === undefined &&
     snapshot.limit === undefined &&
     (!snapshot.windows || snapshot.windows.length === 0) &&
-    snapshot.errorKind === undefined
+    snapshot.errorKind === undefined &&
+    !snapshot.subscriptionExpiresAt &&
+    !snapshot.subscriptionOverride
   );
 }
 
@@ -116,6 +121,8 @@ export interface UseShellQuotaForecastOptions {
 
 export interface UseShellQuotaForecastResult {
   items: readonly QuotaForecastItem[];
+  subscriptionSubjects: readonly SubscriptionExpirySubject[];
+  urgentSubscriptionCount: number;
   lookback: QuotaForecastLookback;
   windowPolicy: QuotaForecastWindowPolicy;
   capsuleVisible: boolean;
@@ -139,6 +146,7 @@ export function useShellQuotaForecast({
   const bridge = useUiBridge();
   const [snapshotMap, setSnapshotMap] = useState<Map<string, UnifiedQuotaSnapshot>>(() => new Map());
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
 
   const fetchSeqRef = useRef(0);
   const trackerRef = useRef<QuotaOverlayTracker>(createQuotaOverlayTracker());
@@ -213,6 +221,7 @@ export function useShellQuotaForecast({
 
       if (accList !== null) {
         setAccounts(accList);
+        setAccountsLoaded(true);
       }
 
       if (coreItems !== null || gatewayItems !== null || accList !== null) {
@@ -303,6 +312,7 @@ export function useShellQuotaForecast({
       prevRuntimeKeyRef.current = runtimeKey;
       setSnapshotMap(new Map());
       setAccounts([]);
+      setAccountsLoaded(false);
       trackerRef.current = createQuotaOverlayTracker();
     }
     if (!enabled) return;
@@ -398,8 +408,29 @@ export function useShellQuotaForecast({
     [snapshotMap, accounts, harnesses, gateways, resourcesLoaded, lookback, windowPolicy, nowMs],
   );
 
+  const subscriptionSubjects = useMemo(
+    () =>
+      buildSubscriptionExpirySubjects({
+        snapshots: [...snapshotMap.values()],
+        accounts,
+        harnesses,
+        ...(resourcesLoaded ? { gateways } : {}),
+        accountsLoaded,
+        harnessesLoaded: resourcesLoaded,
+        nowMs,
+      }),
+    [snapshotMap, accounts, harnesses, gateways, resourcesLoaded, accountsLoaded, nowMs],
+  );
+
+  const urgentSubscriptionCount = useMemo(
+    () => selectUrgentSubscriptionSubjects(subscriptionSubjects).length,
+    [subscriptionSubjects],
+  );
+
   return {
     items,
+    subscriptionSubjects,
+    urgentSubscriptionCount,
     lookback,
     windowPolicy,
     capsuleVisible,
