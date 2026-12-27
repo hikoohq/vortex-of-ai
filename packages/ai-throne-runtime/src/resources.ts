@@ -165,7 +165,7 @@ type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "c
   "sessionRecordId" | "turnStartedAt" | "onSessionEvent" | "findLiveHistory" | "tuiPlan" | "readActiveSessionQuota" | "sessionModel" |
   "sessionQuotaBucketMode" | "hasActiveQuotaTurn" | "adapters">;
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
-type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
+type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope; offlineOnly?: boolean };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
 type RegisteredHarness = Awaited<ReturnType<Harnesses["list"]>>["harnesses"][number];
 const quotaProbeSkipped = Symbol("quota probe skipped");
@@ -686,9 +686,12 @@ export class OpenResources {
 
   async startQuotaPolling(): Promise<void> {
     await this.adaptersReady?.();
-    if (this.closing) return;
+    if (this.closing || this.quotaPollingReady) return;
     this.quotaPollingReady = true;
     this.setQuotaAutoRefresh(this.quotaAutoRefresh);
+    // Automatic dates are not persisted. Restore Codex's local hints before the first timer tick.
+    const codex = this.chase.adapters.get("codex-cli");
+    if (codex?.readQuotaOffline && codex.capabilities.quotaMode === "offline") await this.pollQuota(codex.targetId);
   }
 
   setQuotaAutoRefresh(enabled: boolean): void {
@@ -704,7 +707,7 @@ export class OpenResources {
     }
   }
 
-  private async pollQuota(): Promise<void> {
+  private async pollQuota(offlineTarget?: string): Promise<void> {
     if (this.closing || !this.quotaAutoRefresh || this.quotaPolling) return;
     this.quotaPolling = true;
     try {
@@ -715,6 +718,7 @@ export class OpenResources {
       };
       const native = new Map<string, HarnessAccountRecord>();
       for (const account of accounts) {
+        if (offlineTarget && account.targetId !== offlineTarget) continue;
         const input = { scope: "account", scopeId: account.id } as const;
         const target = await this.quotaTarget(input.scope, input.scopeId, account, resources);
         if (target.scope === "harness") native.set(target.scopeId, account);
@@ -724,7 +728,7 @@ export class OpenResources {
       }
       const observed = this.quota.list({ scope: "harness" });
       for (const harness of resources) {
-        if (harness.kind !== "harness") continue;
+        if (harness.kind !== "harness" || (offlineTarget && harness.targetId !== offlineTarget)) continue;
         const adapter = this.chase.adapters.get(harness.targetId);
         if (!adapter?.readQuotaOffline || (!this.vault.confirmedHarness(harness.id) &&
             this.vault.legacyHarnessConfirmationState(harness.id) === "pending")) continue;
@@ -745,8 +749,8 @@ export class OpenResources {
       }
       if (this.closing || !this.quotaAutoRefresh) return;
       await Promise.allSettled([
-        ...Array.from(requests.values(), ({ scope, scopeId, bucket }) => this.refreshQuota(scope, scopeId, bucket, true)),
-        this.withAutomaticQuotaSlot(() => this.gatewayQuotas(true, undefined, true)),
+        ...Array.from(requests.values(), ({ scope, scopeId, bucket }) => this.refreshQuota(scope, scopeId, bucket, true, !!offlineTarget)),
+        !offlineTarget && this.withAutomaticQuotaSlot(() => this.gatewayQuotas(true, undefined, true)),
       ]);
     } finally {
       this.quotaPolling = false;
@@ -1395,7 +1399,7 @@ export class OpenResources {
     return refresh ? this.refreshQuota(scope, scopeId, bucket, auto) : { snapshot: await this.cachedQuota(scope, scopeId, bucket) };
   }
 
-  private async refreshQuota(scope: StoredQuotaScope, scopeId: string, bucket?: string, auto = false): Promise<QuotaGetResult> {
+  private async refreshQuota(scope: StoredQuotaScope, scopeId: string, bucket?: string, auto = false, offlineOnly = false): Promise<QuotaGetResult> {
     if (this.closing) return { snapshot: null };
     await this.adaptersReady?.();
     let account: HarnessAccountRecord | undefined;
@@ -1414,7 +1418,7 @@ export class OpenResources {
       }
     }
     const target = await this.quotaTarget(scope, scopeId, account);
-    const input = { ...target, bucket, auto };
+    const input = { ...target, bucket, auto, offlineOnly };
     const { snapshot } = await (auto ? this.refreshAutomaticQuota(input)
       : this.refreshStoredQuota(input, await this.syncQuotaFingerprint(target.scope, target.scopeId), account));
     const view = this.subscriptionView(target.scope, target.scopeId, snapshot, bucket);
@@ -1550,7 +1554,7 @@ export class OpenResources {
     return { snapshot };
   }
 
-  private async readQuotaUpdate({ scope, scopeId, bucket, auto }: StoredQuotaInput, { current, generation, expectedFingerprint }: {
+  private async readQuotaUpdate({ scope, scopeId, bucket, auto, offlineOnly }: StoredQuotaInput, { current, generation, expectedFingerprint }: {
     current: () => boolean; generation: number; expectedFingerprint: string | null | undefined;
   }): Promise<HarnessQuotaUpdate | null | typeof quotaProbeSkipped> {
     const refresh = async (targetId: string, prepare: (passive: boolean) => Promise<HarnessReadQuotaOptions | undefined>,
@@ -1581,7 +1585,7 @@ export class OpenResources {
         ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => { failed = true; return null; });
       const update = await verified(await read(Boolean(auto && adapter.capabilities.quotaMode === "manual-online")));
       if (!current()) return null;
-      if (offlineAuto && this.needsOnlineQuotaFallback(scope, scopeId, bucket, update)) {
+      if (offlineAuto && !offlineOnly && this.needsOnlineQuotaFallback(scope, scopeId, bucket, update)) {
         const entryPath = await confirmEntry();
         if (!entryPath || !isAbsolute(entryPath) || !current()) return update;
         const live = await activeQuota();

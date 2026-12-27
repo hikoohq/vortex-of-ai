@@ -1067,6 +1067,22 @@ test("B07 background quota shares a native target and account transitions clear 
   assert.deepEqual(await list(), ["isolated"]);
 });
 
+test("Codex startup reads a signed-in account's subscription before the first tick without going online", async t => {
+  const { adapter, core, confirm, resources } = await setupSessions(t, undefined, undefined, "codex-cli");
+  adapter.capabilities.quotaMode = "offline";
+  await confirm();
+  await core("harnessAccounts.create", { id: "team", targetId: adapter.targetId, label: "Team" });
+  await core("harnessAccounts.auth.status", { accountId: "team", refresh: true });
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  const read = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions) => environment?.configDir ? {
+    checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt,
+  } : null);
+  Object.assign(adapter, { readQuotaOffline: read });
+  await resources.startQuotaPolling();
+  assert.equal((await core<QuotaGetResult>("quota.get", { scope: "account", scopeId: "team" })).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  assert.ok(read.mock.calls.every(call => !call.arguments[0].allowOnline));
+});
+
 test("background quota polling obeys the saved switch, deduplicates native reads, and caps contention and retry", { timeout: 5000 }, async t => {
   const gateway = "hikoo.fixture-gateway";
   const f = await setupSessions(t, { pluginId: gateway });
