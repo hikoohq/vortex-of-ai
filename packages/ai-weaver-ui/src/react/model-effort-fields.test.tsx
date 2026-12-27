@@ -1340,6 +1340,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
 
     await withFakeDom(async ({ document, container }) => {
       const derivePayloads: Array<Record<string, unknown>> = [];
+      let rejectDeriveWith: unknown = null;
       const catalog: DeriveCatalogResponse = {
         harnesses: [
           {
@@ -1353,6 +1354,11 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             name: "NoLogin CLI",
             targetId: "nologin-cli",
             defaultModel: "base-default",
+          },
+          {
+            id: "offline-engine",
+            name: "Offline Engine",
+            targetId: "offline-cli",
           },
         ],
         gateways: [],
@@ -1376,6 +1382,15 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             accountPool: true,
             model: "custom-model",
           },
+          {
+            id: "offline-pool-src",
+            ref: { identity: "offline-pool-src" },
+            name: "Offline Pool",
+            harnessId: "offline-engine",
+            targetId: "offline-cli",
+            accountPool: true,
+            model: "b3-pool-model",
+          },
         ],
         adapterProtocols: { "claude-code-cli": ["anthropic-messages"], "nologin-cli": [] },
         adapterCapabilities: {
@@ -1383,11 +1398,13 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             identityLogin: true,
             supportedModelProtocols: ["anthropic-messages"],
             modelOverride: true,
+            contextWindowOverride: false,
           }),
           "nologin-cli": makeCapability({
             identityLogin: false,
             supportedModelProtocols: [],
             modelOverride: true,
+            contextWindowOverride: false,
           }),
         },
       };
@@ -1402,6 +1419,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         }
         if (method === "core.identities.derive") {
           derivePayloads.push(params ?? {});
+          if (rejectDeriveWith) throw rejectDeriveWith;
           const route = params?.route as { mode?: string } | undefined;
           return {
             id: String(params?.id ?? "derived"),
@@ -1441,7 +1459,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
           await flushMicrotasks();
         });
 
-        // Account pool mode is selected and model placeholder inherits source override claude-opus-4-6
+        // Account pool mode is selected and model placeholder accurately states source model (U10)
         const poolModeBtn = document.body
           .findAll((el) => el.tagName === "BUTTON")
           .find((el) => el.textContent.includes("顺序池") || el.textContent.includes("Sequential Pool"));
@@ -1452,7 +1470,18 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
           document.body
             .findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-cmodel-trigger"))[0]
             ?.textContent ?? "";
-        assert.match(getModelTriggerText(), /claude-opus-4-6/);
+        assert.match(getModelTriggerText(), /留空继承来源模型（claude-opus-4-6）/);
+
+        // U10: unsupported ContextWindow placeholder does not repeat the full hint text verbatim
+        const ctxInput = document.body
+          .findAll((el) => el.tagName === "INPUT")
+          .find((el) => el.getAttribute("name") === "contextWindowTokens");
+        assert.ok(ctxInput);
+        assert.notEqual(
+          ctxInput.getAttribute("placeholder"),
+          "当前引擎不支持客户端覆写上下文窗口",
+          "unsupported context window placeholder must not duplicate field hint verbatim",
+        );
 
         // Fill name and submit -> sends route: { mode: "account-pool" } without explicit model
         const nameInput = document.body
@@ -1487,7 +1516,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
           (getReactProps(nativeBtn)?.onClick as (() => void) | undefined)?.();
           await flushMicrotasks();
         });
-        assert.match(getModelTriggerText(), /claude-sonnet-4-6/);
+        assert.match(getModelTriggerText(), /留空继承基类默认（claude-sonnet-4-6）/);
         assert.doesNotMatch(getModelTriggerText(), /claude-opus-4-6/);
 
         await act(async () => {
@@ -1497,7 +1526,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.equal(derivePayloads.length, 2);
         assert.deepEqual(derivePayloads[1]?.route, { mode: "native" });
 
-        // 3. Switch source to nologin-pool-src (identityLogin: false) -> does NOT silently switch to native, blocks submit
+        // 3. Switch source to nologin-pool-src (identityLogin: false) -> M1 no duplicate error copy; blocks submit in footer without covering primary button
         const sourceTrigger = document.body
           .findAll((el) => el.tagName === "BUTTON")
           .find((el) => el.textContent.includes("Claude Pool Lead"));
@@ -1515,16 +1544,55 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
           await flushMicrotasks();
         });
 
-        // Must show error notice and refuse submit without downgrading to native
-        assert.ok(
-          document.body.findAll((el) => el.classList.contains("sp-notice")).length >= 1,
-          "expected error notice when engine lacks identityLogin for account-pool source",
-        );
+        const unsupportedMatches = document.body.textContent.match(/当前引擎不支持托管官方账号/g) ?? [];
+        assert.equal(unsupportedMatches.length, 1, "M1: unsupported account error must appear once, not duplicated");
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
           await flushMicrotasks();
         });
         assert.equal(derivePayloads.length, 2, "must block submit instead of silently submitting native route");
+        const footerAlert = document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error"))[0];
+        assert.ok(footerAlert, "U08: submit error renders inside dialog footer above actions");
+        assert.equal(document.body.findAll((el) => el.classList.contains("sp-toast")).length, 0, "U08: must not overlay toast on primary button");
+
+        // 4. U08/U09: backend IDENTITY_LOGIN_UNSUPPORTED on unregistered engine renders readable guidance in footer with zero ID-1042
+        const brokenTrigger = document.body
+          .findAll((el) => el.tagName === "BUTTON")
+          .find((el) => el.textContent.includes("Broken Pool"));
+        assert.ok(brokenTrigger);
+        await act(async () => {
+          (getReactProps(brokenTrigger)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        const offlineOpt = document.body
+          .findAll((el) => el.getAttribute("role") === "option")
+          .find((el) => el.textContent.includes("Offline Pool"));
+        assert.ok(offlineOpt);
+        await act(async () => {
+          (getReactProps(offlineOpt)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        assert.equal(
+          document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error")).length,
+          0,
+          "switching source clears prior submit error",
+        );
+
+        rejectDeriveWith = {
+          code: "FAILED_PRECONDITION",
+          message: "Engine does not support managed accounts.",
+          details: { code: "IDENTITY_LOGIN_UNSUPPORTED" },
+        };
+        await act(async () => {
+          (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+        });
+        const rpcAlert = document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error"))[0];
+        assert.ok(rpcAlert, "U08: RPC error must render in dialog footer above buttons");
+        assert.match(rpcAlert.textContent, /不支持独立官方账号登录/);
+        assert.match(rpcAlert.textContent, /继承基类登录/);
+        assert.doesNotMatch(rpcAlert.textContent, /ID-1042/, "U09: must not expose raw ID-1042 error ref");
+        assert.equal(document.body.findAll((el) => el.classList.contains("sp-toast")).length, 0, "U08: RPC submit error must not spawn obstructing toast");
       } finally {
         await act(async () => {
           root.unmount();

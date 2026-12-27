@@ -5,7 +5,8 @@ import { formatHarnessAccountDisplayLabel } from "./account-display.js";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, Notice } from "./controls.js";
-import { formatVortexError } from "./errors.js";
+import { formatVortexError, type VortexErrorOverrides } from "./errors.js";
+import { HelpTip } from "./help-tip.js";
 import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
 import { ResourceIdField } from "./resource-id-field.js";
@@ -100,6 +101,46 @@ export function isDeriveIdExistsError(error: unknown): boolean {
 
 const REJECT_CODES = new Set(["INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION", "FORBIDDEN", "ALREADY_EXISTS"]);
 
+function formatQuickDeriveSubmitError(error: unknown): string {
+  if (isDeriveIdExistsError(error)) {
+    return tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。");
+  }
+  const overrides: VortexErrorOverrides = {
+    IDENTITY_LOGIN_UNSUPPORTED: () =>
+      tr(
+        "shared.qderive.errLoginUnsupported",
+        "当前引擎未启用或不支持独立官方账号登录，无法创建账号顺序池身份。请改选「继承基类登录」或「网关模型组」，或先检查该引擎适配状态。",
+      ),
+    GATEWAY_PROTOCOL_INCOMPATIBLE: () =>
+      tr(
+        "shared.qderive.errGatewayIncompatible",
+        "所选模型组与当前引擎协议不兼容，请改选兼容的模型组或切换供给方式。",
+      ),
+  };
+  return formatVortexError(error, overrides);
+}
+
+function isSameQuickDeriveRoute(input: {
+  mode: "harness" | "identity";
+  supply: "native" | "account" | "gateway";
+  accountPool?: boolean;
+  gatewayId: string;
+  accountId: string;
+  selectedSource?: Pick<DerivedIdentityResult, "gateway" | "accountId" | "accountPool"> | null;
+}): boolean {
+  if (input.mode !== "identity" || !input.selectedSource) return false;
+  if (input.selectedSource.gateway) {
+    return input.supply === "gateway" && input.gatewayId === input.selectedSource.gateway;
+  }
+  if (input.selectedSource.accountPool === true) {
+    return input.supply === "account" && input.accountPool === true;
+  }
+  if (input.selectedSource.accountId) {
+    return input.supply === "account" && !input.accountPool && input.accountId === input.selectedSource.accountId;
+  }
+  return input.supply === "native";
+}
+
 export function resolveQuickDerivePreviewModel(input: {
   mode: "harness" | "identity";
   model: string;
@@ -115,16 +156,7 @@ export function resolveQuickDerivePreviewModel(input: {
 }): { effectiveModel?: string; inheritedPlaceholderModel?: string } {
   const explicit = input.allowModelOverride !== false ? input.model.trim() : "";
   const sourceModel = input.mode === "identity" ? (input.selectedSource?.model?.trim() || undefined) : undefined;
-  const sameRoute =
-    input.mode === "identity" &&
-    Boolean(input.selectedSource) &&
-    (input.selectedSource?.gateway
-      ? input.supply === "gateway" && input.gatewayId === input.selectedSource.gateway
-      : input.selectedSource?.accountPool === true
-        ? input.supply === "account" && input.accountPool === true
-        : input.selectedSource?.accountId
-          ? input.supply === "account" && !input.accountPool && input.accountId === input.selectedSource.accountId
-          : input.supply === "native");
+  const sameRoute = isSameQuickDeriveRoute(input);
   const gwDefault = input.supply === "gateway" ? (input.preferredGatewayDefault?.trim() || undefined) : undefined;
   const baseDefault = input.supply !== "gateway" ? (input.harnessDefaultModel?.trim() || undefined) : undefined;
   const inheritedFromDerive = sameRoute ? (sourceModel ?? gwDefault ?? baseDefault) : (gwDefault ?? baseDefault);
@@ -171,6 +203,7 @@ export function QuickDeriveIdentityDialog({
   const [model, setModel] = useState("");
   const [contextWindowTokens, setContextWindowTokens] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const uncertainIdRef = useRef<string | null>(null);
   const lastRefreshSeqRef = useRef(catalogRefreshSeq);
 
@@ -180,10 +213,11 @@ export function QuickDeriveIdentityDialog({
       setHarnessId("");
       setSourceId("");
       setSubmitted(false);
+      setSubmitError("");
       lastRefreshSeqRef.current = catalogRefreshSeq;
       return;
     }
-    setName(""); setId(""); setIdTouched(false); setSubmitted(false); setOpenSeq((n) => n + 1); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId("");
+    setName(""); setId(""); setIdTouched(false); setSubmitted(false); setSubmitError(""); setOpenSeq((n) => n + 1); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId("");
     uncertainIdRef.current = null;
     lastRefreshSeqRef.current = catalogRefreshSeq;
     if (!invoke) return;
@@ -259,7 +293,7 @@ export function QuickDeriveIdentityDialog({
       ? tr("shared.identity.noCompatibleGatewaysHint", "暂无兼容当前引擎协议的网关模型组。")
       : undefined;
   const supplyDisabledHelp = [
-    !supportsAccounts ? accountDisabledReason : undefined,
+    !supportsAccounts && supply !== "account" ? accountDisabledReason : undefined,
     !supportsGateway ? gatewayDisabledReason : undefined,
   ]
     .filter(Boolean)
@@ -277,6 +311,7 @@ export function QuickDeriveIdentityDialog({
   }, [allowedProtocols, compatibleGateways]);
 
   const applySource = (nextId: string, nextMode: "harness" | "identity") => {
+    setSubmitError("");
     if (nextMode === "harness") { setHarnessId(nextId); setSupply("native"); setAccountPool(false); setAccountId(""); setGatewayId(""); setContextWindowTokens(""); return; }
     setSourceId(nextId);
     const src = catalog?.sources.find((s) => s.id === nextId);
@@ -309,6 +344,7 @@ export function QuickDeriveIdentityDialog({
   const handleSubmit = async () => {
     if (!invoke || submitting) return;
     setSubmitted(true);
+    setSubmitError("");
     const trimmedName = name.trim();
     if (!trimmedName) {
       toast.push({ tone: "error", text: tr("shared.qderive.errName", "请填写新身份名称。") });
@@ -333,22 +369,17 @@ export function QuickDeriveIdentityDialog({
       return;
     }
     if (supply === "account" && !supportsAccounts) {
-      toast.push({
-        tone: "error",
-        text: accountDisabledReason ?? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。"),
-      });
+      setSubmitError(
+        tr(
+          "shared.qderive.errLoginUnsupported",
+          "当前引擎未启用或不支持独立官方账号登录，无法创建账号顺序池身份。请改选「继承基类登录」或「网关模型组」，或先检查该引擎适配状态。",
+        ),
+      );
       return;
     }
     if (supply === "account" && !accountPool && !accountId) {
       toast.push({ tone: "error", text: tr("shared.qderive.errAccount", "请选择官方账号。") });
       focusFormField(`${idPrefix}-account`);
-      return;
-    }
-    if (supply === "gateway" && !supportsGateway) {
-      toast.push({
-        tone: "error",
-        text: gatewayDisabledReason ?? tr("shared.identity.gatewayUnsupportedHint", "当前父级引擎暂不支持直挂模型网关。"),
-      });
       return;
     }
     if (supply === "gateway" && !gatewayId) {
@@ -405,10 +436,7 @@ export function QuickDeriveIdentityDialog({
         } catch { /* fall through to show ID_EXISTS warning */ }
       }
       if (!REJECT_CODES.has(String((err as Record<string, unknown> | null)?.code ?? ""))) uncertainIdRef.current = trimmedId;
-      toast.push({
-        tone: "error",
-        text: isDeriveIdExistsError(err) ? tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。") : formatVortexError(err),
-      });
+      setSubmitError(formatQuickDeriveSubmitError(err));
     } finally { setSubmitting(false); }
   };
 
@@ -451,6 +479,10 @@ export function QuickDeriveIdentityDialog({
     selectedSource,
     allowModelOverride: !modelOverrideUnsupported,
   });
+  const inheritedFromSource = Boolean(
+    selectedSource?.model?.trim() &&
+      isSameQuickDeriveRoute({ mode, supply, accountPool, gatewayId, accountId, selectedSource }),
+  );
   const inheritedContext = useMemo(
     () =>
       resolveInheritedContextWindow({
@@ -481,9 +513,16 @@ export function QuickDeriveIdentityDialog({
   );
   return (
     <LightDialog open={open} onClose={onClose} size="md" busy={submitting} title={title ?? tr("shared.identity.newDerivedTitle", "快速派生新身份")} footer={
-      <div className="sp-qderive-actions">
-        <Button size="small" disabled={submitting} onClick={onClose}>{tr("shared.action.cancel", "取消")}</Button>
-        <Button size="small" variant="primary" busy={submitting} disabled={loading || !catalog} onClick={() => void handleSubmit()}>{tr("shared.identity.createSubmit", "创建并使用")}</Button>
+      <div className="sp-qderive-footer">
+        {submitError && (
+          <div className="sp-qderive-submit-error" role="alert">
+            {submitError}
+          </div>
+        )}
+        <div className="sp-qderive-actions">
+          <Button size="small" disabled={submitting} onClick={onClose}>{tr("shared.action.cancel", "取消")}</Button>
+          <Button size="small" variant="primary" busy={submitting} disabled={loading || !catalog} onClick={() => void handleSubmit()}>{tr("shared.identity.createSubmit", "创建并使用")}</Button>
+        </div>
       </div>
     }>
       <div className="sp-qderive-form">
@@ -544,14 +583,14 @@ export function QuickDeriveIdentityDialog({
               disabled={submitting}
               aria-invalid={(submitted && !name.trim()) || undefined}
               placeholder={tr("shared.identity.fieldNamePh", "例如 架构评审员")}
-              onChange={(e) => { setName(e.target.value); }}
+              onChange={(e) => { setSubmitError(""); setName(e.target.value); }}
             />
           </Field>
           <ResourceIdField
             id={`${idPrefix}-id`}
             label={tr("shared.identity.fieldId", "身份 ID")}
             value={id}
-            onChange={(next) => { uncertainIdRef.current = null; setId(next); }}
+            onChange={(next) => { uncertainIdRef.current = null; setSubmitError(""); setId(next); }}
             existingIds={existingIds}
             required
             disabled={submitting}
@@ -571,6 +610,7 @@ export function QuickDeriveIdentityDialog({
             ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")}
             value={supply}
             onChange={(next) => {
+              setSubmitError("");
               setSupply(next);
               if (next === "account" && !accountPool && !accountId) {
                 setAccountPool(true);
@@ -603,14 +643,18 @@ export function QuickDeriveIdentityDialog({
           <Field
             label={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
             htmlFor={`${idPrefix}-account-mode-pool`}
+            helpTip={
+              <HelpTip
+                fieldLabel={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+                content={tr(
+                  "shared.tip.identity.accountPool",
+                  "顺序池按优先级自动选取首个有免费额度的账号（活跃对话不中断）；官方账号归属父级引擎，同引擎下所有身份共用。",
+                )}
+              />
+            }
             hint={
-              accountPool
-                ? matchingAccounts.length === 0
-                  ? tr("shared.identity.noAccountsHint", "当前引擎尚未添加官方账号，可先在「身份」新增。")
-                  : tr(
-                      "shared.identity.accountPoolDesc",
-                      "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
-                    )
+              accountPool && matchingAccounts.length === 0
+                ? tr("shared.identity.noAccountsHint", "当前引擎尚未添加官方账号，可先在「身份」新增。")
                 : undefined
             }
           >
@@ -621,6 +665,7 @@ export function QuickDeriveIdentityDialog({
               ariaLabel={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
               value={accountPool ? "pool" : "fixed"}
               onChange={(nextAccountMode) => {
+                setSubmitError("");
                 if (nextAccountMode === "pool") {
                   setAccountPool(true);
                   setAccountId("");
@@ -658,7 +703,7 @@ export function QuickDeriveIdentityDialog({
               invalid={Boolean(submitted && !accountId)}
               ariaDescribedBy={submitted && !accountId ? `${idPrefix}-account-msg` : undefined}
               value={accountId}
-              onChange={(val) => { setAccountId(val); }}
+              onChange={(val) => { setSubmitError(""); setAccountId(val); }}
               options={matchingAccounts.map((a) => ({
                 value: a.id,
                 label: formatHarnessAccountDisplayLabel(a),
@@ -683,7 +728,7 @@ export function QuickDeriveIdentityDialog({
               invalid={Boolean(submitted && !gatewayId)}
               ariaDescribedBy={submitted && !gatewayId ? `${idPrefix}-gateway-msg` : undefined}
               value={gatewayId}
-              onChange={(val) => { setGatewayId(val); }}
+              onChange={(val) => { setSubmitError(""); setGatewayId(val); }}
               options={gatewayOptions}
               placeholder={tr("shared.identity.selectGatewayPh", "选择一个网关模型组…")}
             />
@@ -692,19 +737,23 @@ export function QuickDeriveIdentityDialog({
         <div className="sp-qderive-row">
           <ModelOverrideField
             value={modelOverrideUnsupported ? "" : model}
-            onChange={(val) => { setModel(val); }}
+            onChange={(val) => { setSubmitError(""); setModel(val); }}
             candidates={modelData.candidates}
             grouping={modelData.grouping}
             defaultModelHint={supply === "gateway" ? preferredGwDefault : activeHarnessRecord?.defaultModel}
             placeholder={
               inheritedPlaceholderModel
-                ? supply === "gateway"
-                  ? cmodelTr("shared.cmodel.inheritGatewayCreate", "留空使用创建时的网关默认（{value}）", {
+                ? inheritedFromSource
+                  ? cmodelTr("shared.cmodel.inheritSourceModel", "留空继承来源模型（{value}）", {
                       value: inheritedPlaceholderModel,
                     })
-                  : cmodelTr("shared.cmodel.inheritBaseModel", "留空继承基类默认（{value}）", {
-                      value: inheritedPlaceholderModel,
-                    })
+                  : supply === "gateway"
+                    ? cmodelTr("shared.cmodel.inheritGatewayCreate", "留空使用创建时的网关默认（{value}）", {
+                        value: inheritedPlaceholderModel,
+                      })
+                    : cmodelTr("shared.cmodel.inheritBaseModel", "留空继承基类默认（{value}）", {
+                        value: inheritedPlaceholderModel,
+                      })
                 : tr("shared.identity.inheritPlaceholder", "留空沿用默认")
             }
             loading={modelData.loading}
@@ -714,7 +763,7 @@ export function QuickDeriveIdentityDialog({
           <ContextWindowOverrideField
             id={`${idPrefix}-ctx`}
             value={contextWindowTokens}
-            onChange={(val) => { setContextWindowTokens(val); }}
+            onChange={(val) => { setSubmitError(""); setContextWindowTokens(val); }}
             capabilities={activeCapabilities}
             supplyMode={supply}
             inheritedTokens={inheritedContext?.tokens}

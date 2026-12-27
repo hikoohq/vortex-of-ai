@@ -43,6 +43,7 @@ export const CASCADING_MODEL_MESSAGES: MessageBundle = {
     en: "Leave blank to follow the engine's native default. When set, Hikoo passes it explicitly on launch and non-gateway derived identities inherit it when blank.",
   },
   "shared.cmodel.inheritBaseModel": { "zh-CN": "留空继承基类默认（{value}）", en: "Inherit base default ({value})" },
+  "shared.cmodel.inheritSourceModel": { "zh-CN": "留空继承来源模型（{value}）", en: "Inherit source model ({value})" },
   "shared.cmodel.inheritBaseEffort": { "zh-CN": "留空继承基类默认（{value}）", en: "Inherit base default ({value})" },
   "shared.cmodel.inheritGatewayModel": { "zh-CN": "留空跟随网关默认（{value}）", en: "Follow gateway default ({value})" },
   "shared.cmodel.inheritGatewayAuto": { "zh-CN": "留空跟随网关默认模型", en: "Follow gateway default model" },
