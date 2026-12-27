@@ -39,6 +39,7 @@ export interface IdentityWorkbenchFocusRequest {
   derivedSubTab?: DerivedSubTab;
   tab?: string;
   scan?: boolean;
+  openMarket?: boolean;
   returnPageId?: ShellBookmarkPageId;
 }
 
@@ -127,6 +128,8 @@ export function IdentityWorkbench({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const subTabSeqRef = useRef(0);
   const lastFocusSeqRef = useRef<number | null>(null);
+  const onOpenMarketRef = useRef(onOpenMarket);
+  onOpenMarketRef.current = onOpenMarket;
   const pendingReturnPageRef = useRef<ShellBookmarkPageId | null>(null);
   pendingReturnPageRef.current = pendingReturnPageId;
 
@@ -194,6 +197,15 @@ export function IdentityWorkbench({
   useEffect(() => {
     if (!focusRequest || focusRequest.seq === lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = focusRequest.seq;
+    if (focusRequest.openMarket) {
+      if (onOpenMarketRef.current) {
+        ctrl.guardNavigation(() => {
+          setMatrixOpen(false);
+          onOpenMarketRef.current?.();
+        });
+      }
+      return;
+    }
     setMatrixOpen(false);
     if (focusRequest.scan) {
       setPendingReturnPageId(focusRequest.returnPageId ?? null);

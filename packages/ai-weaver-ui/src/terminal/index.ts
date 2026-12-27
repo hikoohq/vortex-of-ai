@@ -3,6 +3,7 @@ export {
   type CliWorkbenchProps,
 } from "./CliWorkbench.js";
 export {
+  classifyTerminalSeq,
   countRunningWorkbenchSessions,
   extractLoginRequiredTarget,
   formatWorkbenchCapsuleLabel,
@@ -15,12 +16,16 @@ export {
   reorderCardsForPreferredHarness,
   removeWorkbenchSession,
   resolveLoginNavItemId,
+  stepTerminalDataSeq,
   upsertWorkbenchSession,
   type CliLaunchCardCandidate,
   type CliLaunchCardPartition,
   type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
   type CliWorkbenchLaunchPlan,
+  type TerminalDataSeqDecision,
+  type TerminalDataSeqState,
+  type TerminalSeqAction,
   type WorkbenchTerminalMeta,
   type WorkbenchTerminalSession,
 } from "./cli-workbench-model.js";

@@ -9,6 +9,7 @@ import {
   matchTerminalHostShortcut,
   matchWorkbenchQuickSwitchDigit,
   shouldFocusEmbeddedTerminal,
+  stepTerminalDataSeq,
   type FittableXtermTarget,
   type TerminalResizeRequest,
 } from "../terminal/cli-workbench-model.js";
@@ -388,5 +389,30 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "MacIntel", "default"), null);
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "Win32", "default"), 9);
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "Win32", "default"), null);
+  });
+
+  it("M-23: requests resync on sequence gap without advancing renderedSeq", () => {
+    const seq1 = stepTerminalDataSeq(
+      { attachedSeq: 4, renderedSeq: 4, attachId: null },
+      { seq: 5, data: "ok\n" },
+    );
+    assert.equal(seq1.kind, "write");
+    assert.equal(seq1.state.renderedSeq, 5);
+
+    const gapped = stepTerminalDataSeq(seq1.state, { seq: 8, data: "tail\n" });
+    assert.equal(gapped.kind, "resync");
+    assert.equal(gapped.state.attachedSeq, null);
+    assert.equal(gapped.state.renderedSeq, null);
+  });
+
+  it("M-23: handles empty resync signal and ignores duplicate chunks", () => {
+    const base = { attachedSeq: 5, renderedSeq: 5, attachId: "att-1" };
+    const dup = stepTerminalDataSeq(base, { seq: 5, data: "dup\n", attachId: "att-1" });
+    assert.equal(dup.kind, "ignore");
+    assert.equal(dup.state.renderedSeq, 5);
+
+    const resync = stepTerminalDataSeq(base, { seq: 5, data: "", resync: true, attachId: "att-1" });
+    assert.equal(resync.kind, "resync");
+    assert.equal(resync.state.renderedSeq, null);
   });
 });
