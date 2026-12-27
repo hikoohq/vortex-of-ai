@@ -233,29 +233,18 @@ export function isDanglingChangeConfirmed(
   reviews: readonly Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">[],
 ): boolean {
   if (!change.confirmationId || !change.confirmed) return false;
-  const matched = reviews.find((review) => review.confirmationId === change.confirmationId);
+  const matched = reviews.find((r) => r.confirmationId === change.confirmationId);
   return matched ? matched.confirmed : true;
 }
 
-export function partitionMarketConfirmations<
-  R extends Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">,
->(
-  reviews: readonly R[],
-  changes: readonly MarketChange[],
-): {
-  danglingChanges: MarketChange[];
-  unconfirmedDanglingChanges: MarketChange[];
-  unconfirmedSecurityReviews: R[];
-} {
+export function partitionMarketConfirmations<R extends Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">>(
+  reviews: readonly R[], changes: readonly MarketChange[],
+) {
   const danglingChanges = changes.filter(isDanglingCombinationChange);
-  const danglingConfirmationIds = new Set(
-    danglingChanges.map((change) => change.confirmationId).filter((id): id is string => Boolean(id)),
-  );
-  const unconfirmedDanglingChanges = danglingChanges.filter(
-    (change) => !isDanglingChangeConfirmed(change, reviews),
-  );
-  const unconfirmedSecurityReviews = reviews.filter(
-    (review) => !review.confirmed && !danglingConfirmationIds.has(review.confirmationId),
-  );
-  return { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews };
+  const danglingIds = new Set(danglingChanges.map((c) => c.confirmationId).filter((id): id is string => Boolean(id)));
+  return {
+    danglingChanges,
+    unconfirmedDanglingChanges: danglingChanges.filter((c) => !isDanglingChangeConfirmed(c, reviews)),
+    unconfirmedSecurityReviews: reviews.filter((r) => !r.confirmed && !danglingIds.has(r.confirmationId)),
+  };
 }

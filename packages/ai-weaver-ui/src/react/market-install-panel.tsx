@@ -232,19 +232,47 @@ function ChangeRow({ change, pkgName, en }: { change: MarketChange; pkgName?: st
   );
 }
 
-function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, onSaveAsNewCopy, en }: {
-  change: MarketChange; pkgName?: string; confirmed: boolean; onConfirm: () => void; onKeepExisting?: () => void; onSaveAsNewCopy?: () => void; en: boolean;
+function TargetConfirmCard({ change, pkgName, mode, checked, confirmedByPreview, onConfirm, onKeepExisting, onSaveAsNewCopy, en }: {
+  change: MarketChange; pkgName?: string; mode: "overwrite" | "dangling"; checked: boolean; confirmedByPreview?: boolean;
+  onConfirm: () => void; onKeepExisting?: () => void; onSaveAsNewCopy?: () => void; en: boolean;
 }) {
   const kindLabel = targetKindName(change.target.kind, en);
   const displayName = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
   const avatarLabel = pkgName || change.target.id;
+  const combos = change.danglingCombinations ?? [];
+  const isDangling = mode === "dangling";
+  const done = Boolean(isDangling && confirmedByPreview);
   return (
-    <div className="market-overwrite-card">
+    <div className={`market-overwrite-card${isDangling ? ` market-dangling-card${done ? " is-confirmed" : ""}` : ""}`} data-dangling-package={isDangling ? change.packageId : undefined}>
       <div className="market-overwrite-head">
-        <strong>{en ? `Existing ${kindLabel}: ${displayName}` : `本机已有同名${kindLabel}「${displayName}」`}</strong>
-        {change.fields.length > 0 && <span className="market-overwrite-count">{en ? `${change.fields.length} field(s) differ` : `有 ${change.fields.length} 项配置不同`}</span>}
+        <strong>
+          {isDangling
+            ? (en ? `Installing ${kindLabel} “${displayName}” will restore tool combinations` : `按原 ID 安装${kindLabel}「${displayName}」将恢复组合引用`)
+            : (en ? `Existing ${kindLabel}: ${displayName}` : `本机已有同名${kindLabel}「${displayName}」`)}
+        </strong>
+        {isDangling ? (
+          <span className={`market-overwrite-count${done ? " is-confirmed" : ""}`}>
+            {done ? (en ? `Confirmed (${combos.length})` : `已确认恢复 ${combos.length} 个组合`) : (en ? `Affects ${combos.length} combination(s)` : `涉及 ${combos.length} 个组合`)}
+          </span>
+        ) : change.fields.length > 0 && (
+          <span className="market-overwrite-count">{en ? `${change.fields.length} field(s) differ` : `有 ${change.fields.length} 项配置不同`}</span>
+        )}
       </div>
-      {change.fields.length > 0 && (
+      {isDangling ? (
+        <>
+          <p className="market-field-note market-dangling-note">
+            {en ? "These local tool combinations still reference this missing ID and will restore automatically if installed with the original ID. Install as a new copy to keep them unchanged:"
+              : "以下本机工具组合仍保留对该 ID 的缺失引用；按原 ID 安装会自动恢复它们。如需保持原组合仍为缺失状态，请另装为新副本："}
+          </p>
+          <div className="market-diff-chips" role="list" aria-label={en ? "Affected tool combinations" : "受影响的工具组合"}>
+            {combos.map((combo) => (
+              <span key={combo.id} role="listitem" className="market-diff-chip market-dangling-chip" title={combo.id}>
+                {combo.name && combo.name !== combo.id ? <><span>{combo.name}</span><code className="market-dangling-chip-id">{combo.id}</code></> : <code>{combo.id}</code>}
+              </span>
+            ))}
+          </div>
+        </>
+      ) : change.fields.length > 0 && (
         <table className="market-diff">
           <thead><tr><th>{en ? "Field" : "配置项"}</th><th>{en ? "Current local value" : "本机当前"}</th><th>{en ? "After update" : "更新后"}</th></tr></thead>
           <tbody>{change.fields.map((field) => (
@@ -253,69 +281,26 @@ function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, 
         </table>
       )}
       <div className="market-overwrite-actions">
-        {change.confirmationId && <label className="market-check market-overwrite-confirm"><input type="checkbox" checked={confirmed} onChange={onConfirm} /><span>{en ? `Update local "${displayName}" with the new settings above` : `更新本机「${displayName}」为上述新配置`}</span></label>}
-        <div className="market-overwrite-buttons">
-          {onKeepExisting && <Button size="small" variant="quiet" onClick={onKeepExisting}>{en ? "Keep existing local config" : "保留本机现有配置（不修改）"}</Button>}
-          {onSaveAsNewCopy && change.suggestedLocalId && <Button size="small" variant="primary" onClick={onSaveAsNewCopy}>{en ? `Save as new copy (${change.suggestedLocalId})` : `另存为新副本（${change.suggestedLocalId}）`}</Button>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function DanglingCombinationsCard({ change, pkgName, checked, confirmedByPreview, onToggleConfirm, onSaveAsNewCopy, en }: {
-  change: MarketChange; pkgName?: string; checked: boolean; confirmedByPreview: boolean;
-  onToggleConfirm: () => void; onSaveAsNewCopy?: () => void; en: boolean;
-}) {
-  const combinations = change.danglingCombinations ?? [];
-  const kindLabel = targetKindName(change.target.kind, en);
-  const displayName = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
-  return (
-    <div className={`market-overwrite-card market-dangling-card${confirmedByPreview ? " is-confirmed" : ""}`} data-dangling-package={change.packageId}>
-      <div className="market-overwrite-head">
-        <strong>
-          {en
-            ? `Installing ${kindLabel} “${displayName}” will restore tool combinations`
-            : `按原 ID 安装${kindLabel}「${displayName}」将恢复组合引用`}
-        </strong>
-        <span className={`market-overwrite-count${confirmedByPreview ? " is-confirmed" : ""}`}>
-          {confirmedByPreview
-            ? (en ? `Confirmed (${combinations.length})` : `已确认恢复 ${combinations.length} 个组合`)
-            : (en ? `Affects ${combinations.length} combination(s)` : `涉及 ${combinations.length} 个组合`)}
-        </span>
-      </div>
-      <p className="market-field-note market-dangling-note">
-        {en
-          ? "These local tool combinations still reference this missing ID and will restore automatically if installed with the original ID. Install as a new copy to keep them unchanged:"
-          : "以下本机工具组合仍保留对该 ID 的缺失引用；按原 ID 安装会自动恢复它们。如需保持原组合仍为缺失状态，请另装为新副本："}
-      </p>
-      <div className="market-diff-chips" role="list" aria-label={en ? "Affected tool combinations" : "受影响的工具组合"}>
-        {combinations.map((combo) => (
-          <span key={combo.id} role="listitem" className="market-diff-chip market-dangling-chip" title={combo.id}>
-            {combo.name && combo.name !== combo.id ? (
-              <><span>{combo.name}</span><code className="market-dangling-chip-id">{combo.id}</code></>
-            ) : (
-              <code>{combo.id}</code>
-            )}
-          </span>
-        ))}
-      </div>
-      <div className="market-overwrite-actions">
         {change.confirmationId && (
           <label className="market-check market-overwrite-confirm">
-            <input type="checkbox" checked={checked} onChange={onToggleConfirm} />
+            <input type="checkbox" checked={checked} onChange={onConfirm} />
             <span>
-              {en
-                ? `Confirm installing as “${change.target.id}” and restoring the ${combinations.length} combination(s) above`
-                : `确认按原 ID「${change.target.id}」安装，并恢复上述 ${combinations.length} 个组合的引用`}
+              {isDangling
+                ? (en ? `Confirm installing as “${change.target.id}” and restoring the ${combos.length} combination(s) above` : `确认按原 ID「${change.target.id}」安装，并恢复上述 ${combos.length} 个组合的引用`)
+                : (en ? `Update local "${displayName}" with the new settings above` : `更新本机「${displayName}」为上述新配置`)}
             </span>
           </label>
         )}
-        {onSaveAsNewCopy && change.suggestedLocalId && (
+        {(onKeepExisting || (onSaveAsNewCopy && change.suggestedLocalId)) && (
           <div className="market-overwrite-buttons">
-            <Button size="small" variant={checked ? "quiet" : "primary"} onClick={onSaveAsNewCopy}>
-              {en ? `Install as new copy (${change.suggestedLocalId})` : `另装为新副本（${change.suggestedLocalId}）`}
-            </Button>
+            {onKeepExisting && <Button size="small" variant="quiet" onClick={onKeepExisting}>{en ? "Keep existing local config" : "保留本机现有配置（不修改）"}</Button>}
+            {onSaveAsNewCopy && change.suggestedLocalId && (
+              <Button size="small" variant={isDangling && checked ? "quiet" : "primary"} onClick={onSaveAsNewCopy}>
+                {isDangling
+                  ? (en ? `Install as new copy (${change.suggestedLocalId})` : `另装为新副本（${change.suggestedLocalId}）`)
+                  : (en ? `Save as new copy (${change.suggestedLocalId})` : `另存为新副本（${change.suggestedLocalId}）`)}
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -936,10 +921,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
   const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
-  const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(
-    () => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []),
-    [preview?.reviews, preview?.changes],
-  );
+  const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(() => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []), [preview?.reviews, preview?.changes]);
   const unconfirmedOverwrites = useMemo(() => (preview?.changes ?? []).filter((c) => c.collision === true || (c.action === "replace" && !c.confirmed)), [preview?.changes]);
   const unresolvedConflict = useMemo(() => conflictEntries.some(({ item, conflicts }) => conflicts.some((f) => !(options.choices?.[item.packageId]?.[f.id] ?? f.defaultChoice))), [conflictEntries, options.choices]);
   const userModifiedOptions = useMemo(() => Object.values(options).some((v) => Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.keys(v).length > 0 : v !== undefined && v !== ""), [options]);
@@ -978,18 +960,8 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   const invalidRelease = preview?.packages.some((p) => (p.type === "channel" || p.type === "harness_adapter")
     && (!p.pluginRelease?.signatureValid || !p.pluginRelease.targetCompatible || p.pluginRelease.action === "downgrade-blocked"));
-  const needsSecurityModal = Boolean(
-    preview &&
-    unconfirmedSecurityReviews.length > 0 &&
-    preview.issues.length === 0 &&
-    unconfirmedOverwrites.length === 0 &&
-    unconfirmedDanglingChanges.length === 0 &&
-    !unresolvedConflict,
-  );
-  const canSubmit = Boolean(
-    active && current && preview && unconfirmedDanglingChanges.length === 0 &&
-    (preview.ready || needsSecurityModal) && !readOnly && !invalidRelease && !error && !actionFailed && !installed && !saving,
-  );
+  const needsSecurityModal = Boolean(preview && unconfirmedSecurityReviews.length > 0 && preview.issues.length === 0 && unconfirmedOverwrites.length === 0 && unconfirmedDanglingChanges.length === 0 && !unresolvedConflict);
+  const canSubmit = Boolean(active && current && preview && unconfirmedDanglingChanges.length === 0 && (preview.ready || needsSecurityModal) && !readOnly && !invalidRelease && !error && !actionFailed && !installed && !saving);
 
   async function trustPublisher(pkg: P) {
     if (!bridge || !active || !current || readOnly || savingRef.current || !pkg.communityPluginRelease?.trustIntent) return;
@@ -1457,8 +1429,8 @@ export function MarketInstallPanel<P extends MarketPackage>({
               <p className="market-field-note">{en ? "Choose whether to keep your existing local configuration or save this item as a new copy:" : "你可以保留本机现有配置，或另存为新副本避免覆盖："}</p>
               <div className="market-overwrite-list">
                 {unconfirmedOverwrites.map((c) => (
-                  <OverwriteCard key={`${c.packageId}/${c.target.kind}/${c.target.id}`} change={c} pkgName={pkgNameById.get(c.packageId)}
-                    confirmed={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
+                  <TargetConfirmCard key={`${c.packageId}/${c.target.kind}/${c.target.id}`} mode="overwrite" change={c} pkgName={pkgNameById.get(c.packageId)}
+                    checked={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
                     onConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
                     onKeepExisting={c.canKeepExisting ? () => keepExistingPkg(c.packageId) : undefined}
                     onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined} en={en} />
@@ -1469,23 +1441,14 @@ export function MarketInstallPanel<P extends MarketPackage>({
           {danglingChanges.length > 0 && (
             <section className="market-overwrite-section" aria-label={en ? "Tool combination references to restore" : "待确认恢复的工具组合引用"}>
               <h3>{en ? "Restore references in existing tool combinations" : "检测到工具组合存在缺失引用，请确认安装方式"}</h3>
-              <p className="market-field-note">
-                {en
-                  ? "Choose whether to install as a new copy (leaving those combinations unchanged) or explicitly confirm restoring them with the original ID:"
-                  : "安装前请选择另装为新副本（保持原组合仍为缺失状态），或明确勾选同意按原 ID 恢复列出的组合："}
-              </p>
+              <p className="market-field-note">{en ? "Choose whether to install as a new copy (leaving those combinations unchanged) or explicitly confirm restoring them with the original ID:" : "安装前请选择另装为新副本（保持原组合仍为缺失状态），或明确勾选同意按原 ID 恢复列出的组合："}</p>
               <div className="market-overwrite-list">
                 {danglingChanges.map((c) => (
-                  <DanglingCombinationsCard
-                    key={`${c.packageId}/${c.target.kind}/${c.target.id}`}
-                    change={c}
-                    pkgName={pkgNameById.get(c.packageId)}
+                  <TargetConfirmCard key={`${c.packageId}/${c.target.kind}/${c.target.id}`} mode="dangling" change={c} pkgName={pkgNameById.get(c.packageId)}
                     checked={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
                     confirmedByPreview={Boolean(current && isDanglingChangeConfirmed(c, preview.reviews))}
-                    onToggleConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
-                    onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined}
-                    en={en}
-                  />
+                    onConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
+                    onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined} en={en} />
                 ))}
               </div>
             </section>
