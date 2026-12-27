@@ -7,6 +7,16 @@ import { readSkill, skillTextFiles } from "./files.js";
 import { SKILL_FRONTMATTER_MAX_ALIASES, splitFrontmatter } from "./frontmatter.js";
 import { configDigest, object, rejectSecretFields, type Document } from "./primitives.js";
 
+/** Paths are relative to the Skill entry directory, after removing package metadata. */
+export function isPublicMarketSkillPath(path: string) {
+  return path.split("/").every(part => {
+    const name = part.toLowerCase();
+    if (name.startsWith(".env")) return /^\.env(?:\..+)?\.example$/.test(name);
+    return name !== ".git" && name !== ".ds_store" && !name.startsWith(".hikoo-")
+      && name !== "node_modules" && name !== "__pycache__" && !(name.startsWith(".") && name.endsWith(".tmp"));
+  });
+}
+
 export const MARKET_CATALOG_LAYOUT = {
   skill: { slot: "skills", dir: "skills" },
   mcp: { slot: "mcps", dir: "mcps" },
