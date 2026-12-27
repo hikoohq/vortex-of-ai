@@ -1,6 +1,7 @@
 import {
   EVALUATION_CAPABILITY,
   MARKET_CAPABILITY,
+  MARKET_PLUGIN_ID,
   isEvaluationFeatureEnabled,
   isHistorianFeatureEnabled,
   isValidHikooId,
@@ -112,6 +113,12 @@ export interface PluginVersionRecord {
   active: boolean;
 }
 
+export interface MarketRecoveryCandidate {
+  kind: "rollback" | "bundled";
+  version: string;
+  target?: string;
+}
+
 export interface PluginInventoryItem {
   id: string;
   name: string;
@@ -128,6 +135,7 @@ export interface PluginInventoryItem {
   state: PluginLifecycleViewState;
   error?: string;
   versions: PluginVersionRecord[];
+  marketRecovery?: MarketRecoveryCandidate;
 }
 
 export interface TrustedPublisherRecord {
@@ -522,6 +530,7 @@ export function fullPageTitle(pageId: string): string {
 }
 
 export function hasPluginIssue(item: PluginInventoryItem): boolean {
+  if (item.source === "available") return false;
   return (
     item.state === "load-error" ||
     item.state === "error" ||
@@ -529,6 +538,85 @@ export function hasPluginIssue(item: PluginInventoryItem): boolean {
     item.signatureStatus === "invalid" ||
     item.signatureStatus === "untrusted-key"
   );
+}
+
+/**
+ * Resolves which Market tab/item to open for a plugin ID:
+ * - Installed plugins (e.g. disabled or load-error) open in Installed so the user can enable or repair them.
+ * - Uninstalled bundled (`source === "available"`) or absent plugins open in Discover with item focus for manual install.
+ */
+export function resolveMarketTargetForPlugin(
+  pluginId: string | undefined,
+  inventory: PluginInventory | null | undefined,
+): { tab: "market" | "installed"; itemId?: string } {
+  const id = typeof pluginId === "string" && pluginId.trim() ? pluginId.trim() : undefined;
+  if (!id) return { tab: "installed" };
+  const row = inventory?.plugins.find((item) => item.id === id);
+  if (row && row.source !== "available") {
+    return { tab: "installed", itemId: id };
+  }
+  return { tab: "market", itemId: id };
+}
+
+export interface MarketRecoveryPlan {
+  kind: "rollback" | "bundled-downgrade" | "bundled";
+  currentVersion?: string;
+  targetVersion?: string;
+  target?: string;
+  needsConfirm: boolean;
+}
+
+export function resolveMarketRecoveryPlan(marketPlugin?: PluginInventoryItem): MarketRecoveryPlan {
+  const candidate = marketPlugin?.marketRecovery;
+  if (candidate?.kind === "rollback" && candidate.version) {
+    return {
+      kind: "rollback",
+      currentVersion: marketPlugin?.activeVersion,
+      targetVersion: candidate.version,
+      ...(candidate.target ? { target: candidate.target } : {}),
+      needsConfirm: true,
+    };
+  }
+  if (candidate?.kind === "bundled" && candidate.version) {
+    return {
+      kind: "bundled-downgrade",
+      currentVersion: marketPlugin?.activeVersion,
+      targetVersion: candidate.version,
+      ...(candidate.target ? { target: candidate.target } : {}),
+      needsConfirm: true,
+    };
+  }
+  return {
+    kind: "bundled",
+    ...(marketPlugin?.activeVersion ? { currentVersion: marketPlugin.activeVersion } : {}),
+    needsConfirm: false,
+  };
+}
+
+export function buildMarketRecoveryRpc(plan: MarketRecoveryPlan): {
+  method: "throne.plugins.rollback" | "throne.plugins.installBundled";
+  params: Record<string, unknown>;
+} {
+  if (plan.kind === "rollback" && plan.targetVersion) {
+    return {
+      method: "throne.plugins.rollback",
+      params: {
+        id: MARKET_PLUGIN_ID,
+        version: plan.targetVersion,
+        ...(plan.target ? { target: plan.target } : {}),
+      },
+    };
+  }
+  if (plan.kind === "bundled-downgrade") {
+    return {
+      method: "throne.plugins.installBundled",
+      params: { id: MARKET_PLUGIN_ID, allowRecoveryDowngrade: true },
+    };
+  }
+  return {
+    method: "throne.plugins.installBundled",
+    params: { id: MARKET_PLUGIN_ID },
+  };
 }
 
 export interface WorkbenchCliSessionSummary {
