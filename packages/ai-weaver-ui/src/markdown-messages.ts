@@ -20,6 +20,12 @@ export function markdownCopyFailedLabel(): string {
   return isEn() ? "Failed" : "复制失败";
 }
 
+export function markdownBlockedRemoteFileTitle(host: string): string {
+  return isEn()
+    ? `Blocked remote file link (${host}): only local files are supported`
+    : `已拦截远端文件链接（${host}）：仅支持本机文件`;
+}
+
 export function transcriptCopyMarkdownLabel(): string {
   return isEn() ? "Copy Markdown" : "复制 Markdown 原文";
 }

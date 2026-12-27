@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { i18n } from "../i18n.js";
 import {
   parseFileLink,
   parseRelativeDocLink,
@@ -150,6 +151,130 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
         fallback.children[0].children.filter((n) => n.tag !== "#text").map((n) => [n.tag, n.className]),
         [["span", "md-file-ref"], ["span", "md-file-ref"], ["span", "md-file-ref"]],
       );
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it("rejects remote/non-localhost file: hosts strictly by parsed hostname while preserving local/localhost/drive/POSIX/%23/#L2 links (W9-32)", () => {
+    // Non-empty non-localhost hosts (including IP literals and Windows drive spoofing) must be rejected.
+    for (const remoteUrl of [
+      "file://nas/share/a.md",
+      "file://nas/C:/share/a.md",
+      "file://NAS/C:/share/a.md#L2",
+      "file://127.0.0.1/tmp/a.md",
+      "file://[::1]/tmp/a.md",
+      "file://localhost./tmp/a.md",
+      "file://fileserver.corp.local/docs/001.md",
+    ]) {
+      assert.equal(parseFileLink(remoteUrl), null, `remote host must be rejected: ${remoteUrl}`);
+    }
+
+    // Empty host, localhost (case-insensitive), Windows drive, POSIX, %23, #L2 keep original behavior.
+    assert.deepEqual(parseFileLink("file:///tmp/a%23b.md#L2"), {
+      path: "/tmp/a#b.md#L2",
+      label: "a#b.md#L2",
+    });
+    assert.deepEqual(parseFileLink("file://localhost/tmp/a%23b.md#L2"), {
+      path: "/tmp/a#b.md#L2",
+      label: "a#b.md#L2",
+    });
+    assert.deepEqual(parseFileLink("file://LOCALHOST/C:/repo/a%23b.md#L2"), {
+      path: "C:/repo/a#b.md#L2",
+      label: "a#b.md#L2",
+    });
+    assert.deepEqual(parseFileLink("file:///C:/repo/app.tsx#L2"), {
+      path: "C:/repo/app.tsx#L2",
+      label: "app.tsx#L2",
+    });
+    assert.deepEqual(parseFileLink("file:/Users/alice/notes.md#L2"), {
+      path: "/Users/alice/notes.md#L2",
+      label: "notes.md#L2",
+    });
+
+    type FakeEl = {
+      tag: string;
+      type?: string;
+      className: string;
+      text: string;
+      dataset: Record<string, string>;
+      attrs: Record<string, string>;
+      title: string;
+      children: FakeEl[];
+      listeners: Record<string, Array<() => void>>;
+      appendChild(n: FakeEl): FakeEl;
+      setAttribute(k: string, v: string): void;
+      addEventListener(type: string, fn: () => void): void;
+    };
+    const mk = (tag: string, text = ""): FakeEl => {
+      const node: FakeEl = {
+        tag,
+        className: "",
+        text,
+        dataset: {},
+        attrs: {},
+        title: "",
+        children: [],
+        listeners: {},
+        appendChild(n) { this.children.push(n); return n; },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+      };
+      Object.defineProperty(node, "textContent", {
+        get: () => (node.children.length > 0 ? node.children.map((c) => (c as unknown as { textContent: string }).textContent).join("") : node.text),
+        set: (v: string) => { node.text = v; node.children = []; },
+      });
+      return node;
+    };
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      createDocumentFragment: () => mk("#frag"),
+      createElement: (t: string) => mk(t),
+      createTextNode: (t: string) => mk("#text", t),
+    };
+    try {
+      const clicked: FileLinkTarget[] = [];
+      const md = [
+        "[共享](file://nas/share/a.md)",
+        "[盘符伪装](file://nas/C:/share/a.md#L2)",
+        "<file://127.0.0.1/tmp/a.md>",
+        "file://nas/docs/001.md",
+        "[本机](file://localhost/tmp/a%23b.md#L2)",
+      ].join(" ");
+      const frag = renderMarkdownToFragment(md, {
+        fileLinks: true,
+        onFileLink: (f) => clicked.push(f),
+      }) as unknown as FakeEl;
+      const els = frag.children[0].children.filter((n) => n.tag !== "#text");
+      assert.deepEqual(
+        els.map((e) => [e.tag, e.className, e.dataset.filePath ?? "", e.dataset.fileHash ?? ""]),
+        [
+          ["span", "md-blocked-link", "", ""],
+          ["span", "md-blocked-link", "", ""],
+          ["span", "md-blocked-link", "", ""],
+          ["span", "md-blocked-link", "", ""],
+          ["button", "md-doc-link", "/tmp/a#b.md", "#L2"],
+        ],
+      );
+      assert.match(els[0].title, /nas/);
+      assert.match(els[1].title, /nas/);
+      assert.match(els[2].title, /127\.0\.0\.1/);
+      assert.match(els[3].title, /nas/);
+      for (const el of els) el.listeners.click?.[0]?.();
+      assert.deepEqual(clicked, [{ path: "/tmp/a#b.md", label: "本机", hash: "#L2" }]);
+
+      // English locale tooltip must be clean English with zero CJK.
+      const prevLocale = i18n.get();
+      try {
+        i18n.set("en");
+        const enFrag = renderMarkdownToFragment("[share](file://nas/share/a.md)", { fileLinks: true }) as unknown as FakeEl;
+        const enBlocked = enFrag.children[0].children[0];
+        assert.equal(enBlocked.className, "md-blocked-link");
+        assert.match(enBlocked.title, /nas/);
+        assert.doesNotMatch(enBlocked.title, /[\u4e00-\u9fff]/);
+      } finally {
+        i18n.set(prevLocale);
+      }
     } finally {
       (globalThis as { document?: unknown }).document = prevDoc;
     }
