@@ -789,8 +789,11 @@ test("Seatbelt reopens trusted session profile directories under protected Hikoo
   const siblingAccount = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "acct-2");
   const dataDir = join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
   const dotHikooAccountProfile = join(dotHikoo, "runtime", "account-profiles", "codex-cli", "id-1");
+  const dotHikooCleanProfile = join(dotHikoo, "runtime", "clean-profiles", "codex-cli", "harness-1");
   const canonicalAccountProfile = join(hikooHome, "runtime", "account-profiles", "codex-cli", "id-1");
   const canonicalGatewayProfile = join(hikooHome, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
+  const canonicalCleanProfile = join(hikooHome, "runtime", "clean-profiles", "codex-cli", "harness-1");
+  const nonMembersAccountProfile = join(privateRoot, "account-profiles", "codex-cli", "other", "ws", "backend", "acct-1");
   const managedAccountDir = join(privateRoot, "harness-accounts", "codex-cli", "acct-1");
   const launchersDir = join(privateRoot, "harness-launchers");
   const membersDir = join(privateRoot, "members");
@@ -808,7 +811,8 @@ test("Seatbelt reopens trusted session profile directories under protected Hikoo
   const escapeLink = join(privateRoot, "account-profiles", "codex-cli", "escape-members");
 
   await Promise.all([
-    configDir, siblingAccount, dataDir, dotHikooAccountProfile, canonicalAccountProfile, canonicalGatewayProfile, managedAccountDir,
+    configDir, siblingAccount, dataDir, dotHikooAccountProfile, dotHikooCleanProfile,
+    canonicalAccountProfile, canonicalGatewayProfile, canonicalCleanProfile, nonMembersAccountProfile, managedAccountDir,
     launchersDir, membersDir, secretaryDir, pluginsDir, sshDir, awsDir, otherHostDir,
   ].map(dir => mkdir(dir, { recursive: true })));
   await Promise.all([
@@ -872,16 +876,49 @@ test("Seatbelt reopens trusted session profile directories under protected Hikoo
     }
   });
 
-  await t.test("rejects container roots, target parents, forbidden roots, missing paths, files, and escaping symlinks", async () => {
+  await t.test("reopens clean-profiles under canonical home and ~/.hikoo with Seatbelt rule ordering", async () => {
+    const cleanScope = await prepareWorkspaceSandbox(root, workspace, "backend", canonicalCleanProfile,
+      { configDir: dotHikooCleanProfile }, hikooHome, privateRoot, "cli", false, false, undefined, { ephemeralTemp: true });
+    try {
+      assert.ok(cleanScope.fileBoundary && cleanScope.rules);
+      assert.deepEqual(cleanScope.fileBoundary.reopenedRoots, [canonicalCleanProfile, dotHikooCleanProfile]);
+      const cleanRules = cleanScope.rules;
+      const cleanAppDeny = cleanRules.indexOf(`(subpath ${JSON.stringify(appSupportHikoo)})`);
+      const cleanDotDeny = cleanRules.indexOf(`(subpath ${JSON.stringify(dotHikoo)})`);
+      const canonicalCleanReopen = cleanRules.lastIndexOf(`(subpath ${JSON.stringify(canonicalCleanProfile)})`);
+      const dotCleanReopen = cleanRules.lastIndexOf(`(subpath ${JSON.stringify(dotHikooCleanProfile)})`);
+      const cleanLaunchersDeny = cleanRules.indexOf(`(subpath ${JSON.stringify(launchersDir)})`);
+      const cleanVaultDeny = cleanRules.indexOf(`(literal ${JSON.stringify(vaultJson)})`);
+      assert.ok(cleanAppDeny >= 0 && cleanDotDeny >= 0);
+      assert.ok(canonicalCleanReopen > cleanAppDeny && cleanLaunchersDeny > canonicalCleanReopen && cleanVaultDeny > canonicalCleanReopen);
+      assert.ok(dotCleanReopen > cleanDotDeny && cleanLaunchersDeny > dotCleanReopen && cleanVaultDeny > dotCleanReopen);
+    } finally {
+      await cleanScope.release?.();
+    }
+  });
+
+  await t.test("rejects container roots, target parents, member parents, forbidden roots, missing paths, files, and escaping symlinks", async () => {
     const blockedCandidates = [
       join(privateRoot, "harness-accounts"),
       join(privateRoot, "harness-accounts", "codex-cli"),
       join(privateRoot, "account-profiles"),
       join(privateRoot, "account-profiles", "codex-cli"),
+      join(privateRoot, "account-profiles", "codex-cli", "members"),
+      join(privateRoot, "account-profiles", "codex-cli", "members", "ws"),
+      join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend"),
+      nonMembersAccountProfile,
       join(hikooHome, "runtime", "account-profiles"),
       join(hikooHome, "runtime", "account-profiles", "codex-cli"),
+      join(hikooHome, "runtime", "gateway-profiles"),
+      join(hikooHome, "runtime", "gateway-profiles", "claude-code-cli"),
+      join(hikooHome, "runtime", "clean-profiles"),
+      join(hikooHome, "runtime", "clean-profiles", "codex-cli"),
+      join(dotHikoo, "runtime", "account-profiles"),
+      join(dotHikoo, "runtime", "account-profiles", "codex-cli"),
       join(dotHikoo, "runtime", "gateway-profiles"),
       join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli"),
+      join(dotHikoo, "runtime", "clean-profiles"),
+      join(dotHikoo, "runtime", "clean-profiles", "codex-cli"),
       privateRoot, membersDir, launchersDir, secretaryDir, pluginsDir,
       join(hikooHome, "runtime"), join(dotHikoo, "runtime"),
       dotHikoo, sshDir, awsDir, appSupportHikoo, otherHostDir,
@@ -952,9 +989,10 @@ test("Linux bubblewrap reopens trusted session profile directories after host de
   const dotHikoo = join(fakeHome, ".hikoo");
   const configDir = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "acct-1");
   const dataDir = join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
+  const cleanDir = join(dotHikoo, "runtime", "clean-profiles", "codex-cli", "harness-1");
   const accountDir = join(privateRoot, "harness-accounts", "codex-cli", "acct-1");
   const auth = join(accountDir, "auth.json");
-  const shallowTarget = join(privateRoot, "account-profiles", "codex-cli");
+  const memberParent = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend");
   const missingProfile = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "missing");
   const launchersDir = join(privateRoot, "harness-launchers");
   const membersDir = join(privateRoot, "members");
@@ -963,22 +1001,22 @@ test("Linux bubblewrap reopens trusted session profile directories after host de
 
   setTestEnv(t, "HOME", fakeHome);
   setTestEnv(t, "XDG_STATE_HOME", xdgState);
-  await Promise.all([configDir, dataDir, accountDir, launchersDir, membersDir, hikooHome].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([configDir, dataDir, cleanDir, accountDir, launchersDir, membersDir, hikooHome].map(dir => mkdir(dir, { recursive: true })));
   await Promise.all([writeFile(auth, "old"), writeFile(vaultJson, "vault-json"), writeFile(vaultKey, "vault-key")]);
 
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   Object.defineProperty(process, "platform", { value: "linux" });
   let scope;
   try {
-    scope = await prepareWorkspaceSandbox(root, { repos: [] }, "backend", undefined,
-      { accountDir, accountWritableFiles: ["auth.json"], configDir, dataDir, stateDir: shallowTarget, cacheDir: missingProfile },
+    scope = await prepareWorkspaceSandbox(root, { repos: [] }, "backend", cleanDir,
+      { accountDir, accountWritableFiles: ["auth.json"], configDir, dataDir, stateDir: memberParent, cacheDir: missingProfile },
       hikooHome, privateRoot, "cli", false, false, undefined, { ephemeralTemp: true });
     t.after(() => scope!.release?.());
   } finally {
     Object.defineProperty(process, "platform", platform);
   }
   assert.ok(scope.fileBoundary);
-  assert.deepEqual(scope.fileBoundary.reopenedRoots, [configDir, dataDir]);
+  assert.deepEqual(scope.fileBoundary.reopenedRoots, [cleanDir, configDir, dataDir]);
 
   const { args } = await prepareLinuxSandbox({
     bwrap: "bwrap", directory: base, boundary: scope.fileBoundary, allowedPorts: [],
@@ -998,6 +1036,7 @@ test("Linux bubblewrap reopens trusted session profile directories after host de
   };
   const hostRoBind = findPair("--ro-bind-try", hostRoot);
   const dotHikooRoBind = findPair("--ro-bind-try", dotHikoo);
+  const cleanReopenBind = findLastPair("--bind", cleanDir);
   const configReopenBind = findLastPair("--bind", configDir);
   const dataReopenBind = findLastPair("--bind", dataDir);
   const launchersRoBind = findPair("--ro-bind-try", launchersDir);
@@ -1008,8 +1047,10 @@ test("Linux bubblewrap reopens trusted session profile directories after host de
   assert.ok(hostRoBind >= 0 && dotHikooRoBind >= 0);
   assert.ok(configReopenBind > hostRoBind && launchersRoBind > configReopenBind && vaultJsonMask > configReopenBind && vaultKeyMask > configReopenBind);
   assert.ok(dataReopenBind > dotHikooRoBind && launchersRoBind > dataReopenBind && vaultJsonMask > dataReopenBind && vaultKeyMask > dataReopenBind);
+  assert.ok(cleanReopenBind > dotHikooRoBind && launchersRoBind > cleanReopenBind && vaultJsonMask > cleanReopenBind && vaultKeyMask > cleanReopenBind);
   assert.ok(authBind > hostRoBind && vaultJsonMask > authBind);
   assert.equal(findPair("--bind", accountDir), -1);
+  assert.equal(findLastPair("--bind", memberParent) > hostRoBind, false);
 });
 
 test("a third-party adapter declaration cannot mark the workspace write launcher effective", async t => {

@@ -17,14 +17,14 @@ function pathRegex(directory: string, suffix: string) {
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
 }
 
-function relativeDepth(parent: string, child: string, platform: NodeJS.Platform): number {
-  if (!isPathWithin(parent, child, platform)) return -1;
+function relativeSegments(parent: string, child: string, platform: NodeJS.Platform): string[] | undefined {
+  if (!isPathWithin(parent, child, platform)) return;
   const normalize = (value: string) => {
     const resolved = posix.resolve(value);
     return platform === "darwin" ? resolved.normalize("NFC").toLowerCase() : resolved;
   };
   const rel = posix.relative(normalize(parent), normalize(child));
-  return rel ? rel.split("/").filter(Boolean).length : 0;
+  return rel ? rel.split("/").filter(Boolean) : [];
 }
 
 async function engineDirectory(path: string): Promise<string | undefined> {
@@ -287,14 +287,21 @@ export async function prepareWorkspaceSandbox(
   const privateFiles = [...new Set([...secretFiles, ...secretAliases])];
   const credentials = controlled ? (await canonicalRules([join(userHome, ".ssh"), join(userHome, ".aws")].map(path => ({ path })))).map(({ path }) => path) : [];
   if (hostDenials.length) {
+    const memberAccountProfiles = join(privateDir, "account-profiles");
     const profileContainers = [...new Set([
       join(privateDir, "harness-accounts"),
-      join(privateDir, "account-profiles"),
       join(canonicalHome, "runtime", "account-profiles"),
       join(canonicalHome, "runtime", "gateway-profiles"),
+      join(canonicalHome, "runtime", "clean-profiles"),
       join(userHome, ".hikoo", "runtime", "account-profiles"),
       join(userHome, ".hikoo", "runtime", "gateway-profiles"),
+      join(userHome, ".hikoo", "runtime", "clean-profiles"),
     ])];
+    const isTrustedProfileDir = (dir: string) => {
+      const memberSegments = relativeSegments(memberAccountProfiles, dir, platform);
+      if (memberSegments && memberSegments.length >= 5 && memberSegments[1] === "members") return true;
+      return profileContainers.some(container => (relativeSegments(container, dir, platform)?.length ?? 0) >= 2);
+    };
     const forbiddenSubtrees = [
       memberDir,
       join(privateDir, "harness-launchers"),
@@ -305,8 +312,8 @@ export async function prepareWorkspaceSandbox(
     for (const candidate of new Set(engineRoots)) {
       const existing = await existingSandboxDirectory(candidate);
       if (!existing || isWorkspaceVolumeRoot(existing) || isPathWithin(existing, userHome, platform)) continue;
-      if (!hostDenials.some(denied => relativeDepth(denied, existing, platform) >= 1)) continue;
-      if (!profileContainers.some(container => relativeDepth(container, existing, platform) >= 2)) continue;
+      if (!hostDenials.some(denied => (relativeSegments(denied, existing, platform)?.length ?? 0) >= 1)) continue;
+      if (!isTrustedProfileDir(existing)) continue;
       if (forbiddenSubtrees.some(blocked => isPathWithin(blocked, existing, platform) || isPathWithin(existing, blocked, platform))) continue;
       reopenedRoots.add(existing);
     }
