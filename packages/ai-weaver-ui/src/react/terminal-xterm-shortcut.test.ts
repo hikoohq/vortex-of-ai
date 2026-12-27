@@ -99,5 +99,25 @@ describe("createXtermInstance quick-switch shortcut interception", () => {
     if (isMac) {
       assert.equal(handler(primaryEv), true);
     }
+
+    // M-02: host shortcut handled in xterm prevents default + stops propagation and is skipped when defaultPrevented
+    const { matchTerminalHostShortcut } = await import("../terminal/cli-workbench-model.js");
+    const hostActions: string[] = [];
+    const mountedWithHost = createXtermInstance({
+      host: {} as HTMLDivElement, fontSize: 13, theme: {}, getFontSize: () => 13, onFontSizeChange: () => {}, onData: () => {},
+      onHostShortcut: (action) => (hostActions.push(action), true),
+    });
+    const hostHandler = (mountedWithHost.term as unknown as { _customKeyHandler: (ev: KeyboardEvent) => boolean })._customKeyHandler;
+    let prevented = false;
+    let stopped = false;
+    const zoomEv = mkEv({
+      key: "Enter", code: "Enter", metaKey: true, altKey: true, keyCode: 13,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(hostHandler(zoomEv), false);
+    assert.deepEqual([hostActions, prevented, stopped], [["zoom"], true, true]);
+    assert.equal(matchTerminalHostShortcut({ ...zoomEv, defaultPrevented: true }), null);
+    assert.equal(matchTerminalHostShortcut({ ...zoomEv, defaultPrevented: false }), "zoom");
   });
 });

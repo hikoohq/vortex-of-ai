@@ -618,9 +618,13 @@ export type TerminalHostShortcutAction =
   | "focus-next";
 
 export function matchTerminalHostShortcut(
-  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code">,
+  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code"> & {
+    defaultPrevented?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
 ): TerminalHostShortcutAction | null {
-  if (event.type !== "keydown") return null;
+  if (event.type !== "keydown" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return null;
   const hasHostMod =
     (event.metaKey && event.altKey && !event.ctrlKey) ||
     (event.ctrlKey && event.altKey && !event.metaKey);

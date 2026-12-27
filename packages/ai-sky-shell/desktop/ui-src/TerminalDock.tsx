@@ -90,6 +90,38 @@ function clampBottomRatio(value: number): number {
   return Math.max(MIN_BOTTOM_RATIO, Math.min(MAX_BOTTOM_RATIO, value));
 }
 
+export function shouldTerminalDockDismissOnEscape(
+  event: Pick<
+    KeyboardEvent,
+    "key" | "defaultPrevented" | "isComposing" | "keyCode" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "target"
+  >,
+  shellEl: Pick<HTMLElement, "querySelector"> | null,
+  activeElement?: Element | null,
+): boolean {
+  if (
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey
+  ) {
+    return false;
+  }
+  if (shellEl?.querySelector('[role="alertdialog"], [role="dialog"]')) return false;
+  const target = event.target as { closest?: (selector: string) => unknown; parentElement?: Element | null } | null;
+  const targetEl =
+    typeof target?.closest === "function"
+      ? target
+      : target?.parentElement ?? activeElement ?? null;
+  if (typeof targetEl?.closest === "function" && targetEl.closest('.sp-term-slot[data-active="true"]')) {
+    return false;
+  }
+  return true;
+}
+
 function readStoredBottomRatio(): number {
   const raw = readStoredString(KEY_BOTTOM_RATIO);
   if (!raw) return DEFAULT_BOTTOM_RATIO;
@@ -633,19 +665,7 @@ export function TerminalDock({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey
-      ) {
-        return;
-      }
-      if (shellRef.current?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
+      if (!shouldTerminalDockDismissOnEscape(event, shellRef.current, document.activeElement)) return;
       event.preventDefault();
       event.stopPropagation();
       if (isOverlay) onRequestClose?.();

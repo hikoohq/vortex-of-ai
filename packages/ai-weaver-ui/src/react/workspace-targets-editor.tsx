@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import {
   hasAsciiWorkspaceSlug,
   resolveDefaultWorkspacesDir,
@@ -11,6 +11,7 @@ import {
 import { wct } from "../workspace-create-messages.js";
 import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button } from "./controls.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { formatVortexError } from "./errors.js";
 import {
   expandDirectoryTilde,
@@ -21,6 +22,9 @@ import {
 import { usePaperToast } from "./paper-toast.js";
 
 export type WorkspaceInspectedTarget = WorkspaceInspectTargetsResult["normalizedTargets"][number];
+
+/** Higher than WorkspaceSelect's inline quick-create card (`ESCAPE_PRIORITY_POPOVER - 1`) so Esc exits location editing first. */
+export const WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY = ESCAPE_PRIORITY_POPOVER;
 
 export interface WorkspaceTargetsInspectionState {
   loading: boolean;
@@ -389,6 +393,9 @@ export function WorkspaceTargetsEditor({
   const [editingStorage, setEditingStorage] = useState(false);
   const [storageDraft, setStorageDraft] = useState("");
   const [storageDraftError, setStorageDraftError] = useState<string | null>(null);
+  const changeStorageBtnRef = useRef<HTMLButtonElement | null>(null);
+  const storageEditRef = useRef<HTMLDivElement | null>(null);
+  const storageInputRef = useRef<HTMLInputElement | null>(null);
 
   const reqSeqRef = useRef(0);
   const lastResultRef = useRef<WorkspaceInspectTargetsResult | null>(null);
@@ -628,7 +635,7 @@ export function WorkspaceTargetsEditor({
     }
   };
 
-  const applyStorageParentDir = (rawDir: string) => {
+  const applyStorageParentDir = (rawDir: string, restoreFocus = false) => {
     const clean = rawDir.trim();
     const sameAsDefault =
       Boolean(clean) &&
@@ -637,7 +644,47 @@ export function WorkspaceTargetsEditor({
     onStorageParentDirChange(sameAsDefault ? "" : clean);
     setEditingStorage(false);
     setStorageDraftError(null);
+    if (restoreFocus) {
+      changeStorageBtnRef.current?.focus({ preventScroll: true });
+    }
   };
+
+  const cancelStorageEdit = useCallback(
+    (restoreFocus = false) => {
+      setEditingStorage(false);
+      setStorageDraft(customStorage);
+      setStorageDraftError(null);
+      if (restoreFocus) {
+        changeStorageBtnRef.current?.focus({ preventScroll: true });
+      }
+    },
+    [customStorage],
+  );
+
+  useEffect(() => {
+    if (isDirectSingleInPlace && editingStorage) {
+      setEditingStorage(false);
+      setStorageDraftError(null);
+    }
+  }, [isDirectSingleInPlace, editingStorage]);
+
+  useEffect(() => {
+    if (!editingStorage || isDirectSingleInPlace) return;
+    storageInputRef.current?.focus({ preventScroll: true });
+  }, [editingStorage, isDirectSingleInPlace]);
+
+  useEffect(() => {
+    if (!editingStorage || isDirectSingleInPlace) return;
+    return dialogStack.registerEscapeInterceptor(
+      () => storageEditRef.current,
+      () => {
+        if (disabled) return true;
+        cancelStorageEdit(true);
+        return true;
+      },
+      WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
+    );
+  }, [editingStorage, isDirectSingleInPlace, disabled, cancelStorageEdit]);
 
   const handleChooseStorageParent = async () => {
     if (disabled) return;
@@ -660,7 +707,7 @@ export function WorkspaceTargetsEditor({
   const handleApplyStorageDraft = () => {
     const trimmed = expandDirectoryTilde(normalizePastedDirectoryPath(storageDraft), homeDir, true, platform).trim();
     if (!trimmed) {
-      applyStorageParentDir("");
+      applyStorageParentDir("", true);
       return;
     }
     const formatErr = validateDirectoryPathFormat(trimmed, homeDir, platform);
@@ -670,7 +717,7 @@ export function WorkspaceTargetsEditor({
       focusFormField(`${fieldId}-storage`);
       return;
     }
-    applyStorageParentDir(trimmed);
+    applyStorageParentDir(trimmed, true);
   };
 
   const handleQuickSwitchStorage = (targetDir: string) => {
@@ -1157,6 +1204,7 @@ export function WorkspaceTargetsEditor({
               </code>
               <span className="sp-wstargets-storage-actions">
                 <button
+                  ref={changeStorageBtnRef}
                   type="button"
                   className="sp-wstargets-link-btn"
                   disabled={disabled}
@@ -1181,8 +1229,9 @@ export function WorkspaceTargetsEditor({
 
             {editingStorage && (
               <>
-                <div className="sp-wstargets-storage-edit">
+                <div ref={storageEditRef} className="sp-wstargets-storage-edit">
                   <input
+                    ref={storageInputRef}
                     id={`${fieldId}-storage`}
                     type="text"
                     className="sp-input sp-input--mono sp-wstargets-storage-input"
@@ -1205,8 +1254,7 @@ export function WorkspaceTargetsEditor({
                       } else if (e.key === "Escape") {
                         e.preventDefault();
                         e.stopPropagation();
-                        setEditingStorage(false);
-                        setStorageDraftError(null);
+                        cancelStorageEdit(true);
                       }
                     }}
                   />
@@ -1217,10 +1265,7 @@ export function WorkspaceTargetsEditor({
                     size="small"
                     variant="quiet"
                     disabled={disabled}
-                    onClick={() => {
-                      setEditingStorage(false);
-                      setStorageDraftError(null);
-                    }}
+                    onClick={() => cancelStorageEdit(true)}
                   >
                     {wct("targets.storage.cancelBtn")}
                   </Button>

@@ -15,6 +15,7 @@ import {
   TagBookmarkBar,
   buildTagBookmarkOptions,
   partitionBookmarkTags,
+  shouldCommitTagBookmarkKey,
   toggleBookmarkTagSelection,
 } from "./tag-bookmark-bar.js";
 
@@ -125,5 +126,11 @@ describe("TagBookmarkBar helpers", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("M-08: skips IME composing and keyCode 229 Enter before committing a tag bookmark", () => {
+    assert.equal(shouldCommitTagBookmarkKey({ key: "Enter", isComposing: true, keyCode: 13 }), false);
+    assert.equal(shouldCommitTagBookmarkKey({ key: "Enter", isComposing: false, keyCode: 229 }), false);
+    assert.equal(shouldCommitTagBookmarkKey({ key: "Enter", isComposing: false, keyCode: 13 }), true);
   });
 });
