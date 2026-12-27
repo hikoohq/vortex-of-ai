@@ -487,7 +487,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.state.unsupported": { "zh-CN": "不支持", en: "Unsupported" },
   "shared.harnessAccounts.signIn": { "zh-CN": "登录", en: "Sign In" },
   "shared.harnessAccounts.reSignIn": { "zh-CN": "重新登录", en: "Re-sign In" },
-  "shared.harnessAccounts.viewPendingSignIn": { "zh-CN": "查看登录", en: "View Sign-In" },
   "shared.harnessAccounts.signOut": { "zh-CN": "退出登录", en: "Sign Out" },
   "shared.harnessAccounts.rename": { "zh-CN": "改名", en: "Rename" },
   "shared.harnessAccounts.delete": { "zh-CN": "删除", en: "Delete" },
@@ -545,16 +544,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     en: "Your previous sign-in stays active until this new authorization finishes; cancelling or failing leaves it intact.",
   },
   "shared.harnessAccounts.reloginStillPending": {
-    "zh-CN": "当前仍为原有登录状态，尚未收到本次新授权；请在浏览器或客户端完成授权后再刷新，或取消本次登录。",
-    en: "Still using the previous sign-in — no new authorization detected yet. Complete sign-in in your browser or client and refresh again, or cancel.",
-  },
-  "shared.harnessAccounts.checkedOneReloginPending": {
-    "zh-CN": "「{label}」原有登录仍有效，本次重新登录授权仍在进行中。",
-    en: "“{label}” still has its previous sign-in; re-login authorization is still in progress.",
-  },
-  "shared.harnessAccounts.checkedReloginPending": {
-    "zh-CN": "原有登录仍有效，本次重新登录授权仍在进行中。",
-    en: "Previous sign-in is still active; re-login authorization is still in progress.",
+    "zh-CN": "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
+    en: "Previous sign-in is still active; re-login is still in progress in your browser or client.",
   },
   "shared.harnessAccounts.cancelAuth": { "zh-CN": "取消登录", en: "Cancel Sign-In" },
   "shared.harnessAccounts.cancelFailed": {

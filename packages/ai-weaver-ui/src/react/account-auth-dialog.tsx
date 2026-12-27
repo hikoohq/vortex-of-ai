@@ -220,18 +220,14 @@ export function formatAccountStatusRefresh(
     };
   }
   if (res.pendingFlow && res.state === "logged-in") {
+    const base = tr(
+      "shared.harnessAccounts.reloginStillPending",
+      "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
+    );
+    const isZh = i18n.get().toLowerCase().startsWith("zh");
     return {
       isError: false,
-      text: accountLabel
-        ? tr(
-            "shared.harnessAccounts.checkedOneReloginPending",
-            "「{label}」原有登录仍有效，本次重新登录授权仍在进行中。",
-            { label: accountLabel },
-          )
-        : tr(
-            "shared.harnessAccounts.checkedReloginPending",
-            "原有登录仍有效，本次重新登录授权仍在进行中。",
-          ),
+      text: accountLabel ? (isZh ? `「${accountLabel}」${base}` : `${accountLabel}: ${base}`) : base,
     };
   }
   const meta = harnessAccountStateMeta(res.state, Boolean(res.pendingFlow));
@@ -256,7 +252,7 @@ export type AuthStatusRefreshOutcome =
 
 export function resolveAuthStatusRefreshOutcome(
   status: Pick<HarnessAccountAuthStatusResult, "state" | "reason" | "accountLabel" | "pendingFlow">,
-  ctx: { startedFromLoggedIn: boolean; flowKind?: HarnessAuthFlowKind },
+  ctx: { flowKind?: HarnessAuthFlowKind },
 ): AuthStatusRefreshOutcome {
   if (status.pendingFlow) {
     return {
@@ -841,7 +837,6 @@ export function AccountAuthDialog({
         return;
       }
       const outcome = resolveAuthStatusRefreshOutcome(status, {
-        startedFromLoggedIn: startedFromLoggedInRef.current,
         flowKind: flow?.kind,
       });
       if (outcome.kind === "still-pending") {
@@ -858,7 +853,7 @@ export function AccountAuthDialog({
             tone: "info",
             text: tr(
               "shared.harnessAccounts.reloginStillPending",
-              "当前仍为原有登录状态，尚未收到本次新授权；请在浏览器或客户端完成授权后再刷新，或取消本次登录。",
+              "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
             ),
           });
         }

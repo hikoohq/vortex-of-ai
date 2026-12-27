@@ -386,13 +386,13 @@ describe("W10-35 & W10-33 pure auth state and MCP error formatting", () => {
     const pending = { flowId: "flow-re-1", kind: "browser" as const, startedAt: "2026-12-27T12:00:00Z" };
     const pendingRefresh = resolveAuthStatusRefreshOutcome(
       { state: "logged-in", pendingFlow: pending },
-      { startedFromLoggedIn: true, flowKind: "browser" },
+      { flowKind: "browser" },
     );
     assert.equal(pendingRefresh.kind, "still-pending");
     assert.equal(
       resolveAuthStatusRefreshOutcome(
         { state: "logged-in" },
-        { startedFromLoggedIn: true, flowKind: "browser" },
+        { flowKind: "browser" },
       ).kind,
       "logged-in",
     );
