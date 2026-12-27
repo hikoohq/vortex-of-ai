@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
@@ -745,6 +745,68 @@ test("automatic expiry alone never replaces a quota reading or survives loss of 
   assert.deepEqual([current?.remaining, current?.checkedAt, current?.subscriptionExpiresAt], [5, checkedAt, subscriptionExpiresAt]);
   reading = null;
   assert.deepEqual(await refresh(), original);
+});
+
+test("cached automatic dates verify the current profile on list, get and manual clear", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const profile = join(cleanProfilesPath(f.home), f.adapter.targetId, "local");
+  await mkdir(profile, { recursive: true });
+  await writeResource(f.home, "harness", "local", { targetId: f.adapter.targetId, entryPath: f.entryPath, nativeExtensions: false });
+  let accountFingerprint = "a".repeat(16);
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => ({
+    accountFingerprint, state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionExpiresAt,
+  }) });
+  await f.confirm();
+  const seed = async () => assert.equal((await f.core<QuotaGetResult>("quota.refresh", ref)).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  await seed();
+  accountFingerprint = "b".repeat(16);
+  assert.deepEqual(await f.core("quota.list", { scope: ref.scope }), { items: [] });
+  await seed();
+  await f.core("quota.subscription.set", { ...ref, value: { date: "2027-01-31", renewalMode: "once" } });
+  accountFingerprint = "c".repeat(16);
+  assert.deepEqual(await f.core("quota.subscription.set", { ...ref, value: null }), { snapshot: null });
+  await seed();
+  await rename(profile, profile + "-moved");
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: null });
+});
+
+test("same-account claim loss on a cached read preserves the measured quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  let valid = true;
+  Object.assign(f.adapter, {
+    readAccountFingerprint: async (opts?: { expectedSubscriptionExpiresAt?: string }) =>
+      !valid && opts?.expectedSubscriptionExpiresAt === subscriptionExpiresAt ? null : accountFingerprint,
+    readQuotaOffline: async () => ({ state: "ok", source: "adapter-query", remaining: 5, checkedAt, accountFingerprint, subscriptionExpiresAt, planLabel: "Plus" }),
+  });
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  valid = false;
+  const { subscriptionExpiresAt: expiry, planLabel, ...reading } = snapshot!;
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: reading });
+});
+
+test("account switch marks only manual invalidation events for the native mirror and its buckets", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "once" };
+  let accountFingerprint = "a".repeat(16);
+  const reading = { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 5,
+    accountFingerprint, planLabel: "Plus", subscriptionExpiresAt: "2027-02-01T00:00:00.000Z" } as const;
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  await f.core("quota.refresh", ref);
+  f.resources["quota"].record("harness", "local", { ...reading, bucket: "spark" });
+  await f.core("quota.subscription.set", { ...ref, value });
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  accountFingerprint = "b".repeat(16);
+  const manual = { state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionOverride: value };
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: { ...ref, ...manual } });
+  const mirror = { scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) };
+  assert.deepEqual(events, [{}, { bucket: "spark" }].flatMap(bucket => [ref, mirror].map(subject => ({
+    ...subject, ...bucket, snapshot: { ...subject, ...bucket, ...manual, observationInvalidated: true },
+  }))));
 });
 
 test("quota RPC reads active native sessions and stays cold without a profile", async t => {

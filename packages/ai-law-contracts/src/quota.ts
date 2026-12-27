@@ -206,6 +206,8 @@ export interface UnifiedQuotaSnapshot extends QuotaMetadata {
   scope: QuotaScopeKind;
   scopeId: string;
   bucket?: string;
+  /** core.quota.changed only. Discard the old reading and retain the manual override. */
+  observationInvalidated?: true;
   state: QuotaState;
   windows?: QuotaWindow[];
   remaining?: number;
@@ -217,7 +219,7 @@ export interface UnifiedQuotaSnapshot extends QuotaMetadata {
   message?: string;
 }
 
-export type HarnessQuotaUpdate = Omit<UnifiedQuotaSnapshot, "scope" | "scopeId"> & {
+export type HarnessQuotaUpdate = Omit<UnifiedQuotaSnapshot, "scope" | "scopeId" | "observationInvalidated"> & {
   servedModel?: string;
   /** Partial report for a window bucket. Null identifies the shared windows. */
   updatedWindowBucket?: string | null;

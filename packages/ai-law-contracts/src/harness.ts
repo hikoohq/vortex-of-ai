@@ -929,7 +929,11 @@ export interface HarnessAdapter {
   discoverNativeAssets?(options: HarnessDiscoverNativeAssetsOptions): Promise<HarnessNativeAssets>;
   readUsage?(options?: HarnessReadUsageOptions): Promise<HarnessUsageReadResult>;
   readQuotaOffline?(options?: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate | null>;
-  readAccountFingerprint?(options?: { environment?: HarnessEnvironmentSpec }): Promise<string | null>;
+  readAccountFingerprint?(options?: {
+    environment?: HarnessEnvironmentSpec;
+    /** When reusing a cached expiry, return null if the profile no longer has that claim. */
+    expectedSubscriptionExpiresAt?: string;
+  }): Promise<string | null>;
   configureGateway?(options: HarnessConfigureGatewayOptions): Promise<HarnessConfigureGatewayResult>;
   listModels?(options: HarnessListModelsOptions): Promise<HarnessListModelsResult>;
   /**

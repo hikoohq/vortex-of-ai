@@ -381,7 +381,7 @@ export class OpenResources {
     this.subscriptions = new QuotaSubscriptions(privateRoot);
     this.emitQuota = services.quota?.emit;
     this.quota = new QuotaStore(home, privateRoot, event => {
-      this.publishQuota(event);
+      this.publishQuota(event, event.snapshot === null);
       if (event.snapshot && event.snapshot.checkedAt !== UNOBSERVED_QUOTA_AT) void this.notifications.quota(event.snapshot)
         .catch(error => console.error("[throne:daemon] Could not update notifications:", error));
     }, undefined, (scope, scopeId, bucket) => {
@@ -1184,8 +1184,9 @@ export class OpenResources {
         await this.quota.setActiveFingerprint(scope, scopeId, null);
         return null;
       }
-      // Drain queued session events first. A date alone needs no adapter probe.
-      if (cached && !this.quota.getObservation(scope, scopeId, cached.bucket) &&
+      // Pure manual overrides live outside the store. Automatic dates are bound to a profile.
+      const previous = cached && this.quota.get(scope, scopeId, cached.bucket);
+      if (cached && !previous &&
           !this.quotaAutoBackoff.has(quotaScopeKey({ scope, id: scopeId, bucket: cached.bucket })))
         return this.quota.getActiveFingerprint(scope, scopeId);
       if (!adapter) return undefined;
@@ -1199,8 +1200,18 @@ export class OpenResources {
         : isolated ? await existingQuotaProfile(this.home, join(cleanProfilesPath(this.home), adapter.targetId, scopeId)) : undefined;
       let fingerprint: string | null = null;
       if (!isolated || configDir) {
-        try { fingerprint = await adapter.readAccountFingerprint(configDir ? { environment: { configDir } } : undefined); }
-        catch { return null; }
+        const options = configDir ? { environment: { configDir } } : undefined;
+        const expectedSubscriptionExpiresAt = previous?.accountFingerprint && previous.subscriptionExpiresAt;
+        try {
+          fingerprint = await adapter.readAccountFingerprint(expectedSubscriptionExpiresAt ? { ...options, expectedSubscriptionExpiresAt } : options);
+          if (expectedSubscriptionExpiresAt && fingerprint === null && valid()) {
+            // A missing claim alone does not invalidate the account's measured quota.
+            fingerprint = await adapter.readAccountFingerprint(options);
+            if (valid() && fingerprint === previous.accountFingerprint &&
+                this.quota.get(scope, scopeId, previous.bucket)?.subscriptionExpiresAt === expectedSubscriptionExpiresAt)
+              this.quota.clearSubscription(scope, scopeId, previous.bucket);
+          }
+        } catch { return null; }
       }
       if (!valid()) return null;
       const expected = isValidAccountFingerprint(fingerprint) ? fingerprint : null;
@@ -1232,8 +1243,9 @@ export class OpenResources {
       { scope, scopeId, ...(bucket && { bucket }), state: "unknown", source: "adapter-query", checkedAt: UNOBSERVED_QUOTA_AT, subscriptionOverride };
   }
 
-  private publishQuota({ scope, scopeId, snapshot, bucket }: QuotaChangedEvent) {
-    const view = this.subscriptionView(scope, scopeId, snapshot, bucket);
+  private publishQuota({ scope, scopeId, snapshot, bucket }: QuotaChangedEvent, invalidated = false) {
+    const projected = this.subscriptionView(scope, scopeId, snapshot, bucket);
+    const view = invalidated && projected ? { ...projected, observationInvalidated: true as const } : projected;
     this.emitQuota?.({ scope, scopeId, ...(bucket && { bucket }), snapshot: view });
     const nativeId = scope === "harness" && (!bucket || !snapshot) && this.nativeQuotaMirrors.get(scopeId);
     if (nativeId) this.emitQuota?.({ scope: "account", scopeId: nativeId, ...(bucket && { bucket }),
@@ -1272,7 +1284,7 @@ export class OpenResources {
     }
     const mirror = primary();
     const target = mirror ? { scope: "harness" as const, scopeId: mirror } : { scope, scopeId };
-    const rows = this.quota.list({ scope: target.scope }).filter(item => item.scopeId === target.scopeId);
+    const rows = await this.verifiedQuotaRows(target.scope, target.scopeId);
     const base = rows.find(item => !item.bucket);
     const snapshot = this.publishQuota({ ...target, snapshot: base ?? null });
     for (const item of rows) if (item.bucket) this.publishQuota({ ...target, bucket: item.bucket, snapshot: item });
@@ -1292,19 +1304,26 @@ export class OpenResources {
     return snapshot && projectQuotaScope(snapshot, scope, scopeId);
   }
 
-  private async storedQuotas(scope?: StoredQuotaScope): Promise<UnifiedQuotaSnapshot[]> {
+  private async verifiedQuotaRows(scope?: StoredQuotaScope, scopeId?: string) {
     const verified = new Map<string, ReturnType<OpenResources["syncQuotaFingerprint"]>>();
     const result = await Promise.all(this.quota.list({ scope }).map(async item => {
-      if (item.scope === "gateway") return null;
-      if (item.checkedAt === UNOBSERVED_QUOTA_AT) return await this.subscriptionSubject(item.scope, item.scopeId) ? item : null;
+      if (item.scope === "gateway" || (scopeId && item.scopeId !== scopeId)) return null;
+      if (item.checkedAt === UNOBSERVED_QUOTA_AT && !await this.subscriptionSubject(item.scope, item.scopeId)) return null;
       const id = quotaScopeKey({ scope: item.scope, id: item.scopeId });
-      const fingerprint = verified.get(id) ?? this.syncQuotaFingerprint(item.scope, item.scopeId);
+      // A plain fingerprint check for another bucket cannot verify this bucket's claim.
+      const shared = item.accountFingerprint && item.subscriptionExpiresAt ? undefined : verified.get(id);
+      const fingerprint = shared ?? this.syncQuotaFingerprint(item.scope, item.scopeId, { cached: item });
       verified.set(id, fingerprint);
       const expected = await fingerprint;
       const snapshot = this.quota.get(item.scope, item.scopeId, item.bucket);
       return snapshot?.accountFingerprint === expected ? snapshot : null;
     }));
-    const items = result.flatMap(row => row ? this.subscriptionView(row.scope, row.scopeId, row) ?? [] : []);
+    return result.filter(row => row !== null);
+  }
+
+  private async storedQuotas(scope?: StoredQuotaScope): Promise<UnifiedQuotaSnapshot[]> {
+    const result = await this.verifiedQuotaRows(scope);
+    const items = result.flatMap(row => this.subscriptionView(row.scope, row.scopeId, row) ?? []);
     for (const kind of scope ? [scope] : storedQuotaScope.options) {
       for (const { scopeId } of this.subscriptions.list(kind)) {
         if (items.some(item => item.scope === kind && item.scopeId === scopeId) || !await this.subscriptionSubject(kind, scopeId)) continue;
