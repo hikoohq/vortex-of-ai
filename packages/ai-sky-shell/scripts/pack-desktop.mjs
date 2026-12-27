@@ -3,13 +3,13 @@ import { isValidPluginId } from "@hikoo-core/ai-law-contracts";
 import { createPublicKey } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
-import { resolveWindowsPtyHelperArtifact } from "../../ai-throne-runtime/scripts/build-pty-helper.mjs";
+import { resolveLinuxPtyHelperArtifact, resolveWindowsPtyHelperArtifact } from "../../ai-throne-runtime/scripts/build-pty-helper.mjs";
 import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
 import { packMacosArtifacts } from "../../../scripts/release/sign-and-pack-release.mjs";
 
@@ -64,8 +64,13 @@ const root = fileURLToPath(new URL("../", import.meta.url)),
   workspace = resolve(root, "../..");
 const out = resolve(values.out ?? join(workspace, "out"));
 const platform = values.platform ?? process.platform;
+const arch = values.arch ?? process.arch;
+const requireHelper = !values.unsigned || values["require-pty-helper"];
 const windowsPtyHelper = platform === "win32" ? resolveWindowsPtyHelperArtifact(
-  values["win-pty-helper"] ?? process.env.HIKOO_WIN_PTY_HELPER, !values.unsigned || values["require-pty-helper"],
+  values["win-pty-helper"] ?? process.env.HIKOO_WIN_PTY_HELPER, requireHelper,
+) : undefined;
+const linuxPtyHelper = platform === "linux" ? resolveLinuxPtyHelperArtifact(
+  process.env.HIKOO_LINUX_PTY_HELPER, requireHelper, arch,
 ) : undefined;
 if ((values.dmg || values.zip) && (platform !== "darwin" || process.platform !== "darwin"))
   throw Error("DMG and ZIP outputs require a macOS build host and target.");
@@ -131,6 +136,16 @@ try {
     await rm(join(runtimeDist, "hikoo-pty-helper"), { force: true });
   } else {
     await rm(join(runtimeDist, "hikoo-pty-helper.exe"), { force: true });
+    if (platform === "linux") {
+      const stagedHelper = join(runtimeDist, "hikoo-pty-helper");
+      // Unlink the deployed host binary before copying, even when it is a hard link.
+      await rm(stagedHelper, { force: true });
+      if (linuxPtyHelper) {
+        await copyFile(linuxPtyHelper, stagedHelper);
+        await chmod(stagedHelper, 0o755);
+        resolveLinuxPtyHelperArtifact(stagedHelper, true, arch);
+      }
+    }
   }
   const ptyHelper = values.unsigned && platform === "darwin" ? join(temp, "hikoo-pty-helper") : undefined;
   if (ptyHelper) await rename(join(runtime, "dist", "hikoo-pty-helper"), ptyHelper);
@@ -275,7 +290,7 @@ try {
     electronVersion: version,
     electronZipDir: values["electron-zip-dir"] ? resolve(values["electron-zip-dir"]) : undefined,
     platform,
-    arch: values.arch ?? process.arch,
+    arch,
     extraResource,
     icon: iconPath,
     // ASAR matches basenames for patterns without a slash, including under hidden staging directories.

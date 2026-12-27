@@ -64,6 +64,15 @@ export function isStrictSemver(value) {
   return Boolean(parseSemver(value));
 }
 
+export function resolveReleaseChannel(version, requested) {
+  const parsed = parseSemver(version);
+  if (!parsed) throw new Error("Release version must be strict SemVer.");
+  const channel = requested === undefined ? (parsed[4] ? "beta" : "stable") : requested;
+  if (channel !== "stable" && channel !== "beta") throw new Error("channel must be stable or beta.");
+  if (parsed[4] && channel === "stable") throw new Error("Prerelease versions cannot be published to the stable channel.");
+  return channel;
+}
+
 export function compareSemver(left, right) {
   const a = parseSemver(left), b = parseSemver(right);
   if (!a || !b) throw new Error("Both versions must be strict SemVer.");

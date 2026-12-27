@@ -9,7 +9,7 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildReleasesLatestDoc, validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
-import { APPS, ARTIFACT_FILENAME_RE, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, compareSemver, isStrictSemver, releaseRepoForApp, RELEASE_TARGETS, SHA40_RE, SHA256_RE, validatePinsDoc } from "./release-catalog.mjs";
+import { APPS, ARTIFACT_FILENAME_RE, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, compareSemver, isStrictSemver, releaseRepoForApp, RELEASE_TARGETS, resolveReleaseChannel, SHA40_RE, SHA256_RE, validatePinsDoc } from "./release-catalog.mjs";
 
 const FORMAT_PRIORITY = {
   macos: ["dmg", "zip"],
@@ -172,7 +172,7 @@ export async function verifyReleaseDir(
 export function buildReleasePayloads(verifiedList, options) {
   assertUniqueReleaseTargets(verifiedList);
   const {
-    channel = "stable",
+    channel,
     tag,
     githubRepo,
     downloadBaseUrl,
@@ -213,7 +213,7 @@ export function buildReleasePayloads(verifiedList, options) {
     }
     const payload = {
       app_code: entry.appCode,
-      channel,
+      channel: resolveReleaseChannel(entry.version, channel),
       version: entry.version,
       os: entry.os,
       arch: entry.arch,
@@ -311,21 +311,30 @@ async function registerReleases(payloads, { origin, internalSecret }) {
       os: payload.os,
       arch: payload.arch,
     });
-    const verify = await httpJson(`${origin}/api/releases/latest?${query.toString()}`);
-    const remoteArtifacts = verify.body?.artifacts;
+    const historical = payload.set_latest === false;
+    if (historical && (!pub.body?.id || pub.body.version !== payload.version || pub.body.is_latest !== false)) {
+      throw new Error(`Post-publish verification failed for ${target}: invalid historical release receipt.`);
+    }
+    const verify = await httpJson(`${origin}/api/releases${historical ? "" : "/latest"}?${query}`);
+    const remote = historical
+      ? Array.isArray(verify.body?.releases) && verify.body.releases.find(row => row?.id === pub.body.id)
+      : verify.body;
+    const remoteArtifacts = remote?.artifacts;
     const artifactsMatch = !Array.isArray(remoteArtifacts) || !Array.isArray(payload.artifacts) ||
       (remoteArtifacts.length === payload.artifacts.length && payload.artifacts.every(artifact => remoteArtifacts.some(remote =>
         remote?.format === artifact.format && remote.sha256 === artifact.sha256 && (!artifact.signature || remote.signature === artifact.signature))));
     if (
       verify.status !== 200 ||
-      !verify.body ||
-      verify.body.sha256 !== payload.sha256 ||
-      verify.body.version !== payload.version ||
-      (payload.signature && verify.body.signature !== payload.signature) ||
+      !remote ||
+      (historical && (remote.is_latest !== false || remote.app_code !== payload.app_code ||
+        remote.channel !== payload.channel || remote.os !== payload.os || remote.arch !== payload.arch)) ||
+      remote.sha256 !== payload.sha256 ||
+      remote.version !== payload.version ||
+      (payload.signature && remote.signature !== payload.signature) ||
       !artifactsMatch
     ) {
       throw new Error(
-        `Post-publish verification failed for ${target}: HTTP ${verify.status} ${JSON.stringify(verify.body)}`,
+        `Post-publish verification failed for ${target}: HTTP ${verify.status} ${JSON.stringify(remote)}`,
       );
     }
     results.push({ target: `${payload.app_code}/${payload.channel}/${payload.os}/${payload.arch}`, id: pub.body.id, version: payload.version, sha256: payload.sha256, ...(payload.signature ? { signed: true } : {}) });
@@ -527,7 +536,7 @@ async function main() {
   const { values } = parseArgs({
     options: {
       "release-dir": { type: "string", multiple: true },
-      channel: { type: "string", default: "stable" },
+      channel: { type: "string" },
       tag: { type: "string" },
       "github-repo": { type: "string" },
       "download-base-url": { type: "string" },
@@ -555,8 +564,6 @@ async function main() {
 
   const releaseDirs = values["release-dir"] ?? [];
   if (!releaseDirs.length) throw new Error("Pass at least one --release-dir produced by assemble-release.mjs.");
-  const channel = values.channel;
-  if (channel !== "stable" && channel !== "beta") throw new Error("channel must be stable or beta.");
   const target = values["github-target"];
   if (target && !SHA40_RE.test(target)) throw new Error("--github-target must be a full commit SHA.");
   const verifyTag = values["verify-tag"];
@@ -595,6 +602,7 @@ async function main() {
   assertUniqueAssetNames(verified.flatMap(({ artifacts }) => artifacts.map(({ filename }) => filename)));
 
   const tag = values.tag?.trim() || `v${verified[0].version}`;
+  const channel = resolveReleaseChannel(verified[0].version, values.channel);
   const payloads = buildReleasePayloads(verified, {
     channel,
     tag,
