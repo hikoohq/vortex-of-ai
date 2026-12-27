@@ -794,6 +794,15 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.workspace.showArchived": { "zh-CN": "显示已归档 ({count})", en: "Show archived ({count})" },
   "shared.workspace.tags": { "zh-CN": "按标签筛选", en: "Filter by tag" },
   "shared.workspace.tagsPlaceholder": { "zh-CN": "输入或选择标签（如 主力、前端）…", en: "Type or pick tags (e.g. primary, frontend)…" },
+  "shared.workspace.archivedDisabledHint": {
+    "zh-CN": "已归档工作区不可直接选用，请先在「工作区」恢复。",
+    en: "Archived workspaces cannot be selected directly — unarchive in Workspaces first.",
+  },
+  "shared.workspace.errArchivedConfirmRequired": {
+    "zh-CN": "该目录对应的工作区已归档，请点击上方「取消归档并选用」恢复后再提交。",
+    en: "This folder belongs to an archived workspace. Click “Unarchive & Use” above to restore it first.",
+  },
+  "shared.workspace.unarchiveAndSelect": { "zh-CN": "恢复并选用", en: "Restore & Select" },
   "shared.workspace.unarchiveAndUse": { "zh-CN": "取消归档并选用", en: "Unarchive & Use" },
   "shared.workspace.useDefaultDir": { "zh-CN": "使用默认目录", en: "Use default folder" },
   "shared.historian.appendTarget": { "zh-CN": "选择追加目标笔记", en: "Select target note to append" },

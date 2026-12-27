@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
@@ -15,6 +15,7 @@ import { tr } from "../i18n.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { extractVortexErrorCode, formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
@@ -29,6 +30,24 @@ import { formatQuotaWindowLabel } from "./quota-window-labels.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 
 export type NotificationFilterCategory = "all" | NotificationCategory;
+
+/** Priority above `ESCAPE_PRIORITY_POPOVER` so 1st Escape cancels restart confirm before outer overlay closes. */
+export const NOTIFICATION_CONFIRM_ESCAPE_PRIORITY = ESCAPE_PRIORITY_POPOVER + 1;
+
+export function resolveNotificationConfirmAfterVisibility(
+  confirmKey: string | null,
+  visible: boolean,
+): string | null {
+  return visible ? confirmKey : null;
+}
+
+export function resolveNotificationEscapeAction(params: {
+  confirmKey: string | null;
+  busyKey: string | null;
+}): "clear-confirm" | "absorb-busy" | "close-panel" {
+  if (!params.confirmKey) return "close-panel";
+  return params.busyKey ? "absorb-busy" : "clear-confirm";
+}
 
 const EMPTY_NOTIFICATION_SNAPSHOT: NotificationCenterSnapshot = Object.freeze({
   items: [],
@@ -350,6 +369,11 @@ export function NotificationCenterPanel({
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [quickRestartOpen, setQuickRestartOpen] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const busyKeyRef = useRef<string | null>(null);
+  busyKeyRef.current = busyKey;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const setGlobalError = useCallback(
     (msg: string) => {
       if (msg) toast.push({ tone: "error", text: msg });
@@ -448,19 +472,37 @@ export function NotificationCenterPanel({
   });
 
   useEffect(() => {
+    if (!visible) setConfirmKey((prev) => resolveNotificationConfirmAfterVisibility(prev, false));
+  }, [visible]);
+
+  // Register inline restart confirmation Escape cancellation ahead of outer overlay close
+  // (`useOverlayFocusAndEscape` uses `ESCAPE_PRIORITY_POPOVER` in capture phase via `dialogStack`).
+  useLayoutEffect(() => {
+    if (!visible || !confirmKey) return;
+    return dialogStack.registerEscapeInterceptor(
+      () => panelRef.current,
+      () => {
+        if (resolveNotificationEscapeAction({ confirmKey, busyKey: busyKeyRef.current }) === "clear-confirm") {
+          setConfirmKey(null);
+        }
+        return true;
+      },
+      NOTIFICATION_CONFIRM_ESCAPE_PRIORITY,
+    );
+  }, [visible, confirmKey]);
+
+  // Standalone fallback Escape close when not wrapped by `useOverlayFocusAndEscape`.
+  useLayoutEffect(() => {
     if (!visible || !onClose) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-      event.preventDefault();
-      if (confirmKey) {
-        setConfirmKey(null);
-        return;
-      }
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, onClose, confirmKey]);
+    return dialogStack.registerEscapeInterceptor(
+      () => panelRef.current,
+      () => {
+        onCloseRef.current?.();
+        return true;
+      },
+      ESCAPE_PRIORITY_POPOVER - 1,
+    );
+  }, [visible, Boolean(onClose)]);
 
   const activeItems = useMemo(
     () => snapshot.items.filter((item) => !item.dismissed),
@@ -624,6 +666,7 @@ export function NotificationCenterPanel({
 
   return (
     <section
+      ref={panelRef}
       className="sp-nc-root"
       role="dialog"
       aria-label={tr("shared.notifications.title", "消息中心")}
@@ -902,7 +945,14 @@ export function NotificationCenterPanel({
             type="button"
             className="sp-nc-quick-toggle"
             aria-expanded={quickRestartOpen}
-            onClick={() => setQuickRestartOpen((prev) => !prev)}
+            onClick={() =>
+              setQuickRestartOpen((prev) => {
+                if (prev) {
+                  setConfirmKey((key) => (key?.startsWith("target:") ? null : key));
+                }
+                return !prev;
+              })
+            }
           >
             <span className="sp-nc-quick-label">
               {tr("shared.notifications.quickRestartTitle", "快速重启外部桌面端")}
