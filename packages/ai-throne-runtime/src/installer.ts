@@ -751,6 +751,12 @@ export class PluginInstaller {
         throw invalidArgument("Invalid JavaScript module entry.");
       await access(f, constants.R_OK);
     }
+    if (m.ui) {
+      const page = await realpath(resolve(dir, m.ui.entry));
+      if (!isPathWithin(await realpath(dir), page) || !(await lstat(page)).isFile())
+        throw invalidArgument("Invalid plugin UI entry.");
+      await access(page, constants.R_OK);
+    }
     return m;
   }
   private async marketManifest(dir: string, signed: ReleaseSignature, type: MarketExecutableType) {
@@ -879,16 +885,19 @@ export class PluginInstaller {
           selection: previous ? releaseIdentity(previous)
             : !bundled || recoverBundled ? "explicit" : undefined,
         };
+        if (!refreshBundledOfficial && !repair) {
+          const existing = await readJsonFile<ReleaseSignature>(join(dest, releaseMetadata));
+          if (existing && (existing.sha256 !== sha256 || existing.signature !== signed.signature))
+            throw conflict("Immutable plugin directory exists.");
+          // A rollback can leave the damaged release on disk with matching metadata.
+          if (existing || prior) repair = !existing || !await this.manifest(dest, id, release).catch(() => undefined);
+          else await publishDirectory(stage, dest);
+        }
         if (refreshBundledOfficial || repair) {
           await this.replaceRelease(m, release, stage, dest, join(temp, "backup"), enabled,
             () => { preserveBackup = true; }, options);
           if (options.bundled) return release;
         } else {
-          const existing = await readJsonFile<ReleaseSignature>(join(dest, releaseMetadata));
-          if (existing) {
-            if (existing.sha256 !== sha256 || existing.signature !== signed.signature)
-              throw conflict("Immutable plugin directory exists.");
-          } else await publishDirectory(stage, dest);
           await this.activate(m, release, enabled, options);
         }
         await this.pruneOldVersions(id);

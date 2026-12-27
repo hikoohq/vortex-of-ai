@@ -310,6 +310,17 @@ test("offline secretary usage requires a native session match, allowing second p
     assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", query)).totals.totalTokens, 11);
 });
 
+test("only the first offline Grok turn can inherit the matched session creation time", async t => {
+  const f = await setupSessions(t, { pluginId: gateway }, undefined, "grok-cli");
+  const targetId = f.adapter.targetId, nativeSessionId = "s1", path = join(f.root, "usage.json");
+  const ts = (ms: number) => new Date(ms).toISOString();
+  await f.records.save({ id: "grok-session", harnessId: "local", targetId, harnessDir: f.root,
+    nativeSessionId, createdAt: ts(0) }, host, f.root);
+  const records = [200, 900].map(ms => ({ id: String(ms), ts: ts(ms), nativeSessionId, granularity: "turn" as const }));
+  const [result] = await f.records.enrichUsage([{ targetId, presentFiles: [path], scannedFiles: [{ path, size: 0, mtimeMs: 0, records }] }]);
+  assert.deepEqual(result.scannedFiles[0].records.map(row => row.startedAt), [ts(0), undefined]);
+});
+
 test("offline Grok turn claims its whole gateway window including cached and reasoning tokens", async t => {
   const f = await setupSessions(t, { pluginId: gateway }, undefined, "grok-cli");
   const now = Date.now() - 60_000, targetId = f.adapter.targetId, recordId = "grok-session";

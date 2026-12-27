@@ -322,6 +322,8 @@ test("inventories installed and bundled releases, preserves files on untrust, an
   await select("1.9.0");
   const recovered = (await control.getPluginInventory()).plugins.find((p) => p.id === id);
   assert.deepEqual([recovered?.state, recovered?.activeVersion], ["running", "1.9.0"]);
+  await control.installPlugin(upgrade);
+  assert.equal(await control.call(id, "probe", {}), "1.10.0");
 });
 
 test("install and bundled upgrades keep a rollback release and retry occupied directories", async t => {
@@ -657,6 +659,21 @@ test("reimport repairs a broken same-version release and restores the directory 
   await install();
   assert.equal(await f.runtime.call(f.id, "probe"), "old");
   assert.equal((await f.installer.inventory()).plugins[0].state, "running");
+});
+
+test("reimport restores a missing UI entry even when the backend module is intact", async t => {
+  const { root, runtime, installer, id, version, signPayload } = await setupArchiveValidation(t);
+  const dir = join(root, id + "-" + version), entry = "ui/index.html", archive = join(root, "page.tar.gz");
+  await writePluginFixture(dir, { id, version, kind: "composite", ui: { entry } }, rekeyProbe("ok"));
+  await mkdir(join(dir, "ui"));
+  await writeFile(join(dir, entry), "page");
+  await create({ cwd: dir, file: archive, gzip: true }, ["plugin.json", "index.mjs", "ui"]);
+  const signature = await signPayload(archive);
+  await installer.install(archive, signature);
+  const page = join(runtime.getPluginBaseDir(id)!, entry);
+  await rm(page);
+  await installer.install(archive, signature);
+  assert.equal(await readFile(page, "utf8"), "page");
 });
 
 test("offline verification and install direct a trusted external adapter to the market", async t => {

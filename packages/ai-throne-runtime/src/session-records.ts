@@ -183,6 +183,7 @@ export class SessionRecords {
         const filename = basename(file.path, extname(file.path));
         // A file holds up to thousands of records of the same few sessions, so each directory is compared once.
         const compared = new Map<string, boolean>();
+        const seenTurnSessions = new Set<string>();
         const inDirectory = (directory: string) => {
           if (!compared.has(directory)) compared.set(directory, isPathWithin(directory, path));
           return compared.get(directory)!;
@@ -195,6 +196,8 @@ export class SessionRecords {
             (!record.memberId || record.memberId === scope.memberId) && (!identityId || !scope.identityId || identityId === scope.identityId) &&
             (!accountId || !scope.accountId || accountId === scope.accountId);
           const nativeSessionId = record.nativeSessionId ?? record.executionId ?? filename;
+          const firstTurn = record.granularity === "turn" && !seenTurnSessions.has(nativeSessionId);
+          if (firstTurn) seenTurnSessions.add(nativeSessionId);
           const matches = (byNativeKey.get(nativeKey(result.targetId, nativeSessionId)) ?? []).filter(row => matchesScope(row.scope));
           const rooted = matches.filter(row => inDirectory(row.path));
           const time = Date.parse(record.ts);
@@ -217,7 +220,7 @@ export class SessionRecords {
           const accountFallback = accountIdentity ? (includeBindingHint ? record.accountId : undefined) : fallback?.accountId;
           return { ...record, nativeSessionId: record.nativeSessionId ?? (exact ? nativeSessionId : undefined),
             recordId: owner?.recordId, secretaryId: owner?.secretaryId, gatewayId: owner?.gatewayId,
-            startedAt: record.startedAt ?? (record.granularity === "turn" ? owner?.createdAt : undefined),
+            startedAt: record.startedAt ?? (firstTurn ? owner?.createdAt : undefined),
             workspaceId: record.workspaceId ?? scope?.workspaceId, memberId: record.memberId ?? scope?.memberId,
             identityId: identityId ?? scope?.identityId,
             accountId: accountId ?? exact?.accountId ?? accountFallback,
