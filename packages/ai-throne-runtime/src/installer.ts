@@ -1,5 +1,5 @@
-import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
@@ -31,7 +31,7 @@ import {
   archiveLimit, boundedArchive, checkReleaseSource, digestArchive, keyFingerprint,
   parseReleaseSignature, platformTarget, publicPem, publisherFingerprint, readReleaseSignature,
   readSmallLocalFile, recordedSignatureStatus, verifySignatureBytes,
-  type InstalledRelease, type PluginSignatureStatus, type PluginVerifyParams, type PluginVerifyResult,
+  type InstalledRelease, type PluginSignatureStatus, type PluginVerifyParams, type PluginVerifyResult as BaseVerifyResult,
   type ReleaseSignature,
 } from "./installer-verify.js";
 import type { ThroneRuntime } from "./runtime.js";
@@ -44,8 +44,11 @@ import { defaultLogger } from "./plugin-logger.js";
 import { availableBundledPlugin, bundledPluginDisplay, onRequestOnly } from "./bundled-plugin-meta.js";
 
 export type {
-  InstalledRelease, PluginSignatureStatus, PluginVerifyParams, PluginVerifyResult, ReleaseSignature,
+  InstalledRelease, PluginSignatureStatus, PluginVerifyParams, ReleaseSignature,
 } from "./installer-verify.js";
+
+export type PluginVerifyResult = BaseVerifyResult & { requiresMarket?: true; reason?: string };
+const requiresMarket = { requiresMarket: true, reason: "Install this plugin through Market of AI for its approved isolation policy." } as const;
 
 const marketCenterProtected = () => forbidden("「插件与市场」中心为核心组件，不可停用或卸载");
 
@@ -61,6 +64,7 @@ export interface PluginInventoryItem {
   activeVersion?: string;
   activeTarget?: string;
   activeSha256?: string;
+  marketRecovery?: { kind: "rollback" | "bundled"; version: string; target?: string };
   signatureStatus: PluginSignatureStatus;
   state: PluginStatus["state"] | "load-error" | "disabled" | "disabled-revoked" | "available";
   enabled: boolean;
@@ -350,25 +354,48 @@ export class PluginInstaller {
       }
     }));
   }
-  /** Shipped releases available for first install or explicit Market recovery. */
-  private async availableBundled(recoverMarket = false) {
+  /** Shipped releases for explicit installation, including Market recovery. */
+  private async availableBundled() {
+    let dismissed: Set<string> | undefined;
     const available = new Map<string, { source: string; signature: ReleaseSignature }>();
     for (const directory of this.bundledDirs) {
       for (const { source, signature } of await this.bundledReleases(directory).catch(() => [])) {
         if (!signature || !this.isOfficial(signature.pluginId) || !this.matchesTarget(signature.target)) continue;
         const id = signature.pluginId;
-        const eligible = recoverMarket ? id === MARKET_PLUGIN_ID : onRequestOnly(id) && !this.installedRecord(id);
-        if (eligible && !available.has(id)) available.set(id, { source, signature });
+        if (available.has(id)) continue;
+        if (id !== MARKET_PLUGIN_ID) {
+          if (this.installedRecord(id)) continue;
+          if (!onRequestOnly(id)) {
+            dismissed ??= new Set(await readJsonFile<string[]>(this.dismissedFile, []));
+            if (!dismissed.has(id)) continue;
+          }
+        }
+        available.set(id, { source, signature });
       }
     }
     return [...available.values()];
   }
-  /** Installs an on-request plugin or restores the Market center from its signed shipped release. */
-  async installBundled(id: string) {
-    const recoverMarket = id === MARKET_PLUGIN_ID;
-    const release = (await this.availableBundled(recoverMarket)).find(({ signature }) => signature.pluginId === id);
+  private async usableMarketRelease(v: InstalledRelease) {
+    const id = MARKET_PLUGIN_ID;
+    if (!semver.valid(v.version) || !this.matchesTarget(v.target)) return false;
+    const dir = this.directory(id, v);
+    return await recordedSignatureStatus(join(dir, releaseMetadata), id, v, this.official) === "verified"
+      && !!await this.manifest(dir, id, v).catch(() => undefined);
+  }
+
+  private async marketRollback(active: string) {
+    const versions = this.installedRecord(MARKET_PLUGIN_ID)?.versions ?? [];
+    const older = versions.filter(v => semver.valid(v.version) && semver.lt(v.version, active));
+    for (const v of older.sort((a, b) => semver.rcompare(a.version, b.version))) {
+      if (await this.usableMarketRelease(v)) return v;
+    }
+  }
+
+  async installBundled(id: string, allowRecoveryDowngrade = false) {
+    const release = (await this.availableBundled()).find(({ signature }) => signature.pluginId === id);
     if (!release) throw notFound("No shipped release of this plugin is waiting to be installed.", { pluginId: id });
-    return this.install(release.source, release.signature, false, recoverMarket ? "recover-bundled" : undefined);
+    const recovery = id === MARKET_PLUGIN_ID ? (allowRecoveryDowngrade ? "recover-older" : "recover-bundled") : undefined;
+    return this.install(release.source, release.signature, false, recovery);
   }
   private matchesTarget(target: string) {
     return target === "any" || target === platformTarget;
@@ -482,8 +509,21 @@ export class PluginInstaller {
         error: disabled ?? loadError ?? status?.error, versions,
       };
     }));
-    for (const { signature } of await this.availableBundled())
-      if (!ids.has(signature.pluginId)) plugins.push(availableBundledPlugin(signature, locale));
+    const shipped = await this.availableBundled();
+    for (const { signature } of shipped) {
+      if (signature.pluginId !== MARKET_PLUGIN_ID && !ids.has(signature.pluginId))
+        plugins.push(availableBundledPlugin(signature, locale));
+    }
+    const market = plugins.find(row => row.id === MARKET_PLUGIN_ID);
+    const bundle = shipped.find(row => row.signature.pluginId === MARKET_PLUGIN_ID)?.signature;
+    const current = market?.activeVersion;
+    if (market && current && semver.valid(current) && (market.state === "load-error" || market.state === "error" ||
+      market.activeTarget && !this.matchesTarget(market.activeTarget) || bundle && semver.gt(current, bundle.version))) {
+      const older = await this.marketRollback(current);
+      if (older) market.marketRecovery = { kind: "rollback", version: older.version, target: older.target };
+      else if (bundle && this.official && verifySignatureBytes(bundle, this.official))
+        market.marketRecovery = { kind: "bundled", version: bundle.version, target: bundle.target };
+    }
     return {
       officialKeyConfigured: Boolean(this.official),
       officialKeyFingerprint: publisherFingerprint(this.official),
@@ -491,6 +531,24 @@ export class PluginInstaller {
     };
   }
   async verify(params: PluginVerifyParams): Promise<PluginVerifyResult> {
+    const report = await this.verifyRelease(params);
+    const signed = report.signature;
+    if (!signed) return report;
+    if (!communityId(signed.pluginId)) {
+      if (!report.ok || report.digestStatus !== "matched") return report;
+      await mkdir(this.throne.layout.rootDir, { recursive: true, mode: 0o700 });
+      const stage = await mkdtemp(join(this.throne.layout.rootDir, ".market-preview-"));
+      try {
+        await unpack(params.source.trim(), stage);
+        if (!needsCommunitySandbox(await this.manifest(stage, signed.pluginId, signed))) return report;
+      } catch (error) {
+        return { ...report, ok: false, reasons: [...report.reasons, error instanceof Error ? error.message : String(error)] };
+      } finally { await rm(stage, { recursive: true, force: true }); }
+    }
+    return { ...report, ok: false, ...requiresMarket, reasons: [...report.reasons, requiresMarket.reason] };
+  }
+
+  private async verifyRelease(params: PluginVerifyParams): Promise<PluginVerifyResult> {
     const source = params.source.trim();
     const sourceCheck = await checkReleaseSource(source);
     const signatureCheck = await readReleaseSignature(source, sourceCheck.sourceKind, params);
@@ -545,7 +603,7 @@ export class PluginInstaller {
   verifyMarket(source: string, signature: ReleaseSignature, type: MarketExecutableType, community?: CommunityMaterial): Promise<PluginVerifyResult>;
   async verifyMarket(source: string, signature: ReleaseSignature, type: MarketExecutableType, community?: CommunityMaterial) {
     if (community) return this.verifyCommunityMarket(source, signature, type, community);
-    const report = await this.verify({ source, signature });
+    const report = await this.verifyRelease({ source, signature });
     if (report.trustStatus !== "official" || report.digestStatus !== "matched") {
       return { ...report, ok: false, reasons: [...report.reasons, "Market of AI requires a local archive signed by the official host publisher."] };
     }
@@ -563,7 +621,7 @@ export class PluginInstaller {
   private async verifyCommunityMarket(source: string, signed: ReleaseSignature, type: MarketExecutableType, material: CommunityMaterial) {
     const release = this.communityRecord(signed, type, material);
     const { revision } = await this.syncCommunityRevocations(material.revocations);
-    const report = await this.verify({ source, signature: signed });
+    const report = await this.verifyRelease({ source, signature: signed });
     const pinned = this.publisherKey(signed.pluginId);
     const localPinnedSpkiSha256 = pinned ? communitySpkiSha256(pinned) : null;
     const catalogPublisherSpkiSha256 = release.signerSpkiSha256;
@@ -691,6 +749,7 @@ export class PluginInstaller {
       const f = await realpath(resolve(dir, m.entry.module));
       if (!isPathWithin(await realpath(dir), f) || !/\.m?js$/i.test(f) || !(await lstat(f)).isFile())
         throw invalidArgument("Invalid JavaScript module entry.");
+      await access(f, constants.R_OK);
     }
     return m;
   }
@@ -707,8 +766,8 @@ export class PluginInstaller {
     return m;
   }
   async install(source: string, signature: ReleaseSignature, allowAdapter = false,
-    bundledOrMarket?: boolean | "recover-bundled" | MarketInstallPolicy) {
-    const recoverBundled = bundledOrMarket === "recover-bundled";
+    bundledOrMarket?: boolean | "recover-bundled" | "recover-older" | MarketInstallPolicy) {
+    const recoverBundled = bundledOrMarket === "recover-bundled" || bundledOrMarket === "recover-older";
     const bundled = bundledOrMarket === true || recoverBundled;
     const market = typeof bundledOrMarket === "object" ? bundledOrMarket : undefined;
     const signed = parseReleaseSignature(signature);
@@ -716,7 +775,7 @@ export class PluginInstaller {
       throw invalidArgument("Invalid release statement or incompatible target.");
     const { pluginId: id, version, target, sha256 } = signed;
     if (market && !this.isOfficial(id) && !market.community || communityId(id) && !market?.community) {
-      throw forbidden("Install the community plugin from its approved Marketplace pin.");
+      throw forbidden(requiresMarket.reason, { requiresMarket: true });
     }
     if (market?.community) await this.syncCommunityRevocations(market.community.revocations);
     return this.runRelease(id, async () => {
@@ -756,8 +815,12 @@ export class PluginInstaller {
             !!dismissed?.some(row => isDeepStrictEqual(row, releaseIdentity(prior)));
         }
       }
-      if (activeVersion && semver.lt(version, activeVersion))
-        throw failedPrecondition("Use explicit rollback for older versions.", { code: "PLUGIN_DOWNGRADE_BLOCKED" });
+      const downgrade = activeVersion && semver.lt(version, activeVersion);
+      if (downgrade) {
+        if (id !== MARKET_PLUGIN_ID || bundledOrMarket !== "recover-older" || await this.marketRollback(activeVersion))
+          throw failedPrecondition("Use explicit rollback for older versions.", { code: "PLUGIN_DOWNGRADE_BLOCKED" });
+        refreshBundledOfficial = true;
+      }
       if (prior && prior.sha256 !== sha256 && !refreshBundledOfficial)
         throw conflict("Different archive already registered for this version and target.");
       await mkdir(this.throne.layout.pluginsDir, { recursive: true, mode: 0o700 });
@@ -780,7 +843,17 @@ export class PluginInstaller {
             return release;
           }
         }
-        if (!refreshBundledOfficial && prior && prev?.activeVersion === version && prev.activeTarget === target) {
+        const same = !refreshBundledOfficial && prior && prev?.activeVersion === version && prev.activeTarget === target;
+        let repair = false;
+        if (same) {
+          const manifest = await this.manifest(dest, id, release).catch(() => undefined);
+          if (manifest && !market && needsCommunitySandbox(manifest))
+            throw forbidden(requiresMarket.reason, { requiresMarket: true });
+          const status = this.throne.getPluginStatus(id);
+          repair = !manifest || this.loadErrors.has(id) || enabled && (status?.version !== version ||
+            status.state === "error" || this.throne.getPluginBaseDir(id) !== resolve(dest));
+        }
+        if (same && !repair) {
           if (!bundled) await this.writer.run(async () => {
             if (prev.dismissedReleases?.some(row => semver.lte(row.version, version))) {
               await this.recordRelease(id, prior, enabled, "explicit");
@@ -795,32 +868,29 @@ export class PluginInstaller {
         await mkdir(stage, { mode: 0o700 });
         await unpack(archive, stage);
         const m = market ? await this.marketManifest(stage, signed, market.type) : await this.manifest(stage, id, release);
-        if (needsCommunitySandbox(m) && !community) throw forbidden("Community providers require an approved market isolation policy.");
-        if (
-          m.kind === "harness-adapter" &&
-          !this.isOfficial(id) &&
-          !allowAdapter &&
-          this.throne.getPluginManifest(id)?.kind !== "harness-adapter"
-        )
-          throw forbidden("Approve native harness execution with --allow-adapter.");
+        if (needsCommunitySandbox(m) && !community) throw forbidden(requiresMarket.reason, { requiresMarket: true });
         if (!market && await readJsonFile(join(stage, releaseMetadata)))
           throw invalidArgument("Reserved release metadata.");
         await writeJsonAtomic(join(stage, releaseMetadata), { ...signed, ...(community ? { signerSpkiSha256: community.signerSpkiSha256 } : {}) });
         await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-        if (refreshBundledOfficial) {
-          await this.replaceBundledRelease(m, release, stage, dest, join(temp, "backup"), enabled,
-            () => { preserveBackup = true; }, recoverBundled ? "explicit" : undefined);
-          return release;
+        const previous = downgrade ? this.installedActive(id) : undefined;
+        const options: ActivationOptions = {
+          bundled: bundled && !recoverBundled, runtimeTarget: community?.community.release.target_id ?? market?.runtimeTarget,
+          selection: previous ? releaseIdentity(previous)
+            : !bundled || recoverBundled ? "explicit" : undefined,
+        };
+        if (refreshBundledOfficial || repair) {
+          await this.replaceRelease(m, release, stage, dest, join(temp, "backup"), enabled,
+            () => { preserveBackup = true; }, options);
+          if (options.bundled) return release;
+        } else {
+          const existing = await readJsonFile<ReleaseSignature>(join(dest, releaseMetadata));
+          if (existing) {
+            if (existing.sha256 !== sha256 || existing.signature !== signed.signature)
+              throw conflict("Immutable plugin directory exists.");
+          } else await publishDirectory(stage, dest);
+          await this.activate(m, release, enabled, options);
         }
-        const existing = await readJsonFile<ReleaseSignature>(join(dest, releaseMetadata));
-        if (existing) {
-          if (existing.sha256 !== sha256 || existing.signature !== signed.signature)
-            throw conflict("Immutable plugin directory exists.");
-        } else await publishDirectory(stage, dest);
-        await this.activate(m, release, enabled, {
-          bundled, runtimeTarget: community?.community.release.target_id ?? market?.runtimeTarget,
-          selection: !bundled || recoverBundled ? "explicit" : undefined,
-        });
         await this.pruneOldVersions(id);
         if (!bundled) await this.writer.run(() => this.markDismissed(id, false));
         return release;
@@ -829,9 +899,9 @@ export class PluginInstaller {
       }
     });
   }
-  private async replaceBundledRelease(
+  private async replaceRelease(
     m: PluginManifest, release: InstalledRelease, stage: string, dest: string, backup: string,
-    enabled: boolean, preserveBackup: () => void, selection?: ReleaseSelection,
+    enabled: boolean, preserveBackup: () => void, options: ActivationOptions,
   ) {
     const id = m.id;
     const resolvedDest = resolve(dest);
@@ -862,7 +932,7 @@ export class PluginInstaller {
       await publishDirectory(stage, dest);
       published = true;
       await this.activate(m, release, enabled, {
-        bundled: true, selection, onCommitted: () => { registryCommitted = true; },
+        ...options, onCommitted: () => { registryCommitted = true; },
       });
     } catch (error) {
       if (!registryCommitted) {
@@ -873,7 +943,8 @@ export class PluginInstaller {
             backedUp = false;
           }
           if (stoppedForReplace && prevManifest && !this.throne.getPluginManifest(id)) {
-            this.throne.registerManifest(prevManifest, resolvedDest);
+            const active = this.installedActive(id);
+            this.throne.registerManifest(prevManifest, resolvedDest, installedCommunity(active) ? this.communityRuntime(active) : undefined);
             if (wasRunning) await this.throne.start(id).catch(() => undefined);
           }
         } catch (rollbackError) {
@@ -1005,6 +1076,8 @@ export class PluginInstaller {
         Object.hasOwn(this.state, id) &&
         this.state[id].versions.find((r) => r.version === version && r.target === target);
       if (!v) throw notFound("Release was never installed.");
+      if (id === MARKET_PLUGIN_ID && !await this.usableMarketRelease(v))
+        throw failedPrecondition("The selected Market release is unavailable or unverified.");
       if (communityId(id)) {
         if (!installedCommunity(v)) throw forbidden("Historical release is missing its approved community origin.");
         await this.requireRunnableCommunity(v);

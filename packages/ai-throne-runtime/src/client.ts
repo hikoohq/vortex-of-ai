@@ -643,7 +643,7 @@ export class ThroneClient {
   setPluginEnabled(params: { id: string; enabled: boolean }) { return this.request<{ id: string; enabled: boolean }>("plugins.setEnabled", params); }
   uninstallPlugin(params: { id: string }) { return this.request<{ id: string; removed: boolean }>("plugins.uninstall", params); }
   /** Installs an app-shipped plugin that is installed only on request, such as a channel. */
-  installBundledPlugin(params: { id: string }) { return this.request<InstalledRelease | undefined>("plugins.installBundled", params); }
+  installBundledPlugin(params: { id: string; allowRecoveryDowngrade?: true }) { return this.request<InstalledRelease | undefined>("plugins.installBundled", params); }
   rollbackPlugin(params: { id: string; version: string; target: string }) { return this.request<InstalledRelease>("plugins.rollback", params); }
   trustPublisher(params: { id: string; publicKey?: string; publicKeyPath?: string }) { return this.request<boolean>("plugins.trust", params); }
   untrustPublisher(params: { id: string }) { return this.request<boolean>("plugins.untrust", params); }

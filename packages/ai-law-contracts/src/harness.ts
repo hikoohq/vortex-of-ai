@@ -824,6 +824,12 @@ export interface HarnessReadUsageOptions {
 }
 
 export interface HarnessUsageRecord {
+  /** Session attribution supplied by the host after matching the native profile. */
+  recordId?: string;
+  secretaryId?: string;
+  gatewayId?: string;
+  granularity?: "turn";
+  startedAt?: string;
   source?: string;
   executionId?: string;
   nativeSessionId?: string;

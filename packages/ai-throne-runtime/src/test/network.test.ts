@@ -122,6 +122,22 @@ test("a resumed workspace scope uses live port approvals and shares the proxy de
   await f.call("harness.closeSession", { sessionId: resumed.id });
 });
 
+test("a migrated disabled proxy cannot be selected until enabled", async t => {
+  const gate = { callerKind: "plugin", callerId: "hikoo.gate-of-ai" } as const;
+  const { core, home } = await setupSessions(t, { pluginId: gate.callerId });
+  await writeFile(join(home, "gateway-settings.json"), JSON.stringify({ specVersion: "1",
+    defaultProxy: { enabled: false, url: "http://proxy.example.org:8080" } }));
+  const config = await core<NetworkRoutingConfig>("network.routing.get", {}, owner);
+  const [node] = config.nodes;
+  assert.equal(node.enabled, false);
+  const save = (patch: Partial<NetworkRoutingConfig>) => core("network.routing.save", { ...config, ...patch }, gate);
+  const rule = { kind: "custom" as const, id: "r", label: "r", domains: ["test.org"], nodeId: node.id };
+  await assert.rejects(save({ defaultNodeId: node.id }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(save({ rules: [rule] }), { code: "INVALID_ARGUMENT" });
+  await save({ rules: [{ ...rule, enabled: false }] });
+  await save({ nodes: [{ ...node, enabled: true }], defaultNodeId: node.id });
+});
+
 test("migrated proxy credentials stay in the Vault while a pinned endpoint follows saves", async (t) => {
   const official = { callerKind: "plugin", callerId: "hikoo.gate-of-ai" } as const;
   const { core, vault, home } = await setupSessions(t, { pluginId: official.callerId });

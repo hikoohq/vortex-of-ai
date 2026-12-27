@@ -156,6 +156,16 @@ test("plaintext exceptions and ciphers follow the locked kernel matrix", () => {
   ]);
 });
 
+test("share link mode follows the selected transport", () => {
+  const base = "trojan://" + password + "@proxy.example.com:443?type=";
+  const result = parseProxyImport(["grpc&mode=gun&serviceName=rpc", "grpc&mode=multi", "splithttp&mode=packet-up"]
+    .map(query => base + query).join("\n"));
+  assert.deepEqual(result.nodes.map(({ node }) => node.xray), [
+    { network: "grpc", serviceName: "rpc" }, { network: "xhttp", xhttpMode: "packet-up" },
+  ]);
+  assert.deepEqual(result.skippedUnsupported.map(row => row.reasonCode), ["INVALID_NODE_OPTIONS"]);
+});
+
 test("share links omit empty transport fields and filter blank ALPN entries", () => {
   const vmess = { id: uuid, add: "proxy.example.com", port: 443, net: "xhttp", sni: "", alpn: "", fp: "", path: "", host: "", mode: "" };
   const trojan = "trojan://" + password + "@proxy.example.com:443";

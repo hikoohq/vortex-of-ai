@@ -24,7 +24,9 @@ function run(args) {
   }).filter(function(app) {return app && app.path;}));
 }`;
 export interface BrowserPlan { args: string[]; browser?: string; profilePath?: string; isolated: boolean }
+export interface BrowserOpenMonitor { signal: AbortSignal; onFailure(): void }
 export interface OpenExternalBrowserOptions {
+  monitor?: BrowserOpenMonitor;
   args?: readonly string[];
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -37,7 +39,7 @@ export function isExternalOpenDisabled(env: NodeJS.ProcessEnv = process.env): bo
 
 export async function openExternalBrowser(
   url: string,
-  { args = [], env = process.env, platform = process.platform, run }: OpenExternalBrowserOptions = {},
+  { args = [], env = process.env, platform = process.platform, run, monitor }: OpenExternalBrowserOptions = {},
 ): Promise<ProcessResult> {
   const success: ProcessResult = { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
   if (isExternalOpenDisabled(env)) return success;
@@ -46,6 +48,18 @@ export async function openExternalBrowser(
     try {
       const child = await spawnOwned("xdg-open", [url], { env, stdio: "ignore" });
       child.unref();
+      if (monitor && !monitor.signal.aborted) {
+        const detach = () => {
+          child.off("error", fail);
+          child.off("exit", exit);
+          monitor.signal.removeEventListener("abort", detach);
+        };
+        const fail = () => { detach(); monitor.onFailure(); };
+        const exit = (code: number | null) => code === 0 ? detach() : fail();
+        child.once("error", fail);
+        child.once("exit", exit);
+        monitor.signal.addEventListener("abort", detach, { once: true });
+      }
       return success;
     } catch (error) {
       return { ...success, code: null, error: error instanceof Error ? error.message : String(error) };

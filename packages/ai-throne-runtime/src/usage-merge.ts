@@ -13,6 +13,8 @@ export interface LocalUsageEntry extends UnifiedUsageLedgerEntry {
   filePath?: string;
   sourceKind?: HarnessUsageRecord["sourceKind"];
   gatewayRouted?: boolean;
+  granularity?: "turn";
+  startedAt?: string;
   hasCacheRead?: true;
   hasCacheWrite?: true;
   localFree?: boolean;
@@ -37,6 +39,8 @@ export function offlineUsageEntry(targetId: string, row: HarnessUsageRecord, fil
     id: createHash("sha256").update(JSON.stringify([targetId, row.id])).digest("hex"),
     ts: new Date(row.ts).toISOString(), targetId, nativeOrigin: "offline", nativeRecordId: row.id, filePath, sourceKind: row.sourceKind,
     nativeSessionId: text(row.nativeSessionId) ?? text(row.executionId), responseId: text(row.responseId), gatewayRouted,
+    recordId: text(row.recordId), secretaryId: text(row.secretaryId), gatewayId: text(row.gatewayId),
+    granularity: row.granularity, startedAt: row.startedAt,
     identityId: text(row.identityId), accountId: text(row.accountId), memberId: text(row.memberId), workspaceId: text(row.workspaceId),
     workspacePath: text(row.workspacePath), model: text(row.model) ?? "(unknown)", upstreamModel: text(row.upstreamModel), error: false,
     source: subscribed ? "account-pool" : gatewayRouted ? "gateway" : "native",
@@ -276,6 +280,7 @@ export function mergeUsageSources(
       (usesDefaultNativeRoot(item) && row.source === "native" && row.sourceKind === undefined && row.gatewayRouted !== true));
   const applyOffline = (item: typeof turns[number], row: LocalUsageEntry) => {
     const { entry } = item;
+    entry.recordId ??= row.recordId; entry.secretaryId ??= row.secretaryId; entry.gatewayId ??= row.gatewayId;
     entry.workspaceId ??= row.workspaceId; entry.memberId ??= row.memberId;
     entry.identityId ??= row.identityId; entry.accountId ??= row.accountId;
     if (row.billing === "subscription") entry.billing = "subscription";
@@ -383,8 +388,10 @@ export function mergeUsageSources(
   const claimed = new Set<string>();
   const findGateway = (row: LocalUsageEntry, turn: RuntimeTurnUsageRecord | undefined) => {
     const time = Date.parse(row.ts);
-    const from = turn ? Date.parse(turn.startedAt) : time - 120_000;
-    const to = turn ? time : time + 120_000;
+    const offlineTurn = row.granularity === "turn";
+    const from = turn ? Date.parse(turn.startedAt) : offlineTurn ? Date.parse(row.startedAt ?? "") : time - 120_000;
+    const to = turn || offlineTurn ? time : time + 120_000;
+    if (offlineTurn && (!(from < to) || row.source !== "gateway" || !row.gatewayId)) return;
     if (to + (turn?.responseIds?.length ? 15_000 : 0) < firstGatewayTime) return;
     const ids = new Set(turn?.responseIds ?? (row.responseId ? [row.responseId] : []));
     // Most requests of the same target or model are far away in time, so drop those before the detailed checks.
@@ -400,6 +407,12 @@ export function mergeUsageSources(
     const wholeTurn = (entries: UnifiedUsageLedgerEntry[]) =>
       entries.reduce((sum, entry) => sum + inputTokens(entry), 0) === expectedInput &&
       entries.reduce((sum, entry) => sum + outputTokens(entry), 0) === expectedOutput;
+    if (offlineTurn) {
+      const requests = related.filter(({ entry, time }) => time > from && time <= to && !entry.externalKeyId &&
+        entry.targetId === row.targetId && (row.recordId && entry.recordId === row.recordId ||
+          row.secretaryId && entry.secretaryId === row.secretaryId || sharedSeat(row, entry))).map(({ entry }) => entry);
+      return requests.length && wholeTurn(requests) ? requests : [];
+    }
     if (identified.length) return wholeTurn(identified) ? identified : [];
 
     const closestRequest = (entries: UnifiedUsageLedgerEntry[]) => entries.filter(entry => outputTokens(entry) === expectedOutput &&
@@ -569,6 +582,7 @@ export function mergeUsageSources(
         if (!matches.every(hasQueriedAttribution)) continue;
         for (const entry of matches) claimed.add(entry.id);
       } else {
+        if (row.granularity === "turn") continue;
         const evidence = row.source === "gateway" ? coverEvicted(row, turn) : undefined;
         if (!evidence) continue;
         remember(row, evidence);

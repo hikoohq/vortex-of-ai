@@ -293,6 +293,51 @@ test("legacy gateway traffic remains visible by known runtime session while tagg
   assert.deepEqual([(await summary(query)).totals.requests, (await summary(query)).totals.estimatedCostUsd], [1, 1.5]);
 });
 
+test("offline secretary usage requires a native session match, allowing second precision", async t => {
+  const f = await codex(t), base = Math.floor((Date.now() - 60_000) / 1000) * 1000;
+  const targetId = f.adapter.targetId, profile = join(f.root, "profile");
+  await mkdir(profile);
+  const row = { id: "r1", harnessId: "local", targetId, harnessDir: profile, nativeSessionId: "s1",
+    createdAt: new Date(base + 450).toISOString(), "x-vortex": { secretaryId: "helper", route: { mode: "native" } } };
+  await f.records.save(row, host, f.root);
+  const lines = ["s1", undefined, "ambiguous"].map((nativeSessionId, i) =>
+    JSON.stringify({ id: String(i), nativeSessionId, ts: new Date(base).toISOString(), input: 10, output: 1 }));
+  await writeFile(join(profile, "usage.jsonl"), lines.join("\n"));
+  for (const id of ["r2", "r3"]) await f.records.save({ ...row, id, nativeSessionId: "ambiguous",
+    createdAt: new Date(base - 1000).toISOString() }, host, f.root);
+  installJsonlUsageReader(f, profile, ".jsonl");
+  for (const query of [{ secretaryId: "helper" }, { recordId: row.id }])
+    assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", query)).totals.totalTokens, 11);
+});
+
+test("offline Grok turn claims its whole gateway window including cached and reasoning tokens", async t => {
+  const f = await setupSessions(t, { pluginId: gateway }, undefined, "grok-cli");
+  const now = Date.now() - 60_000, targetId = f.adapter.targetId, recordId = "grok-session";
+  const profile = join(f.root, "grok"), path = join(profile, "usage.json"), ts = (ms: number) => new Date(now + ms).toISOString();
+  await mkdir(profile);
+  await writeFile(path, "{}");
+  await f.records.save({ id: recordId, harnessId: "local", targetId, harnessDir: profile, nativeSessionId: "s1",
+    createdAt: ts(0), "x-vortex": { route: { mode: "gateway", gatewayId } } }, host, f.root);
+  f.adapter.readUsage = async () => ({ targetId, presentFiles: [path], scannedFiles: [{ path, size: 2, mtimeMs: now,
+    records: [{ id: "turn-1", nativeSessionId: "s1", ts: ts(900), granularity: "turn", inputTokens: 20,
+      cacheReadTokens: 6, cacheWriteTokens: 2, outputTokens: 8, reasoningTokens: 2 }] }] });
+  const feed = publishFeed(f, new Date(now)), [entry] = feed.recentLedger, [bucket] = feed.buckets;
+  const requests = (times: number[]) => {
+    feed.recentLedger = times.map(n => ({ ...entry, recordId, id: String(n), ts: ts(n), freshInputTokens: 6,
+      cacheReadTokens: 3, cacheWriteTokens: 1, visibleOutputTokens: 3, reasoningTokens: 1, totalTokens: 14 }));
+    feed.buckets = times.map(() => ({ ...bucket, recordId, cacheReadTokens: 3, cacheWriteTokens: 1, outputTokens: 4, reasoningTokens: 1 }));
+  };
+  const totals = async () => (await f.core<UnifiedUsageSummary>("usage.unified.summary", {})).totals;
+  requests([100, 1100]);
+  assert.equal((await totals()).totalTokens, 56);
+  requests([100, 300, 600]);
+  assert.equal((await totals()).totalTokens, 70);
+  requests([100, 600]);
+  const report = await totals();
+  assert.deepEqual([report.requests, report.totalTokens, report.estimatedCostUsd], [2, 28, 3]);
+  assert.equal((await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", {})).entries.length, 2);
+});
+
 test("two gateway requests cover one turn and nearby incomplete evidence stays with its own turn", async t => {
   const f = await codex(t), now = Date.now() - 60_000;
   const attribution = { recordId: "secretary-record", secretaryId: "helper", targetId: f.adapter.targetId, identityId, gatewayId, routeMode: "gateway" as const };

@@ -71,7 +71,7 @@ pnpm install --frozen-lockfile && pnpm run verify
 
 `pnpm desktop:dev` 启动桌面壳，连接当前数据目录的守护进程并默认显示目录页。`pnpm desktop:dev --open <pluginId>` 打开已安装且支持独立窗口的插件。
 
-可用 `node packages/ai-throne-runtime/dist/cli.js install <absolute-archive-path-or-https-url> <signature.json>` 安装受信任发布者签名的插件。社区插件通过 Market of AI 安装。首次安装第三方原生适配器时需单独确认。
+可用 `node packages/ai-throne-runtime/dist/cli.js install <absolute-archive-path-or-https-url> <signature.json>` 安装受信任发布者签名的插件。社区插件、第三方原生适配器和第三方消息渠道需要隔离策略，请通过 Market of AI 安装。
 
 ## 许可与隐私
 

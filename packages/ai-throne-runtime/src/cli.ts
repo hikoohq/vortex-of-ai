@@ -14,7 +14,6 @@ try {
     result = await client.request("plugins.install", {
       source: arg,
       signature: JSON.parse(await readFile(rest[0], "utf8")),
-      allowAdapter: rest.includes("--allow-adapter"),
     });
   else if (command === "trust")
     result = await client.request("plugins.trust", { id: arg, publicKey: await readFile(rest[0], "utf8") });
