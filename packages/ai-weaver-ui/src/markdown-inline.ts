@@ -62,7 +62,7 @@ export function scanBareFileUrl(text: string, start: number): string | null {
   let end = start + 7;
   while (end < text.length) {
     const ch = text[end];
-    if (BARE_FILE_STOP_RE.test(ch)) break;
+    if (BARE_FILE_STOP_RE.test(ch) && !(stack.length > 0 && (ch === "," || ch === "，"))) break;
     if (ch === "(" || ch === "（") {
       stack.push({ open: ch, index: end });
       end += 1;

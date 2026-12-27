@@ -162,6 +162,12 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
     assert.equal(scanBareFileUrl("file:///movies/视频（1）.mp4", 0), "file:///movies/视频（1）.mp4");
     assert.equal(scanBareFileUrl("file:///movies/clip(a(1)).mp4", 0), "file:///movies/clip(a(1)).mp4");
     assert.equal(scanBareFileUrl("file:///movies/clip(1)", 0), "file:///movies/clip(1)");
+    assert.equal(scanBareFileUrl("file:///movies/clip(1,2).mp4", 0), "file:///movies/clip(1,2).mp4");
+    assert.equal(scanBareFileUrl("file:///movies/视频（上，终版）.mp4", 0), "file:///movies/视频（上，终版）.mp4");
+    const wrappedComma = "见 file:///movies/clip(1,2).mp4，下一段";
+    const commaMatch = scanBareFileUrl(wrappedComma, wrappedComma.indexOf("file://"));
+    assert.equal(commaMatch, "file:///movies/clip(1,2).mp4");
+    assert.equal(wrappedComma.slice(wrappedComma.indexOf("file://") + commaMatch!.length), "，下一段");
     const wrappedAscii = "(见 file:///movies/clip(1).mp4).";
     const asciiMatch = scanBareFileUrl(wrappedAscii, wrappedAscii.indexOf("file://"));
     assert.equal(asciiMatch, "file:///movies/clip(1).mp4");
