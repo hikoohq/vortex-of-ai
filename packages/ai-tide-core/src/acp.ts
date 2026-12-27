@@ -45,6 +45,7 @@ import {
   extractAcpUsageUpdate,
   mergeSessionMetrics,
   type AcpUsageUpdate,
+  type AcpPromptUsage,
 } from "./metrics.js";
 import { findPathExecutables, spawnOwned, stopOwned } from "./process.js";
 import { isPathWithin } from "./storage.js";
@@ -101,6 +102,7 @@ export interface AcpSessionOpenOptions {
   systemPrompt?: string;
   extraDirs?: string[];
   model?: { provider?: string; model: string };
+  requireAdvertisedModel?: boolean;
   reasoningEffort?: string;
   /** Alternate effort selector whose advertised choices and applied value are verified. */
   reasoningEffortConfigId?: string;
@@ -159,7 +161,7 @@ export interface AcpStdioSessionOptions {
 
 const STDERR_LIMIT = 4 * 1024;
 const MAX_ACP_COMMANDS = 256;
-const COMPLETE_STOPS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
+const COMPLETE_STOPS = new Set(["end_turn", "refusal"]);
 const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthorized|auth_required|authentication_error|invalid_api_key|incorrect api key|invalid (?:x-)?api[- ]?key|missing api key)\b|(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[:=\s]+)401\b|\b401\s+(?:unauthorized|authentication|invalid)\b/i;
 
 // Inline Node wrapper so every stdio MCP server honors server.cwd and strips parent gateway/sibling credentials,
@@ -493,6 +495,7 @@ export async function buildAcpMcpServers(
 export function findAcpModelOptionValue(
   configOptions: unknown[],
   target: { provider?: string; model: string },
+  requiredBy?: string,
 ): string | undefined {
   const modelOption = configOptions.map(asRecord).find((opt) => opt?.id === "model");
   if (!modelOption || !Array.isArray(modelOption.options)) return undefined;
@@ -520,6 +523,8 @@ export function findAcpModelOptionValue(
   const byExtracted = candidates.find((c) => extractServedModel(c.value) === target.model);
   if (byExtracted) return byExtracted.value;
   const bySuffix = candidates.find((c) => c.value.endsWith(`/${target.model}`));
+  if (!bySuffix && candidates.length && requiredBy)
+    throw failedPrecondition(`${requiredBy} does not offer the selected model. Refresh the model list and select again.`);
   return bySuffix?.value;
 }
 
@@ -911,6 +916,22 @@ export class AcpReplayCollector {
 
 const METRICS_THROTTLE_MS = 490;
 
+function acpTurnUsage(usage: AcpPromptUsage): HarnessTurnResult["turnUsage"] {
+  const { inputTokens, outputTokens, totalTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens } = usage;
+  if ([inputTokens, outputTokens, totalTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens].every(n => n === undefined)) return;
+  const extraInput = usage.cacheAccounting === "inclusive" ? 0 : (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  const extraOutput = usage.reasoningAccounting === "separate" ? reasoningTokens ?? 0 : 0;
+  return {
+    source: "acp",
+    ...(inputTokens !== undefined && { inputTokens: inputTokens + extraInput }),
+    ...(outputTokens !== undefined && { outputTokens: outputTokens + extraOutput }),
+    ...(totalTokens !== undefined && { totalTokens }),
+    ...(cacheReadTokens !== undefined && { cachedInputTokens: cacheReadTokens }),
+    ...(cacheWriteTokens !== undefined && { cacheWriteInputTokens: cacheWriteTokens }),
+    ...(reasoningTokens !== undefined && { reasoningOutputTokens: reasoningTokens }),
+  };
+}
+
 function stripSpeed(metrics: HarnessSessionMetrics | undefined): HarnessSessionMetrics | undefined {
   if (!metrics || (metrics.tokensPerSec === undefined && metrics.speedBasis === undefined)) return metrics;
   const { tokensPerSec: _t, speedBasis: _b, ...rest } = metrics;
@@ -1217,11 +1238,10 @@ export class AcpStdioSession implements HarnessSession {
       const response = asRecord(await turn.prompt.response);
       this.pendingSystemPrompt = undefined;
       const reason = asString(response?.stopReason);
-      const error = reason === "cancelled"
-        ? "Turn interrupted."
-        : !reason || !COMPLETE_STOPS.has(reason)
-          ? `${this.label} did not report a completed turn.`
-          : undefined;
+      const stopReason = reason === "max_tokens" || reason === "max_turn_requests" ? reason : undefined;
+      const error = stopReason ? `${this.label} reached ${stopReason}. The response is incomplete.`
+        : reason === "cancelled" ? "Turn interrupted."
+        : !reason || !COMPLETE_STOPS.has(reason) ? `${this.label} did not report a completed turn.` : undefined;
       if (!this.readHistoryFn || !this.readFileSize) {
         const assistantParts = stream.toAssistantParts();
         if (!this.readFileSize) this.transcriptBytes += transcriptPartBytes(assistantParts);
@@ -1234,8 +1254,10 @@ export class AcpStdioSession implements HarnessSession {
           });
         }
       }
-      if (!error) {
+      let turnUsage: HarnessTurnResult["turnUsage"];
+      if (!error || stopReason) {
         const promptUsage = extractAcpPromptUsage(response);
+        if (stopReason && promptUsage) turnUsage = acpTurnUsage(promptUsage);
         let patch: HarnessSessionMetrics | undefined;
         if (promptUsage) {
           if (promptUsage.contextWindowTokens !== undefined) this.nativeContextWindow = promptUsage.contextWindowTokens;
@@ -1269,8 +1291,11 @@ export class AcpStdioSession implements HarnessSession {
           });
           this.lastMetrics = mergeSessionMetrics(this.lastMetrics, patch, window !== undefined ? "native" : "static");
         }
-        if (patch?.tokensPerSec === undefined) this.lastMetrics = stripSpeed(this.lastMetrics);
-        this.clearMetricsThrottle();
+        if (stopReason || patch?.tokensPerSec === undefined) this.lastMetrics = stripSpeed(this.lastMetrics);
+        if (stopReason) {
+          this.metricsDirty ||= Boolean(patch);
+          this.flushMetrics();
+        } else this.clearMetricsThrottle();
       } else {
         this.flushMetrics();
       }
@@ -1281,9 +1306,15 @@ export class AcpStdioSession implements HarnessSession {
         complete: !error,
         text: stream.text.join("") || undefined,
         servedModel: this.servedModel,
-        ...(error ? { error } : this.lastMetrics ? { metrics: this.lastMetrics } : {}),
+        ...(error && { error }),
+        ...(stopReason && { stopReason }),
+        ...(turnUsage && { turnUsage }),
+        ...((!error || stopReason) && this.lastMetrics && { metrics: this.lastMetrics }),
       };
-      this.emit(error ? { type: "turn-failed", messageId, error } : { type: "turn-completed", result });
+      this.emit(error ? { type: "turn-failed", messageId, error,
+        ...(stopReason && { stopReason, nativeSessionId: this.nativeSessionId, servedModel: this.servedModel }),
+        ...(turnUsage && { turnUsage }),
+      } : { type: "turn-completed", result });
       return result;
     } catch (error) {
       // Output confirms the peer accepted the prompt before the RPC failed.
@@ -1592,13 +1623,18 @@ export async function openAcpSession(
       }));
       if (Array.isArray(updated?.configOptions)) {
         configOptions = updated.configOptions;
+        if (configId === "model" && options.requireAdvertisedModel) {
+          const applied = asString(currentConfigValue("model"));
+          if (applied && applied !== value)
+            throw failedPrecondition(`${options.label} did not apply the selected model. Refresh the model list and select again.`);
+        }
       }
       return true;
     };
 
     const currentConfigValue = (id: string) => configOptions.map(asRecord).find(item => item?.id === id)?.currentValue;
     if (options.model) {
-      const matched = findAcpModelOptionValue(configOptions, options.model);
+      const matched = findAcpModelOptionValue(configOptions, options.model, options.requireAdvertisedModel ? options.label : undefined);
       if (matched && await setOption("model", matched)) initialUsage = undefined;
       if (options.reasoningEffortConfigId && currentConfigValue("model") !== (matched ?? options.model.model))
         throw failedPrecondition(`${options.label} did not apply the selected model.`);

@@ -761,3 +761,101 @@ test("session metrics resolve windows, enforce accounting rules, and extract ACP
   const [pSep, pInc, pAmb] = [{ inputTokens: 200, outputTokens: 150, thoughtTokens: 50, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 1000, outputTokens: 200, thoughtTokens: 150, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 4000, outputTokens: 200, thoughtTokens: 100, cachedReadTokens: 100, totalTokens: 4300 }].map((usage) => extractAcpPromptUsage({ usage }));
   assert.deepEqual([pSep?.reasoningAccounting, pSep?.cacheAccounting, pInc?.reasoningAccounting, pInc?.cacheAccounting, pAmb?.reasoningAccounting, pAmb?.cacheAccounting], ["separate", undefined, "included", "inclusive", "separate", "inclusive"]);
 });
+
+function localAcp(t: TestContext) {
+  const input = new PassThrough(), output = new PassThrough();
+  const peer = new JsonRpcPeer(new LineTransport({ input, output }));
+  const remote = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+  t.after(() => { peer.close(); remote.close(); });
+  const connection = { peer, agentCapabilities: {}, steering: false, closeSession: false,
+    failureContext: () => undefined, stop: async () => peer.close() };
+  return { connection, remote };
+}
+
+test("W5-31 ACP verifies advertised models on open and resume and tolerates missing options or echo", async t => {
+  for (const scenario of ["missing", "stale", "legacy", "no-echo", "matched", "optional"]) {
+    await t.test(scenario, async t => {
+      const { connection, remote } = localAcp(t);
+      const options = [{ value: "auto" }, { options: [{ value: "vendor/selected-high" }] }];
+      const model = (currentValue: string) => [{ id: "model", currentValue, options }];
+      const resume = scenario === "stale";
+      remote.onRequest(resume ? "session/resume" : "session/new", () => ({
+        sessionId: "native", configOptions: scenario === "legacy" ? [] : model("auto"),
+      }));
+      const applied: unknown[] = [];
+      remote.onRequest("session/set_config_option", ({ value }) => {
+        applied.push(value);
+        return scenario === "no-echo" ? {} : { configOptions: model(resume ? "auto" : String(value)) };
+      });
+      const prompt = t.mock.fn(() => ({ stopReason: "end_turn" }));
+      remote.onRequest("session/prompt", prompt);
+      const config = { ...agent, cwd: process.cwd(), resume, nativeSessionId: resume ? "native" : undefined,
+        model: { model: ["missing", "optional"].includes(scenario) ? "absent" : "selected-high" },
+        requireAdvertisedModel: scenario !== "optional" };
+      const opening = openAcpSession(connection, config);
+      if (scenario === "missing" || resume) {
+        await assert.rejects(opening, { code: "FAILED_PRECONDITION", message: /refresh.*model/i });
+        assert.ok(connection.peer.isClosed);
+        assert.equal(prompt.mock.callCount(), 0);
+      } else {
+        const session = await opening;
+        assert.equal((await session.send("ok")).complete, true);
+        await session.close();
+      }
+      assert.deepEqual(applied, ["stale", "matched", "no-echo"].includes(scenario) ? ["vendor/selected-high"] : []);
+    });
+  }
+});
+
+for (const stopReason of ["max_tokens", "max_turn_requests"]) {
+  test("W5-35 ACP keeps partial history and usage and fails once on " + stopReason, async t => {
+    const { connection, remote } = localAcp(t);
+    const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", connection,
+      configOptions: [{ id: "model", currentValue: "selected" }] });
+    const events: HarnessTurnEvent[] = [];
+    session.onEvent(event => events.push(event));
+    const cases = [
+      { usage: { inputTokens: 20, outputTokens: 10, thoughtTokens: 3, cachedReadTokens: 5, cachedWriteTokens: 2, totalTokens: 40 },
+        expected: [27, 13, 40, 5, 2, 3] },
+      { usage: { inputTokens: 20, outputTokens: 10, thoughtTokens: 3, cachedReadTokens: 5, totalTokens: 30 },
+        expected: [20, 10, 30, 5, undefined, 3] },
+      { usage: { total_tokens: 12 }, expected: [undefined, undefined, 12, undefined, undefined, undefined] },
+      { usage: { used: 91, size: 100 } }, {}, { contextOnly: true },
+    ];
+    let reason = stopReason, usage: unknown, contextOnly = false;
+    remote.onRequest("session/prompt", async () => {
+      await Promise.resolve();
+      if (contextOnly) remote.notify("session/update", { sessionId: "fixture", update: { sessionUpdate: "usage_update", used: 91, size: 100 } });
+      remote.notify("session/update", { sessionId: "fixture", update: chunk("agent_message", "partial") });
+      return { stopReason: reason, usage };
+    });
+    for (const row of cases) {
+      events.length = 0;
+      usage = row.usage;
+      contextOnly = row.contextOnly === true;
+      const result = await session.send("next");
+      assert.deepEqual([result.accepted, result.complete, result.text, result.servedModel], [true, false, "partial", "selected"]);
+      assert.equal("stopReason" in result && result.stopReason, stopReason);
+      assert.match(result.error!, new RegExp(stopReason));
+      assert.match(result.error!, /incomplete/i);
+      const terminal = events.filter(e => e.type === "turn-failed" || e.type === "turn-completed");
+      assert.equal(terminal.length, 1);
+      const event = terminal[0];
+      assert.ok(event.type === "turn-failed" && "stopReason" in event && event.stopReason === stopReason);
+      assert.deepEqual(event.turnUsage, result.turnUsage);
+      const u = result.turnUsage;
+      assert.deepEqual(u && [u.inputTokens, u.outputTokens, u.totalTokens, u.cachedInputTokens, u.cacheWriteInputTokens,
+        u.reasoningOutputTokens], row.expected);
+      assert.equal((await session.status()).metrics?.tokensPerSec, undefined);
+      if (contextOnly) assert.ok(events.some(e => e.type === "metrics" && e.metrics.contextUsedTokens === 91));
+      assert.equal(textOf((await session.history()).messages.at(-1)!.parts[0]), "partial");
+    }
+    assert.equal((await session.status()).metrics?.contextUsedTokens, 91);
+    for (reason of ["end_turn", "refusal", "cancelled", "unknown"]) {
+      const result = await session.send("again");
+      assert.equal(result.complete, ["end_turn", "refusal"].includes(reason));
+      assert.equal("stopReason" in result, false);
+    }
+    await session.close();
+  });
+}

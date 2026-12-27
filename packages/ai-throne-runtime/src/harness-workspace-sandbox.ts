@@ -294,8 +294,10 @@ export async function prepareWorkspaceSandbox(
     { path: memberDir, tree: true }, { path: join(privateDir, "harness-launchers"), tree: true }]);
   const accountFiles = await accountWritePaths(accountDir, environment?.accountWritableFiles);
   const useShortLink = !context.ephemeralTemp && registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
+  const prefix = join(tmpdir(), "hikoo-sandbox-");
+  // Reserve space for CLI socket names in macOS sun_path, including mkdtemp's six random bytes.
   const short = useShortLink ? await ensureWorkspaceTmpLink(root, memberId) :
-    await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
+    await mkdtemp(platform === "darwin" && Buffer.byteLength(prefix) + 6 > 56 ? "/tmp/hikoo-sbx-" : prefix);
   let release = useShortLink ? undefined : () => rm(short, { recursive: true, force: true });
   try {
     const tempRoot = await realpath(short);
