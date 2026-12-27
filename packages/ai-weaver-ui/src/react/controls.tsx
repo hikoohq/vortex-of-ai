@@ -255,6 +255,7 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   /** Called once after the damped closing transition finishes and the modal unmounts. */
@@ -269,6 +270,7 @@ export function ConfirmDialog({
   cancelLabel,
   danger = false,
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
   onExited,
@@ -345,8 +347,8 @@ export function ConfirmDialog({
               variant="primary"
               className={danger ? "sp-button--danger" : undefined}
               busy={busy}
-              disabled={closing}
-              onClick={() => { if (open) onConfirm(); }}
+              disabled={closing || confirmDisabled}
+              onClick={() => { if (open && !confirmDisabled) onConfirm(); }}
             >
               {confirmLabel ?? tr("shared.feedback.confirm", "确定")}
             </Button>
