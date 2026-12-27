@@ -35,7 +35,8 @@ export function resolveLinuxPtyHelperArtifact(supplied, required = false, arch =
     if (supplied || required) throw new Error(`Missing Linux PTY helper for ${arch}. Supply HIKOO_LINUX_PTY_HELPER.`);
     return;
   }
-  if (arch === "x64" && statSync(artifact).isFile()) {
+  if (statSync(artifact).isFile()) {
+    if (arch !== "x64") return artifact;
     const file = openSync(artifact, "r");
     try {
       const header = Buffer.alloc(20);

@@ -589,7 +589,7 @@ function main() {
 
     if (hasMacos) {
       originalKeychains = execFileSync("security", ["list-keychains", "-d", "user"], { encoding: "utf8" })
-        .split(/\r?\n/).map(line => line.trim().replace(/^"(.*)"$/, "$1")).filter(path => path.trim());
+        .split(/\r?\n/).map(line => line.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
       if (!originalKeychains.length) throw new Error("Cannot sign with an empty user keychain search list.");
       const keychainPath = join(outRoot, "hikoo-signing.keychain-db");
       const kcPass = randomBytes(24).toString("hex");

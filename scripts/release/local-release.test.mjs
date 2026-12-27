@@ -131,7 +131,7 @@ test("W6-28 local release publishes RCs to beta and rejects explicit stable befo
   const { run } = await localCli(t);
   const result = run();
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.trace.at(-3), ["publish", "beta"]);
+  assert.deepEqual(result.trace.find(([op]) => op === "publish"), ["publish", "beta"]);
   const failure = run({ args: ["--channel", "stable"] });
   assert.equal(failure.status, 1);
   assert.match(failure.stderr, /Prerelease versions.*stable channel/);

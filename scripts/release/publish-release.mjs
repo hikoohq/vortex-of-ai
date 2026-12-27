@@ -602,9 +602,8 @@ async function main() {
   assertUniqueAssetNames(verified.flatMap(({ artifacts }) => artifacts.map(({ filename }) => filename)));
 
   const tag = values.tag?.trim() || `v${verified[0].version}`;
-  const channel = resolveReleaseChannel(verified[0].version, values.channel);
   const payloads = buildReleasePayloads(verified, {
-    channel,
+    channel: values.channel,
     tag,
     githubRepo,
     downloadBaseUrl: values["download-base-url"],
@@ -617,7 +616,7 @@ async function main() {
     requireMetadataSigned,
   });
   const latestOut = values["releases-latest-out"] ?? (githubRepo ? "releases-latest.json" : undefined);
-  let latestDoc = latestOut && buildReleasesLatestDoc(verified, { tag, channel, githubRepo, notes: notesMd, requireAllApps });
+  let latestDoc = latestOut && buildReleasesLatestDoc(verified, { tag, channel: payloads[0].channel, githubRepo, notes: notesMd, requireAllApps });
   const uploadGitHub = !values["dry-run"] && values["upload-github"];
   if (uploadGitHub) {
     const apps = APPS.filter(({ appCode, appRepo }) => !appRepo || verified.some((entry) => entry.appCode === appCode));

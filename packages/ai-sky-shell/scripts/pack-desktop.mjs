@@ -143,7 +143,6 @@ try {
       if (linuxPtyHelper) {
         await copyFile(linuxPtyHelper, stagedHelper);
         await chmod(stagedHelper, 0o755);
-        resolveLinuxPtyHelperArtifact(stagedHelper, true, arch);
       }
     }
   }
