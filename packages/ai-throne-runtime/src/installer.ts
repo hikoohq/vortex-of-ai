@@ -380,7 +380,7 @@ export class PluginInstaller {
     if (!semver.valid(v.version) || !this.matchesTarget(v.target)) return false;
     const dir = this.directory(id, v);
     return await recordedSignatureStatus(join(dir, releaseMetadata), id, v, this.official) === "verified"
-      && !!await this.manifest(dir, id, v).catch(() => undefined);
+      && !!await this.installableManifest(dir, id, v).catch(() => undefined);
   }
 
   private async marketRollback(active: string) {
@@ -540,7 +540,7 @@ export class PluginInstaller {
       const stage = await mkdtemp(join(this.throne.layout.rootDir, ".market-preview-"));
       try {
         await unpack(params.source.trim(), stage);
-        if (!needsCommunitySandbox(await this.manifest(stage, signed.pluginId, signed))) return report;
+        if (!needsCommunitySandbox(await this.installableManifest(stage, signed.pluginId, signed))) return report;
       } catch (error) {
         return { ...report, ok: false, reasons: [...report.reasons, error instanceof Error ? error.message : String(error)] };
       } finally { await rm(stage, { recursive: true, force: true }); }
@@ -751,6 +751,11 @@ export class PluginInstaller {
         throw invalidArgument("Invalid JavaScript module entry.");
       await access(f, constants.R_OK);
     }
+    return m;
+  }
+  // A missing page prevents installing or reusing a release, but its backend can still load.
+  private async installableManifest(dir: string, id: string, release: InstalledRelease) {
+    const m = await this.manifest(dir, id, release);
     if (m.ui) {
       const page = await realpath(resolve(dir, m.ui.entry));
       if (!isPathWithin(await realpath(dir), page) || !(await lstat(page)).isFile())
@@ -760,7 +765,7 @@ export class PluginInstaller {
     return m;
   }
   private async marketManifest(dir: string, signed: ReleaseSignature, type: MarketExecutableType) {
-    const m = await this.manifest(dir, signed.pluginId, signed);
+    const m = await this.installableManifest(dir, signed.pluginId, signed);
     const [kind, capability] = type === "channel"
       ? ["capability", CHANNEL_PROVIDER_CAPABILITY] : ["harness-adapter", HARNESS_ADAPTER_CAPABILITY];
     if (m.kind !== kind || !m.capabilities?.some(c => c.name === capability))
@@ -841,7 +846,7 @@ export class PluginInstaller {
         const dest = this.directory(id, release);
         const enabled = recoverBundled || prev?.enabled !== false;
         if (refreshBundledOfficial && !recoverBundled && prior?.sha256 === sha256) {
-          const existingManifest = await this.manifest(dest, id, release).catch(() => undefined);
+          const existingManifest = await this.installableManifest(dest, id, release).catch(() => undefined);
           if (existingManifest) {
             await writeJsonAtomic(join(dest, releaseMetadata), signed);
             this.loadErrors.delete(id);
@@ -852,7 +857,7 @@ export class PluginInstaller {
         const same = !refreshBundledOfficial && prior && prev?.activeVersion === version && prev.activeTarget === target;
         let repair = false;
         if (same) {
-          const manifest = await this.manifest(dest, id, release).catch(() => undefined);
+          const manifest = await this.installableManifest(dest, id, release).catch(() => undefined);
           if (manifest && !market && needsCommunitySandbox(manifest))
             throw forbidden(requiresMarket.reason, { requiresMarket: true });
           const status = this.throne.getPluginStatus(id);
@@ -873,7 +878,7 @@ export class PluginInstaller {
         const stage = join(temp, "contents");
         await mkdir(stage, { mode: 0o700 });
         await unpack(archive, stage);
-        const m = market ? await this.marketManifest(stage, signed, market.type) : await this.manifest(stage, id, release);
+        const m = market ? await this.marketManifest(stage, signed, market.type) : await this.installableManifest(stage, id, release);
         if (needsCommunitySandbox(m) && !community) throw forbidden(requiresMarket.reason, { requiresMarket: true });
         if (!market && await readJsonFile(join(stage, releaseMetadata)))
           throw invalidArgument("Reserved release metadata.");
@@ -890,7 +895,7 @@ export class PluginInstaller {
           if (existing && (existing.sha256 !== sha256 || existing.signature !== signed.signature))
             throw conflict("Immutable plugin directory exists.");
           // A rollback can leave the damaged release on disk with matching metadata.
-          if (existing || prior) repair = !existing || !await this.manifest(dest, id, release).catch(() => undefined);
+          if (existing || prior) repair = !existing || !await this.installableManifest(dest, id, release).catch(() => undefined);
           else await publishDirectory(stage, dest);
         }
         if (refreshBundledOfficial || repair) {

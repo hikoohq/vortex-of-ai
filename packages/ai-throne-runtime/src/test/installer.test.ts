@@ -661,7 +661,7 @@ test("reimport repairs a broken same-version release and restores the directory 
   assert.equal((await f.installer.inventory()).plugins[0].state, "running");
 });
 
-test("reimport restores a missing UI entry even when the backend module is intact", async t => {
+async function setupMissingPage(t: TestContext) {
   const { root, runtime, installer, id, version, signPayload } = await setupArchiveValidation(t);
   const dir = join(root, id + "-" + version), entry = "ui/index.html", archive = join(root, "page.tar.gz");
   await writePluginFixture(dir, { id, version, kind: "composite", ui: { entry } }, rekeyProbe("ok"));
@@ -672,6 +672,18 @@ test("reimport restores a missing UI entry even when the backend module is intac
   await installer.install(archive, signature);
   const page = join(runtime.getPluginBaseDir(id)!, entry);
   await rm(page);
+  return { runtime, installer, id, archive, signature, page };
+}
+
+test("cold load keeps the backend callable when a composite plugin's UI entry is missing", async t => {
+  const { runtime, installer, id } = await setupMissingPage(t);
+  await runtime.unregister(id);
+  await installer.load();
+  assert.equal(await runtime.call(id, "probe"), "ok");
+});
+
+test("reimport restores a missing UI entry even when the backend module is intact", async t => {
+  const { installer, archive, signature, page } = await setupMissingPage(t);
   await installer.install(archive, signature);
   assert.equal(await readFile(page, "utf8"), "page");
 });
