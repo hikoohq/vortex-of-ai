@@ -104,6 +104,7 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
     const hostAction = onHostShortcut ? matchTerminalHostShortcut(event) : null;
     if (hostAction && onHostShortcut?.(hostAction)) {
       event.preventDefault();
+      event.stopPropagation();
       return false;
     }
     const isMacMod = event.metaKey && !event.ctrlKey && !event.altKey;
