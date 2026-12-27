@@ -857,18 +857,9 @@ export function resolveDerivedModelEffortPair(params: {
   if (prevClamp.reason === "unsupported-empty") {
     return { model: params.nextModel, reasoningEffort: "" };
   }
-  if (params.effortSource === "auto") {
-    return {
-      model: params.nextModel,
-      reasoningEffort: prevClamp.value ?? "",
-    };
-  }
-  if (prevClamp.reason === "exact") {
-    return { model: params.nextModel, reasoningEffort: "" };
-  }
   return {
     model: params.nextModel,
-    reasoningEffort: prevClamp.clamped && prevClamp.value ? prevClamp.value : "",
+    reasoningEffort: prevClamp.value ?? "",
   };
 }
 

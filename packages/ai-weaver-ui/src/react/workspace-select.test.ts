@@ -13,6 +13,7 @@ import {
   recordRecentWorkspace,
   RECENT_WORKSPACES_STORAGE_KEY,
   requiresExplicitUnarchiveConfirmation,
+  shouldApplyUnarchiveSelection,
   shouldExitQuickCreateOnWorkspacePick,
   type StorageLike,
   type WorkspaceOption,
@@ -207,5 +208,9 @@ describe("WorkspaceSelect pure helpers", () => {
     assert.equal(shouldExitQuickCreateOnWorkspacePick(archived, true), false);
     assert.equal(requiresExplicitUnarchiveConfirmation(archived, true), true);
     assert.equal(requiresExplicitUnarchiveConfirmation(active, true), false);
+
+    // W6-14 race: late unarchive completion only applies when no newer pick / quick-create superseded it
+    assert.equal(shouldApplyUnarchiveSelection(3, 3), true);
+    assert.equal(shouldApplyUnarchiveSelection(3, 4), false);
   });
 });

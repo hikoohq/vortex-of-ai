@@ -413,12 +413,6 @@
   opacity: 0.68;
 }
 
-.sp-wsselect-option-blocked-hint {
-  font-size: var(--sp-text-data-tiny);
-  color: var(--sp-ink-3);
-  line-height: 1.4;
-}
-
 .sp-wsselect-unarchive-btn {
   flex: none;
   margin-inline-start: auto;

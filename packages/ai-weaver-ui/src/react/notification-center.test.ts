@@ -12,16 +12,13 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
-import { ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { selectUninstalledGuideAdapters } from "./harness-install-guide.js";
 import {
-  NOTIFICATION_CONFIRM_ESCAPE_PRIORITY,
   filterNotificationItems,
   formatNotificationBadgeCount,
   NotificationCenterPanel,
-  resolveNotificationConfirmAfterVisibility,
   resolveNotificationCopy,
-  resolveNotificationEscapeAction,
 } from "./notification-center.js";
 import { PaperToastProvider } from "./paper-toast.js";
 
@@ -244,6 +241,7 @@ class MiniNode {
   }
   get firstChild() { return this.childNodes[0] ?? null; }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+  get isConnected(): boolean { return this.parentNode !== null; }
   get nextSibling(): MiniNode | null {
     if (!this.parentNode) return null;
     const i = this.parentNode.childNodes.indexOf(this);
@@ -943,14 +941,72 @@ test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M
   }
 });
 
-test("W6-15: restart confirmation Escape interceptor outranks overlay close and hiding panel always clears confirmKey", () => {
-  assert.ok(
-    NOTIFICATION_CONFIRM_ESCAPE_PRIORITY > ESCAPE_PRIORITY_POPOVER,
-    "1st Escape must cancel restart confirmation ahead of outer overlay close",
-  );
-  assert.equal(resolveNotificationEscapeAction({ confirmKey: "item:1:ag:reopen", busyKey: null }), "clear-confirm");
-  assert.equal(resolveNotificationEscapeAction({ confirmKey: "item:1:ag:reopen", busyKey: "item:1" }), "absorb-busy");
-  assert.equal(resolveNotificationEscapeAction({ confirmKey: null, busyKey: null }), "close-panel");
-  assert.equal(resolveNotificationConfirmAfterVisibility("target:codex", false), null);
-  assert.equal(resolveNotificationConfirmAfterVisibility("target:codex", true), "target:codex");
+test("W6-15: 1st Escape cancels restart confirmation before outer overlay closes, 2nd closes overlay, and hiding clears confirm", async () => {
+  const { doc, container, reactProps, flush, restore } = setupMiniDom();
+  const docKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
+  const winKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
+  (doc as unknown as Record<string, unknown>).addEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { if (t === "keydown") docKeyHandlers.push(fn); };
+  (doc as unknown as Record<string, unknown>).removeEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { const i = docKeyHandlers.indexOf(fn); if (t === "keydown" && i >= 0) docKeyHandlers.splice(i, 1); };
+  const win = doc.defaultView as Record<string, unknown>;
+  win.addEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { if (t === "keydown") winKeyHandlers.push(fn); };
+  win.removeEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { const i = winKeyHandlers.indexOf(fn); if (t === "keydown" && i >= 0) winKeyHandlers.splice(i, 1); };
+  const dispatchEsc = async () => {
+    await act(async () => {
+      let stopped = false;
+      const ev = { key: "Escape", isComposing: false, defaultPrevented: false, preventDefault() { ev.defaultPrevented = true; }, stopImmediatePropagation() { stopped = true; } };
+      for (const fn of [...docKeyHandlers]) { fn(ev as unknown as KeyboardEvent); if (stopped) break; }
+      if (!stopped) for (const fn of [...winKeyHandlers]) fn(ev as unknown as KeyboardEvent);
+      await flush(3);
+    });
+  };
+  const snap: NotificationCenterSnapshot = {
+    items: [baseItem({
+      id: "r-1", category: "client-restart", severity: "warn",
+      clientRestart: { targetId: "antigravity", displayName: "Antigravity", recoveryAction: "reopen-desktop" },
+      actions: [{ kind: "recover-harness", targetId: "antigravity", action: "reopen-desktop", label: "重启", requiresConfirm: true }],
+    })],
+    unreadCount: 1, restartTargets: [],
+  };
+  const bridge: UiBridge = {
+    platform: "darwin", nodeId: "local",
+    invoke: async <T = unknown>(m: string) => (m === "notifications.list" ? snap : { accounts: [] }) as T,
+    onEvent: () => () => {}, getPreferences: async () => DEFAULT_UI_PREFERENCES,
+    setPreferences: async (p) => ({ ...DEFAULT_UI_PREFERENCES, ...p }), onPreferencesChange: () => () => {},
+  };
+  let overlayClosed = 0;
+  let panelClosed = 0;
+  const unregOuter = dialogStack.registerEscapeInterceptor(() => null, () => { overlayClosed += 1; return true; }, ESCAPE_PRIORITY_POPOVER);
+  const root = createRoot(container as unknown as Element);
+  const renderPanel = (visible: boolean) => createElement(UiBridgeProvider, {
+    bridge, scrollbars: "native",
+    children: createElement(PaperToastProvider, { children: createElement(NotificationCenterPanel, { visible, onClose: () => { panelClosed += 1; } }) }),
+  });
+  try {
+    await act(async () => { root.render(renderPanel(true)); await flush(); });
+    const openConfirm = async () => {
+      const actions = container.findAll((el) => el.className.includes("sp-nc-card-actions"))[0];
+      const btn = actions?.findAll((el) => el.tagName === "BUTTON")[0];
+      assert.ok(btn);
+      await act(async () => { (reactProps(btn).onClick as (() => void))?.(); await flush(3); });
+    };
+    await openConfirm();
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 1);
+
+    await dispatchEsc();
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+    assert.equal(overlayClosed, 0);
+    assert.equal(panelClosed, 0);
+
+    await dispatchEsc();
+    assert.equal(overlayClosed, 1);
+
+    await openConfirm();
+    await act(async () => { root.render(renderPanel(false)); await flush(3); });
+    await act(async () => { root.render(renderPanel(true)); await flush(3); });
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+  } finally {
+    await act(async () => { root.unmount(); });
+    unregOuter();
+    restore();
+  }
 });
