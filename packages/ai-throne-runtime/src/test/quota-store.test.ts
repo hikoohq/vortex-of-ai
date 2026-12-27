@@ -697,6 +697,46 @@ test("W0-B07 retained short windows expire at their original sample time across 
   assert.deepEqual(written.items[0].windows.map((window: { key: string }) => window.key), ["5h", "spark-5h"]);
 });
 
+test("subscription override survives reload and clears back to the unmodified quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "monthly" };
+  const set = (input: typeof value | null) => f.core<QuotaGetResult>("quota.subscription.set", { ...ref, value: input });
+  const fingerprint = t.mock.fn(async () => "a".repeat(16));
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  Object.assign(f.adapter, { readAccountFingerprint: fingerprint, readQuotaOffline: async () => ({
+    state: "ok", source: "adapter-query", accountFingerprint: "a".repeat(16), checkedAt, remaining: 5, subscriptionExpiresAt,
+  }) });
+  await set(value);
+  await f.resources.recover();
+  const [empty] = (await f.core<QuotaListResult>("quota.list", {})).items;
+  assert.deepEqual((await f.core<QuotaGetResult>("quota.get", ref)).snapshot, empty);
+  assert.deepEqual([empty.subscriptionOverride, Date.parse(empty.checkedAt), fingerprint.mock.callCount()], [value, 0, 0]);
+  await f.confirm();
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.deepEqual([snapshot?.subscriptionOverride, snapshot?.subscriptionExpiresAt], [value, subscriptionExpiresAt]);
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  const cleared = (await set(null)).snapshot;
+  assert.deepEqual([cleared?.subscriptionOverride, cleared?.subscriptionExpiresAt, cleared?.checkedAt], [undefined, subscriptionExpiresAt, checkedAt]);
+  assert.deepEqual(events.map(e => e.snapshot), [cleared, { ...cleared, scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) }]);
+  await assert.rejects(set({ ...value, date: "2027-02-29" }), { code: "INVALID_ARGUMENT" });
+});
+
+test("automatic expiry alone never replaces a quota reading or survives loss of the claim", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), checkedAt = new Date().toISOString(), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  let reading: HarnessQuotaUpdate | null = { accountFingerprint, checkedAt, state: "ok", remaining: 5, source: "adapter-query" };
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  const refresh = () => f.core<QuotaGetResult>("quota.refresh", ref).then(result => result.snapshot);
+  const original = await refresh();
+  reading = { accountFingerprint, checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt };
+  const current = await refresh();
+  assert.deepEqual([current?.remaining, current?.checkedAt, current?.subscriptionExpiresAt], [5, checkedAt, subscriptionExpiresAt]);
+  reading = null;
+  assert.deepEqual(await refresh(), original);
+});
+
 test("quota RPC reads active native sessions and stays cold without a profile", async t => {
   const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
   const offline = t.mock.fn(async () => null);

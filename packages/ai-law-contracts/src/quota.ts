@@ -111,8 +111,71 @@ export function projectExpiredPeriodicWindow(window: QuotaWindow): QuotaWindow {
   };
 }
 
+export type SubscriptionRenewalMode = "once" | "monthly";
+export interface SubscriptionOverride {
+  /** Original local calendar date (YYYY-MM-DD), including the day to restore after shorter months. */
+  date: string;
+  renewalMode: SubscriptionRenewalMode;
+}
+export interface SubscriptionExpiry extends SubscriptionOverride {
+  daysRemaining: number;
+  status: "normal" | "expiring" | "expired";
+  source: "manual" | "auto";
+}
+
+/** A subscription without a quota observation must sort before every real reading. */
+export const UNOBSERVED_QUOTA_AT = "1970-01-01T00:00:00.000Z";
+
+function validCalendarDate(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString().slice(0, 10) === value;
+}
+
+export function isSubscriptionTimestamp(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(value) &&
+    validCalendarDate(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
+}
+
+function localDay(date: Date): string {
+  return [String(date.getFullYear()).padStart(4, "0"), String(date.getMonth() + 1).padStart(2, "0"),
+    String(date.getDate()).padStart(2, "0")].join("-");
+}
+
+function nextMonthlyExpiry(anchor: string, today: string): string {
+  if (anchor >= today) return anchor;
+  const date = new Date(today);
+  const inMonth = (month: number) => {
+    date.setUTCMonth(month + 1, 0);
+    date.setUTCDate(Math.min(Number(anchor.slice(8)), date.getUTCDate()));
+    return date.toISOString().slice(0, 10);
+  };
+  const month = date.getUTCMonth();
+  const current = inMonth(month);
+  return current >= today ? current : inMonth(month + 1);
+}
+
+export function resolveSubscriptionExpiry(meta: Pick<QuotaMetadata, "subscriptionExpiresAt" | "subscriptionOverride"> | null | undefined,
+  nowMs = Date.now()): SubscriptionExpiry | null {
+  const now = new Date(nowMs);
+  if (!meta || !Number.isFinite(now.getTime())) return null;
+  const { subscriptionOverride: override, subscriptionExpiresAt: automatic } = meta;
+  const manual = override && (override.renewalMode === "once" || override.renewalMode === "monthly") &&
+    validCalendarDate(override.date) ? override : undefined;
+  const anchor = manual?.date ?? (isSubscriptionTimestamp(automatic) ? localDay(new Date(automatic)) : undefined);
+  if (!anchor) return null;
+  const today = localDay(now);
+  const renewalMode = manual?.renewalMode ?? "once";
+  const date = renewalMode === "monthly" ? nextMonthlyExpiry(anchor, today) : anchor;
+  // Date-only ISO strings use UTC, so local DST transitions cannot shorten or lengthen a day here.
+  const daysRemaining = (Date.parse(date) - Date.parse(today)) / 86_400_000;
+  return { date, daysRemaining, source: manual ? "manual" : "auto", renewalMode,
+    status: daysRemaining < 0 ? "expired" : daysRemaining <= 3 ? "expiring" : "normal" };
+}
+
 export interface QuotaMetadata {
   planLabel?: string;
+  subscriptionExpiresAt?: string;
+  subscriptionOverride?: SubscriptionOverride;
   stale?: boolean;
   errorKind?: "transient" | "auth" | "retired" | "parse";
   consoleUrl?: string;

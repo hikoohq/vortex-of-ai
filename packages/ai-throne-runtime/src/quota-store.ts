@@ -6,7 +6,7 @@ import {
   accountQuotaUsesSharedBaseline, busy, canKeepQuotaLowState, canUsePaidQuotaFallback, classifyQuotaState, isPeriodicQuotaWindow, isQuotaWindowShortLabel, isRuntimeQuotaCooldown,
   isValidAccountFingerprint, isValidQuotaBucket, primaryQuotaWindowKey, projectQuotaSnapshot, quotaScopeKey, quotaWindowResetAt,
   MIN_QUOTA_FORECAST_SPAN_MS, QUOTA_BALANCE_SERIES_KEY, QUOTA_SAMPLE_RETENTION_MS,
-  recordQuotaSnapshotSamples, runtimeQuotaCooldownEndsAt, sanitizeQuotaSampleHistory,
+  recordQuotaSnapshotSamples, runtimeQuotaCooldownEndsAt, sanitizeQuotaSampleHistory, UNOBSERVED_QUOTA_AT,
   type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaWindow, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { readJsonFile, redactLogText, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -36,6 +36,7 @@ const snapshotSchema = z.object({
   windows: z.array(window).optional(),
   message: z.string().optional(),
   planLabel: label.optional(),
+  subscriptionExpiresAt: timestamp.optional().catch(undefined),
   consoleUrl: z.url({ protocol: /^https$/ }).refine(value => {
     const url = new URL(value);
     return !url.username && !url.password;
@@ -205,6 +206,8 @@ export class QuotaStore {
   private readonly legacyFile: string;
   private readonly writer = new SerialQueue();
   private readonly items = new Map<string, StoredQuotaSnapshot>();
+  // A profile can have a subscription before it has ever reported usage.
+  private readonly subscriptions = new Map<string, StoredQuotaSnapshot>();
   private readonly runtimeCooldowns = new Map<string, StoredQuotaSnapshot>();
   private readonly flights = new Map<string, QuotaFlight>();
   private readonly generations = new Map<string, number>();
@@ -365,6 +368,13 @@ export class QuotaStore {
     if (!report || !this.acceptsFingerprint(scope, scopeId, report.accountFingerprint) || !this.isAfterInvalidation(scope, scopeId, report)) return null;
     const { bucket } = report;
     const id = key(scope, scopeId, bucket);
+    if (report.checkedAt === UNOBSERVED_QUOTA_AT && report.state === "unknown" && report.subscriptionExpiresAt) {
+      if (!isDeepStrictEqual(this.subscriptions.get(id), report)) {
+        this.subscriptions.set(id, report);
+        this.emit?.({ scope, scopeId, bucket, snapshot: this.get(scope, scopeId, bucket) });
+      }
+      return this.get(scope, scopeId, bucket);
+    }
     const now = this.now();
     const partial = updatedWindowBucket != null;
     const scopedLimit = partial && isRuntimeQuotaCooldown(report);
@@ -373,6 +383,7 @@ export class QuotaStore {
     if (scope === "account" && base?.errorKind === "auth" && base.accountFingerprint === report.accountFingerprint && report.errorKind !== "auth" &&
         (partial || !isSuccessfulQuotaRead(report))) return this.get(scope, scopeId, bucket);
     if (!canReplaceObservation(partial ? base : this.latestObservation(id), report, cooldown, now)) return this.get(scope, scopeId, bucket);
+    const replacedHint = report.source !== "runtime-error" && this.subscriptions.delete(id);
     const mergeBase = base && base.accountFingerprint === report.accountFingerprint &&
       !base.errorKind && !base.stale ? base : undefined;
     const snapshot = !globalLimit && !report.errorKind && updatedWindowBucket !== undefined && (mergeBase || scopedLimit)
@@ -389,7 +400,7 @@ export class QuotaStore {
     const keepCooldown = partial || report.errorKind === "auth";
     if (previous && isDeepStrictEqual(previous, snapshot) && (!cooldown || globalLimit || keepCooldown)) {
       const emitted = this.lastEmittedSnapshot.get(id);
-      if (options?.forceEmit && isSuccessfulQuotaRead(previous) &&
+      if (replacedHint || options?.forceEmit && isSuccessfulQuotaRead(previous) &&
           (!emitted || Date.parse(previous.checkedAt) > Date.parse(emitted.checkedAt))) {
         return this.emitPersisted(scope, scopeId, previous);
       }
@@ -403,7 +414,7 @@ export class QuotaStore {
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
     const checkedAtAdvanced = !previous || Date.parse(snapshot.checkedAt) > Date.parse(previous.checkedAt);
     const manualFreshEmit = Boolean(options?.forceEmit && checkedAtAdvanced && isSuccessfulQuotaRead(snapshot));
-    const shouldEmit = !payloadSame || manualFreshEmit || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
+    const shouldEmit = replacedHint || !payloadSame || manualFreshEmit || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
     if (!shouldEmit) return this.get(scope, scopeId, bucket);
     return this.emitPersisted(scope, scopeId, snapshot);
   }
@@ -453,8 +464,8 @@ export class QuotaStore {
   }
 
   list({ scope }: { scope?: Scope } = {}): UnifiedQuotaSnapshot[] {
-    return [...new Set([...this.items.keys(), ...this.runtimeCooldowns.keys()])].flatMap(id => {
-      const snapshot = this.latestObservation(id);
+    return [...new Set([...this.items.keys(), ...this.runtimeCooldowns.keys(), ...this.subscriptions.keys()])].flatMap(id => {
+      const snapshot = this.latestObservation(id) ?? this.subscriptions.get(id);
       return snapshot && (!scope || snapshot.scope === scope) ? this.get(snapshot.scope, snapshot.scopeId, snapshot.bucket) ?? [] : [];
     });
   }
@@ -481,15 +492,29 @@ export class QuotaStore {
     if (previous === fingerprint) return;
     if (fingerprint === undefined) this.activeFingerprints.delete(id);
     else this.activeFingerprints.set(id, fingerprint);
-    const outdated = [...this.items.values(), ...this.runtimeCooldowns.values()].some(snapshot =>
+    const outdated = [...this.items.values(), ...this.runtimeCooldowns.values(), ...this.subscriptions.values()].some(snapshot =>
       snapshot.scope === scope && snapshot.scopeId === scopeId && snapshot.accountFingerprint !== fingerprint);
     if (previous !== undefined || outdated) await this.invalidateObservations(scope, scopeId);
+  }
+
+  clearSubscription(scope: Scope, scopeId: string, bucket?: string) {
+    const id = key(scope, scopeId, bucket), base = this.items.get(id);
+    if (!this.subscriptions.delete(id) && !base?.subscriptionExpiresAt) return;
+    if (base?.subscriptionExpiresAt) {
+      const { subscriptionExpiresAt, planLabel, ...rest } = base;
+      this.items.set(id, rest);
+    }
+    this.emit?.({ scope, scopeId, bucket, snapshot: this.get(scope, scopeId, bucket) });
   }
 
   get(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string): UnifiedQuotaSnapshot | null {
     const now = Date.now();
     const snapshot = this.getObservation(scope, scopeId, bucket, expectedFingerprint, now);
-    return snapshot && projectSampleHistory(projectQuotaSnapshot(snapshot, now), this.now());
+    const projected = snapshot && projectSampleHistory(projectQuotaSnapshot(snapshot, now), this.now());
+    const id = key(scope, scopeId, bucket);
+    const hint = this.subscriptions.get(id) ?? (snapshot?.source === "runtime-error" ? this.items.get(id) : undefined);
+    if (!hint?.subscriptionExpiresAt || !this.acceptsFingerprint(scope, scopeId, hint.accountFingerprint, expectedFingerprint)) return projected;
+    return projected ? { ...projected, planLabel: hint.planLabel, subscriptionExpiresAt: hint.subscriptionExpiresAt } : hint;
   }
 
   getObservation(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string, now = Date.now()): UnifiedQuotaSnapshot | null {
@@ -521,7 +546,7 @@ export class QuotaStore {
     const id = key(scope, scopeId, bucket);
     const keys = new Set([id]);
     if (bucket === undefined) {
-      for (const map of [this.items, this.runtimeCooldowns, this.flights, this.generations, this.lastEmittedAt, this.lastEmittedSnapshot])
+      for (const map of [this.items, this.runtimeCooldowns, this.subscriptions, this.flights, this.generations, this.lastEmittedAt, this.lastEmittedSnapshot])
         for (const candidate of map.keys()) if (candidate.startsWith(id + ":")) keys.add(candidate);
     }
     this.generations.set(id, ++this.generation);
@@ -531,8 +556,9 @@ export class QuotaStore {
       this.flights.delete(candidate);
       this.lastEmittedAt.delete(candidate);
       this.lastEmittedSnapshot.delete(candidate);
-      const snapshot = this.latestObservation(candidate);
+      const snapshot = this.latestObservation(candidate) ?? this.subscriptions.get(candidate);
       if (snapshot) cleared.add(snapshot.bucket);
+      this.subscriptions.delete(candidate);
       this.runtimeCooldowns.delete(candidate);
       this.items.delete(candidate);
     }
@@ -560,7 +586,7 @@ export class QuotaStore {
       // Restore each scope's last successful observation before its temporary cooldown.
       await writeJsonAtomic(this.file, { version: 1,
         ...(this.invalidatedAt.size && { invalidatedAt: Object.fromEntries(this.invalidatedAt) }),
-        items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
+        items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, subscriptionExpiresAt, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
           ...row,
           ...(windows && { windows: windows.map(window => {
             const { key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket } = window;
