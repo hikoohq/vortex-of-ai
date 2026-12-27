@@ -722,6 +722,16 @@ test("subscription override survives reload and clears back to the unmodified qu
   await assert.rejects(set({ ...value, date: "2027-02-29" }), { code: "INVALID_ARGUMENT" });
 });
 
+test("only Gate can list the scoped gateway subscription overrides", async t => {
+  const pluginId = "hikoo.fixture-gateway", { core, home } = await setupSessions(t, { pluginId });
+  const scope = "gateway", scopeId = "provider", value = { date: "2027-01-31", renewalMode: "once" };
+  await writeResource(home, scope, scopeId, { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
+  await core("quota.subscription.set", { scope, scopeId, value });
+  const list = "quota.subscription.list";
+  await assert.rejects(core(list, { scope }, { callerKind: "ui", callerId: pluginId }), { code: "FORBIDDEN" });
+  assert.deepEqual(await core(list, { scope }, { callerKind: "plugin", callerId: pluginId }), { items: [{ scope, scopeId, ...value }] });
+});
+
 test("automatic expiry alone never replaces a quota reading or survives loss of the claim", async t => {
   const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
   const accountFingerprint = "a".repeat(16), checkedAt = new Date().toISOString(), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";

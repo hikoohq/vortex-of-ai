@@ -36,7 +36,7 @@ export class QuotaSubscriptions {
 
   list(scope: QuotaScopeKind) {
     return Object.entries(this.entries).flatMap(([key, value]) => key.startsWith(scope + ":")
-      ? [{ scopeId: key.slice(scope.length + 1), ...value }] : []);
+      ? [{ scope, scopeId: key.slice(scope.length + 1), ...value }] : []);
   }
 
   set(scope: QuotaScopeKind, scopeId: string, value: SubscriptionOverride | null, nativeAlias?: string) {
