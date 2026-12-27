@@ -3,6 +3,14 @@ import { describe, it } from "node:test";
 import { loadIdentityReferences, projectIdentityReferences, WRITTEN_PLUGIN_ID } from "./identity-references.js";
 
 describe("identity-references", () => {
+  it("propagates a failed group lookup instead of reporting incomplete references", async () => {
+    const failure = new Error("group failed");
+    await assert.rejects(loadIdentityReferences({ async call(_, method) {
+      if (method === "groups.get") throw failure;
+      return { groups: [{ workspaceId: "ws" }], secretaries: [] };
+    } }, { identityId: "neko" }), failure);
+  });
+
   it("projects primary, fallback, both, fallbackOrigin, and archived matches without raw leaks", () => {
     const items = projectIdentityReferences({
       target: { identityId: "neko" },

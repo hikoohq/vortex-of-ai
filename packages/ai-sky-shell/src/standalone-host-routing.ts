@@ -126,10 +126,12 @@ export function pluginHostRoute(
     if (inMainShell && windowKind === "embedded" && pluginId === "hikoo.as-ai-has-written") return method;
     return;
   }
-  if (!(inMainShell && windowKind === "embedded") && !(popOutWithHost && windowKind === "standalone")) return;
+  const embedded = inMainShell && windowKind === "embedded";
+  if (method === "shell.identityReferences" && canReadIdentityReferences &&
+      (embedded || (!inMainShell && windowKind === "standalone"))) return "identityReferences";
+  if (!embedded && !(popOutWithHost && windowKind === "standalone")) return;
   if (method === "shell.navigate") return "navigate";
   if (method === "shell.focusTerminal") return "focus";
-  if (method === "shell.identityReferences" && canReadIdentityReferences) return "identityReferences";
 }
 
 export function nativeNotificationPayload(params: Record<string, unknown>) {

@@ -1,4 +1,4 @@
-import type { RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { invalidArgument, isVortexError, unavailable, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 
 export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written" as const;
 
@@ -24,6 +24,7 @@ export interface IdentityReferencesTarget {
 }
 
 export interface IdentityReferencesThrone {
+  getPluginManifest?(pluginId: string): unknown;
   call(
     pluginId: string,
     method: string,
@@ -223,30 +224,36 @@ export async function loadIdentityReferences(
 ): Promise<IdentityReferencesResult> {
   const identityId = nonEmptyString(rawTarget.identityId) || undefined;
   const harnessId = !identityId ? (nonEmptyString(rawTarget.harnessId) || undefined) : undefined;
-  if (!throne || (!identityId && !harnessId)) {
-    return { available: false, items: [] };
+  if (!identityId && !harnessId) throw invalidArgument("Expected an identityId or harnessId.");
+  if (!throne) throw unavailable("The plugin runtime is unavailable.");
+  try {
+    return await queryIdentityReferences(throne, { identityId, harnessId });
+  } catch (error) {
+    // NOT_FOUND can also mean that an individual workspace disappeared during the query.
+    if (error instanceof Error && error.message === "PLUGIN_NOT_FOUND") return { available: false, items: [] };
+    if (isVortexError(error) && error.code === "NOT_FOUND" && throne.getPluginManifest &&
+        !await throne.getPluginManifest(WRITTEN_PLUGIN_ID)) return { available: false, items: [] };
+    throw error;
   }
+}
 
-  const [templatesRes, groupsRes] = await Promise.allSettled([
+async function queryIdentityReferences(throne: IdentityReferencesThrone, target: IdentityReferencesTarget): Promise<IdentityReferencesResult> {
+  const [templatesRes, groupsRes] = await Promise.all([
     throne.call(WRITTEN_PLUGIN_ID, "templates.list", {}, HOST_CALLER),
     throne.call(WRITTEN_PLUGIN_ID, "groups.list", {}, HOST_CALLER),
   ]);
 
-  if (templatesRes.status === "rejected" && groupsRes.status === "rejected") {
-    return { available: false, items: [] };
-  }
-
   const templatesPayload =
-    templatesRes.status === "fulfilled" && templatesRes.value && typeof templatesRes.value === "object"
-      ? (templatesRes.value as { templates?: unknown })
+    templatesRes && typeof templatesRes === "object"
+      ? (templatesRes as { templates?: unknown })
       : undefined;
   const templates = Array.isArray(templatesPayload?.templates)
     ? (templatesPayload.templates as RawTemplateRow[])
     : [];
 
   const groupsPayload =
-    groupsRes.status === "fulfilled" && groupsRes.value && typeof groupsRes.value === "object"
-      ? (groupsRes.value as { groups?: unknown; workspaces?: unknown; secretaries?: unknown })
+    groupsRes && typeof groupsRes === "object"
+      ? (groupsRes as { groups?: unknown; workspaces?: unknown; secretaries?: unknown })
       : undefined;
 
   let secretaries: RawSecretaryRow[] = Array.isArray(groupsPayload?.secretaries)
@@ -254,9 +261,7 @@ export async function loadIdentityReferences(
     : [];
 
   if (!Array.isArray(groupsPayload?.secretaries)) {
-    const secRes = await throne
-      .call(WRITTEN_PLUGIN_ID, "secretary.list", {}, HOST_CALLER)
-      .catch(() => undefined);
+    const secRes = await throne.call(WRITTEN_PLUGIN_ID, "secretary.list", {}, HOST_CALLER);
     if (secRes && typeof secRes === "object" && Array.isArray((secRes as { secretaries?: unknown }).secretaries)) {
       secretaries = (secRes as { secretaries: RawSecretaryRow[] }).secretaries;
     }
@@ -283,7 +288,7 @@ export async function loadIdentityReferences(
 
   for (let i = 0; i < rawGroups.length; i += GROUP_DETAIL_CONCURRENCY) {
     const batch = rawGroups.slice(i, i + GROUP_DETAIL_CONCURRENCY);
-    const details = await Promise.allSettled(
+    const details = await Promise.all(
       batch.map(async (row) => {
         const workspaceId = nonEmptyString(row?.workspaceId);
         if (!workspaceId) return null;
@@ -301,17 +306,13 @@ export async function loadIdentityReferences(
         return { workspaceId, name, archived, members };
       }),
     );
-    for (const settled of details) {
-      if (settled.status === "fulfilled" && settled.value) {
-        resolvedGroups.push(settled.value);
-      }
-    }
+    for (const detail of details) if (detail) resolvedGroups.push(detail);
   }
 
   return {
     available: true,
     items: projectIdentityReferences({
-      target: { identityId, harnessId },
+      target,
       templates,
       secretaries,
       groups: resolvedGroups,
