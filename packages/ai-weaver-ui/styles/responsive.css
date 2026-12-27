@@ -81,6 +81,29 @@
   }
 }
 
+/* Narrow-screen ConfirmDialog guards (W3-20). */
+@media (max-width: 768px) {
+  .sp-confirm-backdrop {
+    padding: 16px 8px;
+  }
+
+  .sp-confirm {
+    left: auto;
+    right: auto;
+    box-sizing: border-box;
+    width: min(380px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+  }
+
+  .sp-confirm--modal {
+    left: auto;
+    right: auto;
+    box-sizing: border-box;
+    width: min(380px, 100%);
+    max-width: calc(100vw - 16px);
+  }
+}
+
 /* Mobile tier (< 640px): single-pane list/detail, zero desktop min-width overflow. */
 @media (max-width: 639px) {
   .sld-root .sld-list-inner,
@@ -104,26 +127,6 @@
 
   .sp-responsive-aside {
     width: 100vw;
-  }
-
-  .sp-confirm-backdrop {
-    padding: 16px 8px;
-  }
-
-  .sp-confirm {
-    left: auto;
-    right: auto;
-    box-sizing: border-box;
-    width: min(380px, calc(100vw - 16px));
-    max-width: calc(100vw - 16px);
-  }
-
-  .sp-confirm--modal {
-    left: auto;
-    right: auto;
-    box-sizing: border-box;
-    width: min(380px, 100%);
-    max-width: calc(100vw - 16px);
   }
 
   .sp-page {

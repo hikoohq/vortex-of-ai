@@ -384,19 +384,19 @@ describe("#1 quota-display projection & upstream 429 message preservation", () =
     assert.equal(shouldOmitQuotaBucketPrefix(sharedPlusDedicated), false);
     assert.equal(shouldOmitQuotaBucketPrefix([]), false);
 
-    assert.equal(stripQuotaWindowBucketPrefix("Gemini 5h"), "5h");
-    assert.equal(stripQuotaWindowBucketPrefix("Claude 7d"), "7d");
-    assert.equal(stripQuotaWindowBucketPrefix("Gemini Argon 7d"), "7d");
-    assert.equal(stripQuotaWindowBucketPrefix("第三方 5h"), "5h");
-    assert.equal(stripQuotaWindowBucketPrefix("5h"), "5h");
+    assert.equal(stripQuotaWindowBucketPrefix("Gemini 5h"), "5H");
+    assert.equal(stripQuotaWindowBucketPrefix("Claude 7d"), "7D");
+    assert.equal(stripQuotaWindowBucketPrefix("Gemini Argon 7d"), "7D");
+    assert.equal(stripQuotaWindowBucketPrefix("第三方 5h"), "5H");
+    assert.equal(stripQuotaWindowBucketPrefix("5h"), "5H");
 
-    // 2. groupQuotaWindows: single-bucket projection renders bare 5h/7d, multi-bucket keeps full prefixes
+    // 2. groupQuotaWindows: single-bucket projection renders bare 5H/7D, multi-bucket keeps full prefixes
     const single = groupQuotaWindows(fullWindows.filter((w) => w.bucket === "gemini"), false, { omitBucketPrefix: true });
-    assert.deepEqual(single.map((row) => row.label), ["5h", "7d"]);
-    assert.deepEqual(single.map((row) => row.fullLabel), ["Gemini 5h", "Gemini 7d"]);
+    assert.deepEqual(single.map((row) => row.label), ["5H", "7D"]);
+    assert.deepEqual(single.map((row) => row.fullLabel), ["Gemini 5H", "Gemini 7D"]);
     const multi = groupQuotaWindows(fullWindows);
     assert.deepEqual(multi.map((row) => row.label), [
-      "Gemini 5h", "Claude 5h", "Gemini 7d", "Gemini Argon 7d", "Claude 7d",
+      "Gemini 5H", "Claude 5H", "Gemini 7D", "Gemini Argon 7D", "Claude 7D",
     ]);
 
     // 3. Full-bucket hover tooltip expands untrimmed snapshot: full prefixes, active windows pinned first, independent resets
@@ -408,12 +408,12 @@ describe("#1 quota-display projection & upstream 429 message preservation", () =
     assert.deepEqual(tip.rows.slice(0, 2).map((row) => row.key), ["3p-5h", "3p-weekly"]);
     assert.deepEqual(tip.rows.map((row) => row.active), [true, true, false, false, false]);
     assert.deepEqual(tip.rows.map((row) => row.label), [
-      "Claude 5h", "Claude 7d", "Gemini 5h", "Gemini 7d", "Gemini Argon 7d",
+      "Claude 5H", "Claude 7D", "Gemini 5H", "Gemini 7D", "Gemini Argon 7D",
     ]);
     const text = formatQuotaTooltipWindowsText(tip.rows, T0);
-    assert.match(text, /^Claude 5h 0% 2h00m \(当前消耗\) · Claude 7d 12% 4d00h \(当前消耗\)/);
-    assert.match(text, /Gemini 5h 82% 4h00m/);
-    assert.match(text, /Gemini Argon 7d 60% 5d00h/);
+    assert.match(text, /^Claude 5H 0% 2h00m \(当前消耗\) · Claude 7D 12% 4d00h \(当前消耗\)/);
+    assert.match(text, /Gemini 5H 82% 4h00m/);
+    assert.match(text, /Gemini Argon 7D 60% 5d00h/);
     // Distinct per-window reset countdowns preserved
     assert.equal(tip.rows.find((row) => row.key === "gemini-5h")?.resetCompact, "4h00m");
     assert.equal(tip.rows.find((row) => row.key === "gemini-argon-wtu-weekly")?.resetCompact, "5d00h");
@@ -452,7 +452,7 @@ describe("#1 quota-display projection & upstream 429 message preservation", () =
       const stripHtml = renderToStaticMarkup(createElement(CompactQuotaStrip, { quota: multiRouteGroup }));
       assert.equal((stripHtml.match(/class="sp-qstrip-row\b/g) ?? []).length, 2, "must preserve 2-row height cap");
       assert.match(stripHtml, new RegExp(`class="sp-qstrip"[^>]*title="${groupMsg}"`));
-      assert.match(stripHtml, /class="sp-qstrip-label"[^>]*title="5h"/);
+      assert.match(stripHtml, /class="sp-qstrip-label"[^>]*title="5H"/);
     } finally {
       i18n.set(prev);
     }

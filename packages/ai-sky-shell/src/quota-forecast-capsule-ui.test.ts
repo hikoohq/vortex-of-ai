@@ -207,12 +207,15 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     const utilityIdx = html.indexOf('id="sky-utility-bar"');
     const quotaIdx = html.indexOf('id="sky-quota-forecast-slot"');
     const catalogIdx = html.indexOf('id="catalog-return"');
+    const quotaEndIdx = html.indexOf("</span>", quotaIdx);
+    const catalogTagIdx = html.lastIndexOf("<button", catalogIdx);
     assert.ok(utilityIdx > 0 && quotaIdx > utilityIdx, "index.html must include #sky-quota-forecast-slot inside #sky-utility-bar");
-    assert.ok(catalogIdx > quotaIdx, "#sky-quota-forecast-slot must appear immediately before #catalog-return");
+    assert.ok(catalogIdx > quotaIdx && quotaEndIdx > quotaIdx && catalogTagIdx > quotaEndIdx, "#sky-quota-forecast-slot must appear immediately before #catalog-return");
     const beforeQuota = html.slice(utilityIdx, quotaIdx);
     assert.doesNotMatch(beforeQuota, /<(?:button|div|a)\b/i, "no sibling control should precede #sky-quota-forecast-slot in #sky-utility-bar");
-    const between = html.slice(quotaIdx, catalogIdx);
-    assert.doesNotMatch(between, /<(?:button|div|a|span)\b/i, "no sibling control should sit between quota slot and #catalog-return");
+    const between = html.slice(quotaEndIdx + "</span>".length, catalogTagIdx);
+    assert.equal(between.trim(), "", "no sibling control should sit between quota slot and #catalog-return");
+    assert.equal(html.includes("sky-runtime-slot"), false, "origin/main index.html must not contain #sky-runtime-slot");
 
     const css = readFileSync(join(pkgRoot, "desktop", "ui-src", "styles.css"), "utf8");
     const baseSlotMatch = /\.sky-quota-forecast-slot\s*\{\s*display:\s*inline-flex;/s.exec(css);

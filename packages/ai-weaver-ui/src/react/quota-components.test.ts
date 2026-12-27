@@ -153,8 +153,8 @@ describe("quota-components projection, tones, and i18n", () => {
       ],
     };
     const sum = summarizeDisplayQuota(withWindows, "zh-CN", T0);
-    assert.match(sum.text, /5h 72%/);
-    assert.match(sum.text, /7d 88%/);
+    assert.match(sum.text, /5H 72%/);
+    assert.match(sum.text, /7D 88%/);
     assert.equal(sum.tone, "ok");
     assert.equal(hasRenderableQuotaMetrics(withWindows, T0), true);
 
@@ -990,7 +990,7 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         { key: "7d", label: "7d", usedPercent: undefined, resetsAt: new Date(T0 + 6 * H).toISOString() },
       ],
     }, "zh-CN", T0);
-    assert.equal(noBorrowSecond.text, "Spark 5h 0%");
+    assert.equal(noBorrowSecond.text, "Spark 5H 0%");
     assert.equal(noBorrowSecond.resetCompact, null);
 
     // 7b. summarizeDisplayQuota surfaces contract-aligned low (<=20% remaining) / exhausted bottleneck window & its independent resetsAt
@@ -1003,7 +1003,7 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         { key: "7d-opus", label: "Opus 7d", bucket: "opus", usedPercent: 82, resetsAt: new Date(T0 + 2 * D + 7 * H).toISOString() },
       ],
     }, "zh-CN", T0);
-    assert.match(opusSum.text, /^Opus 7d 18% · 5h 78%/);
+    assert.match(opusSum.text, /^Opus 7D 18% · 5H 78%/);
     assert.equal(opusSum.resetCompact, "2d07h");
 
     const sparkSum = summarizeDisplayQuota({
@@ -1016,7 +1016,7 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         { key: "spark-7d", label: "Spark 7d", bucket: "spark", usedPercent: 86, resetsAt: new Date(T0 + 3 * D + 14 * H).toISOString() },
       ],
     }, "zh-CN", T0);
-    assert.match(sparkSum.text, /^Spark 5h 0% · 5h 86%/);
+    assert.match(sparkSum.text, /^Spark 5H 0% · 5H 86%/);
     assert.equal(sparkSum.resetCompact, "1h25m");
 
     // 7c. P1-9: resolveHarnessQuotaForIdentity & mergeQuotaOverlayList isolate Desktop 429 family buckets
@@ -1069,8 +1069,8 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         },
       }),
     );
-    assert.match(gridHtml, /Claude 5h/);
-    assert.match(gridHtml, /Claude 7d/);
+    assert.match(gridHtml, /Claude 5H/);
+    assert.match(gridHtml, /Claude 7D/);
     assert.doesNotMatch(gridHtml, /sp-qgrid-meta-chip/, "header must not display competing top-level resetsAt when windows have own resetsAt");
 
     // 8b. Single-bucket identity projection omits redundant bucket prefix; full snapshot expands tooltip title with active tags
@@ -1085,9 +1085,9 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
     const singleGridHtml = renderToStaticMarkup(
       createElement(QuotaMetricGrid, { title: "剩余额度", snapshot: bucketGridSnapshot, omitBucketPrefix: true }),
     );
-    assert.match(singleGridHtml, /title="Claude 5h">5h</);
-    assert.match(singleGridHtml, /title="Claude 7d">7d</);
-    assert.doesNotMatch(singleGridHtml, />Claude 5h</);
+    assert.match(singleGridHtml, /title="Claude 5H">5H</);
+    assert.match(singleGridHtml, /title="Claude 7D">7D</);
+    assert.doesNotMatch(singleGridHtml, />Claude 5H</);
     const fullGridHtml = renderToStaticMarkup(
       createElement(QuotaMetricGrid, {
         title: "剩余额度",
@@ -1105,9 +1105,9 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         omitBucketPrefix: true,
       }),
     );
-    assert.match(fullGridHtml, /Claude 5h 75% [^"]*\(当前消耗\)/);
-    assert.match(fullGridHtml, /Gemini Argon 7d 60%/);
-    assert.doesNotMatch(fullGridHtml, /title="Claude 5h">5h</);
+    assert.match(fullGridHtml, /Claude 5H 75% [^"]*\(当前消耗\)/);
+    assert.match(fullGridHtml, /Gemini Argon 7D 60%/);
+    assert.doesNotMatch(fullGridHtml, /title="Claude 5H">5H</);
 
     // 9. resolveDraftQuotaBucketsSync priority order: gateway -> catalog -> saved -> rpc
     assert.deepEqual(
@@ -1253,11 +1253,11 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         onQuickLaunch: () => {},
       }),
     );
-    // Single-bucket derived identities omit redundant bucket prefixes (5h/7d only)
-    assert.match(sidebarHtml, /#2 · 5h 75% · 7d 85%/);
-    assert.doesNotMatch(sidebarHtml, /Claude 5h|Claude 7d|Gemini 5h|Gemini 7d|Gemini Argon 7d/);
-    assert.match(sidebarHtml, /#1 · 5h 82% · 7d 70%/);
-    assert.match(sidebarHtml, /#1 · 7d 60%/);
+    // Single-bucket derived identities omit redundant bucket prefixes (5H/7D only)
+    assert.match(sidebarHtml, /#2 · 5H 75% · 7D 85%/);
+    assert.doesNotMatch(sidebarHtml, /Claude 5H|Claude 7D|Gemini 5H|Gemini 7D|Gemini Argon 7D/);
+    assert.match(sidebarHtml, /#1 · 5H 82% · 7D 70%/);
+    assert.match(sidebarHtml, /#1 · 7D 60%/);
   });
 
   it("AE: quota refresh fallback only mentions the retained cache when one exists, in zh-CN and en", () => {
@@ -1443,7 +1443,7 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         T1,
       );
       assert.equal(staleSummary.tone, "warn");
-      assert.equal(staleSummary.text, "5h 26%");
+      assert.equal(staleSummary.text, "5H 26%");
 
       i18n.set("en");
       assert.equal(formatQuotaDisplayStateLabel({ state: "ok", stale: true, errorKind: "transient" }), "Cached");
