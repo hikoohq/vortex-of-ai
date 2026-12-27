@@ -11,7 +11,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
-  assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols,
+  assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols, isAvailableVirtualModel,
   identityDocument, isExternalGateway, isGatewayGroup, isProviderGateway,
   normalizeUserTags, parseJson, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
   requireIdentityFile, resolveProviderModelEndpoint, resolveProviderProtocolEndpoints, resolveSessionRoute, resolveIdentity,
@@ -125,7 +125,7 @@ function resolveGatewayNativeProtocols(row: Gateway, gatewayById: ReadonlyMap<st
   if (isExternalGateway(row)) return [row.protocol];
   if (isProviderGateway(row)) return getProviderNativeProtocols(row);
   const routes = row.virtualModels?.length
-    ? row.virtualModels.filter(vm => vm.exposed !== false).flatMap(vm => vm.routes)
+    ? row.virtualModels.filter(isAvailableVirtualModel).flatMap(vm => vm.routes)
     : row.routes;
   const out: GatewayProtocol[] = [];
   for (const route of routes) {
@@ -510,7 +510,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
           const allRoutes = row.virtualModels?.length ? row.virtualModels.flatMap(vm => vm.routes) : row.routes;
           const routeCount = allRoutes.filter(r => r.enabled !== false).length;
           const virtualModelCount = row.virtualModels?.length
-            ? row.virtualModels.filter(vm => vm.exposed !== false).length : undefined;
+            ? row.virtualModels.filter(isAvailableVirtualModel).length : undefined;
           return {
             ...base,
             routeCount,

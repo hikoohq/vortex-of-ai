@@ -25,6 +25,9 @@ export interface GatewayVirtualModel {
   strategy?: GatewayGroupStrategy;
   routes: GatewayGroupRoute[];
 }
+export function isAvailableVirtualModel(model: GatewayVirtualModel): boolean {
+  return model.exposed !== false && model.routes.some(route => route.enabled !== false);
+}
 export interface GatewayFailoverPolicy {
   cooldownMs?: number;
   maxAttempts?: number;
@@ -245,7 +248,7 @@ export function collectGroupModels(
   if (group.virtualModels?.length) {
     const out: GatewayCatalogModel[] = [];
     for (const vm of group.virtualModels) {
-      if (vm.exposed === false) continue;
+      if (!isAvailableVirtualModel(vm)) continue;
       const protocols: GatewayProtocol[] = [];
       let firstProvider: ProviderGateway | undefined;
       let contextLength: number | undefined;
