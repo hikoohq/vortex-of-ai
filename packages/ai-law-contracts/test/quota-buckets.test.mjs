@@ -4,6 +4,20 @@ import {
   classifyQuotaConsumptionWindow, projectQuotaForBuckets, projectQuotaForModel, projectQuotaSnapshot, resolveHarnessAccountPool,
 } from "../dist/index.js";
 
+test("W8-01 a gateway hard limit has no implicit reset, unlike a local runtime cooldown", () => {
+  const now = Date.UTC(2026, 0, 1);
+  const hard = { scope: "gateway", scopeId: "budget", state: "exhausted", source: "runtime-error", checkedAt: new Date(now).toISOString() };
+  const later = now + 121_000;
+  for (const scope of ["account", "harness"]) assert.equal(projectQuotaSnapshot({ ...hard, scope }, later).state, "ok");
+  assert.equal(projectQuotaSnapshot({ ...hard, resetsAt: new Date(now + 5_000).toISOString() }, later).state, "ok");
+  assert.equal(projectQuotaSnapshot(hard, now).resetsAt, undefined);
+  assert.equal(projectQuotaSnapshot(hard, later).state, "exhausted");
+  const rpm = { key: "rpm", remaining: 49, resetsAt: new Date(now + 1_000).toISOString() };
+  const projected = projectQuotaSnapshot({ ...hard, remaining: 12, windows: [rpm] }, later);
+  assert.equal(projected.state, "exhausted");
+  assert.equal(projected.resetsAt, undefined);
+});
+
 test("consumption identifies the two periodic spans and excludes minute limits and cooldowns", () => {
   for (const [window, kind] of [
     [{ key: "primary", windowMinutes: 300 }, "5h"],
