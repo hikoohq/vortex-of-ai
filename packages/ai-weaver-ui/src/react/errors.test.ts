@@ -274,11 +274,24 @@ test("localizes MARKET_CATALOG_* errors in en with error ref while keeping zh-CN
   );
 });
 
-test("formats gateway route/reference and secretary uninstall blocking errors in zh-CN and en", (t) => {
+test("formats gateway route/reference, missing capability, and secretary uninstall blocking errors in zh-CN and en", (t) => {
   const previousLocale = i18n.get();
   t.after(() => i18n.set(previousLocale));
 
-  const noRoute = failedPrecondition("no route", { code: "GATEWAY_GROUP_NO_READY_ROUTE", modelId: "fast-model" });
+  const noRoute = failedPrecondition("请为公开模型「fast-model」至少启用一条供应商路线，或下架该模型。", {
+    code: "GATEWAY_GROUP_NO_READY_ROUTE",
+    gatewayId: "g1",
+    field: "routes",
+    virtualModelIndex: 1,
+    modelId: "fast-model",
+    reasons: ["NO_ENABLED_ROUTES"],
+  });
+  const nonModelRoute = failedPrecondition("未找到目标供应商「gone-gw」，请重新选择。", {
+    code: "GATEWAY_GROUP_NO_READY_ROUTE",
+    gatewayId: "g1",
+    field: "gatewayId",
+    reasons: ["ROUTE_TARGET_NOT_FOUND:gone-gw"],
+  });
   const inUseModel = failedPrecondition("in use", {
     code: "GATEWAY_IN_USE",
     references: [{ modelId: "fast-model", identityId: "coder", name: "编码猫" }],
@@ -291,22 +304,53 @@ test("formats gateway route/reference and secretary uninstall blocking errors in
       { id: "sec-b", name: "副秘书", match: "both" },
     ],
   });
-  const channelConfirm = failedPrecondition("channel confirm", {
+  const mixedChannels = failedPrecondition("channel confirm", {
     code: "SECRETARY_CHANNEL_CONFIRMATION_REQUIRED",
+    secretaryName: "渠道值班秘书",
     takeoverSecretary: { id: "chief", name: "秘书长" },
-    affectedChannels: [{ pluginId: "hikoo.channel-telegram", accountId: "bot-1", label: "主群 Bot", reassignedToSecretaryId: "chief" }],
+    affectedChannels: [
+      { pluginId: "hikoo.channel-telegram", accountId: "bot-1", label: "主群 Bot", reassignedToSecretaryId: "chief" },
+      { pluginId: "hikoo.channel-lark", accountId: "lark-2", label: "飞书共享", reassignedToSecretaryId: null, chatBindingsOnly: true },
+    ],
+  });
+  const chatOnlyChannel = failedPrecondition("channel confirm", {
+    code: "SECRETARY_CHANNEL_CONFIRMATION_REQUIRED",
+    secretaryName: "渠道值班秘书",
+    takeoverSecretary: null,
+    affectedChannels: [
+      { pluginId: "hikoo.channel-lark", accountId: "default", label: "飞书共享", reassignedToSecretaryId: null, chatBindingsOnly: true },
+    ],
+  });
+  const missingIdentities = Object.assign(new Error('No plugin registered for capability "identities".'), {
+    code: "NOT_FOUND",
+    details: { capability: "identities" },
   });
 
   i18n.set("zh-CN");
-  assert.match(formatVortexError(noRoute), /fast-model/);
+  assert.match(formatVortexError(noRoute), /fast-model.*对外展示/);
+  assert.doesNotMatch(formatVortexError(nonModelRoute), /gone-gw/);
   assert.match(formatVortexError(inUseModel), /fast-model.*编码猫/);
   assert.match(formatVortexError(identityInUse), /大秘书.*主身份/);
   assert.match(formatVortexError(identityInUse), /副秘书.*主身份与替补/);
-  assert.match(formatVortexError(channelConfirm), /主群 Bot.*秘书长/);
+  const zhMixed = formatVortexError(mixedChannels);
+  assert.match(zhMixed, /渠道值班秘书.*主群 Bot.*秘书长/);
+  assert.match(zhMixed, /飞书共享.*仅清理会话级绑定/);
+  const zhChatOnly = formatVortexError(chatOnlyChannel);
+  assert.match(zhChatOnly, /飞书共享.*仅清理会话级绑定/);
+  assert.doesNotMatch(zhChatOnly, /转为未绑定|转交/);
+  const zhMissingCap = formatVortexError(missingIdentities);
+  assert.match(zhMissingCap, /身份/);
+  assert.doesNotMatch(zhMissingCap, /未找到|identities/);
 
   i18n.set("en");
   assert.match(formatVortexError(noRoute), /fast-model/);
-  assert.match(formatVortexError(inUseModel), /fast-model.*编码猫/);
+  assert.match(formatVortexError(inUseModel), /public model "fast-model" is still directly bound by identity 编码猫/);
+  assert.doesNotMatch(formatVortexError(inUseModel), /identit\(ies\)/);
   assert.match(formatVortexError(identityInUse), /大秘书.*Primary/);
-  assert.match(formatVortexError(channelConfirm), /主群 Bot.*秘书长/);
+  const enChatOnly = formatVortexError(chatOnlyChannel);
+  assert.match(enChatOnly, /chat bindings only/i);
+  assert.doesNotMatch(enChatOnly, /become unbound|transfer/i);
+  const enMissingCap = formatVortexError(missingIdentities);
+  assert.match(enMissingCap, /Identities plugin/i);
+  assert.doesNotMatch(enMissingCap, /not found|"identities"/i);
 });

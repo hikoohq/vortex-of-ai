@@ -70,6 +70,31 @@ const HAS_HAN_RE = /\p{Script=Han}/u;
 const NAMED_CREDENTIAL_RE =
   /(\\"|["']?)\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|app_secret|bot_token|auth_token|token|secret|password|passwd|pwd)\1(\s*[=:]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;)}\]]+)/gi;
 
+function formatMissingCapabilityMessage(capability: string, zh: boolean): string {
+  const knownZh: Record<string, string> = {
+    identities: "「身份」插件",
+    groups: "「项目组与秘书」插件",
+    gateways: "「模型网关」插件",
+    tools: "「工具」插件",
+    workspaces: "「工作区」插件",
+    market: "「插件与市场」插件",
+  };
+  const knownEn: Record<string, string> = {
+    identities: "the Identities plugin",
+    groups: "the Groups & Secretaries plugin",
+    gateways: "the Gateway plugin",
+    tools: "the Tools plugin",
+    workspaces: "the Workspaces plugin",
+    market: "the Plugins & Market plugin",
+  };
+  if (zh) {
+    const label = knownZh[capability] ?? "所需系统插件";
+    return `尚未安装或启用${label}，当前无法执行此操作。请先前往「插件与市场」安装或启用后再试。`;
+  }
+  const label = knownEn[capability] ?? "a required plugin";
+  return `This action requires ${label}, which is not installed or enabled yet. Install or enable it in Plugins & Market first.`;
+}
+
 function readDetailLabel(err: VortexErrorLike, ...keys: string[]): string {
   const details = err.details;
   if (!details) return "";
@@ -120,23 +145,6 @@ function readGatewayModelReferences(err: VortexErrorLike): Array<{ modelId: stri
   return out;
 }
 
-function readMissingRouteModelId(err: VortexErrorLike): string {
-  const direct = readDetailLabel(err, "modelId", "virtualModelId");
-  if (direct) return direct;
-  const reasons = err.details?.reasons;
-  if (Array.isArray(reasons)) {
-    for (const r of reasons) {
-      if (typeof r !== "string") continue;
-      const sep = r.indexOf(":");
-      if (sep > 0 && /ROUTE|MODEL/i.test(r.slice(0, sep))) {
-        const suffix = r.slice(sep + 1).trim();
-        if (suffix) return suffix;
-      }
-    }
-  }
-  return "";
-}
-
 function readSecretaryIdentityRefs(
   err: VortexErrorLike,
 ): Array<{ id: string; name: string; match: "primary" | "fallback" | "both" }> {
@@ -162,25 +170,33 @@ function formatSecretaryMatchLabel(match: "primary" | "fallback" | "both", en: b
 }
 
 function readSecretaryChannelConfirmation(err: VortexErrorLike): {
-  accounts: string[];
+  secretaryName: string;
   takeoverName: string;
-  hasReassigned: boolean;
+  transfers: string[];
+  unbinds: string[];
+  chatOnly: string[];
 } | null {
   const raw = err.details?.affectedChannels;
   if (!Array.isArray(raw) || raw.length === 0) return null;
-  const accounts: string[] = [];
-  let hasReassigned = false;
+  const transfers: string[] = [];
+  const unbinds: string[] = [];
+  const chatOnly: string[] = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const rec = entry as Record<string, unknown>;
     const accountId = typeof rec.accountId === "string" ? rec.accountId.trim() : "";
     const label = typeof rec.label === "string" ? rec.label.trim() : "";
-    if (label || accountId) accounts.push(label || accountId);
-    if (typeof rec.reassignedToSecretaryId === "string" && rec.reassignedToSecretaryId.trim()) {
-      hasReassigned = true;
+    const name = label || accountId;
+    if (!name) continue;
+    if (rec.chatBindingsOnly === true) {
+      chatOnly.push(name);
+    } else if (typeof rec.reassignedToSecretaryId === "string" && rec.reassignedToSecretaryId.trim()) {
+      transfers.push(name);
+    } else {
+      unbinds.push(name);
     }
   }
-  if (accounts.length === 0) return null;
+  if (transfers.length + unbinds.length + chatOnly.length === 0) return null;
   const rawTakeover = err.details?.takeoverSecretary;
   let takeoverName = "";
   if (rawTakeover && typeof rawTakeover === "object" && !Array.isArray(rawTakeover)) {
@@ -189,7 +205,19 @@ function readSecretaryChannelConfirmation(err: VortexErrorLike): {
     const id = typeof rec.id === "string" ? rec.id.trim() : "";
     takeoverName = name || id;
   }
-  return { accounts, takeoverName, hasReassigned };
+  return {
+    secretaryName: readDetailLabel(err, "secretaryName"),
+    takeoverName,
+    transfers,
+    unbinds,
+    chatOnly,
+  };
+}
+
+function formatChannelBucketList(items: readonly string[], zh: boolean): string {
+  const listed = items.slice(0, 3).map((a) => (zh ? `「${a}」` : `"${a}"`)).join(zh ? "、" : ", ");
+  if (items.length <= 3) return listed;
+  return zh ? `${listed} 等 ${items.length} 个` : `${listed} (+${items.length - 3} more)`;
 }
 
 function readExportConflicts(err: VortexErrorLike): string[] {
@@ -445,10 +473,10 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   API_KEY_MISSING: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   GATEWAY_KEY_MISSING: "该模型网关尚未配置 API 密钥，请前往桌面壳「设置 → 凭据与授权」或网关设置录入密钥后再试。",
   GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
-    const modelId = readMissingRouteModelId(err);
+    const modelId = readDetailLabel(err, "modelId");
     return modelId
-      ? `公开虚拟模型「${modelId}」已无可用启用路线，请至少启用一条有效路线，或取消勾选「对外暴露」下架该模型。`
-      : "模型组中存在已对外暴露但无可用启用路线的虚拟模型，请先恢复至少一条有效路线或下架该模型。";
+      ? `公开虚拟模型「${modelId}」已无可用启用路线，请至少启用一条有效路线，或取消勾选「对外展示」下架该模型。`
+      : "模型组中存在已对外展示但无可用启用路线的虚拟模型，请先恢复至少一条有效路线或下架该模型。";
   },
   GATEWAY_IN_USE: (err) => {
     const modelRefs = readGatewayModelReferences(err);
@@ -475,14 +503,24 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
     const info = readSecretaryChannelConfirmation(err);
     if (info) {
-      const listed = info.accounts.slice(0, 3).map((a) => `「${a}」`).join("、");
-      const more = info.accounts.length > 3 ? ` 等 ${info.accounts.length} 个` : "";
-      if (info.hasReassigned && info.takeoverName) {
-        return `该秘书仍关联外部渠道 ${listed}${more}，卸载后将转交由「${info.takeoverName}」接管。请关闭弹窗并在页面内确认转交，或先前往外部渠道处理绑定。`;
+      const subject = info.secretaryName ? `秘书「${info.secretaryName}」` : "该秘书";
+      const parts: string[] = [];
+      if (info.transfers.length > 0) {
+        parts.push(
+          info.takeoverName
+            ? `${formatChannelBucketList(info.transfers, true)}将转交由「${info.takeoverName}」接管`
+            : `${formatChannelBucketList(info.transfers, true)}将转交其他秘书接管`,
+        );
       }
-      return `该秘书仍关联外部渠道 ${listed}${more}，请关闭弹窗并在页面内核对去向后再确认卸载，或先前往外部渠道处理绑定。`;
+      if (info.unbinds.length > 0) {
+        parts.push(`${formatChannelBucketList(info.unbinds, true)}将解除绑定并转为未绑定状态`);
+      }
+      if (info.chatOnly.length > 0) {
+        parts.push(`${formatChannelBucketList(info.chatOnly, true)}仅清理会话级绑定（账号归属不变）`);
+      }
+      return `${subject}涉及外部渠道变更（${parts.join("；")}）。请关闭弹窗并在页面内逐项核对确认，或先前往外部渠道处理绑定。`;
     }
-    return "该秘书仍关联外部渠道绑定，请先核对受影响账号及转交/解绑去向后再确认卸载。";
+    return "该秘书仍关联外部渠道绑定，请先核对受影响账号及真实去向后再确认卸载。";
   },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "当前秘书是「秘书长」，无法直接卸载或删除。请先在「我的秘书」将秘书长移交给其他秘书后再试。",
@@ -729,7 +767,7 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   API_KEY_MISSING: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   GATEWAY_KEY_MISSING: "API key is not configured for this gateway. Add it in Desktop Settings → Credentials & Approvals and try again.",
   GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
-    const modelId = readMissingRouteModelId(err);
+    const modelId = readDetailLabel(err, "modelId");
     return modelId
       ? `Exposed virtual model "${modelId}" has no enabled routes. Enable at least one route or uncheck "Expose" to unlist it.`
       : "This model group has an exposed virtual model with no enabled routes. Enable at least one route or unlist that model first.";
@@ -737,9 +775,13 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   GATEWAY_IN_USE: (err) => {
     const modelRefs = readGatewayModelReferences(err);
     if (modelRefs.length > 0) {
-      const models = [...new Set(modelRefs.map((r) => r.modelId))].join(", ");
-      const identities = [...new Set(modelRefs.map((r) => r.name))].join(", ");
-      return `Cannot save: public model(s) "${models}" are still directly bound by identit(ies) ${identities}. Rebind those identities in Identities first, then try again.`;
+      const models = [...new Set(modelRefs.map((r) => r.modelId))];
+      const identities = [...new Set(modelRefs.map((r) => r.name))];
+      const modelNoun = models.length === 1 ? "public model" : "public models";
+      const verb = models.length === 1 ? "is" : "are";
+      const idNoun = identities.length === 1 ? "identity" : "identities";
+      const pronoun = identities.length === 1 ? "it" : "them";
+      return `Cannot save: ${modelNoun} "${models.join(", ")}" ${verb} still directly bound by ${idNoun} ${identities.join(", ")}. Rebind ${pronoun} in Identities first, then try again.`;
     }
     const refs = readReferencedBy(err);
     return refs.length > 0
@@ -752,21 +794,32 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       const list = refs
         .map((s) => `"${s.name}" (${formatSecretaryMatchLabel(s.match, true)})`)
         .join(", ");
-      return `Cannot uninstall this identity: still used by secretar(ies) ${list}. Rebind those secretaries in My Secretaries first, then retry uninstall.`;
+      const noun = refs.length === 1 ? "secretary" : "secretaries";
+      return `Cannot uninstall this identity: still used by ${noun} ${list}. Rebind ${refs.length === 1 ? "this secretary" : "those secretaries"} in My Secretaries first, then retry uninstall.`;
     }
     return "Cannot uninstall this identity because one or more secretaries still reference it. Rebind those secretaries in My Secretaries first, then retry.";
   },
   SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
     const info = readSecretaryChannelConfirmation(err);
     if (info) {
-      const listed = info.accounts.slice(0, 3).map((a) => `"${a}"`).join(", ");
-      const more = info.accounts.length > 3 ? ` (+${info.accounts.length - 3} more)` : "";
-      if (info.hasReassigned && info.takeoverName) {
-        return `This secretary still has linked external channel(s) ${listed}${more}, which would transfer to "${info.takeoverName}". Close this dialog to review and confirm transfer in the page, or adjust channel bindings first.`;
+      const subject = info.secretaryName ? `Secretary "${info.secretaryName}"` : "This secretary";
+      const parts: string[] = [];
+      if (info.transfers.length > 0) {
+        parts.push(
+          info.takeoverName
+            ? `${formatChannelBucketList(info.transfers, false)} will transfer to "${info.takeoverName}"`
+            : `${formatChannelBucketList(info.transfers, false)} will transfer to another secretary`,
+        );
       }
-      return `This secretary still has linked external channel(s) ${listed}${more}. Close this dialog to review destinations in the page before confirming uninstall, or adjust channel bindings first.`;
+      if (info.unbinds.length > 0) {
+        parts.push(`${formatChannelBucketList(info.unbinds, false)} will become unbound`);
+      }
+      if (info.chatOnly.length > 0) {
+        parts.push(`${formatChannelBucketList(info.chatOnly, false)} will clear chat bindings only (account ownership unchanged)`);
+      }
+      return `${subject} affects external channel bindings (${parts.join("; ")}). Close this dialog to review and confirm in the page, or adjust channel bindings first.`;
     }
-    return "This secretary still has linked external channel bindings. Review the affected accounts and transfer/unbind destination before confirming uninstall.";
+    return "This secretary still has linked external channel bindings. Review each affected account's destination before confirming uninstall.";
   },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "This secretary is currently the Chief Secretary and cannot be removed directly. Hand off the Chief Secretary role to another secretary in My Secretaries first, then try again.",
@@ -1158,6 +1211,10 @@ function formatVortexErrorText(
     const sysOverride = resolveOverride(overrides, sysCode, err);
     if (sysOverride) return sysOverride;
     return (zh ? ZH_SYS_CODE_MESSAGES : EN_SYS_CODE_MESSAGES)[sysCode];
+  }
+
+  if (!customCode && !detailCode && code === "NOT_FOUND" && typeof err.details?.capability === "string" && err.details.capability.trim()) {
+    return formatMissingCapabilityMessage(err.details.capability.trim(), zh);
   }
 
   const table = zh ? ZH_MESSAGES : EN_MESSAGES;
