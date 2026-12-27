@@ -40,6 +40,7 @@ import {
   permissionModeLabel,
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
+  resolveDerivedModelEffortPair,
   resolveEffectiveContextSpec,
   resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
@@ -1911,5 +1912,49 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("W6-12: explicit Follow default clears reasoningEffort across unsupported/supported/same models while auto model switch still clamps", () => {
+    const clamp = (requested: string) => requested;
+    // Explicit inherit on model-b (supports only low/medium while prev was high) -> must NOT clamp to medium
+    assert.deepEqual(
+      resolveDerivedModelEffortPair({
+        prevModel: "model-a",
+        prevEffort: "high",
+        nextModel: "model-b",
+        nextEffort: "",
+        effortSource: "explicit",
+        supportedEfforts: ["low", "medium"],
+        clampEffort: clamp,
+      }),
+      { model: "model-b", reasoningEffort: "" },
+    );
+    // Auto model-only switch from high to low/medium -> preserves downward clamp to medium
+    assert.deepEqual(
+      resolveDerivedModelEffortPair({
+        prevModel: "model-a",
+        prevEffort: "high",
+        nextModel: "model-b",
+        nextEffort: "",
+        effortSource: "auto",
+        supportedEfforts: ["low", "medium"],
+        clampEffort: clamp,
+      }),
+      { model: "model-b", reasoningEffort: "medium" },
+    );
+    // Saved identity document omits reasoningEffort when empty
+    const saved = buildIdentityFullDocument(
+      {
+        id: "d1", name: "D1", avatar: "", harness: "codex", model: "model-b", reasoningEffort: "",
+        contextWindowTokens: "", supplyMode: "native", accountPool: false, accountId: "", gateway: "",
+        tools: [], systemPrompt: "", draftUserTags: [],
+      } as Parameters<typeof buildIdentityFullDocument>[0],
+      {
+        id: "d1", ref: { identity: "d1" }, default: false,
+        document: { specVersion: "1", harness: "codex", model: "model-a", reasoningEffort: "high" },
+      } as unknown as Parameters<typeof buildIdentityFullDocument>[1],
+    );
+    assert.equal(saved.model, "model-b");
+    assert.equal("reasoningEffort" in saved, false);
   });
 });

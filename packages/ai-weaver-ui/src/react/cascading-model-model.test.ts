@@ -2,9 +2,12 @@ import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HarnessListModelsResult } from "@hikoo-core/ai-law-contracts";
 import {
+  buildNavigableCascadingSlots,
   filterCascadingModels,
   partitionCascadingModels,
+  resolveCascadingTarget,
   resolveCascadingViewMode,
+  stepCascadingListSlot,
   toCascadingModelOptions,
 } from "./cascading-model-model.js";
 import {
@@ -96,4 +99,46 @@ test("view mode follows provider grouping, usable efforts, and a saved effort th
     partition: partitionCascadingModels([plain]), effortEnabled: true,
     capabilities: { reasoningEfforts: [] }, effortValue: " high ",
   }), "model-effort");
+});
+
+test("W6-13: prioritizes exact ID over same-name label, defaults partial custom ID to custom row, and steps keyboard slots across presets and custom", () => {
+  const withLabel = [
+    { id: "other-id", label: "atlas" },
+    { id: "atlas-pro", label: "Atlas Pro" },
+    { id: "atlas", label: "Atlas Base" },
+  ];
+  assert.deepEqual(filterCascadingModels(withLabel, "atlas").map((o) => o.id), ["atlas", "other-id", "atlas-pro"]);
+
+  const partial = [{ id: "atlas-pro", label: "Atlas Pro" }, { id: "atlas-mini", label: "Atlas Mini" }];
+  const defaultCustom = resolveCascadingTarget({
+    activeSlot: null,
+    visibleItems: partial,
+    isSearchMode: true,
+    trimmedQuery: "atlas",
+    showCustomAction: true,
+    highlightedModelId: "",
+    trimmedValue: "",
+    flatCount: partial.length,
+    isEffortCascade: false,
+  });
+  assert.deepEqual(defaultCustom, { kind: "custom", id: "atlas" });
+
+  // allowCustom=false falls back to first enabled preset; keyboard navigation cycles presets + custom row
+  const noCustom = resolveCascadingTarget({
+    activeSlot: null,
+    visibleItems: partial,
+    isSearchMode: true,
+    trimmedQuery: "atlas",
+    showCustomAction: false,
+    highlightedModelId: "",
+    trimmedValue: "",
+    flatCount: partial.length,
+    isEffortCascade: false,
+  });
+  assert.equal(noCustom?.kind === "option" ? noCustom.option.id : null, "atlas-pro");
+
+  const slots = buildNavigableCascadingSlots(partial, true);
+  assert.deepEqual(stepCascadingListSlot(slots, defaultCustom, 1), { kind: "option", index: 0 });
+  assert.deepEqual(stepCascadingListSlot(slots, defaultCustom, -1), { kind: "option", index: 1 });
+  assert.deepEqual(stepCascadingListSlot(slots, { kind: "option", option: partial[1]!, index: 1 }, 1), { kind: "custom" });
 });

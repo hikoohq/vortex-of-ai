@@ -12,13 +12,18 @@ import { cmodelTr } from "./cascading-model-messages.js";
 import { useUiLocale } from "./bridge.js";
 import { Field, Select, type SelectOptionItem } from "./inputs.js";
 import {
+  buildNavigableCascadingSlots,
   filterCascadingModels,
   partitionCascadingModels,
+  resolveCascadingTarget,
   resolveCascadingViewMode,
+  stepCascadingListSlot,
   toCascadingModelOptions,
+  type CascadingListSlot,
   type CascadingModelGrouping,
   type CascadingModelOption,
   type NormalizedCascadingModelOption,
+  type ResolvedCascadingTarget,
 } from "./cascading-model-model.js";
 import {
   resolveOptionReasoningEfforts,
@@ -47,10 +52,15 @@ export {
 } from "./cascading-model-model.js";
 export { cmodelTr } from "./cascading-model-messages.js";
 
-type ResolvedCascadingTarget =
-  | { kind: "option"; option: NormalizedCascadingModelOption; index: number }
-  | { kind: "custom"; id: string }
-  | { kind: "inherit"; id: string };
+export interface ModelEffortSelectionMeta {
+  /**
+   * "explicit": user explicitly chose an effort option (including "Follow default" or clearing effort);
+   *             consumers must honor an empty effort verbatim without migrating/clamping prior effort.
+   * "auto":     user switched model directly without picking an effort option;
+   *             consumers may migrate/clamp the previous effort to fit the new model.
+   */
+  readonly effortSource?: "explicit" | "auto";
+}
 
 function moveFocusRelativeToAnchor(
   anchor: HTMLElement | null,
@@ -106,7 +116,7 @@ export interface CascadingModelSelectProps {
   /** Plan A reasoning effort change callback (optional; enables effort cascade unless explicitly disabled). */
   onEffortChange?: (effort: string) => void;
   /** Atomic callback fired when user selects (model, effort) in one step. */
-  onSelectPair?: (model: string, effort: string) => void;
+  onSelectPair?: (model: string, effort: string, meta?: ModelEffortSelectionMeta) => void;
   /** Explicitly opt into/out of Plan A effort cascade. Defaults to true when onEffortChange or onSelectPair is passed. */
   enableEffortCascade?: boolean;
   /** Label for blank / default effort choice inside the effort pane. */
@@ -179,7 +189,7 @@ export function CascadingModelSelect({
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeGroupId, setActiveGroupId] = useState<string>("");
-  const [activeIndex, setActiveIndex] = useState(-1);
+  const [activeSlot, setActiveSlot] = useState<CascadingListSlot | null>(null);
   const [highlightedModelId, setHighlightedModelId] = useState<string>("");
   const [activeEffortIdx, setActiveEffortIdx] = useState(-1);
   const [activeInlineEffortIdx, setActiveInlineEffortIdx] = useState(-1);
@@ -263,52 +273,37 @@ export function CascadingModelSelect({
   const isEffortCascade = viewMode === "model-effort";
   const isTwoColumn = isProviderCascade || isEffortCascade;
   const clampedActiveIndex =
-    visibleItems.length > 0 && activeIndex >= 0 ? Math.min(activeIndex, visibleItems.length - 1) : -1;
+    activeSlot?.kind === "option" && visibleItems.length > 0 && activeSlot.index >= 0
+      ? Math.min(activeSlot.index, visibleItems.length - 1)
+      : -1;
 
-  const resolvedTarget = useMemo<ResolvedCascadingTarget | null>(() => {
-    if (visibleItems.length > 0) {
-      if (clampedActiveIndex >= 0 && visibleItems[clampedActiveIndex]) {
-        return { kind: "option", option: visibleItems[clampedActiveIndex]!, index: clampedActiveIndex };
-      }
-      if (isSearchMode) {
-        const exactIdx = visibleItems.findIndex((opt) => opt.id === trimmedQuery);
-        const idx = exactIdx >= 0 ? exactIdx : 0;
-        return { kind: "option", option: visibleItems[idx]!, index: idx };
-      }
-      if (highlightedModelId) {
-        const idx = visibleItems.findIndex((opt) => opt.id === highlightedModelId);
-        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
-      }
-      if (trimmedValue) {
-        const idx = visibleItems.findIndex((opt) => opt.id === trimmedValue);
-        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
-      }
-      const hint = defaultModelHint?.trim();
-      if (hint) {
-        const idx = visibleItems.findIndex((opt) => opt.id === hint);
-        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
-      }
-      return { kind: "option", option: visibleItems[0]!, index: 0 };
-    }
-    if (isSearchMode) {
-      return showCustomAction ? { kind: "custom", id: trimmedQuery } : null;
-    }
-    if (partition.flat.length === 0 && isEffortCascade) {
-      return { kind: "inherit", id: trimmedValue };
-    }
-    return null;
-  }, [
-    visibleItems,
-    clampedActiveIndex,
-    isSearchMode,
-    trimmedQuery,
-    highlightedModelId,
-    trimmedValue,
-    defaultModelHint,
-    showCustomAction,
-    partition.flat.length,
-    isEffortCascade,
-  ]);
+  const resolvedTarget = useMemo<ResolvedCascadingTarget | null>(
+    () =>
+      resolveCascadingTarget({
+        activeSlot,
+        visibleItems,
+        isSearchMode,
+        trimmedQuery,
+        showCustomAction,
+        highlightedModelId,
+        trimmedValue,
+        defaultModelHint,
+        flatCount: partition.flat.length,
+        isEffortCascade,
+      }),
+    [
+      activeSlot,
+      visibleItems,
+      isSearchMode,
+      trimmedQuery,
+      showCustomAction,
+      highlightedModelId,
+      trimmedValue,
+      defaultModelHint,
+      partition.flat.length,
+      isEffortCascade,
+    ],
+  );
 
   const highlightedOption = resolvedTarget?.kind === "option" ? resolvedTarget.option : undefined;
   const resolvedTargetModelId =
@@ -352,7 +347,7 @@ export function CascadingModelSelect({
     if (disabled || readOnly) {
       setOpen(false);
       setSearchQuery("");
-      setActiveIndex(-1);
+      setActiveSlot(null);
       setActiveEffortIdx(-1);
       setActiveInlineEffortIdx(-1);
     }
@@ -365,7 +360,7 @@ export function CascadingModelSelect({
   const close = (restoreFocus: boolean) => {
     setOpen(false);
     setSearchQuery("");
-    setActiveIndex(-1);
+    setActiveSlot(null);
     setActiveEffortIdx(-1);
     setActiveInlineEffortIdx(-1);
     if (restoreFocus) restoreTriggerFocus();
@@ -397,11 +392,16 @@ export function CascadingModelSelect({
   }, [showMenu]);
 
   useEffect(() => {
-    if (!showMenu || resolvedTarget?.kind !== "option") return;
-    const node = listRef.current?.querySelector<HTMLElement>(
-      `[data-cmodel-idx="${resolvedTarget.index}"]`,
-    );
-    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (!showMenu || !resolvedTarget) return;
+    if (resolvedTarget.kind === "option") {
+      const node = listRef.current?.querySelector<HTMLElement>(
+        `[data-cmodel-idx="${resolvedTarget.index}"]`,
+      );
+      node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    } else if (resolvedTarget.kind === "custom") {
+      const node = listRef.current?.querySelector<HTMLElement>('[data-cmodel-custom="true"]');
+      node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
   }, [showMenu, resolvedTarget]);
 
   useEffect(() => {
@@ -444,7 +444,7 @@ export function CascadingModelSelect({
       initialIdx = initialItems.findIndex((o) => !o.disabled);
     }
     setHighlightedModelId(initialIdx >= 0 ? initialItems[initialIdx]!.id : initialId);
-    setActiveIndex(initialIdx);
+    setActiveSlot(initialIdx >= 0 ? { kind: "option", index: initialIdx } : null);
     setOpen(true);
   };
 
@@ -453,15 +453,19 @@ export function CascadingModelSelect({
     onCommit?.(nextVal);
     setOpen(false);
     setSearchQuery("");
-    setActiveIndex(-1);
+    setActiveSlot(null);
     setActiveEffortIdx(-1);
     setActiveInlineEffortIdx(-1);
     restoreTriggerFocus();
   };
 
-  const commitPair = (nextModel: string, nextEffort: string) => {
+  const commitPair = (
+    nextModel: string,
+    nextEffort: string,
+    effortSource: "explicit" | "auto" = "explicit",
+  ) => {
     if (onSelectPair) {
-      onSelectPair(nextModel, nextEffort);
+      onSelectPair(nextModel, nextEffort, { effortSource });
     } else {
       onChange(nextModel);
       onEffortChange?.(nextEffort);
@@ -469,7 +473,7 @@ export function CascadingModelSelect({
     onCommit?.(nextModel);
     setOpen(false);
     setSearchQuery("");
-    setActiveIndex(-1);
+    setActiveSlot(null);
     setActiveEffortIdx(-1);
     setActiveInlineEffortIdx(-1);
     restoreTriggerFocus();
@@ -483,6 +487,8 @@ export function CascadingModelSelect({
     }
     const rowEfforts = resolveOptionReasoningEfforts({ option: opt, discovered, capabilities });
     if (isEffortCascade && !forceDirect && rowEfforts.mode === "select") {
+      const nextIdx = visibleItems.findIndex((item) => item.id === opt.id);
+      if (nextIdx >= 0) setActiveSlot({ kind: "option", index: nextIdx });
       setHighlightedModelId(opt.id);
       setActiveEffortIdx(-1);
       return;
@@ -493,7 +499,7 @@ export function CascadingModelSelect({
         : rowEfforts.mode === "select"
           ? (rowEfforts.supported.includes(trimmedEffort) ? trimmedEffort : "")
           : trimmedEffort;
-    commitPair(opt.id, nextEffort);
+    commitPair(opt.id, nextEffort, "auto");
   };
 
   const applyCustomModel = (customId: string) => {
@@ -510,7 +516,7 @@ export function CascadingModelSelect({
         : fallbackEfforts.mode === "select"
           ? (fallbackEfforts.supported.includes(trimmedEffort) ? trimmedEffort : "")
           : trimmedEffort;
-    commitPair(clean, nextEffort);
+    commitPair(clean, nextEffort, "auto");
   };
 
   const effortChoices = useMemo<Array<{ value: string; label: string; isDefault: boolean }>>(() => {
@@ -556,6 +562,9 @@ export function CascadingModelSelect({
     if (resolvedTarget?.kind === "option") {
       return `${baseId}-opt-${resolvedTarget.index}`;
     }
+    if (resolvedTarget?.kind === "custom") {
+      return `${baseId}-custom`;
+    }
     return undefined;
   }, [
     showMenu,
@@ -568,15 +577,13 @@ export function CascadingModelSelect({
     baseId,
   ]);
 
-  const moveModelIndex = (from: number, step: number): number => {
-    if (!visibleItems.length) return -1;
-    let next = from < 0 ? (step > 0 ? -1 : visibleItems.length) : from;
-    for (let i = 0; i < visibleItems.length; i += 1) {
-      next = (next + step + visibleItems.length) % visibleItems.length;
-      if (!visibleItems[next]!.disabled) return next;
-    }
-    return from;
-  };
+  const navigableSlots = useMemo<CascadingListSlot[]>(
+    () => buildNavigableCascadingSlots(visibleItems, showCustomAction),
+    [visibleItems, showCustomAction],
+  );
+
+  const moveListSlot = (step: 1 | -1): CascadingListSlot | null =>
+    stepCascadingListSlot(navigableSlots, resolvedTarget, step);
 
   const stepGroup = (delta: number) => {
     if (!isProviderCascade || partition.groups.length < 2) return;
@@ -585,7 +592,7 @@ export function CascadingModelSelect({
     const nextGroup = partition.groups[nextIdx]!;
     setActiveGroupId(nextGroup.id);
     const nextModelIdx = nextGroup.items.findIndex((item) => !item.disabled);
-    setActiveIndex(nextModelIdx);
+    setActiveSlot(nextModelIdx >= 0 ? { kind: "option", index: nextModelIdx } : null);
     setHighlightedModelId(nextModelIdx >= 0 ? nextGroup.items[nextModelIdx]!.id : "");
     setActiveInlineEffortIdx(-1);
   };
@@ -627,11 +634,12 @@ export function CascadingModelSelect({
         setActiveInlineEffortIdx((idx) => (idx + 1) % inlineEffortChoices.length);
         return;
       }
-      const baseIdx = resolvedTarget?.kind === "option" ? resolvedTarget.index : clampedActiveIndex;
-      const next = moveModelIndex(baseIdx, 1);
-      setActiveIndex(next);
-      if (next >= 0 && visibleItems[next]) {
-        setHighlightedModelId(visibleItems[next]!.id);
+      const nextSlot = moveListSlot(1);
+      if (nextSlot) {
+        setActiveSlot(nextSlot);
+        setHighlightedModelId(
+          nextSlot.kind === "option" && visibleItems[nextSlot.index] ? visibleItems[nextSlot.index]!.id : "",
+        );
         setActiveEffortIdx(-1);
         setActiveInlineEffortIdx(-1);
       }
@@ -647,11 +655,12 @@ export function CascadingModelSelect({
         setActiveInlineEffortIdx((idx) => (idx - 1 + inlineEffortChoices.length) % inlineEffortChoices.length);
         return;
       }
-      const baseIdx = resolvedTarget?.kind === "option" ? resolvedTarget.index : clampedActiveIndex;
-      const next = moveModelIndex(baseIdx, -1);
-      setActiveIndex(next);
-      if (next >= 0 && visibleItems[next]) {
-        setHighlightedModelId(visibleItems[next]!.id);
+      const nextSlot = moveListSlot(-1);
+      if (nextSlot) {
+        setActiveSlot(nextSlot);
+        setHighlightedModelId(
+          nextSlot.kind === "option" && visibleItems[nextSlot.index] ? visibleItems[nextSlot.index]!.id : "",
+        );
         setActiveEffortIdx(-1);
         setActiveInlineEffortIdx(-1);
       }
@@ -705,7 +714,7 @@ export function CascadingModelSelect({
       event.preventDefault();
       if (isEffortCascade && activeEffortIdx >= 0 && effortChoices[activeEffortIdx]) {
         if (resolvedTargetModelId !== null) {
-          commitPair(resolvedTargetModelId, effortChoices[activeEffortIdx]!.value);
+          commitPair(resolvedTargetModelId, effortChoices[activeEffortIdx]!.value, "explicit");
         } else {
           close(true);
         }
@@ -717,7 +726,7 @@ export function CascadingModelSelect({
         resolvedTarget?.kind === "option" &&
         inlineEffortChoices[activeInlineEffortIdx]
       ) {
-        commitPair(resolvedTarget.option.id, inlineEffortChoices[activeInlineEffortIdx]!.value);
+        commitPair(resolvedTarget.option.id, inlineEffortChoices[activeInlineEffortIdx]!.value, "explicit");
         return;
       }
       if (resolvedTarget?.kind === "option") {
@@ -726,13 +735,13 @@ export function CascadingModelSelect({
         if (isEffortCascade) {
           const rowEfforts = resolveOptionReasoningEfforts({ option: opt, discovered, capabilities });
           if (rowEfforts.mode === "select") {
-            setActiveIndex(resolvedTarget.index);
+            setActiveSlot({ kind: "option", index: resolvedTarget.index });
             setHighlightedModelId(opt.id);
             setActiveEffortIdx(0);
             return;
           }
         } else if (effortEnabled && inlineEffortChoices.length > 0) {
-          setActiveIndex(resolvedTarget.index);
+          setActiveSlot({ kind: "option", index: resolvedTarget.index });
           setHighlightedModelId(opt.id);
           setActiveInlineEffortIdx(0);
           return;
@@ -843,7 +852,7 @@ export function CascadingModelSelect({
               title={cmodelTr("shared.cmodel.clear", "清空")}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => {
-                if (effortEnabled) commitPair("", "");
+                if (effortEnabled) commitPair("", "", "explicit");
                 else commitValueOnly("");
               }}
             >
@@ -900,7 +909,7 @@ export function CascadingModelSelect({
                   const next = event.target.value;
                   setSearchQuery(next);
                   setHighlightedModelId("");
-                  setActiveIndex(next.trim() ? 0 : -1);
+                  setActiveSlot(null);
                   setActiveEffortIdx(-1);
                   setActiveInlineEffortIdx(-1);
                 }}
@@ -916,7 +925,7 @@ export function CascadingModelSelect({
                     onClick={() => {
                       setSearchQuery("");
                       setHighlightedModelId("");
-                      setActiveIndex(-1);
+                      setActiveSlot(null);
                       setActiveEffortIdx(-1);
                       setActiveInlineEffortIdx(-1);
                       searchInputRef.current?.focus();
@@ -955,13 +964,13 @@ export function CascadingModelSelect({
                         onMouseEnter={() => {
                           if (group.id !== activeGroup?.id) {
                             setActiveGroupId(group.id);
-                            setActiveIndex(-1);
+                            setActiveSlot(null);
                             setActiveInlineEffortIdx(-1);
                           }
                         }}
                         onClick={() => {
                           setActiveGroupId(group.id);
-                          setActiveIndex(-1);
+                          setActiveSlot(null);
                           setActiveInlineEffortIdx(-1);
                         }}
                       >
@@ -1021,7 +1030,7 @@ export function CascadingModelSelect({
                         onMouseEnter={() => {
                           if (opt.disabled) return;
                           if (index !== clampedActiveIndex) setActiveInlineEffortIdx(-1);
-                          setActiveIndex(index);
+                          setActiveSlot({ kind: "option", index });
                           setHighlightedModelId(opt.id);
                           if (isEffortCascade) {
                             setActiveEffortIdx(-1);
@@ -1083,11 +1092,11 @@ export function CascadingModelSelect({
                               aria-current={highlighted && activeInlineEffortIdx === 0 ? "true" : undefined}
                               onMouseDown={(event) => event.preventDefault()}
                               onMouseEnter={() => {
-                                setActiveIndex(index);
+                                setActiveSlot({ kind: "option", index });
                                 setHighlightedModelId(opt.id);
                                 setActiveInlineEffortIdx(0);
                               }}
-                              onClick={() => commitPair(opt.id, "")}
+                              onClick={() => commitPair(opt.id, "", "explicit")}
                             >
                               {defaultChipText}
                             </button>
@@ -1105,11 +1114,11 @@ export function CascadingModelSelect({
                                   aria-current={isChipActive ? "true" : undefined}
                                   onMouseDown={(event) => event.preventDefault()}
                                   onMouseEnter={() => {
-                                    setActiveIndex(index);
+                                    setActiveSlot({ kind: "option", index });
                                     setHighlightedModelId(opt.id);
                                     setActiveInlineEffortIdx(chipIdx);
                                   }}
-                                  onClick={() => commitPair(opt.id, level)}
+                                  onClick={() => commitPair(opt.id, level, "explicit")}
                                 >
                                   {level}
                                 </button>
@@ -1124,10 +1133,19 @@ export function CascadingModelSelect({
 
                 {showCustomAction && (
                   <button
+                    id={`${baseId}-custom`}
                     type="button"
-                    className="sp-cmodel-custom-row"
+                    role="option"
+                    aria-selected={false}
+                    className={`sp-cmodel-custom-row${resolvedTarget?.kind === "custom" ? " is-active" : ""}`}
                     data-cmodel-custom="true"
                     onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => {
+                      setActiveSlot({ kind: "custom" });
+                      setHighlightedModelId("");
+                      if (isEffortCascade) setActiveEffortIdx(-1);
+                      setActiveInlineEffortIdx(-1);
+                    }}
                     onClick={() => applyCustomModel(trimmedQuery)}
                   >
                     <span className="sp-cmodel-custom-main">
@@ -1184,7 +1202,7 @@ export function CascadingModelSelect({
                             onMouseEnter={() => setActiveEffortIdx(idx)}
                             onClick={() => {
                               if (resolvedTargetModelId !== null) {
-                                commitPair(resolvedTargetModelId, choice.value);
+                                commitPair(resolvedTargetModelId, choice.value, "explicit");
                               }
                             }}
                           >
@@ -1230,7 +1248,7 @@ export function CascadingModelSelect({
                           className="sp-cmodel-direct-btn"
                           data-cmodel-direct-select="true"
                           onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => commitPair(highlightedOption.id, "")}
+                          onClick={() => commitPair(highlightedOption.id, "", "explicit")}
                         >
                           {cmodelTr("shared.cmodel.selectModelDirect", "直接选用此模型")}
                         </button>
@@ -1266,7 +1284,7 @@ export interface ModelEffortCascaderProps {
   effortValue: string;
   onEffortChange: (value: string) => void;
   /** Optional atomic callback updating both model and effort in a single state update. */
-  onPairChange?: (model: string, effort: string) => void;
+  onPairChange?: (model: string, effort: string, meta?: ModelEffortSelectionMeta) => void;
   effortInheritLabel?: string;
   /** Explicit catalog grouping ("none" default; "provider" for multi-provider catalogs). */
   grouping?: CascadingModelGrouping;
@@ -1376,9 +1394,13 @@ export function ModelEffortCascader({
       effortState.mode === "freeform" &&
       Boolean(effortValue.trim()));
 
-  const handleSelectPair = (nextModel: string, nextEffort: string) => {
+  const handleSelectPair = (
+    nextModel: string,
+    nextEffort: string,
+    meta?: ModelEffortSelectionMeta,
+  ) => {
     if (onPairChange) {
-      onPairChange(nextModel, nextEffort);
+      onPairChange(nextModel, nextEffort, meta);
     } else {
       onModelChange(nextModel);
       onEffortChange(nextEffort);
@@ -1419,7 +1441,7 @@ export function ModelEffortCascader({
           <button
             type="button"
             className="sp-me-effort-clear-link"
-            onClick={() => handleSelectPair(modelValue, "")}
+            onClick={() => handleSelectPair(modelValue, "", { effortSource: "explicit" })}
           >
             {cmodelTr("shared.cmodel.clearEffort", "清除档位")}
           </button>

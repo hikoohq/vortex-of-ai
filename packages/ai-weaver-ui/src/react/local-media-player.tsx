@@ -4,6 +4,7 @@ import { tr } from "../i18n.js";
 import { isMacShortcutPlatform } from "../quick-switch-shortcut.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
+import { useSurfaceScopeActive } from "./surface-scope.js";
 
 const EMPTY_HEADER = new Uint8Array(0);
 
@@ -134,6 +135,20 @@ export function LocalFileFallbackActions({
   );
 }
 
+/** Pauses a playing media element when its hosting pane/scope becomes inactive, preserving `currentTime`. */
+export function syncMediaPlaybackOnActiveChange(
+  mediaEl: { readonly paused: boolean; pause?: () => void } | null,
+  active: boolean,
+): boolean {
+  if (active || !mediaEl || mediaEl.paused || typeof mediaEl.pause !== "function") return false;
+  try {
+    mediaEl.pause();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface LocalMediaPlayerProps {
   kind: "video" | "audio";
   /** 受权本地媒体流 URL；远端或不支持时为空 */
@@ -145,6 +160,8 @@ export interface LocalMediaPlayerProps {
   /** 仅桌面本机环境可用时传入；未传入时不渲染对应按钮（零死按钮） */
   onOpenDefaultApp?: () => void | Promise<void>;
   onRevealInFolder?: () => void | Promise<void>;
+  /** Whether the hosting pane/tab is currently visible; becoming false pauses playback while keeping currentTime. Default true. */
+  active?: boolean;
   className?: string;
 }
 
@@ -213,9 +230,12 @@ export function LocalMediaPlayer({
   unavailableReason,
   onOpenDefaultApp,
   onRevealInFolder,
+  active = true,
   className = "",
 }: LocalMediaPlayerProps) {
   useUiLocale();
+  const scopeActive = useSurfaceScopeActive();
+  const playbackActive = active && scopeActive;
 
   const normalizedSrc = typeof src === "string" && src.trim() ? src.trim() : "";
   const mediaKey = `${kind}\0${normalizedSrc}\0${fileName}`;
@@ -223,6 +243,20 @@ export function LocalMediaPlayer({
   const [errorForKey, setErrorForKey] = useState<string | null>(null);
   const [dimensionsState, setDimensionsState] = useState<MediaDimensionsState | null>(null);
   const [openingDefault, handleOpenDefault] = useGuardedAsyncAction(onOpenDefaultApp);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const mediaEl = kind === "video" ? videoRef.current : audioRef.current;
+    syncMediaPlaybackOnActiveChange(mediaEl, playbackActive);
+  }, [playbackActive, kind, normalizedSrc]);
+
+  const handleGuardedPlay = useCallback(
+    (mediaEl: HTMLMediaElement) => {
+      syncMediaPlaybackOnActiveChange(mediaEl, playbackActive);
+    },
+    [playbackActive],
+  );
 
   const decodeError = errorForKey === mediaKey;
   const activeDimensions = dimensionsState?.key === mediaKey ? dimensionsState : null;
@@ -345,16 +379,19 @@ export function LocalMediaPlayer({
         data-local-media-player=""
         data-media-kind="video"
         data-media-state="ready"
+        data-media-active={playbackActive ? "true" : "false"}
       >
         <div className="sp-local-media-video-stage">
           <video
             key={normalizedSrc}
+            ref={videoRef}
             className="sp-local-media-video"
             controls
             preload="metadata"
             playsInline
             src={normalizedSrc}
             aria-label={tr("shared.localMedia.videoAria", "视频播放器：{name}", { name: fileName })}
+            onPlay={(event) => handleGuardedPlay(event.currentTarget)}
             onLoadedMetadata={(event) => {
               const el = event.currentTarget;
               if (el.videoWidth > 0 && el.videoHeight > 0) {
@@ -375,15 +412,18 @@ export function LocalMediaPlayer({
       data-local-media-player=""
       data-media-kind="audio"
       data-media-state="ready"
+      data-media-active={playbackActive ? "true" : "false"}
     >
       <div className="sp-local-media-audio-card">
         <audio
           key={normalizedSrc}
+          ref={audioRef}
           className="sp-local-media-audio"
           controls
           preload="metadata"
           src={normalizedSrc}
           aria-label={tr("shared.localMedia.audioAria", "音频播放器：{name}", { name: fileName })}
+          onPlay={(event) => handleGuardedPlay(event.currentTarget)}
           onError={() => setErrorForKey(mediaKey)}
         />
         {readyBar}

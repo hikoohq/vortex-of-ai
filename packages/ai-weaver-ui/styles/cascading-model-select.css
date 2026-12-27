@@ -823,6 +823,10 @@
   }
 }
 
+.sp-cmodel-custom-row.is-active {
+  background: var(--sp-hover);
+}
+
 .sp-cmodel-custom-main {
   display: flex;
   flex-direction: column;

@@ -12,12 +12,16 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
+import { ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { selectUninstalledGuideAdapters } from "./harness-install-guide.js";
 import {
+  NOTIFICATION_CONFIRM_ESCAPE_PRIORITY,
   filterNotificationItems,
   formatNotificationBadgeCount,
   NotificationCenterPanel,
+  resolveNotificationConfirmAfterVisibility,
   resolveNotificationCopy,
+  resolveNotificationEscapeAction,
 } from "./notification-center.js";
 import { PaperToastProvider } from "./paper-toast.js";
 
@@ -937,4 +941,16 @@ test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M
     assert.doesNotMatch(`${en.title} ${en.body}`, /剩|已用|remaining|\bleft\b/i);
     if (tc.forbid) assert.doesNotMatch(en.body, tc.forbid);
   }
+});
+
+test("W6-15: restart confirmation Escape interceptor outranks overlay close and hiding panel always clears confirmKey", () => {
+  assert.ok(
+    NOTIFICATION_CONFIRM_ESCAPE_PRIORITY > ESCAPE_PRIORITY_POPOVER,
+    "1st Escape must cancel restart confirmation ahead of outer overlay close",
+  );
+  assert.equal(resolveNotificationEscapeAction({ confirmKey: "item:1:ag:reopen", busyKey: null }), "clear-confirm");
+  assert.equal(resolveNotificationEscapeAction({ confirmKey: "item:1:ag:reopen", busyKey: "item:1" }), "absorb-busy");
+  assert.equal(resolveNotificationEscapeAction({ confirmKey: null, busyKey: null }), "close-panel");
+  assert.equal(resolveNotificationConfirmAfterVisibility("target:codex", false), null);
+  assert.equal(resolveNotificationConfirmAfterVisibility("target:codex", true), "target:codex");
 });

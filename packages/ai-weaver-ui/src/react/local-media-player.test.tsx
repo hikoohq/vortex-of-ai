@@ -11,6 +11,7 @@ import {
   isUnrecognizedKeyRpcError,
   LocalFileFallbackActions,
   LocalMediaPlayer,
+  syncMediaPlaybackOnActiveChange,
 } from "./local-media-player.js";
 
 class FakeNode {
@@ -664,5 +665,18 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
       });
     });
     i18n.set(prevLocale);
+  });
+
+  it("W6-25: syncMediaPlaybackOnActiveChange pauses playing media when hidden, keeps currentTime, and never auto-plays on return", () => {
+    const media = { paused: false, currentTime: 42.5, pauseCalls: 0, pause() { this.paused = true; this.pauseCalls += 1; } };
+    assert.equal(syncMediaPlaybackOnActiveChange(media, true), false);
+    assert.equal(media.paused, false);
+    assert.equal(syncMediaPlaybackOnActiveChange(media, false), true);
+    assert.equal(media.paused, true);
+    assert.equal(media.currentTime, 42.5);
+    assert.equal(syncMediaPlaybackOnActiveChange(media, false), false);
+    assert.equal(syncMediaPlaybackOnActiveChange(media, true), false);
+    assert.equal(media.paused, true);
+    assert.equal(media.pauseCalls, 1);
   });
 });
