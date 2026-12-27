@@ -541,19 +541,22 @@ export function SharedRemoveIdentityDrawer({
               <ul className="sp-idw-remove-refs-list" data-remove-identity-refs="">
                 {secretaries.map((item) => (
                   <li key={`sec:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindSecretary", "秘书")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindSecretary", "秘书")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedSecretary", "未命名秘书"))}
                   </li>
                 ))}
                 {groups.map((item) => (
                   <li key={`grp:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindGroup", "项目组")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindGroup", "项目组")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedGroup", "未命名项目组"))}
                   </li>
                 ))}
                 {templates.map((item) => (
                   <li key={`tpl:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindTemplate", "项目组模板")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindTemplate", "项目组模板")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedTemplate", "未命名模板"))}
                   </li>
                 ))}

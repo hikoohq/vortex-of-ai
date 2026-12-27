@@ -30,10 +30,6 @@ export interface IdentityReferencesSectionProps {
 
 const DEFAULT_VISIBLE_LIMIT = 8;
 
-export function isIdentityReferencesNavigable(surface: "embedded" | "standalone" = "embedded"): boolean {
-  return surface !== "standalone";
-}
-
 export function buildIdentityReferenceNavigatePayload(item: IdentityReferenceItem): ShellNavigatePayload {
   if (item.kind === "template") {
     return {
@@ -143,7 +139,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
   }
 
   const total = state.items.length;
-  const canNavigate = isIdentityReferencesNavigable(surface);
+  const canNavigate = surface !== "standalone";
   const hasOverflow = total > DEFAULT_VISIBLE_LIMIT;
   const visibleItems = expanded || !hasOverflow ? state.items : state.items.slice(0, DEFAULT_VISIBLE_LIMIT);
   const hiddenCount = total - visibleItems.length;
@@ -152,6 +148,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
     <section
       className="sp-idw-refs-bar"
       data-identity-references={targetKey}
+      data-readonly={canNavigate ? undefined : "true"}
       aria-label={tr("shared.identity.refs.aria", "关联使用")}
     >
       <div className="sp-idw-refs-head">

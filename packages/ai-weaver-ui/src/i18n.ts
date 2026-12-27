@@ -1495,6 +1495,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.refs.archived": { "zh-CN": "已归档", en: "Archived" },
   "shared.identity.refs.jumpAria": { "zh-CN": "前往{kind}「{name}」", en: "Open {kind} “{name}”" },
   "shared.identity.refs.readonlyTitle": { "zh-CN": "{kind}「{name}」", en: "{kind} “{name}”" },
+  "shared.identity.refs.labelSep": { "zh-CN": "：", en: ": " },
   "shared.identity.refs.more": { "zh-CN": "+{count} 更多", en: "+{count} more" },
   "shared.identity.refs.collapse": { "zh-CN": "收起", en: "Show less" },
   "shared.identity.secTagsSub": { "zh-CN": "私人标签仅本机生效，即时保存且绝不随分享外泄。", en: "Private local tags saved immediately and never shared upstream." },
@@ -1564,11 +1565,17 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   },
   "shared.identity.removeActiveRefsTitle": {
     "zh-CN": "该身份正被 {count} 处活跃配置引用，删除后绑定将立即失效",
-    en: "Referenced by {count} active item(s) — deleting will immediately break these bindings",
+    en: {
+      one: "Referenced by {count} active item — deleting will immediately break this binding",
+      other: "Referenced by {count} active items — deleting will immediately break these bindings",
+    },
   },
   "shared.identity.removeArchivedRefsNote": {
     "zh-CN": "另有 {count} 处已归档记录引用。",
-    en: "Also referenced by {count} archived item(s).",
+    en: {
+      one: "Also referenced by {count} archived item.",
+      other: "Also referenced by {count} archived items.",
+    },
   },
   "shared.identity.removeBrowsers": { "zh-CN": "同时删除此身份的独立浏览器配置目录（不勾选则保留登录态，同模板重装可复用）", en: "Also delete this identity's isolated browser profile (unchecked keeps web logins for reinstall)" },
   "shared.identity.removeSubmit": { "zh-CN": "确认删除", en: "Delete" },

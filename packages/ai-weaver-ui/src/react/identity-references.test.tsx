@@ -3,12 +3,11 @@ import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import { i18n } from "../i18n.js";
+import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import {
   buildIdentityReferenceNavigatePayload,
   IdentityReferencesSection,
-  isIdentityReferencesNavigable,
   type IdentityReferenceItem,
 } from "./identity-workbench/IdentityReferencesSection.js";
 import {
@@ -335,6 +334,19 @@ describe("IdentityReferencesSection", () => {
             { pageId: "written-secretary", section: "secretary", tab: "mine", secretaryId: "sec-secret-raw-id", returnPageId: "plugin-hikoo-path-of-ai" },
             { pageId: "written-groups", section: "groups", workspaceId: "ws-secret-raw-id", returnPageId: "plugin-hikoo-path-of-ai" },
           ]);
+
+          // Standalone surface renders read-only spans without navigation buttons or jump arrows (P1-4).
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <IdentityReferencesSection identityId="neko" surface="standalone" active />
+              </UiBridgeProvider>,
+            );
+            await Promise.resolve();
+          });
+          assert.equal(container.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-ref-target") !== null).length, 0);
+          assert.equal(container.findAll((el) => el.tagName === "SPAN" && el.getAttribute("data-ref-target") !== null).length, 3);
+          assert.equal(container.textContent.includes("↗"), false);
         } finally {
           await act(async () => { root.unmount(); });
         }
@@ -344,10 +356,7 @@ describe("IdentityReferencesSection", () => {
     }
   });
 
-  it("governs standalone read-only references and informed delete unlock while preserving embedded & real-error blocks", () => {
-    assert.equal(isIdentityReferencesNavigable("embedded"), true);
-    assert.equal(isIdentityReferencesNavigable("standalone"), false);
-
+  it("governs standalone informed delete unlock while preserving embedded & real-error blocks", () => {
     assert.deepEqual(classifyIdentityReferencesOutcome({ available: true, items: [] }), { status: "ok", items: [] });
     assert.deepEqual(classifyIdentityReferencesOutcome({ available: false, items: [] }), { status: "unavailable" });
     assert.deepEqual(classifyIdentityReferencesOutcome(undefined), { status: "failed" });
@@ -398,6 +407,22 @@ describe("IdentityReferencesSection", () => {
         }),
         { blocked: true, canAcknowledgeUnavailable: false },
       );
+    }
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("en");
+      assert.equal(tr("shared.identity.refs.labelSep", "："), ": ");
+      assert.equal(
+        tr("shared.identity.removeActiveRefsTitle", "", { count: 1 }),
+        "Referenced by 1 active item — deleting will immediately break this binding",
+      );
+      assert.equal(
+        tr("shared.identity.removeActiveRefsTitle", "", { count: 2 }),
+        "Referenced by 2 active items — deleting will immediately break these bindings",
+      );
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });
