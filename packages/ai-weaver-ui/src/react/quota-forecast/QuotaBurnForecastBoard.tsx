@@ -2,19 +2,26 @@ import {
   DEFAULT_QUOTA_FORECAST_LOOKBACK,
   QUOTA_FORECAST_LOOKBACKS,
   type QuotaForecastLookback,
+  type QuotaScopeKind,
   type UiPreferences,
+  type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
+import { SubscriptionExpiryControl } from "../quota-components/SubscriptionExpiryControl.js";
+import type { SubscriptionExpirySubject } from "../quota-subscription-model.js";
 import { ForecastWindowColumnHead, ForecastWindowRows } from "./ForecastWindowTable.js";
 import type { QuotaForecastItem } from "./quota-forecast-model.js";
 
 export interface QuotaBurnForecastBoardProps {
   items: readonly QuotaForecastItem[];
+  /** Active subjects with a valid subscription expiry but no quota readings yet. */
+  subscriptionOnlyItems?: readonly SubscriptionExpirySubject[];
   lookback: QuotaForecastLookback;
   capsuleVisible?: boolean;
   pinnedItemId?: string;
   onUpdatePreferences: (patch: Partial<UiPreferences>) => void | Promise<unknown>;
+  onSubscriptionUpdated?: (scope: QuotaScopeKind, scopeId: string, snapshot: UnifiedQuotaSnapshot | null) => void;
   className?: string;
 }
 
@@ -24,13 +31,16 @@ export interface QuotaBurnForecastBoardProps {
  */
 export function QuotaBurnForecastBoard({
   items,
+  subscriptionOnlyItems = [],
   lookback = DEFAULT_QUOTA_FORECAST_LOOKBACK,
   capsuleVisible = true,
   pinnedItemId,
   onUpdatePreferences,
+  onSubscriptionUpdated,
   className = "",
 }: QuotaBurnForecastBoardProps) {
   useUiLocale();
+  const totalCount = items.length + subscriptionOnlyItems.length;
 
   return (
     <section
@@ -45,9 +55,9 @@ export function QuotaBurnForecastBoard({
             <h2 className="sp-qf-board-title">
               {tr("shared.quotaForecast.boardTitle", "全局额度消耗与耗尽预测")}
             </h2>
-            {items.length > 0 ? (
+            {totalCount > 0 ? (
               <span className="sp-qf-badge">
-                {tr("shared.quotaForecast.itemsCount", "共 {count} 项监控", { count: items.length })}
+                {tr("shared.quotaForecast.itemsCount", "共 {count} 项监控", { count: totalCount })}
               </span>
             ) : null}
           </div>
@@ -104,7 +114,7 @@ export function QuotaBurnForecastBoard({
         </div>
       </div>
 
-      {items.length === 0 ? (
+      {totalCount === 0 ? (
         <p className="sp-qf-board-empty" data-quota-forecast-empty="">
           {tr(
             "shared.quotaForecast.emptyBoard",
@@ -159,10 +169,69 @@ export function QuotaBurnForecastBoard({
                   </div>
                 </div>
 
+                <div className="sp-qf-card-sub-row">
+                  <SubscriptionExpiryControl
+                    scope={item.scope}
+                    scopeId={item.scopeId}
+                    subjectName={item.name}
+                    subscriptionExpiresAt={item.subscriptionExpiresAt}
+                    subscriptionOverride={item.subscriptionOverride}
+                    variant="compact"
+                    showShortDate
+                    onSaved={(snap) => onSubscriptionUpdated?.(item.scope, item.scopeId, snap)}
+                  />
+                </div>
+
                 <div className="sp-qf-card-table">
                   <ForecastWindowColumnHead className="sp-qf-card-col-head" />
                   <ForecastWindowRows windows={item.windows} includeDataAttr />
                 </div>
+              </article>
+            );
+          })}
+
+          {subscriptionOnlyItems.map((sub) => {
+            const cardTone =
+              sub.expiry.status === "expired"
+                ? "error"
+                : sub.expiry.status === "expiring"
+                  ? "warn"
+                  : "ok";
+            return (
+              <article
+                key={sub.id}
+                className={`sp-qf-card is-${cardTone}`}
+                data-forecast-subscription-card={sub.id}
+              >
+                <div className="sp-qf-card-head">
+                  <div className="sp-qf-card-title-wrap">
+                    <span className={`sp-qf-dot is-${cardTone}`} aria-hidden="true" />
+                    <span className="sp-qf-card-name" title={sub.name}>
+                      {sub.name}
+                    </span>
+                  </div>
+                  <div className="sp-qf-card-tags">
+                    {sub.planLabel ? <span className="sp-qf-badge is-gold">{sub.planLabel}</span> : null}
+                    <span className="sp-qf-badge">{sub.scopeLabel}</span>
+                  </div>
+                </div>
+
+                <div className="sp-qf-card-sub-row">
+                  <SubscriptionExpiryControl
+                    scope={sub.scope}
+                    scopeId={sub.scopeId}
+                    subjectName={sub.name}
+                    subscriptionExpiresAt={sub.subscriptionExpiresAt}
+                    subscriptionOverride={sub.subscriptionOverride}
+                    variant="compact"
+                    showShortDate
+                    onSaved={(snap) => onSubscriptionUpdated?.(sub.scope, sub.scopeId, snap)}
+                  />
+                </div>
+
+                <p className="sp-qf-card-unobserved">
+                  {tr("shared.quotaSub.unobservedHint", "暂无额度采样，已跟踪订阅到期。")}
+                </p>
               </article>
             );
           })}

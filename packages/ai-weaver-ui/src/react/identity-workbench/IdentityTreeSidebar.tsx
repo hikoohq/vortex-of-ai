@@ -14,7 +14,7 @@ import { Button, EmptyState, StatusBadge } from "../controls.js";
 import { FilterBar, type FilterField } from "../filter-bar.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { QuotaRefreshButton } from "../quota-display.js";
-import { QuotaInlineBadge } from "../quota-components/index.js";
+import { QuotaInlineBadge, SubscriptionExpiryBadge } from "../quota-components/index.js";
 import type { FilterState } from "../workbench-model.js";
 import {
   buildAccountPoolView,
@@ -587,33 +587,46 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                           </span>
                           {(() => {
                             const targetPool = poolViewByTarget.get(group.harness!.targetId);
+                            const baseQuota = harnessQuotasById?.get(group.harness!.id) ?? group.harness!.quota ?? null;
+                            const subBadge =
+                              baseQuota?.subscriptionExpiresAt || baseQuota?.subscriptionOverride ? (
+                                <SubscriptionExpiryBadge
+                                  subscriptionExpiresAt={baseQuota.subscriptionExpiresAt}
+                                  subscriptionOverride={baseQuota.subscriptionOverride}
+                                  nowMs={poolNowMs}
+                                  variant="compact"
+                                />
+                              ) : null;
                             if (targetPool && targetPool.inlineItems.length > 0) {
                               return (
-                                <QuotaInlineBadge
-                                  mode="pool"
-                                  items={targetPool.inlineItems}
-                                  showSourceBadge
-                                  sourceKind="pool"
-                                  focusable={false}
-                                  hoverSummaryTitle={`${group.harness!.name} · ${tr("shared.quota.inline.poolTitle", "顺序池状态")}`}
-                                  className="sp-idw-quota-badge"
-                                />
+                                <>
+                                  <QuotaInlineBadge
+                                    mode="pool"
+                                    items={targetPool.inlineItems}
+                                    showSourceBadge
+                                    sourceKind="pool"
+                                    focusable={false}
+                                    hoverSummaryTitle={`${group.harness!.name} · ${tr("shared.quota.inline.poolTitle", "顺序池状态")}`}
+                                    className="sp-idw-quota-badge"
+                                  />
+                                  {subBadge}
+                                </>
                               );
                             }
                             return (
-                              <QuotaInlineBadge
-                                mode="single"
-                                snapshot={quotaToDisplaySnapshot(
-                                  harnessQuotasById?.get(group.harness!.id) ?? group.harness!.quota ?? null,
-                                  poolNowMs,
-                                )}
-                                showSourceBadge
-                                sourceKind="harness"
-                                hideWhenEmpty
-                                focusable={false}
-                                hoverSummaryTitle={group.harness!.name}
-                                className="sp-idw-quota-badge"
-                              />
+                              <>
+                                <QuotaInlineBadge
+                                  mode="single"
+                                  snapshot={quotaToDisplaySnapshot(baseQuota, poolNowMs)}
+                                  showSourceBadge
+                                  sourceKind="harness"
+                                  hideWhenEmpty
+                                  focusable={false}
+                                  hoverSummaryTitle={group.harness!.name}
+                                  className="sp-idw-quota-badge"
+                                />
+                                {subBadge}
+                              </>
                             );
                           })()}
                         </span>

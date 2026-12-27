@@ -14,6 +14,7 @@ import {
   type QuotaLinearForecastResult,
   type QuotaScopeKind,
   type QuotaWindow,
+  type SubscriptionOverride,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
@@ -83,6 +84,8 @@ export interface QuotaForecastItem {
   capsuleName: string;
   scopeLabel: string;
   planLabel?: string;
+  subscriptionExpiresAt?: string;
+  subscriptionOverride?: SubscriptionOverride;
   windows: readonly QuotaForecastWindowRow[];
   primaryWindow: QuotaForecastWindowRow;
   tone: QuotaForecastTone;
@@ -204,12 +207,12 @@ function dedupeSnapshots(snapshots: readonly UnifiedQuotaSnapshot[]): UnifiedQuo
     const nextMs = Date.parse(snap.checkedAt || "");
     if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) {
       byKey.set(key, snap);
-    } else if (
-      (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs === prevMs) &&
-      snap.sampleHistory &&
-      !prev.sampleHistory
-    ) {
-      byKey.set(key, snap);
+    } else if (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs === prevMs) {
+      const nextHasSub = Boolean(snap.subscriptionOverride || snap.subscriptionExpiresAt);
+      const prevHasSub = Boolean(prev.subscriptionOverride || prev.subscriptionExpiresAt);
+      if ((snap.sampleHistory && !prev.sampleHistory) || (nextHasSub && !prevHasSub)) {
+        byKey.set(key, snap);
+      }
     }
   }
   return [...byKey.values()];
@@ -555,6 +558,8 @@ export function buildQuotaForecastItems(input: BuildQuotaForecastItemsInput): Qu
             capsuleName: bucketDisplay,
             scopeLabel,
             ...(projected.planLabel ? { planLabel: projected.planLabel } : {}),
+            ...(projected.subscriptionExpiresAt ? { subscriptionExpiresAt: projected.subscriptionExpiresAt } : {}),
+            ...(projected.subscriptionOverride ? { subscriptionOverride: projected.subscriptionOverride } : {}),
             windows: rows,
             primaryWindow,
             tone: worstTone(rows),
@@ -588,6 +593,8 @@ export function buildQuotaForecastItems(input: BuildQuotaForecastItemsInput): Qu
         capsuleName: itemCapsule,
         scopeLabel,
         ...(projected.planLabel ? { planLabel: projected.planLabel } : {}),
+        ...(projected.subscriptionExpiresAt ? { subscriptionExpiresAt: projected.subscriptionExpiresAt } : {}),
+        ...(projected.subscriptionOverride ? { subscriptionOverride: projected.subscriptionOverride } : {}),
         windows: rows,
         primaryWindow,
         tone: worstTone(rows),
@@ -612,6 +619,8 @@ export function buildQuotaForecastItems(input: BuildQuotaForecastItemsInput): Qu
       capsuleName,
       scopeLabel,
       ...(projected.planLabel ? { planLabel: projected.planLabel } : {}),
+      ...(projected.subscriptionExpiresAt ? { subscriptionExpiresAt: projected.subscriptionExpiresAt } : {}),
+      ...(projected.subscriptionOverride ? { subscriptionOverride: projected.subscriptionOverride } : {}),
       windows: [balanceRow],
       primaryWindow: balanceRow,
       tone: balanceRow.tone,

@@ -20,7 +20,9 @@ import {
   QuotaRefreshButton,
 } from "../quota-display.js";
 import { shouldOmitQuotaBucketPrefix } from "../quota-window-labels.js";
+import { isUnobservedQuotaTimestamp } from "../quota-subscription-model.js";
 import { useQuotaExpiryWakeup, useQuotaLocalClock } from "./hooks.js";
+import { SubscriptionExpiryControl } from "./SubscriptionExpiryControl.js";
 import {
   earliestDisplayResetMs,
   effectiveRateLimitCooldownUntil,
@@ -61,6 +63,7 @@ export function QuotaMetricGrid({
   onRefresh,
   onSwitchGateway,
   onRepairAuth,
+  subscriptionTarget,
   actions,
   variant = "default",
   showHonestEmpty = true,
@@ -231,6 +234,7 @@ export function QuotaMetricGrid({
       subtitle ||
       sourceBadge ||
       projected?.planLabel ||
+      subscriptionTarget ||
       badgeText ||
       freshnessText ||
       topReset ||
@@ -238,6 +242,11 @@ export function QuotaMetricGrid({
       (onRefresh && canRefresh) ||
       actions,
   );
+  const subMeta = projected ?? snapshot ?? null;
+  const displayCheckedAt =
+    projected?.checkedAt && !isUnobservedQuotaTimestamp(projected.checkedAt)
+      ? projected.checkedAt
+      : undefined;
 
   const gridNode = (
     <section
@@ -270,16 +279,29 @@ export function QuotaMetricGrid({
                 <span className="sp-qgrid-plan">{projected.planLabel}</span>
               )}
               <StatusBadge tone={hasMetrics ? statusTone : "idle"}>{badgeText}</StatusBadge>
+              {subscriptionTarget && (
+                <SubscriptionExpiryControl
+                  scope={subscriptionTarget.scope}
+                  scopeId={subscriptionTarget.scopeId}
+                  subjectName={subscriptionTarget.subjectName}
+                  subscriptionExpiresAt={subMeta?.subscriptionExpiresAt}
+                  subscriptionOverride={subMeta?.subscriptionOverride}
+                  nowMs={nowMs}
+                  variant="compact"
+                  showShortDate
+                  onSaved={subscriptionTarget.onSaved}
+                />
+              )}
             </div>
             {subtitle && <div className="sp-qgrid-subtitle">{subtitle}</div>}
           </div>
 
           <div className="sp-qgrid-head-end">
             {topReset && <span className="sp-qgrid-meta-chip sp-mono">{topReset}</span>}
-            {!topReset && freshnessText && !staleNotice && !deterministicNotice && (
+            {!topReset && freshnessText && displayCheckedAt && !staleNotice && !deterministicNotice && (
               <time
                 className="sp-qgrid-freshness"
-                dateTime={projected?.checkedAt}
+                dateTime={displayCheckedAt}
                 title={freshnessTitle}
               >
                 {freshnessText}
