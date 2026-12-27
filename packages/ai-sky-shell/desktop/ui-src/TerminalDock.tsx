@@ -18,7 +18,7 @@ import {
   type TerminalOpenedEvent,
   type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
-import { tr } from "@hikoo-core/ai-weaver-ui";
+import { stepTerminalDataSeq, tr } from "@hikoo-core/ai-weaver-ui";
 import {
   extractVortexErrorCode,
   formatVortexError,
@@ -31,7 +31,6 @@ import {
   TERMINAL_DEFAULT_FONT_SIZE,
   TerminalPanel,
   clampTerminalFontSize,
-  stepTerminalDataSeq,
   type TerminalPanelHandle,
   type TerminalSurfaceMode,
 } from "@hikoo-core/ai-weaver-ui/terminal";
