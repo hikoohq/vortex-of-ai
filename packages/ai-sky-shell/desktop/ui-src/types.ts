@@ -563,7 +563,6 @@ export interface MarketRecoveryPlan {
   currentVersion?: string;
   targetVersion?: string;
   target?: string;
-  needsConfirm: boolean;
 }
 
 export function resolveMarketRecoveryPlan(marketPlugin?: PluginInventoryItem): MarketRecoveryPlan {
@@ -574,7 +573,6 @@ export function resolveMarketRecoveryPlan(marketPlugin?: PluginInventoryItem): M
       currentVersion: marketPlugin?.activeVersion,
       targetVersion: candidate.version,
       ...(candidate.target ? { target: candidate.target } : {}),
-      needsConfirm: true,
     };
   }
   if (candidate?.kind === "bundled" && candidate.version) {
@@ -583,13 +581,11 @@ export function resolveMarketRecoveryPlan(marketPlugin?: PluginInventoryItem): M
       currentVersion: marketPlugin?.activeVersion,
       targetVersion: candidate.version,
       ...(candidate.target ? { target: candidate.target } : {}),
-      needsConfirm: true,
     };
   }
   return {
     kind: "bundled",
     ...(marketPlugin?.activeVersion ? { currentVersion: marketPlugin.activeVersion } : {}),
-    needsConfirm: false,
   };
 }
 

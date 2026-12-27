@@ -25,7 +25,6 @@ interface LoadedSkyFallbackModule {
     currentVersion?: string;
     targetVersion?: string;
     target?: string;
-    needsConfirm: boolean;
   };
   buildMarketRecoveryRpc: (plan: Record<string, unknown>) => {
     method: string;
@@ -319,7 +318,7 @@ describe("Market recovery fallback and Catalog error badge migration", () => {
         activeVersion: "0.2.0",
         marketRecovery: { kind: "rollback", version: "0.1.9", target: "any" },
       });
-      assert.equal(rollbackPlan.needsConfirm, true);
+      assert.equal(rollbackPlan.kind, "rollback");
       assert.deepEqual(buildMarketRecoveryRpc(rollbackPlan), {
         method: "throne.plugins.rollback",
         params: { id: "hikoo.market", version: "0.1.9", target: "any" },
@@ -330,11 +329,12 @@ describe("Market recovery fallback and Catalog error badge migration", () => {
         activeVersion: "0.2.0",
         marketRecovery: { kind: "bundled", version: "0.1.8", target: "any" },
       });
-      assert.equal(bundledPlan.needsConfirm, true);
+      assert.equal(bundledPlan.kind, "bundled-downgrade");
       assert.deepEqual(buildMarketRecoveryRpc(bundledPlan), {
         method: "throne.plugins.installBundled",
         params: { id: "hikoo.market", allowRecoveryDowngrade: true },
       });
+      assert.equal(resolveMarketRecoveryPlan(undefined).kind, "bundled");
 
       const marketSlot = slotForPageId("market")!;
       const marketRollbackHtml = renderToStaticMarkup(

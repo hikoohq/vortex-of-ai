@@ -426,15 +426,11 @@ export function EmbeddedPlaceholder({
   }, [slot.pageId, recoveryPlan?.kind, recoveryPlan?.targetVersion, installed, loadError]);
 
   const recoveryVersionMeta =
-    recoveryPlan?.targetVersion
-      ? recoveryPlan.currentVersion
-        ? tr("sky.chrome.marketRecoverVersionMeta", "当前版本：v{current} → 恢复目标：v{target}", {
-            current: recoveryPlan.currentVersion,
-            target: recoveryPlan.targetVersion,
-          })
-        : tr("sky.chrome.marketRecoverTargetOnly", "恢复目标版本：v{target}", {
-            target: recoveryPlan.targetVersion,
-          })
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? tr("sky.chrome.marketRecoverVersionMeta", "当前版本：v{current} → 恢复目标：v{target}", {
+          current: recoveryPlan.currentVersion,
+          target: recoveryPlan.targetVersion,
+        })
       : null;
 
   const recoveryTriggerLabel =
@@ -445,35 +441,23 @@ export function EmbeddedPlaceholder({
         : tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场");
 
   const recoveryConfirmText =
-    recoveryPlan?.kind === "rollback" && recoveryPlan.targetVersion
-      ? recoveryPlan.currentVersion
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? recoveryPlan.kind === "rollback"
         ? tr(
             "sky.chrome.marketRollbackConfirmDesc",
             "确认将「插件与市场」从 v{current} 回滚至已验证历史版本 v{target}？确认后将切换版本并重新载入。",
             { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
           )
         : tr(
-            "sky.chrome.marketRollbackConfirmDescNoCurrent",
-            "确认将「插件与市场」回滚至已验证历史版本 v{target}？确认后将切换版本并重新载入。",
-            { target: recoveryPlan.targetVersion },
+            "sky.chrome.marketBundledDowngradeConfirmDesc",
+            "当前无可用历史版本。确认将「插件与市场」从 v{current} 恢复为随壳内置官方版本 v{target}？",
+            { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
           )
-      : recoveryPlan?.targetVersion
-        ? recoveryPlan.currentVersion
-          ? tr(
-              "sky.chrome.marketBundledDowngradeConfirmDesc",
-              "当前无可用历史版本。确认将「插件与市场」从 v{current} 恢复为随壳内置官方版本 v{target}？",
-              { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
-            )
-          : tr(
-              "sky.chrome.marketBundledDowngradeConfirmDescNoCurrent",
-              "当前无可用历史版本。确认将「插件与市场」恢复为随壳内置官方版本 v{target}？",
-              { target: recoveryPlan.targetVersion },
-            )
-        : "";
+      : "";
 
   const handleRecoveryClick = () => {
     if (!onRecoverMarket || !recoveryPlan || recoveringMarket) return;
-    if (recoveryPlan.needsConfirm) {
+    if (recoveryPlan.kind !== "bundled") {
       setConfirmingRecovery(true);
       return;
     }
@@ -481,7 +465,7 @@ export function EmbeddedPlaceholder({
   };
 
   const renderRecoveryConfirmBox = () => {
-    if (!confirmingRecovery || !recoveryPlan?.needsConfirm || !onRecoverMarket) return null;
+    if (!confirmingRecovery || !recoveryPlan || recoveryPlan.kind === "bundled" || !onRecoverMarket) return null;
     return (
       <div className="sky-market-recovery-confirm" role="alert">
         <p className="sky-market-recovery-confirm-text">{recoveryConfirmText}</p>

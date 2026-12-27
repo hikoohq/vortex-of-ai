@@ -107,7 +107,6 @@ import {
   hasPluginIssue,
   isSlotInstalled,
   normalizeFocusPayload,
-  resolveMarketRecoveryPlan,
   resolveMarketTargetForPlugin,
   slotForPageId,
   slotFullTitle,
@@ -1677,11 +1676,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   }, [bridge, installingBundledPluginId, retryView, runRefresh, toast]);
 
-  const handleRecoverMarket = useCallback(async (plan?: MarketRecoveryPlan) => {
+  const handleRecoverMarket = useCallback(async (plan: MarketRecoveryPlan) => {
     if (!bridge || recoveringMarket) return;
-    const marketRow = pluginInventoryRef.current?.plugins.find((p) => p.id === MARKET_PLUGIN_ID);
-    const effectivePlan = plan ?? resolveMarketRecoveryPlan(marketRow);
-    const rpc = buildMarketRecoveryRpc(effectivePlan);
+    const rpc = buildMarketRecoveryRpc(plan);
     setRecoveringMarket(true);
     try {
       await bridge.invoke(rpc.method, rpc.params);
@@ -1689,9 +1686,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         id: "sky-recover-market-ok",
         tone: "ok",
         text:
-          effectivePlan.kind === "rollback" && effectivePlan.targetVersion
+          plan.kind === "rollback" && plan.targetVersion
             ? tr("sky.chrome.rollbackMarketOk", "已将「插件与市场」回滚至 v{version}，正在重新载入…", {
-                version: effectivePlan.targetVersion,
+                version: plan.targetVersion,
               })
             : tr("sky.chrome.restoreMarketOk", "已恢复随壳内置「插件与市场」中心，正在重新载入…"),
       });
