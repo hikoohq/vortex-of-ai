@@ -1242,3 +1242,48 @@ test("sandbox extra directories reject protected aliases, ancestors and volume r
   await assert.rejects(resolveWorkspaceExtraWritePaths([missing], hikooHome),
     { code: "INVALID_ARGUMENT", details: { code: "SANDBOX_WRITE_PATH_MISSING", path: missing } });
 });
+
+test("W5-30 standalone macOS CLI binds a socket under its own bounded temp root", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const original = tmpdir(), long = join(base, "临时目录".repeat(4));
+  await mkdir(long);
+  setTestEnv(t, "HOME", base);
+  setTestEnv(t, "TMPDIR", long);
+  // Keep allocations inside the outer sandbox while checking the production prefix.
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const allocate = mkdtemp;
+  const allocation = t.mock.method(createRequire(import.meta.url)("node:fs/promises"), "mkdtemp", (prefix: string) =>
+    allocate(prefix === "/tmp/hikoo-sbx-" ? join(original, "sb") : prefix));
+  syncBuiltinESMExports();
+  t.after(() => { allocation.mock.restore(); syncBuiltinESMExports(); });
+  const privateRoot = join(base, "private");
+  const prepare = () => prepareWorkspaceSandbox(root, { repos: [] }, "member", undefined, undefined, join(base, "home"),
+    privateRoot, "cli", false, false, undefined, { workspaceRegistered: false });
+  const scope = await prepare();
+  t.after(() => scope.release?.());
+  const launch = await prepareHarnessEgress(network(false), process.execPath, "cli", scope.environment, privateRoot, { workspace: scope });
+  const env = launch.environment!.env!;
+  const path = join(env.TMPDIR, "znr-" + randomUUID() + ".sock");
+  t.diagnostic("socket path bytes = " + Buffer.byteLength(path));
+  assert.ok(Buffer.byteLength(path) < 104);
+  assert.ok(allocation.mock.calls[0].arguments[0] === "/tmp/hikoo-sbx-");
+  assert.deepEqual([env.TMP, env.TEMP, env.HIKOO_SANDBOX_TMP_ROOT], [env.TMPDIR, env.TMPDIR, await realpath(env.TMPDIR)]);
+  assert.ok(scope.fileBoundary!.writeRoots.includes(scope.tempRoot!));
+  assert.ok(!scope.fileBoundary!.writeRoots.includes(dirname(scope.tempRoot!)));
+  assert.equal((await lstat(scope.tempRoot!)).mode & 0o777, 0o700);
+  const server = createServer(socket => socket.end("ok"));
+  try {
+    await once(server.listen(path), "listening");
+    assert.equal(await text(createConnection(path)), "ok");
+  } finally {
+    if (server.listening) await once(server.close(), "close");
+    await launch.release();
+  }
+  await assert.rejects(lstat(scope.tempRoot!), { code: "ENOENT" });
+  const failed = await prepare();
+  const unavailable = network(false);
+  unavailable.openHarnessProxy = async () => { throw new Error("proxy setup failed"); };
+  await assert.rejects(prepareHarnessEgress(unavailable, process.execPath, "cli", failed.environment, privateRoot,
+    { workspace: failed }), /proxy setup failed/);
+  await assert.rejects(lstat(failed.tempRoot!), { code: "ENOENT" });
+});

@@ -447,6 +447,7 @@ export type HarnessTurnEvent =
   | { type: "turn-completed"; result: HarnessTurnResult }
   | {
       type: "turn-failed";
+      stopReason?: HarnessTurnResult["stopReason"];
       messageId: string;
       error: string;
       nativeSessionId?: string;
@@ -486,6 +487,7 @@ export interface HarnessTurnResult {
   nativeReasoningEffort?: { value: string; source: string; sourceLine?: number };
   accepted: boolean;
   complete: boolean;
+  stopReason?: "max_tokens" | "max_turn_requests";
   text?: string;
   servedModel?: string;
   /** Model confirmed by the provider for this turn. Absent when no native evidence is available. */

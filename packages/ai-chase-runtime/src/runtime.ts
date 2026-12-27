@@ -139,14 +139,16 @@ function mergeBufferedUsage(prev: BufferedTurnUsage | undefined, next: {
   };
 }
 function turnFailedEvent(messageId: string, error: string, meta?: {
+  stopReason?: HarnessTurnResult["stopReason"];
   nativeSessionId?: string; nativeTurnId?: string; servedModel?: string; turnUsage?: HarnessTurnUsage;
 }, sessionId?: string): Extract<HarnessTurnEvent, { type: "turn-failed" }> {
   const nativeSessionId = meta?.nativeSessionId && meta.nativeSessionId !== sessionId ? meta.nativeSessionId : undefined;
   return {
     type: "turn-failed", messageId, error: error || "Turn did not complete.",
+    ...(meta?.stopReason && { stopReason: meta.stopReason }),
     ...(nativeSessionId && { nativeSessionId }), ...(meta?.nativeTurnId && { nativeTurnId: meta.nativeTurnId }),
     ...(meta?.servedModel && { servedModel: meta.servedModel }),
-    ...(hasMeasurableUsage(meta?.turnUsage) && { turnUsage: meta.turnUsage }),
+    ...((hasMeasurableUsage(meta?.turnUsage) || (meta?.stopReason && meta.turnUsage)) && { turnUsage: meta.turnUsage }),
   };
 }
 

@@ -32,6 +32,7 @@ export interface AcpUsageUpdate {
 }
 
 export interface AcpPromptUsage {
+  totalTokens?: number;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -190,7 +191,7 @@ export function extractAcpPromptUsage(result: unknown): AcpPromptUsage | undefin
   const contextWindowTokens = posInt(usage.size ?? usage.contextWindow ?? usage.context_window);
   const totalTokens = nonNegInt(usage.totalTokens ?? usage.total_tokens);
   if (
-    inputTokens === undefined && outputTokens === undefined && reasoningTokens === undefined &&
+    totalTokens === undefined && inputTokens === undefined && outputTokens === undefined && reasoningTokens === undefined &&
     cacheReadTokens === undefined && cacheWriteTokens === undefined &&
     contextUsedTokens === undefined && contextWindowTokens === undefined
   ) {
@@ -214,6 +215,7 @@ export function extractAcpPromptUsage(result: unknown): AcpPromptUsage | undefin
     }
   }
   return {
+    ...(totalTokens !== undefined && { totalTokens }),
     ...(inputTokens !== undefined && { inputTokens }),
     ...(outputTokens !== undefined && { outputTokens }),
     ...(reasoningTokens !== undefined && { reasoningTokens }),
