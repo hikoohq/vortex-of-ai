@@ -981,7 +981,8 @@ export class SessionPlanner {
         ...(input.omitTools ? { omitTools: true } : {}),
         ...(input.title ? { title: input.title } : {}),
         ...(requestModel ? { model: requestModel } : {}),
-        ...(modelEndpoint ? { modelEndpoint } : {}),
+        ...(modelEndpoint && { modelEndpoint: endpointModel && requestModel !== endpointModel.id
+          ? { ...modelEndpoint, selectedModelId: endpointModel.id } : modelEndpoint }),
         environment: egress.environment,
         entryPath: egress.entryPath,
         cwd: input.cwd,

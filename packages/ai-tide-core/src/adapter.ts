@@ -16,4 +16,4 @@ export { manualQuotaReader } from "./manual-quota.js";
 export { runQoderWizard, type QoderWizardDriver, type QoderWizardInput, type QoderWizardResult, type QoderWizardStage } from "./qoder-wizard.js";
 export { WizardTerminal } from "./wizard-terminal.js";
 export { configureQoderGateway } from "./qoder-pty.js";
-export { configureModelsJsonGateway, openCodebuddyHeadlessSession, type CodebuddyHeadlessSessionOptions } from "./codebuddy-headless.js";
+export { codebuddyEndpointModel, configureModelsJsonGateway, openCodebuddyHeadlessSession, type CodebuddyHeadlessSessionOptions } from "./codebuddy-headless.js";

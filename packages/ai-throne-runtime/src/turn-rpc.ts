@@ -4,6 +4,7 @@ const sessionOpenMethods = new Set([
 ]);
 const sessionOpenTools = new Set(["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]);
 const qoderWizardTargets = new Set(["qoder-cli", "qoder-cn-cli"]);
+const KERNEL_DOWNLOAD_RPC_TIMEOUT_MS = 360_000;
 
 /** Covers two ACP launch attempts and their cleanup and backoff. */
 export const SESSION_OPEN_RPC_TIMEOUT_MS = 240_000;
@@ -49,6 +50,10 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 }
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
+  if (method === "gateway.network.kernel.install" || method === "network.kernel.install") {
+    const mode = (params as { mode?: unknown } | undefined)?.mode;
+    if (mode === undefined || mode === "download") return KERNEL_DOWNLOAD_RPC_TIMEOUT_MS;
+  }
   if (method === "externalMcp.call") return 330_000; // Covers the external MCP tool's 300s wait.
   return isTurnRpc(method, params) ? 0 : sessionOpenRpcTimeoutMs(method, params) ?? gatewayWizardTimeoutMs(method, params) ?? 120_000;
 }

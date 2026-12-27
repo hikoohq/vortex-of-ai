@@ -39,6 +39,30 @@ test("CodeBuddy models.json uses configured token limits for gateway setup and h
   assert.deepEqual(await readLimits("tui"), [512_000, 16_384]);
 });
 
+test("W16-M03 failed CodeBuddy spawn leaves an idle, retryable session with no phantom message", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "codebuddy-retry-")), entryPath = join(dir, "cli");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = await openCodebuddyHeadlessSession({
+    targetId: "codebuddy", entryPath, profileDir: dir, configEnvKey: "CODEBUDDY_CONFIG_DIR",
+    sessionOptions: { action: "new", entryPath, cwd: dir, model: "test" },
+    endpoint: { baseUrl: "http://127.0.0.1:1", apiKey: "fixture" },
+  });
+  try {
+    const events: string[] = [];
+    session.onEvent(e => events.push(e.type));
+    const result = await session.send("first");
+    assert.deepEqual([result.accepted, result.complete, (await session.status()).state, (await session.history!()).messages],
+      [false, false, "idle", []]);
+    assert.deepEqual(events, ["turn-started", "turn-failed"]);
+    await writeFile(entryPath, `#!${process.execPath}
+let result = "";
+process.stdin.setEncoding("utf8").on("data", chunk => result += chunk)
+  .on("end", () => console.log(JSON.stringify({ type: "result", result })));
+`, { mode: 0o755 });
+    assert.equal((await session.send("one\ntwo")).text, "one\ntwo");
+  } finally { await session.close(); }
+});
+
 test("CodeBuddy headless reports only the native session file under its gateway profile", async t => {
   const profile = await mkdtemp(join(tmpdir(), "codebuddy-size-"));
   t.after(() => rm(profile, { recursive: true, force: true }));
