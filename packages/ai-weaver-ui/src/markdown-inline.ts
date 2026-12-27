@@ -34,7 +34,59 @@ interface ParsedFileLinkParts {
 
 const MAX_INLINE_DEPTH = 12;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const BARE_FILE_URL_RE = /^file:\/\/[^\s"'`<>()[\]{}（）【】「」『』《》，。、；：！？,;!?]+/i;
+const BARE_FILE_STOP_RE = /[\s"'`<>[\]{}【】「」『』《》“”‘’，。、；：！？,;!?]/;
+const BARE_FILE_BOUNDARY_BEFORE_RE = /[\s([{「『（《【“‘，。、：；]/;
+const MD_DEST_ESCAPE_RE = /\\([!"#$%&'()*+,-./:;<=>?@[\\\]^_`{|}~])/g;
+
+function isBareFileBoundaryBefore(text: string, idx: number): boolean {
+  if (idx <= 0) return true;
+  return BARE_FILE_BOUNDARY_BEFORE_RE.test(text[idx - 1]);
+}
+
+function hasBareFileSchemeAt(text: string, start: number): boolean {
+  if (start + 7 >= text.length) return false;
+  return (
+    (text[start] === "f" || text[start] === "F") &&
+    (text[start + 1] === "i" || text[start + 1] === "I") &&
+    (text[start + 2] === "l" || text[start + 2] === "L") &&
+    (text[start + 3] === "e" || text[start + 3] === "E") &&
+    text[start + 4] === ":" &&
+    text[start + 5] === "/" &&
+    text[start + 6] === "/"
+  );
+}
+
+export function scanBareFileUrl(text: string, start: number): string | null {
+  if (!hasBareFileSchemeAt(text, start)) return null;
+  const stack: Array<{ open: "(" | "（"; index: number }> = [];
+  let end = start + 7;
+  while (end < text.length) {
+    const ch = text[end];
+    if (BARE_FILE_STOP_RE.test(ch)) break;
+    if (ch === "(" || ch === "（") {
+      stack.push({ open: ch, index: end });
+      end += 1;
+      continue;
+    }
+    if (ch === ")" || ch === "）") {
+      const expectedOpen = ch === ")" ? "(" : "（";
+      if (stack.length === 0 || stack[stack.length - 1].open !== expectedOpen) break;
+      stack.pop();
+      end += 1;
+      continue;
+    }
+    end += 1;
+  }
+  if (stack.length > 0) {
+    end = stack[0].index;
+  }
+  const candidate = text.slice(start, end).replace(/[:.]+$/, "");
+  return candidate.length > 7 ? candidate : null;
+}
+
+export function unescapeLinkDestination(rawDest: string): string {
+  return rawDest.includes("\\") ? rawDest.replace(MD_DEST_ESCAPE_RE, "$1") : rawDest;
+}
 
 export function parseRelativeDocLink(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -262,10 +314,9 @@ export function appendInline(
     }
 
     // Bare file://... reference in plain text -> clickable button or read-only file tag
-    if ((ch === "f" || ch === "F") && isWordBoundaryBefore(text, i)) {
-      const bareFile = BARE_FILE_URL_RE.exec(text.slice(i));
-      if (bareFile) {
-        const rawCandidate = bareFile[0].replace(/[:.)]+$/, "");
+    if ((ch === "f" || ch === "F") && isBareFileBoundaryBefore(text, i)) {
+      const rawCandidate = scanBareFileUrl(text, i);
+      if (rawCandidate) {
         const fileTarget = parseFileLinkParts(rawCandidate);
         if (fileTarget) {
           flush();
@@ -473,5 +524,5 @@ function parseLinkToken(text: string, start: number, brackets: LinkBrackets): { 
     const titleMatch = /^(.*?)\s+(?:"[^"]*"|'[^']*')\s*$/.exec(rawDest);
     if (titleMatch) rawDest = titleMatch[1].trim();
   }
-  return { label, url: rawDest, end: urlEnd + 1 };
+  return { label, url: unescapeLinkDestination(rawDest), end: urlEnd + 1 };
 }
