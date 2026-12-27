@@ -111,6 +111,12 @@
   padding-left: 4px;
 }
 
+@media (max-width: 560px) {
+  .sp-tbm-empty {
+    display: none;
+  }
+}
+
 .sp-tbm-actions {
   display: inline-flex;
   align-items: center;

@@ -537,9 +537,6 @@
   gap: 8px;
   min-width: 0;
 }
-.market-dangling-card.is-confirmed {
-  border-color: color-mix(in srgb, var(--sp-tone-ok) 42%, var(--sp-line));
-}
 .market-overwrite-head {
   display: flex;
   flex-wrap: wrap;
@@ -551,21 +548,6 @@
   color: var(--sp-tone-waiting);
   font-size: var(--sp-text-data-tiny);
   font-weight: 600;
-}
-.market-overwrite-count.is-confirmed {
-  color: var(--sp-tone-ok);
-}
-.market-dangling-note {
-  margin-top: 0;
-}
-.market-dangling-chip {
-  gap: 6px;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-.market-dangling-chip-id {
-  color: var(--sp-ink-3);
-  font-size: var(--sp-text-data-tiny);
 }
 .market-overwrite-actions {
   display: grid;
