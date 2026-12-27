@@ -217,6 +217,11 @@
   flex: none;
 }
 
+.sp-cmodel-search-bar:focus-within {
+  border-bottom-color: var(--sp-line-gold);
+  background: var(--sp-paper);
+}
+
 .sp-cmodel-search-icon {
   flex: none;
   width: 14px;
@@ -240,6 +245,12 @@
   font-size: var(--sp-text-data);
   line-height: 1.4;
   outline: none;
+}
+
+.sp-cmodel-search-input:focus,
+.sp-cmodel-search-input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .sp-cmodel-search-input::placeholder {

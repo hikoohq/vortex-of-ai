@@ -137,16 +137,12 @@ export function LocalFileFallbackActions({
 
 /** Pauses a playing media element when its hosting pane/scope becomes inactive, preserving `currentTime`. */
 export function syncMediaPlaybackOnActiveChange(
-  mediaEl: { readonly paused: boolean; pause?: () => void } | null,
+  mediaEl: { readonly paused: boolean; pause: () => void } | null,
   active: boolean,
 ): boolean {
-  if (active || !mediaEl || mediaEl.paused || typeof mediaEl.pause !== "function") return false;
-  try {
-    mediaEl.pause();
-    return true;
-  } catch {
-    return false;
-  }
+  if (active || !mediaEl || mediaEl.paused) return false;
+  mediaEl.pause();
+  return true;
 }
 
 export interface LocalMediaPlayerProps {
@@ -379,7 +375,6 @@ export function LocalMediaPlayer({
         data-local-media-player=""
         data-media-kind="video"
         data-media-state="ready"
-        data-media-active={playbackActive ? "true" : "false"}
       >
         <div className="sp-local-media-video-stage">
           <video
@@ -412,7 +407,6 @@ export function LocalMediaPlayer({
       data-local-media-player=""
       data-media-kind="audio"
       data-media-state="ready"
-      data-media-active={playbackActive ? "true" : "false"}
     >
       <div className="sp-local-media-audio-card">
         <audio

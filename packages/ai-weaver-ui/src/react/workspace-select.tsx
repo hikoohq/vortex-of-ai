@@ -356,6 +356,11 @@ export function requiresExplicitUnarchiveConfirmation(
   return Boolean(disallowArchivedSelection && matchedExisting?.archived);
 }
 
+/** Pure guard ensuring a late async unarchive resolution only applies when no newer user intent superseded it. */
+export function shouldApplyUnarchiveSelection(startedSeq: number, currentSeq: number): boolean {
+  return startedSeq === currentSeq;
+}
+
 export interface WorkspaceSelectHandle {
   /** True while the inline quick-create card is currently open. */
   isCreateOpen: () => boolean;
@@ -533,12 +538,8 @@ export function WorkspaceSelect({
 
   // Inline quick-create state (inverted target-first flow)
   const [createOpen, setCreateOpen] = useState(false);
-  const createOpenRef = useRef(false);
-  const setCreateOpenSync = (next: boolean) => {
-    createOpenRef.current = next;
-    setCreateOpen(next);
-  };
   const [unarchivingId, setUnarchivingId] = useState<string | null>(null);
+  const selectionIntentSeqRef = useRef(0);
   const [draftTargetPaths, setDraftTargetPaths] = useState<string[]>([]);
   const [draftPendingTargetInput, setDraftPendingTargetInput] = useState("");
   const [draftTargetMode, setDraftTargetMode] = useState<WorkspaceTargetMode>("isolated-copy");
@@ -591,7 +592,7 @@ export function WorkspaceSelect({
       () => createCardRef.current,
       () => {
         if (createBusy) return true;
-        setCreateOpenSync(false);
+        setCreateOpen(false);
         setCreateSubmitted(false);
         anchorRef.current?.focus();
         return true;
@@ -599,6 +600,10 @@ export function WorkspaceSelect({
       ESCAPE_PRIORITY_POPOVER - 1,
     );
   }, [createOpen, createBusy, anchorRef]);
+
+  useEffect(() => () => {
+    selectionIntentSeqRef.current += 1;
+  }, []);
 
   const fieldLabel = label ?? tr("shared.workspace.selectLabel", "选择工作区");
   const resolvedPlaceholder = placeholder ?? emptyLabel ?? tr("shared.workspace.placeholder", "请选择工作区…");
@@ -674,6 +679,7 @@ export function WorkspaceSelect({
 
   const openQuickCreate = (prefillPath?: string) => {
     if (disabled || !onCreateWorkspace) return;
+    selectionIntentSeqRef.current += 1;
     setOpen(false);
     setQuery("");
     setActiveTag("");
@@ -692,12 +698,12 @@ export function WorkspaceSelect({
     setIdEdited(false);
     setCreateSubmitted(false);
     setCreateSeq((n) => n + 1);
-    setCreateOpenSync(true);
+    setCreateOpen(true);
   };
 
   const closeQuickCreate = (restoreFocus = false) => {
     if (createBusy) return;
-    setCreateOpenSync(false);
+    setCreateOpen(false);
     setCreateSubmitted(false);
     if (restoreFocus) anchorRef.current?.focus();
   };
@@ -787,8 +793,9 @@ export function WorkspaceSelect({
   const pick = (entry: WorkspaceOption | null | undefined) => {
     if (entry === undefined || createBusy) return;
     if (!shouldExitQuickCreateOnWorkspacePick(entry, disallowArchivedSelection)) return;
-    if (createOpenRef.current) {
-      setCreateOpenSync(false);
+    selectionIntentSeqRef.current += 1;
+    if (createOpen) {
+      setCreateOpen(false);
       setCreateSubmitted(false);
     }
     if (entry === null) {
@@ -803,25 +810,28 @@ export function WorkspaceSelect({
 
   const handleUnarchiveAndPick = async (entry: WorkspaceOption) => {
     if (!onUnarchiveWorkspace || unarchivingId || createBusy) return;
+    const intentSeq = ++selectionIntentSeqRef.current;
     setUnarchivingId(entry.id);
     try {
       await onUnarchiveWorkspace(entry.id);
-      if (createOpenRef.current) {
-        setCreateOpenSync(false);
-        setCreateSubmitted(false);
-      }
+      if (!shouldApplyUnarchiveSelection(intentSeq, selectionIntentSeqRef.current)) return;
+      setCreateOpen(false);
+      setCreateSubmitted(false);
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(entry.id));
       onChange(entry.id);
       close(true);
     } catch (err) {
-      pushCreateError(formatVortexError(err));
+      if (shouldApplyUnarchiveSelection(intentSeq, selectionIntentSeqRef.current)) {
+        pushCreateError(formatVortexError(err));
+      }
     } finally {
-      setUnarchivingId(null);
+      setUnarchivingId((prev) => (prev === entry.id ? null : prev));
     }
   };
 
   const handleReuseExisting = async (): Promise<string | null> => {
     if (!matchedExisting || !matchedSelectable || createBusy) return null;
+    selectionIntentSeqRef.current += 1;
     setCreateBusy(true);
     try {
       if (matchedExisting.archived && onUnarchiveWorkspace) {
@@ -829,7 +839,7 @@ export function WorkspaceSelect({
       }
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(matchedExisting.id));
       onChange(matchedExisting.id);
-      setCreateOpenSync(false);
+      setCreateOpen(false);
       setCreateSubmitted(false);
       setDraftPendingTargetInput("");
       anchorRef.current?.focus();
@@ -843,7 +853,7 @@ export function WorkspaceSelect({
   };
 
   const validatePendingCreate = (): string | null => {
-    if (!createOpenRef.current) return null;
+    if (!createOpen) return null;
     setCreateSubmitted(true);
     if (pendingTargetResolution?.error) {
       pushCreateError(pendingTargetResolution.error);
@@ -982,9 +992,10 @@ export function WorkspaceSelect({
         ...(effectiveStorageParentDir ? { storageParentDir: effectiveStorageParentDir } : {}),
         ...(draftTags.length ? { tags: draftTags } : {}),
       });
+      selectionIntentSeqRef.current += 1;
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(created.id));
       onChange(created.id);
-      setCreateOpenSync(false);
+      setCreateOpen(false);
       setCreateSubmitted(false);
       setDraftPendingTargetInput("");
       anchorRef.current?.focus();
@@ -1002,7 +1013,7 @@ export function WorkspaceSelect({
   };
 
   const commitPendingCreate = async (): Promise<string | null> => {
-    if (!createOpenRef.current) return null;
+    if (!createOpen) return null;
     if (pendingTargetResolution?.error) {
       validatePendingCreate();
       return null;
@@ -1023,7 +1034,7 @@ export function WorkspaceSelect({
     commitPendingCreate: async () => null,
   });
   handleRef.current = {
-    isCreateOpen: () => createOpenRef.current,
+    isCreateOpen: () => createOpen,
     validatePendingCreate,
     commitPendingCreate,
   };
@@ -1453,14 +1464,6 @@ export function WorkspaceSelect({
                             )}
                           </div>
                           <div className="sp-wsselect-option-meta">{metaLine}</div>
-                          {isArchivedBlocked && !onUnarchiveWorkspace && (
-                            <div className="sp-wsselect-option-blocked-hint">
-                              {tr(
-                                "shared.workspace.archivedDisabledHint",
-                                "已归档工作区不可直接选用，请先在「工作区」恢复。",
-                              )}
-                            </div>
-                          )}
                         </div>
                         {isArchivedBlocked && onUnarchiveWorkspace ? (
                           <Button
@@ -1475,7 +1478,7 @@ export function WorkspaceSelect({
                               void handleUnarchiveAndPick(entry);
                             }}
                           >
-                            {tr("shared.workspace.unarchiveAndSelect", "恢复并选用")}
+                            {tr("shared.workspace.unarchiveAndUse", "取消归档并选用")}
                           </Button>
                         ) : (
                           <span className="paper-select-check" aria-hidden="true" />

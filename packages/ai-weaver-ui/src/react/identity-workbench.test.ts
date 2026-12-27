@@ -1914,7 +1914,7 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
     }
   });
 
-  it("W6-12: explicit Follow default clears reasoningEffort across unsupported/supported/same models while auto model switch still clamps", () => {
+  it("W6-12: explicit Follow default clears reasoningEffort while auto model switch clamps, and empty effort omits reasoningEffort on save", () => {
     const clamp = (requested: string) => requested;
     // Explicit inherit on model-b (supports only low/medium while prev was high) -> must NOT clamp to medium
     assert.deepEqual(
