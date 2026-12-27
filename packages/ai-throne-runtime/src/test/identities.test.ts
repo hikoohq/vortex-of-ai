@@ -11,6 +11,23 @@ import { Harnesses } from "../harnesses.js";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, setupSessions, written } from "./session-fixture.js";
 
+test("W5-12 deriving on the same account pool inherits the model while explicit native routing leaves the pool", async t => {
+  const { home, core } = await setupSessions(t);
+  await writeResource(home, "identity", "pool", { name: "Pool", harness: "local", accountPool: true, model: "pool-model" });
+  const { sources } = await core<{ sources: CoreIdentityDocumentItem[] }>("identities.deriveCatalog", {});
+  const pool = sources.find(item => item.id === "pool");
+  assert.deepEqual([pool?.accountPool, pool?.model], [true, "pool-model"]);
+  for (const mode of ["account-pool", "native"]) {
+    const result = await core<CoreIdentityDocumentItem>("identities.derive", {
+      source: { kind: "identity", identityId: "pool" }, route: { mode }, id: mode, name: mode,
+    });
+    const { document } = await readResource(home, "identity", mode);
+    const expected = mode === "account-pool" ? [true, "pool-model"] : [undefined, undefined];
+    assert.deepEqual([result.accountPool, result.model], expected);
+    assert.deepEqual([document.accountPool, document.model], expected);
+  }
+});
+
 test("pending market identities can be edited, but require a Harness for routing and derivation", async t => {
   const { core, home, runtime } = await setupSessions(t);
   const id = "downloaded";
