@@ -777,6 +777,241 @@ test("managed credential grants follow protected Hikoo host paths", {
   });
 });
 
+test("Seatbelt reopens trusted session profile directories under protected Hikoo host paths without widening host denials", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const fakeHome = join(base, "home");
+  setTestEnv(t, "HOME", fakeHome);
+  const appSupportHikoo = join(fakeHome, "Library", "Application Support", "Hikoo");
+  const hikooHome = join(appSupportHikoo, "data");
+  const privateRoot = join(appSupportHikoo, "private", "fixture");
+  const dotHikoo = join(fakeHome, ".hikoo");
+  const configDir = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "acct-1");
+  const siblingAccount = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "acct-2");
+  const dataDir = join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
+  const dotHikooAccountProfile = join(dotHikoo, "runtime", "account-profiles", "codex-cli", "id-1");
+  const canonicalAccountProfile = join(hikooHome, "runtime", "account-profiles", "codex-cli", "id-1");
+  const canonicalGatewayProfile = join(hikooHome, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
+  const managedAccountDir = join(privateRoot, "harness-accounts", "codex-cli", "acct-1");
+  const launchersDir = join(privateRoot, "harness-launchers");
+  const membersDir = join(privateRoot, "members");
+  const secretaryDir = join(hikooHome, "secretary");
+  const pluginsDir = join(hikooHome, "plugins");
+  const sshDir = join(fakeHome, ".ssh");
+  const awsDir = join(fakeHome, ".aws");
+  const otherHostDir = join(appSupportHikoo, "other-dir");
+  const vaultJson = join(privateRoot, "vault.json");
+  const vaultKey = join(privateRoot, "vault.key");
+  const otherHostFile = join(appSupportHikoo, "other");
+  const dotHikooSettings = join(dotHikoo, "settings.json");
+  const registryFile = join(privateRoot, "harness-accounts", "codex-cli", "registry.json");
+  const missingProfile = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "missing");
+  const escapeLink = join(privateRoot, "account-profiles", "codex-cli", "escape-members");
+
+  await Promise.all([
+    configDir, siblingAccount, dataDir, dotHikooAccountProfile, canonicalAccountProfile, canonicalGatewayProfile, managedAccountDir,
+    launchersDir, membersDir, secretaryDir, pluginsDir, sshDir, awsDir, otherHostDir,
+  ].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([
+    writeFile(vaultJson, "vault-json"),
+    writeFile(vaultKey, "vault-key"),
+    writeFile(otherHostFile, "other-host"),
+    writeFile(dotHikooSettings, "{}"),
+    writeFile(registryFile, "[]"),
+    symlink(membersDir, escapeLink),
+  ]);
+
+  const workspace = { specVersion: "1", id: "test", name: "Test", repos: [] };
+  const scope = await prepareWorkspaceSandbox(root, workspace, "backend", dotHikooAccountProfile,
+    { configDir, dataDir, stateDir: canonicalAccountProfile, cacheDir: canonicalGatewayProfile }, hikooHome, privateRoot, "cli",
+    false, false, undefined, { ephemeralTemp: true });
+  t.after(() => scope.release?.());
+  assert.ok(scope.fileBoundary && scope.rules);
+  for (const dir of [configDir, dataDir, dotHikooAccountProfile, canonicalAccountProfile, canonicalGatewayProfile]) {
+    assert.ok(scope.fileBoundary.reopenedRoots.includes(dir), `expected reopenedRoots to include ${dir}`);
+  }
+  for (const excluded of [
+    siblingAccount, privateRoot, appSupportHikoo, hikooHome, dotHikoo,
+    launchersDir, membersDir, managedAccountDir,
+    join(privateRoot, "account-profiles"), join(privateRoot, "account-profiles", "codex-cli"),
+  ]) {
+    assert.equal(scope.fileBoundary.reopenedRoots.includes(excluded), false, excluded);
+  }
+  const rules = scope.rules;
+  const appSupportDeny = rules.indexOf(`(subpath ${JSON.stringify(appSupportHikoo)})`);
+  const dotHikooDeny = rules.indexOf(`(subpath ${JSON.stringify(dotHikoo)})`);
+  const configReopen = rules.lastIndexOf(`(subpath ${JSON.stringify(configDir)})`);
+  const dataReopen = rules.lastIndexOf(`(subpath ${JSON.stringify(dataDir)})`);
+  const dotHikooAccountReopen = rules.lastIndexOf(`(subpath ${JSON.stringify(dotHikooAccountProfile)})`);
+  const canonicalReopen = rules.lastIndexOf(`(subpath ${JSON.stringify(canonicalAccountProfile)})`);
+  const canonicalGatewayReopen = rules.lastIndexOf(`(subpath ${JSON.stringify(canonicalGatewayProfile)})`);
+  const launchersDeny = rules.indexOf(`(subpath ${JSON.stringify(launchersDir)})`);
+  const vaultDeny = rules.indexOf(`(literal ${JSON.stringify(vaultJson)})`);
+  assert.ok(appSupportDeny >= 0 && dotHikooDeny >= 0);
+  assert.ok(configReopen > appSupportDeny && launchersDeny > configReopen && vaultDeny > configReopen);
+  assert.ok(dataReopen > dotHikooDeny && launchersDeny > dataReopen && vaultDeny > dataReopen);
+  assert.ok(dotHikooAccountReopen > dotHikooDeny && launchersDeny > dotHikooAccountReopen && vaultDeny > dotHikooAccountReopen);
+  assert.ok(canonicalReopen > appSupportDeny && launchersDeny > canonicalReopen && vaultDeny > canonicalReopen);
+  assert.ok(canonicalGatewayReopen > appSupportDeny && launchersDeny > canonicalGatewayReopen && vaultDeny > canonicalGatewayReopen);
+  assert.equal(rules.includes(JSON.stringify(siblingAccount)), false);
+
+  await t.test("preserves read-only workspace boundaries while reopening profile dirs and skips full-machine reopen", async () => {
+    const roScope = await prepareWorkspaceSandbox(root, workspace, "backend", undefined,
+      { configDir, dataDir }, hikooHome, privateRoot, "cli", false, true, undefined, { ephemeralTemp: true });
+    try {
+      assert.deepEqual(roScope.fileBoundary?.reopenedRoots, [configDir, dataDir]);
+      assert.equal(roScope.fileBoundary?.writeRoots.includes(root), false);
+    } finally {
+      await roScope.release?.();
+    }
+    const fullScope = await prepareWorkspaceSandbox(root, { ...workspace, sandbox: { fileScope: "full-machine" } }, "backend", undefined,
+      { configDir, dataDir }, hikooHome, privateRoot, "cli", false, false, undefined, { ephemeralTemp: true });
+    try {
+      assert.deepEqual(fullScope.fileBoundary?.reopenedRoots, []);
+    } finally {
+      await fullScope.release?.();
+    }
+  });
+
+  await t.test("rejects container roots, target parents, forbidden roots, missing paths, files, and escaping symlinks", async () => {
+    const blockedCandidates = [
+      join(privateRoot, "harness-accounts"),
+      join(privateRoot, "harness-accounts", "codex-cli"),
+      join(privateRoot, "account-profiles"),
+      join(privateRoot, "account-profiles", "codex-cli"),
+      join(hikooHome, "runtime", "account-profiles"),
+      join(hikooHome, "runtime", "account-profiles", "codex-cli"),
+      join(dotHikoo, "runtime", "gateway-profiles"),
+      join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli"),
+      privateRoot, membersDir, launchersDir, secretaryDir, pluginsDir,
+      join(hikooHome, "runtime"), join(dotHikoo, "runtime"),
+      dotHikoo, sshDir, awsDir, appSupportHikoo, otherHostDir,
+      vaultJson, vaultKey, registryFile, missingProfile, escapeLink,
+    ];
+    for (const candidate of blockedCandidates) {
+      const candidateScope = await prepareWorkspaceSandbox(root, workspace, "backend", candidate,
+        { configDir: candidate, env: { CODEX_HOME: candidate, CODEX_SQLITE_HOME: candidate } },
+        hikooHome, privateRoot, "cli", true, false, undefined, { ephemeralTemp: true });
+      try {
+        assert.deepEqual(candidateScope.fileBoundary?.reopenedRoots, [], `unexpected reopen for ${candidate}`);
+      } finally {
+        await candidateScope.release?.();
+      }
+    }
+    const nativeCodexScope = await prepareWorkspaceSandbox(root, workspace, "backend", undefined,
+      { env: { CODEX_HOME: dotHikoo, CODEX_SQLITE_HOME: managedAccountDir } },
+      hikooHome, privateRoot, "cli", true, false, undefined, { ephemeralTemp: true });
+    try {
+      assert.deepEqual(nativeCodexScope.fileBoundary?.reopenedRoots, [managedAccountDir]);
+    } finally {
+      await nativeCodexScope.release?.();
+    }
+  });
+
+  await t.test("Seatbelt kernel enforcement", kernelOnly, async () => {
+    const verify = `const assert = require("node:assert/strict");
+const { mkdirSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const [configDir, dataDir, ...blocked] = process.argv.slice(1);
+for (const dir of [configDir, dataDir]) {
+  mkdirSync(join(dir, "log"), { recursive: true });
+  writeFileSync(join(dir, "log", "logs.sqlite"), "ok");
+  writeFileSync(join(dir, "state.sqlite-wal"), "ok");
+  mkdirSync(join(dir, "tmp"), { recursive: true });
+  writeFileSync(join(dir, "tmp", "probe"), "ok");
+}
+for (const file of blocked) {
+  assert.throws(() => writeFileSync(file, "denied"), { code: "EPERM" }, file);
+}`;
+    await execute(seatbeltExecutable, [
+      "-p", "(version 1)(allow default)" + rules, process.execPath, "-e", verify,
+      configDir, dataDir,
+      vaultJson, vaultKey, join(launchersDir, "probe"), join(membersDir, "probe"),
+      join(siblingAccount, "probe"), otherHostFile, dotHikooSettings,
+    ], { timeout: 5000 });
+    for (const dir of [configDir, dataDir]) {
+      assert.equal(await readFile(join(dir, "log", "logs.sqlite"), "utf8"), "ok");
+      assert.equal(await readFile(join(dir, "state.sqlite-wal"), "utf8"), "ok");
+      assert.equal(await readFile(join(dir, "tmp", "probe"), "utf8"), "ok");
+    }
+    assert.equal(await readFile(vaultJson, "utf8"), "vault-json");
+    assert.equal(await readFile(vaultKey, "utf8"), "vault-key");
+    assert.equal(await readFile(otherHostFile, "utf8"), "other-host");
+    assert.equal(await readFile(dotHikooSettings, "utf8"), "{}");
+  });
+});
+
+test("Linux bubblewrap reopens trusted session profile directories after host denials and before write denials and private files", {
+  skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+  const { base, root } = await fixture(t);
+  const fakeHome = join(base, "home");
+  const xdgState = join(fakeHome, ".local", "state");
+  const hostRoot = join(xdgState, "hikoo");
+  const hikooHome = join(hostRoot, "data");
+  const privateRoot = join(hostRoot, "private", "fixture");
+  const dotHikoo = join(fakeHome, ".hikoo");
+  const configDir = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "acct-1");
+  const dataDir = join(dotHikoo, "runtime", "gateway-profiles", "claude-code-cli", "id-1");
+  const accountDir = join(privateRoot, "harness-accounts", "codex-cli", "acct-1");
+  const auth = join(accountDir, "auth.json");
+  const shallowTarget = join(privateRoot, "account-profiles", "codex-cli");
+  const missingProfile = join(privateRoot, "account-profiles", "codex-cli", "members", "ws", "backend", "missing");
+  const launchersDir = join(privateRoot, "harness-launchers");
+  const membersDir = join(privateRoot, "members");
+  const vaultJson = join(privateRoot, "vault.json");
+  const vaultKey = join(privateRoot, "vault.key");
+
+  setTestEnv(t, "HOME", fakeHome);
+  setTestEnv(t, "XDG_STATE_HOME", xdgState);
+  await Promise.all([configDir, dataDir, accountDir, launchersDir, membersDir, hikooHome].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([writeFile(auth, "old"), writeFile(vaultJson, "vault-json"), writeFile(vaultKey, "vault-key")]);
+
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "linux" });
+  let scope;
+  try {
+    scope = await prepareWorkspaceSandbox(root, { repos: [] }, "backend", undefined,
+      { accountDir, accountWritableFiles: ["auth.json"], configDir, dataDir, stateDir: shallowTarget, cacheDir: missingProfile },
+      hikooHome, privateRoot, "cli", false, false, undefined, { ephemeralTemp: true });
+    t.after(() => scope!.release?.());
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+  assert.ok(scope.fileBoundary);
+  assert.deepEqual(scope.fileBoundary.reopenedRoots, [configDir, dataDir]);
+
+  const { args } = await prepareLinuxSandbox({
+    bwrap: "bwrap", directory: base, boundary: scope.fileBoundary, allowedPorts: [],
+    network: linuxSandboxNetwork("all-local", "proxy-routed", false), quote: JSON.stringify,
+  });
+  const findPair = (flag: string, target: string, from = 0) => {
+    for (let index = from; index < args.length - 1; index++) {
+      if (args[index] === flag && args[index + 1] === target) return index;
+    }
+    return -1;
+  };
+  const findLastPair = (flag: string, target: string) => {
+    for (let index = args.length - 2; index >= 0; index--) {
+      if (args[index] === flag && args[index + 1] === target) return index;
+    }
+    return -1;
+  };
+  const hostRoBind = findPair("--ro-bind-try", hostRoot);
+  const dotHikooRoBind = findPair("--ro-bind-try", dotHikoo);
+  const configReopenBind = findLastPair("--bind", configDir);
+  const dataReopenBind = findLastPair("--bind", dataDir);
+  const launchersRoBind = findPair("--ro-bind-try", launchersDir);
+  const vaultJsonMask = args.findIndex((arg, index) => arg === "--ro-bind" && args[index + 1] === "/dev/null" && args[index + 2] === vaultJson);
+  const vaultKeyMask = args.findIndex((arg, index) => arg === "--ro-bind" && args[index + 1] === "/dev/null" && args[index + 2] === vaultKey);
+  const authBind = findPair("--bind-try", auth);
+
+  assert.ok(hostRoBind >= 0 && dotHikooRoBind >= 0);
+  assert.ok(configReopenBind > hostRoBind && launchersRoBind > configReopenBind && vaultJsonMask > configReopenBind && vaultKeyMask > configReopenBind);
+  assert.ok(dataReopenBind > dotHikooRoBind && launchersRoBind > dataReopenBind && vaultJsonMask > dataReopenBind && vaultKeyMask > dataReopenBind);
+  assert.ok(authBind > hostRoBind && vaultJsonMask > authBind);
+  assert.equal(findPair("--bind", accountDir), -1);
+});
+
 test("a third-party adapter declaration cannot mark the workspace write launcher effective", async t => {
   const f = await setupSessions(t);
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });

@@ -17,6 +17,16 @@ function pathRegex(directory: string, suffix: string) {
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
 }
 
+function relativeDepth(parent: string, child: string, platform: NodeJS.Platform): number {
+  if (!isPathWithin(parent, child, platform)) return -1;
+  const normalize = (value: string) => {
+    const resolved = posix.resolve(value);
+    return platform === "darwin" ? resolved.normalize("NFC").toLowerCase() : resolved;
+  };
+  const rel = posix.relative(normalize(parent), normalize(child));
+  return rel ? rel.split("/").filter(Boolean).length : 0;
+}
+
 async function engineDirectory(path: string): Promise<string | undefined> {
   // Bubblewrap requires existing bind sources. Seatbelt can name a future directory.
   if (process.platform !== "darwin") return existingSandboxDirectory(path);
@@ -276,6 +286,31 @@ export async function prepareWorkspaceSandbox(
   })));
   const privateFiles = [...new Set([...secretFiles, ...secretAliases])];
   const credentials = controlled ? (await canonicalRules([join(userHome, ".ssh"), join(userHome, ".aws")].map(path => ({ path })))).map(({ path }) => path) : [];
+  if (hostDenials.length) {
+    const profileContainers = [...new Set([
+      join(privateDir, "harness-accounts"),
+      join(privateDir, "account-profiles"),
+      join(canonicalHome, "runtime", "account-profiles"),
+      join(canonicalHome, "runtime", "gateway-profiles"),
+      join(userHome, ".hikoo", "runtime", "account-profiles"),
+      join(userHome, ".hikoo", "runtime", "gateway-profiles"),
+    ])];
+    const forbiddenSubtrees = [
+      memberDir,
+      join(privateDir, "harness-launchers"),
+      secretaryRoot,
+      join(canonicalHome, "plugins"),
+      ...credentials,
+    ];
+    for (const candidate of new Set(engineRoots)) {
+      const existing = await existingSandboxDirectory(candidate);
+      if (!existing || isWorkspaceVolumeRoot(existing) || isPathWithin(existing, userHome, platform)) continue;
+      if (!hostDenials.some(denied => relativeDepth(denied, existing, platform) >= 1)) continue;
+      if (!profileContainers.some(container => relativeDepth(container, existing, platform) >= 2)) continue;
+      if (forbiddenSubtrees.some(blocked => isPathWithin(blocked, existing, platform) || isPathWithin(existing, blocked, platform))) continue;
+      reopenedRoots.add(existing);
+    }
+  }
   const allowedKey = allowedMemberKeyFile && join(await canonicalSandboxPath(dirname(allowedMemberKeyFile)), basename(allowedMemberKeyFile));
   const privateTrees: WorkspaceFileBoundary["privateTrees"] = [{ path: memberDir, visible: allowedKey, memberKeys: true }];
   if (context.member ?? !context.secretary) privateTrees.push({ path: secretaryRoot });
