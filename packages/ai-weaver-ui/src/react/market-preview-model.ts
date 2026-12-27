@@ -131,10 +131,12 @@ export interface MarketPackage extends MarketPin {
 }
 export interface MarketGateway { id: string; name: string; protocol?: MarketProtocol; entryKind?: "provider" | "group" | "external"; authMode: MarketAuthMode; authorized: boolean }
 interface HarnessChoice { id: string; name: string; targetId: string }
+export interface MarketDanglingCombination { id: string; name: string }
 export interface MarketChange {
   packageId: string; target: MarketTarget; action: "create" | "reuse" | "replace";
   fields: { path: string; before?: unknown; after?: unknown }[];
   confirmationId?: string; confirmed: boolean; canKeepExisting?: boolean; suggestedLocalId?: string; collision?: true;
+  danglingCombinations?: readonly MarketDanglingCombination[];
 }
 interface MarketIssue { code: string; message: string; packageId?: string; field?: string }
 export interface MarketPreview<P extends MarketPackage = MarketPackage> {
@@ -220,4 +222,40 @@ export function buildQuickModeBindings(
     }
   }
   return out;
+}
+
+export function isDanglingCombinationChange(change: MarketChange): boolean {
+  return change.action === "create" && Boolean(change.danglingCombinations?.length);
+}
+
+export function isDanglingChangeConfirmed(
+  change: MarketChange,
+  reviews: readonly Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">[],
+): boolean {
+  if (!change.confirmationId || !change.confirmed) return false;
+  const matched = reviews.find((review) => review.confirmationId === change.confirmationId);
+  return matched ? matched.confirmed : true;
+}
+
+export function partitionMarketConfirmations<
+  R extends Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">,
+>(
+  reviews: readonly R[],
+  changes: readonly MarketChange[],
+): {
+  danglingChanges: MarketChange[];
+  unconfirmedDanglingChanges: MarketChange[];
+  unconfirmedSecurityReviews: R[];
+} {
+  const danglingChanges = changes.filter(isDanglingCombinationChange);
+  const danglingConfirmationIds = new Set(
+    danglingChanges.map((change) => change.confirmationId).filter((id): id is string => Boolean(id)),
+  );
+  const unconfirmedDanglingChanges = danglingChanges.filter(
+    (change) => !isDanglingChangeConfirmed(change, reviews),
+  );
+  const unconfirmedSecurityReviews = reviews.filter(
+    (review) => !review.confirmed && !danglingConfirmationIds.has(review.confirmationId),
+  );
+  return { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews };
 }

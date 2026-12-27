@@ -16,7 +16,8 @@ import { MarketOrgChartView, type MarketOrgMemberIdentityMeta } from "./market-o
 import { permissionModeBadgeLabel } from "./identity-workbench/model.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import {
-  buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore, sameMarketPin,
+  buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, isDanglingChangeConfirmed, matchMarketModelScore,
+  partitionMarketConfirmations, sameMarketPin,
   type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
   type MarketIdentitySelectionPlan, type MarketInstaller, type MarketInstallResult, type MarketLocalReadyIdentityOption,
   type MarketLocalReadyRouteOption, type MarketMergeChoice, type MarketMergeFieldItem, type MarketOptions,
@@ -257,6 +258,66 @@ function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, 
           {onKeepExisting && <Button size="small" variant="quiet" onClick={onKeepExisting}>{en ? "Keep existing local config" : "保留本机现有配置（不修改）"}</Button>}
           {onSaveAsNewCopy && change.suggestedLocalId && <Button size="small" variant="primary" onClick={onSaveAsNewCopy}>{en ? `Save as new copy (${change.suggestedLocalId})` : `另存为新副本（${change.suggestedLocalId}）`}</Button>}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function DanglingCombinationsCard({ change, pkgName, checked, confirmedByPreview, onToggleConfirm, onSaveAsNewCopy, en }: {
+  change: MarketChange; pkgName?: string; checked: boolean; confirmedByPreview: boolean;
+  onToggleConfirm: () => void; onSaveAsNewCopy?: () => void; en: boolean;
+}) {
+  const combinations = change.danglingCombinations ?? [];
+  const kindLabel = targetKindName(change.target.kind, en);
+  const displayName = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
+  return (
+    <div className={`market-overwrite-card market-dangling-card${confirmedByPreview ? " is-confirmed" : ""}`} data-dangling-package={change.packageId}>
+      <div className="market-overwrite-head">
+        <strong>
+          {en
+            ? `Installing ${kindLabel} “${displayName}” will restore tool combinations`
+            : `按原 ID 安装${kindLabel}「${displayName}」将恢复组合引用`}
+        </strong>
+        <span className={`market-overwrite-count${confirmedByPreview ? " is-confirmed" : ""}`}>
+          {confirmedByPreview
+            ? (en ? `Confirmed (${combinations.length})` : `已确认恢复 ${combinations.length} 个组合`)
+            : (en ? `Affects ${combinations.length} combination(s)` : `涉及 ${combinations.length} 个组合`)}
+        </span>
+      </div>
+      <p className="market-field-note market-dangling-note">
+        {en
+          ? "These local tool combinations still reference this missing ID and will restore automatically if installed with the original ID. Install as a new copy to keep them unchanged:"
+          : "以下本机工具组合仍保留对该 ID 的缺失引用；按原 ID 安装会自动恢复它们。如需保持原组合仍为缺失状态，请另装为新副本："}
+      </p>
+      <div className="market-diff-chips" role="list" aria-label={en ? "Affected tool combinations" : "受影响的工具组合"}>
+        {combinations.map((combo) => (
+          <span key={combo.id} role="listitem" className="market-diff-chip market-dangling-chip" title={combo.id}>
+            {combo.name && combo.name !== combo.id ? (
+              <><span>{combo.name}</span><code className="market-dangling-chip-id">{combo.id}</code></>
+            ) : (
+              <code>{combo.id}</code>
+            )}
+          </span>
+        ))}
+      </div>
+      <div className="market-overwrite-actions">
+        {change.confirmationId && (
+          <label className="market-check market-overwrite-confirm">
+            <input type="checkbox" checked={checked} onChange={onToggleConfirm} />
+            <span>
+              {en
+                ? `Confirm installing as “${change.target.id}” and restoring the ${combinations.length} combination(s) above`
+                : `确认按原 ID「${change.target.id}」安装，并恢复上述 ${combinations.length} 个组合的引用`}
+            </span>
+          </label>
+        )}
+        {onSaveAsNewCopy && change.suggestedLocalId && (
+          <div className="market-overwrite-buttons">
+            <Button size="small" variant={checked ? "quiet" : "primary"} onClick={onSaveAsNewCopy}>
+              {en ? `Install as new copy (${change.suggestedLocalId})` : `另装为新副本（${change.suggestedLocalId}）`}
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -729,6 +790,7 @@ function formatMarketIssueMessage(issue: { code: string; message: string }, en: 
     case "LOCAL_ID_BROWSER_PROFILE_EXISTS": return en ? "That local ID already has an isolated browser profile from another identity. Choose a new local ID." : "该本机 ID 已有其他身份遗留的独立浏览器资料，请改用新的本机 ID。";
     case "BUNDLED_AVAILABLE": return en ? "This bundled plugin is not installed yet. Open Plugins & Market → Discover to install it." : "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。";
     case "SEAT_IDENTITY_REQUIRED": return issue.message || (en ? "Each role must keep at least 1 identity." : "每个岗位至少需保留 1 个身份。");
+    case "TOOL_DANGLING_COMBINATIONS": return en ? "This local ID would restore missing references in tool combinations. Refresh preview to confirm or install as a new copy." : "该本机 ID 会恢复工具组合中的缺失引用，请点击「重新预览」核对受影响组合并确认，或另装为新副本。";
     default: return issue.message;
   }
 }
@@ -841,7 +903,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     });
   }
 
-  const confirmOverwrite = (id: string) => setOptions((prev) => { const s = new Set(prev.confirmations); if (s.has(id)) s.delete(id); else s.add(id); return { ...prev, confirmations: [...s] }; });
+  const confirmOverwrite = (id: string) => { clearErrors(); setOptions((prev) => { const s = new Set(prev.confirmations); if (s.has(id)) s.delete(id); else s.add(id); return { ...prev, confirmations: [...s] }; }); };
   const setConflictChoice = (pkgId: string, fieldId: string, choice: MarketMergeChoice) => { clearErrors(); setOptions((prev) => ({ ...prev, choices: { ...prev.choices, [pkgId]: { ...prev.choices?.[pkgId], [fieldId]: choice } }, confirmations: [] })); };
   const keepExistingPkg = (pkgId: string) => { clearErrors(); setOptions((prev) => ({ ...prev, keepExisting: [...new Set([...(prev.keepExisting ?? []), pkgId])], choices: prunePackageChoices(prev.choices, [pkgId]), confirmations: [] })); };
   const unkeepExistingPkg = (pkgId: string) => { clearErrors(); setOptions((prev) => { const kept = (prev.keepExisting ?? []).filter((id) => id !== pkgId); return { ...prev, keepExisting: kept.length ? kept : undefined, choices: prunePackageChoices(prev.choices, [pkgId]), confirmations: [] }; }); };
@@ -874,7 +936,10 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
   const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
-  const unconfirmedReviews = useMemo(() => (preview?.reviews ?? []).filter((r) => !r.confirmed), [preview?.reviews]);
+  const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(
+    () => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []),
+    [preview?.reviews, preview?.changes],
+  );
   const unconfirmedOverwrites = useMemo(() => (preview?.changes ?? []).filter((c) => c.collision === true || (c.action === "replace" && !c.confirmed)), [preview?.changes]);
   const unresolvedConflict = useMemo(() => conflictEntries.some(({ item, conflicts }) => conflicts.some((f) => !(options.choices?.[item.packageId]?.[f.id] ?? f.defaultChoice))), [conflictEntries, options.choices]);
   const userModifiedOptions = useMemo(() => Object.values(options).some((v) => Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.keys(v).length > 0 : v !== undefined && v !== ""), [options]);
@@ -887,7 +952,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const blockingIssues = useMemo(() => (preview?.issues ?? []).filter((issue) => !(suppressMultiCopyBlock && issue.code === "MARKET_COPY_REQUIRED")), [preview?.issues, suppressMultiCopyBlock]);
   const alreadyInstalledUpToDate = Boolean(
     preview && installedCopies.length > 0 && !hasPendingUpgrade && !hasWriteChanges &&
-    (unconfirmedReviews.length === 0 || suppressMultiCopyBlock) && blockingIssues.length === 0 && !userModifiedOptions,
+    (unconfirmedSecurityReviews.length === 0 || suppressMultiCopyBlock) && unconfirmedDanglingChanges.length === 0 && blockingIssues.length === 0 && !userModifiedOptions,
   );
   const showSetupForm = !alreadyInstalledUpToDate || reinstallExpanded;
   const pushActionError = (message: string) => { setActionFailed(true); toast.push({ id: "market-install-action-error", tone: "error", text: message }); };
@@ -913,8 +978,18 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   const invalidRelease = preview?.packages.some((p) => (p.type === "channel" || p.type === "harness_adapter")
     && (!p.pluginRelease?.signatureValid || !p.pluginRelease.targetCompatible || p.pluginRelease.action === "downgrade-blocked"));
-  const needsSecurityModal = Boolean(preview && unconfirmedReviews.length > 0 && preview.issues.length === 0 && unconfirmedOverwrites.length === 0 && !unresolvedConflict);
-  const canSubmit = Boolean(active && current && preview && (preview.ready || needsSecurityModal) && !readOnly && !invalidRelease && !error && !actionFailed && !installed && !saving);
+  const needsSecurityModal = Boolean(
+    preview &&
+    unconfirmedSecurityReviews.length > 0 &&
+    preview.issues.length === 0 &&
+    unconfirmedOverwrites.length === 0 &&
+    unconfirmedDanglingChanges.length === 0 &&
+    !unresolvedConflict,
+  );
+  const canSubmit = Boolean(
+    active && current && preview && unconfirmedDanglingChanges.length === 0 &&
+    (preview.ready || needsSecurityModal) && !readOnly && !invalidRelease && !error && !actionFailed && !installed && !saving,
+  );
 
   async function trustPublisher(pkg: P) {
     if (!bridge || !active || !current || readOnly || savingRef.current || !pkg.communityPluginRelease?.trustIntent) return;
@@ -943,7 +1018,8 @@ export function MarketInstallPanel<P extends MarketPackage>({
           throw Error(en ? "Preview does not match the selected release." : "预览返回的资源 ID、版本或提交与所选快照不符。");
         }
         setReply({ request: installRequest, attempt, refreshKey, preview: confirmedPreview });
-        if (!confirmedPreview.ready) {
+        const confirmedPartition = partitionMarketConfirmations(confirmedPreview.reviews, confirmedPreview.changes);
+        if (!confirmedPreview.ready || confirmedPartition.unconfirmedDanglingChanges.length > 0) {
           setOptions(nextOptions); setSecurityConfirmOpen(false);
           pushActionError(confirmedPreview.issues[0]?.message ?? (en ? "Additional confirmation is required." : "本机状态已变化，请先处理待确认项。"));
           return;
@@ -1065,7 +1141,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     heroMetrics.push(target.pluginRelease.signatureValid ? (en ? "Signature verified" : "验签通过") : (en ? "Signature invalid" : "验签失败"));
   }
 
-  const securityPackages = preview ? [...new Set(unconfirmedReviews.map((r) => r.packageId))].map((id) => preview.packages.find((p) => p.id === id)).filter((p): p is P => Boolean(p)) : [];
+  const securityPackages = preview ? [...new Set(unconfirmedSecurityReviews.map((r) => r.packageId))].map((id) => preview.packages.find((p) => p.id === id)).filter((p): p is P => Boolean(p)) : [];
   const primaryButtonLabel = alreadyInstalledUpToDate && !hasWriteChanges ? (en ? "No changes to apply" : "当前配置无改动")
     : hasPendingUpgrade ? (en ? `Update to v${pin.version}` : `更新到 v${pin.version}`)
       : installedCopies.length > 0 && hasWriteChanges ? (en ? "Apply changes" : "应用配置并安装")
@@ -1390,6 +1466,30 @@ export function MarketInstallPanel<P extends MarketPackage>({
               </div>
             </section>
           )}
+          {danglingChanges.length > 0 && (
+            <section className="market-overwrite-section" aria-label={en ? "Tool combination references to restore" : "待确认恢复的工具组合引用"}>
+              <h3>{en ? "Restore references in existing tool combinations" : "检测到工具组合存在缺失引用，请确认安装方式"}</h3>
+              <p className="market-field-note">
+                {en
+                  ? "Choose whether to install as a new copy (leaving those combinations unchanged) or explicitly confirm restoring them with the original ID:"
+                  : "安装前请选择另装为新副本（保持原组合仍为缺失状态），或明确勾选同意按原 ID 恢复列出的组合："}
+              </p>
+              <div className="market-overwrite-list">
+                {danglingChanges.map((c) => (
+                  <DanglingCombinationsCard
+                    key={`${c.packageId}/${c.target.kind}/${c.target.id}`}
+                    change={c}
+                    pkgName={pkgNameById.get(c.packageId)}
+                    checked={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
+                    confirmedByPreview={Boolean(current && isDanglingChangeConfirmed(c, preview.reviews))}
+                    onToggleConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
+                    onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined}
+                    en={en}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
           {keptIds.length > 0 && (
             <section className="market-kept-section">
               <p className="market-field-note">{en ? "Keeping existing local config (unchanged):" : "已选择保留本机现有配置（本次不会修改）："}</p>
@@ -1480,7 +1580,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
         footer={
           <div className="market-security-dialog-foot">
             <Button size="small" variant="quiet" disabled={saving} onClick={() => setSecurityConfirmOpen(false)}>{en ? "Cancel" : "取消"}</Button>
-            <Button size="small" variant="primary" data-action="market-security-confirm" busy={saving} onClick={() => void executeInstall(unconfirmedReviews.map((r) => r.confirmationId))}>{en ? "Confirm & download" : "确认安全并下载"}</Button>
+            <Button size="small" variant="primary" data-action="market-security-confirm" busy={saving} onClick={() => void executeInstall(unconfirmedSecurityReviews.map((r) => r.confirmationId))}>{en ? "Confirm & download" : "确认安全并下载"}</Button>
           </div>
         }
       >
@@ -1512,7 +1612,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
           })}
           {(() => {
             const coveredPkgIds = new Set(securityPackages.map((p) => p.id));
-            const extraReviews = unconfirmedReviews.filter((r) => !coveredPkgIds.has(r.packageId));
+            const extraReviews = unconfirmedSecurityReviews.filter((r) => !coveredPkgIds.has(r.packageId));
             return extraReviews.length > 0 ? (
               <ul className="market-security-review-list">{extraReviews.map((r) => <li key={r.confirmationId}><strong>{formatReviewLabel(r.kind, en)}</strong>{r.value ? <span> · {r.value}</span> : null}</li>)}</ul>
             ) : null;
