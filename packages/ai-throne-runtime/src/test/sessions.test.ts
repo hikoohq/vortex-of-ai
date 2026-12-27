@@ -850,6 +850,85 @@ test("batch session lookup preserves cwd and member ownership across aliases and
   assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: "project" }, owner), [memberRow, insideRow]);
 });
 
+test("parallel member cold starts release the artifact lock during login and protect pending workspaces", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  const group = (await readGroup(f.workspace))!;
+  const helper = { ...group.members[0], id: "helper", name: "Helper" };
+  await writeGroup(f.workspace, { ...group, members: [...group.members, helper] });
+  await f.confirm();
+
+  let entered!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const login = f.adapter.loginStatus.bind(f.adapter);
+  t.mock.method(f.adapter, "loginStatus", async (options: Parameters<typeof login>[0]) => {
+    entered();
+    await waiting;
+    return login(options);
+  }, { times: 1 });
+
+  const { workspaceId } = locator;
+  const active = (includePending = false) => f.resources.activeInWorkspace({ workspaceId, includePending }, owner);
+  const first = f.call<Opened>("sessions.openMember", locator);
+  let second: Opened;
+  try {
+    await Promise.race([started, first.then(() => assert.fail("Expected a pending login"))]);
+    second = await f.call<Opened>("sessions.openMember", { workspaceId, memberId: helper.id });
+    const activeRow = { memberId: helper.id, recordId: second.recordId, cwd: f.workspace };
+    assert.deepEqual(await active(), [activeRow]);
+    const rows = await active(true);
+    assert.deepEqual(rows, [{ memberId: locator.memberId, recordId: rows[0].recordId, cwd: f.workspace }, activeRow]);
+    assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds: [workspaceId], includePending: true }, owner),
+      { workspaces: { [workspaceId]: rows } });
+    await assert.rejects(lstat(join(workspacePaths(f.workspace).hikoo, ".workspace-artifacts.lock")), { code: "ENOENT" });
+  } finally {
+    finish();
+    await first;
+  }
+  const opened = await first;
+  assert.deepEqual((await active()).map(row => row.recordId), [opened.recordId, second.recordId]);
+  await assert.rejects(f.resources.plan({ ...locator, recordId: opened.recordId }, owner, "resume"), { code: "BUSY" });
+  for (const { id } of [opened, second]) await f.call("harness.closeSession", { sessionId: id });
+  assert.deepEqual(await active(true), []);
+});
+
+test("a failed member login clears its pending record and permits another cold start", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  await f.confirm();
+  const visible = () => f.resources.activeInWorkspace({ workspaceId: locator.workspaceId, includePending: true }, owner);
+  const login = t.mock.method(f.adapter, "loginStatus", async () => {
+    assert.deepEqual((await visible()).map(row => row.memberId), [locator.memberId]);
+    throw new Error("fixture login unavailable");
+  }, { times: 1 });
+  await assert.rejects(f.call("sessions.openMember", locator), /fixture login unavailable/);
+  assert.equal(login.mock.callCount(), 1);
+  assert.deepEqual(await visible(), []);
+  const opened = await f.call<Opened>("sessions.openMember", locator);
+  assert.deepEqual(await visible(), [{ memberId: locator.memberId, recordId: opened.recordId, cwd: f.workspace }]);
+  await f.call("harness.closeSession", { sessionId: opened.id });
+});
+
+test("a failed replacement releases only its own reservation and restores the live member record", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  await f.confirm();
+  const opened = await f.call<Opened>("sessions.openMember", locator);
+  const planner = f.resources["sessions"], active = planner["active"];
+  const previous = active.get(opened.recordId)!;
+  const params = { ...locator, recordId: opened.recordId };
+  t.mock.method(f.adapter, "loginStatus", async () => {
+    assert.equal(active.get(opened.recordId)?.pending, true);
+    await assert.rejects(planner.plan(params, owner, "resume"), { code: "BUSY" });
+    throw new Error("failed replacement");
+  }, { times: 1 });
+  await assert.rejects(planner.plan(params, owner, "resume", previous.release), /failed replacement/);
+  assert.equal(active.get(opened.recordId), previous);
+  await f.call("harness.closeSession", { sessionId: opened.id });
+  assert.equal(active.has(opened.recordId), false);
+});
+
 test("batch session lookup includes a waiting handoff only when requested", async t => {
   const f = await setupSessions(t);
   Object.assign(f.adapter, { kind: "desktop" });

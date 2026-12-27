@@ -358,11 +358,33 @@ export class SessionPlanner {
       }
     }
     const workspaceRoot = input.member?.root ?? input.profileMember?.root;
-    const unlockWorkspace = workspaceRoot ? await acquireWorkspaceArtifactLock(workspaceRoot) : undefined;
+    const recordId = input.record?.id ?? randomUUID();
+    const memberId = input.member?.member.id ?? input.profileMember?.memberId;
+    const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
+    const cwd = await canonicalSandboxPath(input.cwd);
+    let previous: ActiveRecord | undefined;
+    const unregister = () => {
+      if (this.active.get(recordId) !== active) return;
+      if (previous && !previous.released) this.active.set(recordId, previous);
+      else this.active.delete(recordId);
+    };
+    const active: ActiveRecord = { workspaceId, memberId, cwd, permissionMode: resolved.options.permissionMode,
+      pending: true, release: async () => unregister() };
+    const register = () => {
+      previous = this.active.get(recordId);
+      if (previous && previous.release !== replacing) throw busy("This session record is already open.");
+      this.active.set(recordId, active);
+    };
+    // Cleanup checks pending records under this lock. Slow startup can proceed after registration.
+    if (workspaceRoot) {
+      const unlock = await acquireWorkspaceArtifactLock(workspaceRoot);
+      try { register(); }
+      finally { await unlock().catch(error => { unregister(); throw error; }); }
+    }
     let releaseAccountSession: (() => void) | undefined;
-    const releaseOnError = async (error: unknown): Promise<never> => {
+    const releaseOnError = (error: unknown): never => {
+      unregister();
       releaseAccountSession?.();
-      await unlockWorkspace?.();
       throw error;
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
@@ -424,7 +446,6 @@ export class SessionPlanner {
     };
 
     try {
-      const recordId = input.record?.id ?? randomUUID();
       if (gateway && isExternalGateway(gateway)) {
         modelEndpoint = buildExternalGatewayEndpoint(gateway, this.services.vault);
       } else if (gateway) {
@@ -496,10 +517,7 @@ export class SessionPlanner {
               lease.release();
             }
           } finally {
-            if (this.active.get(recordId) === active) {
-              if (previous && !previous.released) this.active.set(recordId, previous);
-              else this.active.delete(recordId);
-            }
+            unregister();
             try { await egress?.release(); }
             finally {
               try { if (!input.workbench) await this.services.memberKeys.revoke(recordId); }
@@ -508,14 +526,9 @@ export class SessionPlanner {
           }
         }
       };
-      const memberId = input.member?.member.id ?? input.profileMember?.memberId;
-      const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
-      const cwd = await canonicalSandboxPath(input.cwd);
-      const active: ActiveRecord = { release, workspaceId, memberId, cwd, permissionMode: resolved.options.permissionMode,
-        pending: Boolean(input.handoff || input.poolSwitch) };
-      const previous = this.active.get(recordId);
-      if (previous && previous.release !== replacing) throw busy("This session record is already open.");
-      this.active.set(recordId, active);
+      if (!workspaceRoot) register();
+      active.release = release;
+      active.pending = Boolean(input.handoff || input.poolSwitch);
       claimed = true;
       const onInvalidated: SessionPlan["onInvalidated"] = gateway
         ? (listener) => {
@@ -614,10 +627,11 @@ export class SessionPlanner {
         throw error;
       }
     } catch (error) {
-      if (!claimed) await cleanupPreClaim();
+      if (!claimed) {
+        unregister();
+        await cleanupPreClaim();
+      }
       throw error;
-    } finally {
-      await unlockWorkspace?.();
     }
   }
 
