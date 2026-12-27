@@ -800,7 +800,7 @@ export function HarnessAccountsPanel({
             const usedNames = acc.usedBy.map((u) => u.identityName || u.identityId).join(listSep);
             return (
               <>
-                {acc.lastAuthState !== "logged-in" && (
+                {acc.lastAuthState !== "logged-in" ? (
                   <Button
                     size="small"
                     variant="primary"
@@ -810,7 +810,17 @@ export function HarnessAccountsPanel({
                   >
                     {tr("shared.harnessAccounts.signIn", "登录")}
                   </Button>
-                )}
+                ) : acc.pendingFlow ? (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    data-action="harness-account-view-pending"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => setAuthDialog({ open: true, account: acc })}
+                  >
+                    {tr("shared.harnessAccounts.viewPendingSignIn", "查看登录")}
+                  </Button>
+                ) : null}
                 <ActionMenu
                   ariaLabel={tr("shared.action.more", "更多操作")}
                   disabled={Boolean(busyKey)}

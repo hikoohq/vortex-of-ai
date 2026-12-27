@@ -482,10 +482,12 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.state.loggedIn": { "zh-CN": "已登录", en: "Signed in" },
   "shared.harnessAccounts.state.loggedOut": { "zh-CN": "未登录", en: "Signed out" },
   "shared.harnessAccounts.state.pending": { "zh-CN": "登录中", en: "Signing in" },
+  "shared.harnessAccounts.state.reloginPending": { "zh-CN": "重新登录中", en: "Re-signing in" },
   "shared.harnessAccounts.state.unknown": { "zh-CN": "状态未知", en: "Unknown" },
   "shared.harnessAccounts.state.unsupported": { "zh-CN": "不支持", en: "Unsupported" },
   "shared.harnessAccounts.signIn": { "zh-CN": "登录", en: "Sign In" },
   "shared.harnessAccounts.reSignIn": { "zh-CN": "重新登录", en: "Re-sign In" },
+  "shared.harnessAccounts.viewPendingSignIn": { "zh-CN": "查看登录", en: "View Sign-In" },
   "shared.harnessAccounts.signOut": { "zh-CN": "退出登录", en: "Sign Out" },
   "shared.harnessAccounts.rename": { "zh-CN": "改名", en: "Rename" },
   "shared.harnessAccounts.delete": { "zh-CN": "删除", en: "Delete" },
@@ -537,6 +539,22 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.pendingResumeHint": {
     "zh-CN": "该账号已有正在进行的官方登录授权，可继续完成或在下方取消本次登录。",
     en: "A sign-in flow is already in progress for this account. Complete it or cancel below.",
+  },
+  "shared.harnessAccounts.reloginPreserveNote": {
+    "zh-CN": "当前保留原有登录状态，完成本次新授权后将更新；取消或失败不影响原有登录。",
+    en: "Your previous sign-in stays active until this new authorization finishes; cancelling or failing leaves it intact.",
+  },
+  "shared.harnessAccounts.reloginStillPending": {
+    "zh-CN": "当前仍为原有登录状态，尚未收到本次新授权；请在浏览器或客户端完成授权后再刷新，或取消本次登录。",
+    en: "Still using the previous sign-in — no new authorization detected yet. Complete sign-in in your browser or client and refresh again, or cancel.",
+  },
+  "shared.harnessAccounts.checkedOneReloginPending": {
+    "zh-CN": "「{label}」原有登录仍有效，本次重新登录授权仍在进行中。",
+    en: "“{label}” still has its previous sign-in; re-login authorization is still in progress.",
+  },
+  "shared.harnessAccounts.checkedReloginPending": {
+    "zh-CN": "原有登录仍有效，本次重新登录授权仍在进行中。",
+    en: "Previous sign-in is still active; re-login authorization is still in progress.",
   },
   "shared.harnessAccounts.cancelAuth": { "zh-CN": "取消登录", en: "Cancel Sign-In" },
   "shared.harnessAccounts.cancelFailed": {
