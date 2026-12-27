@@ -4,7 +4,6 @@ import { MarketCatalogList } from "./market-catalog-list.js";
 import { MarketInstallPanel } from "./market-install-panel.js";
 import { marketPin, marketTypeName, nextSelectionAfterCatalogRefresh } from "./market-model.js";
 import { sameMarketPin, type MarketInstallResult, type MarketPackage, type MarketPin, type MarketTarget } from "./market-preview-model.js";
-import type { MarketSecretaryConfirmedChannel } from "./market-uninstall-helpers.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
@@ -15,10 +14,7 @@ interface Props {
   active: boolean;
   onInstalled: (result: Extract<MarketInstallResult, { ok: true }>) => void | Promise<void>;
   onViewLocal?: (target: MarketTarget, pkg?: MarketPackage) => void;
-  onUninstallLocal?: (
-    target: MarketTarget,
-    options?: { removeBrowsers?: boolean; confirmedChannels?: readonly MarketSecretaryConfirmedChannel[] },
-  ) => Promise<void>;
+  onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
   onBack?: () => void;
   backLabel?: string;
   surface?: "embedded" | "standalone";

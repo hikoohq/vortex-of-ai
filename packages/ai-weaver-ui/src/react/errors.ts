@@ -1,9 +1,5 @@
 import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
-import {
-  formatSecretaryIdentityMatchLabel,
-  parseSecretaryIdentityInUseDetails,
-} from "./market-uninstall-helpers.js";
 
 export interface VortexErrorIssue {
   readonly path?: string | readonly (string | number)[];
@@ -139,6 +135,61 @@ function readMissingRouteModelId(err: VortexErrorLike): string {
     }
   }
   return "";
+}
+
+function readSecretaryIdentityRefs(
+  err: VortexErrorLike,
+): Array<{ id: string; name: string; match: "primary" | "fallback" | "both" }> {
+  const raw = err.details?.secretaries;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ id: string; name: string; match: "primary" | "fallback" | "both" }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) continue;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : id;
+    const match = rec.match === "primary" || rec.match === "fallback" || rec.match === "both" ? rec.match : "primary";
+    out.push({ id, name, match });
+  }
+  return out;
+}
+
+function formatSecretaryMatchLabel(match: "primary" | "fallback" | "both", en: boolean): string {
+  if (match === "both") return en ? "Primary & fallback" : "主身份与替补";
+  if (match === "fallback") return en ? "Fallback" : "替补身份";
+  return en ? "Primary" : "主身份";
+}
+
+function readSecretaryChannelConfirmation(err: VortexErrorLike): {
+  accounts: string[];
+  takeoverName: string;
+  hasReassigned: boolean;
+} | null {
+  const raw = err.details?.affectedChannels;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const accounts: string[] = [];
+  let hasReassigned = false;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const accountId = typeof rec.accountId === "string" ? rec.accountId.trim() : "";
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    if (label || accountId) accounts.push(label || accountId);
+    if (typeof rec.reassignedToSecretaryId === "string" && rec.reassignedToSecretaryId.trim()) {
+      hasReassigned = true;
+    }
+  }
+  if (accounts.length === 0) return null;
+  const rawTakeover = err.details?.takeoverSecretary;
+  let takeoverName = "";
+  if (rawTakeover && typeof rawTakeover === "object" && !Array.isArray(rawTakeover)) {
+    const rec = rawTakeover as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    takeoverName = name || id;
+  }
+  return { accounts, takeoverName, hasReassigned };
 }
 
 function readExportConflicts(err: VortexErrorLike): string[] {
@@ -412,17 +463,27 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "该供应商正被模型组引用，无法卸载或删除。请先前往「模型组」移除对应路线后再重试。";
   },
   SECRETARY_IDENTITY_IN_USE: (err) => {
-    const parsed = parseSecretaryIdentityInUseDetails(err);
-    if (parsed) {
-      const list = parsed.secretaries
-        .map((s) => `「${s.name}」（${formatSecretaryIdentityMatchLabel(s.match, false)}）`)
+    const refs = readSecretaryIdentityRefs(err);
+    if (refs.length > 0) {
+      const list = refs
+        .map((s) => `「${s.name}」（${formatSecretaryMatchLabel(s.match, false)}）`)
         .join("、");
       return `无法卸载该身份：秘书 ${list} 正在使用此身份。请先前往「我的秘书」改绑其他身份后再重试卸载。`;
     }
     return "无法卸载该身份：仍有秘书正在使用此身份。请先前往「我的秘书」为相关秘书改绑其他身份后再重试。";
   },
-  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED:
-    "该秘书仍关联外部渠道绑定，请先在卸载确认中核对受影响账号及转交/解绑去向后再确认卸载。",
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
+    const info = readSecretaryChannelConfirmation(err);
+    if (info) {
+      const listed = info.accounts.slice(0, 3).map((a) => `「${a}」`).join("、");
+      const more = info.accounts.length > 3 ? ` 等 ${info.accounts.length} 个` : "";
+      if (info.hasReassigned && info.takeoverName) {
+        return `该秘书仍关联外部渠道 ${listed}${more}，卸载后将转交由「${info.takeoverName}」接管。请关闭弹窗并在页面内确认转交，或先前往外部渠道处理绑定。`;
+      }
+      return `该秘书仍关联外部渠道 ${listed}${more}，请关闭弹窗并在页面内核对去向后再确认卸载，或先前往外部渠道处理绑定。`;
+    }
+    return "该秘书仍关联外部渠道绑定，请先核对受影响账号及转交/解绑去向后再确认卸载。";
+  },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "当前秘书是「秘书长」，无法直接卸载或删除。请先在「我的秘书」将秘书长移交给其他秘书后再试。",
   GATEWAY_KEY_DESTINATION_CHANGED:
@@ -686,17 +747,27 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "This provider is still referenced by a model group. Remove its route from the referencing model group first, then try again.";
   },
   SECRETARY_IDENTITY_IN_USE: (err) => {
-    const parsed = parseSecretaryIdentityInUseDetails(err);
-    if (parsed) {
-      const list = parsed.secretaries
-        .map((s) => `"${s.name}" (${formatSecretaryIdentityMatchLabel(s.match, true)})`)
+    const refs = readSecretaryIdentityRefs(err);
+    if (refs.length > 0) {
+      const list = refs
+        .map((s) => `"${s.name}" (${formatSecretaryMatchLabel(s.match, true)})`)
         .join(", ");
       return `Cannot uninstall this identity: still used by secretar(ies) ${list}. Rebind those secretaries in My Secretaries first, then retry uninstall.`;
     }
     return "Cannot uninstall this identity because one or more secretaries still reference it. Rebind those secretaries in My Secretaries first, then retry.";
   },
-  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED:
-    "This secretary still has linked external channel bindings. Review the affected accounts and transfer/unbind destination before confirming uninstall.",
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
+    const info = readSecretaryChannelConfirmation(err);
+    if (info) {
+      const listed = info.accounts.slice(0, 3).map((a) => `"${a}"`).join(", ");
+      const more = info.accounts.length > 3 ? ` (+${info.accounts.length - 3} more)` : "";
+      if (info.hasReassigned && info.takeoverName) {
+        return `This secretary still has linked external channel(s) ${listed}${more}, which would transfer to "${info.takeoverName}". Close this dialog to review and confirm transfer in the page, or adjust channel bindings first.`;
+      }
+      return `This secretary still has linked external channel(s) ${listed}${more}. Close this dialog to review destinations in the page before confirming uninstall, or adjust channel bindings first.`;
+    }
+    return "This secretary still has linked external channel bindings. Review the affected accounts and transfer/unbind destination before confirming uninstall.";
+  },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "This secretary is currently the Chief Secretary and cannot be removed directly. Hand off the Chief Secretary role to another secretary in My Secretaries first, then try again.",
   GATEWAY_KEY_DESTINATION_CHANGED:
