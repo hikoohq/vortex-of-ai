@@ -356,8 +356,16 @@ export function buildSubscriptionExpirySubjects(
     if (h?.id) harnessesById.set(h.id, h);
   }
   const accountsById = new Map<string, SubscriptionSubjectAccountMeta>();
+  const nativeAccountByTarget = new Map<string, SubscriptionSubjectAccountMeta>();
   for (const a of accounts) {
-    if (a?.id) accountsById.set(a.id, a);
+    if (!a?.id) continue;
+    accountsById.set(a.id, a);
+    const nativeTargetId = a.isNative === true
+      ? (a.targetId?.trim() || nativeHarnessAccountTargetId(a.id))
+      : nativeHarnessAccountTargetId(a.id);
+    if (nativeTargetId && !nativeAccountByTarget.has(nativeTargetId)) {
+      nativeAccountByTarget.set(nativeTargetId, a);
+    }
   }
   const hasGatewayCatalog = gateways !== undefined;
   const gatewaysById = new Map<string, SubscriptionSubjectGatewayMeta>();
@@ -374,7 +382,10 @@ export function buildSubscriptionExpirySubjects(
     const meta = harnessesById.get(snap.scopeId);
     if (meta?.nativeExtensions === false) continue;
     const tId = meta?.targetId?.trim() || (harnesses.length === 0 ? snap.scopeId : "");
-    if (tId) harnessTargetsInSnapshots.add(tId);
+    if (!tId) continue;
+    const nativeAcc = nativeAccountByTarget.get(tId);
+    if (nativeAcc && (nativeAcc.enabled === false || nativeAcc.lastAuthState === "logged-out")) continue;
+    harnessTargetsInSnapshots.add(tId);
   }
 
   const merged = new Map<string, MergedSubjectRecord>();
@@ -385,19 +396,34 @@ export function buildSubscriptionExpirySubjects(
 
     let canonicalScope: QuotaScopeKind = snap.scope;
     let canonicalId = snap.scopeId;
+    let effectiveSnap = snap;
 
     if (snap.scope === "gateway") {
       const gw = gatewaysById.get(snap.scopeId);
       if (hasGatewayCatalog && !gw) continue;
-      if (gw?.entryKind === "group" || gw?.entryKind === "external") continue;
+      if (gw?.entryKind === "external") continue;
+      if (gw?.entryKind === "group") {
+        // Deduplicate inherited representative-route expiry; retain only the group's own manual override.
+        if (!snap.subscriptionOverride) continue;
+        if (snap.subscriptionExpiresAt) {
+          effectiveSnap = { ...snap, subscriptionExpiresAt: undefined };
+        }
+      }
     } else if (snap.scope === "harness") {
       if (harnessesLoaded && !harnessesById.has(snap.scopeId)) continue;
+      const harness = harnessesById.get(snap.scopeId);
+      if (harness?.nativeExtensions !== false) {
+        const targetId = harness?.targetId?.trim() || (harnesses.length === 0 ? snap.scopeId : "");
+        const nativeAcc = targetId ? nativeAccountByTarget.get(targetId) : undefined;
+        if (nativeAcc && (nativeAcc.enabled === false || nativeAcc.lastAuthState === "logged-out")) continue;
+      }
     } else if (snap.scope === "account") {
       const acc = accountsById.get(snap.scopeId);
       if (accountsLoaded && !acc) continue;
       if (acc?.enabled === false || acc?.lastAuthState === "logged-out") continue;
-      if (acc?.isNative === true) {
-        const targetId = acc.targetId?.trim() || nativeHarnessAccountTargetId(snap.scopeId);
+      const nativeTargetFromId = nativeHarnessAccountTargetId(snap.scopeId);
+      if (acc?.isNative === true || (!acc && Boolean(nativeTargetFromId))) {
+        const targetId = acc?.targetId?.trim() || nativeTargetFromId;
         const primaryHarnessId = targetId ? primaryNativeByTarget.get(targetId) : undefined;
         if (primaryHarnessId) {
           canonicalScope = "harness";
@@ -410,7 +436,7 @@ export function buildSubscriptionExpirySubjects(
     }
 
     const key = `${canonicalScope}:${canonicalId}`;
-    merged.set(key, mergeSubscriptionRecord(merged.get(key), canonicalScope, canonicalId, snap));
+    merged.set(key, mergeSubscriptionRecord(merged.get(key), canonicalScope, canonicalId, effectiveSnap));
   }
 
   const out: SubscriptionExpirySubject[] = [];

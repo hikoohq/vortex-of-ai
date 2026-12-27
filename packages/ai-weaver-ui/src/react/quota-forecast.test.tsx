@@ -17,7 +17,12 @@ import {
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n, QUOTA_FORECAST_MESSAGES } from "../index.js";
-import { formatFreshnessAgo } from "./quota-display.js";
+import {
+  createQuotaOverlayTracker,
+  formatFreshnessAgo,
+  mergeQuotaOverlayList,
+  recordQuotaOverlay,
+} from "./quota-display.js";
 import {
   buildSubscriptionExpirySubjects,
   formatUrgentSubscriptionBadgeText,
@@ -1025,5 +1030,61 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
     } finally {
       i18n.set(prevLocale);
     }
+  });
+
+  it("handles M2 invalidated manual placeholder, M3 disabled native mirror & unloaded dedup, and M4 group own override", () => {
+    const tracker = createQuotaOverlayTracker();
+    const override = { date: "2027-01-15", renewalMode: "monthly" as const };
+    const snapA: UnifiedQuotaSnapshot = {
+      scope: "account", scopeId: "acc-1", state: "ok", source: "adapter-query", checkedAt: "2026-12-27T12:00:00.000Z",
+      remaining: 5, planLabel: "Plus", subscriptionExpiresAt: "2026-12-29T00:00:00.000Z", subscriptionOverride: override, accountFingerprint: "fp-a",
+    };
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", snapA), true);
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", { ...snapA, checkedAt: "2026-12-27T11:00:00.000Z" }), false);
+    const sinceBeforeInv = tracker.seq;
+    const inv = { scope: "account", scopeId: "acc-1", state: "unknown", source: "adapter-query", checkedAt: UNOBSERVED_QUOTA_AT, subscriptionOverride: override, observationInvalidated: true } as UnifiedQuotaSnapshot;
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", inv), true);
+    const [afterStale] = mergeQuotaOverlayList([snapA], tracker, sinceBeforeInv, "account");
+    assert.equal(afterStale?.remaining, undefined);
+    assert.equal(afterStale?.planLabel, undefined);
+    assert.equal(afterStale?.subscriptionExpiresAt, undefined);
+    assert.deepEqual(afterStale?.subscriptionOverride, override);
+    const [afterClean] = mergeQuotaOverlayList([{ scope: "account", scopeId: "acc-1", state: "unknown", source: "adapter-query", checkedAt: UNOBSERVED_QUOTA_AT, subscriptionOverride: override }], tracker, tracker.seq, "account");
+    assert.equal(afterClean?.remaining, undefined);
+    assert.deepEqual(afterClean?.subscriptionOverride, override);
+
+    const nowIso = new Date(NOW).toISOString();
+    const m3 = buildSubscriptionExpirySubjects({
+      snapshots: [
+        { scope: "harness", scopeId: "codex-cli", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionExpiresAt: "2026-12-28T00:00:00.000Z" },
+        { scope: "account", scopeId: "native-codex-cli", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionExpiresAt: "2026-12-28T00:00:00.000Z" },
+        { scope: "harness", scopeId: "codex-iso", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionOverride: { date: "2026-12-28", renewalMode: "once" } },
+      ],
+      harnesses: [{ id: "codex-cli", targetId: "codex-cli", label: "Codex", nativeExtensions: true }, { id: "codex-iso", targetId: "codex-cli", label: "Codex Iso", nativeExtensions: false }],
+      accounts: [{ id: "native-codex-cli", targetId: "codex-cli", isNative: true, enabled: false, lastAuthState: "logged-in" }],
+      accountsLoaded: true, harnessesLoaded: true, nowMs: NOW,
+    });
+    assert.deepEqual(m3.map((s) => s.id), ["harness:codex-iso"]);
+    const unloaded = buildSubscriptionExpirySubjects({
+      snapshots: [
+        { scope: "harness", scopeId: "codex-cli", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionExpiresAt: "2026-12-28T00:00:00.000Z" },
+        { scope: "account", scopeId: "native-codex-cli", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionExpiresAt: "2026-12-28T00:00:00.000Z" },
+      ],
+      harnesses: [{ id: "codex-cli", targetId: "codex-cli", label: "Codex", nativeExtensions: true }],
+      accounts: [], accountsLoaded: false, harnessesLoaded: true, nowMs: NOW,
+    });
+    assert.deepEqual(unloaded.map((s) => s.id), ["harness:codex-cli"]);
+
+    const m4 = buildSubscriptionExpirySubjects({
+      snapshots: [
+        { scope: "gateway", scopeId: "grp-own", state: "unknown", source: "adapter-query", checkedAt: UNOBSERVED_QUOTA_AT, subscriptionExpiresAt: "2026-12-29T00:00:00.000Z", subscriptionOverride: { date: "2026-12-28", renewalMode: "once" } },
+        { scope: "gateway", scopeId: "grp-inherited", state: "ok", source: "adapter-query", checkedAt: nowIso, subscriptionExpiresAt: "2026-12-29T00:00:00.000Z" },
+      ],
+      gateways: [{ id: "grp-own", name: "Own Group", entryKind: "group" }, { id: "grp-inherited", name: "Inherited Group", entryKind: "group" }],
+      nowMs: NOW,
+    });
+    assert.deepEqual(m4.map((s) => s.id), ["gateway:grp-own"]);
+    assert.equal(m4[0]?.subscriptionExpiresAt, undefined);
+    assert.equal(m4[0]?.expiry.date, "2026-12-28");
   });
 });
