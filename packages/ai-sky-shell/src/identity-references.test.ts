@@ -5,10 +5,21 @@ import { loadIdentityReferences, projectIdentityReferences, WRITTEN_PLUGIN_ID } 
 describe("identity-references", () => {
   it("propagates a failed group lookup instead of reporting incomplete references", async () => {
     const failure = new Error("group failed");
-    await assert.rejects(loadIdentityReferences({ async call(_, method) {
+    await assert.rejects(loadIdentityReferences({ getPluginManifest: () => ({ id: WRITTEN_PLUGIN_ID }), async call(_, method) {
       if (method === "groups.get") throw failure;
       return { groups: [{ workspaceId: "ws" }], secretaries: [] };
     } }, { identityId: "neko" }), failure);
+  });
+
+  it("propagates PLUGIN_NOT_FOUND from a group lookup while Written is registered", async () => {
+    const failure = new Error("PLUGIN_NOT_FOUND");
+    await assert.rejects(loadIdentityReferences({
+      getPluginManifest: id => id === WRITTEN_PLUGIN_ID ? { id } : undefined,
+      async call(_, method) {
+        if (method === "groups.get") throw failure;
+        return { groups: [{ workspaceId: "ws" }], secretaries: [] };
+      },
+    }, { identityId: "neko" }), failure);
   });
 
   it("projects primary, fallback, both, fallbackOrigin, and archived matches without raw leaks", () => {
@@ -69,6 +80,7 @@ describe("identity-references", () => {
   it("loads references from existing as-ai-has-written read-only RPCs and falls back cleanly when absent", async () => {
     const unavailable = await loadIdentityReferences(
       {
+        getPluginManifest: () => undefined,
         call: async () => {
           throw new Error("PLUGIN_NOT_FOUND");
         },
@@ -80,6 +92,7 @@ describe("identity-references", () => {
     const calls: Array<{ pluginId: string; method: string; params?: Record<string, unknown> }> = [];
     const res = await loadIdentityReferences(
       {
+        getPluginManifest: () => ({ id: WRITTEN_PLUGIN_ID }),
         call: async (pluginId, method, params) => {
           calls.push({ pluginId, method, params });
           assert.equal(pluginId, WRITTEN_PLUGIN_ID);

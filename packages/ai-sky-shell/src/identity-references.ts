@@ -24,7 +24,7 @@ export interface IdentityReferencesTarget {
 }
 
 export interface IdentityReferencesThrone {
-  getPluginManifest?(pluginId: string): unknown;
+  getPluginManifest(pluginId: string): unknown;
   call(
     pluginId: string,
     method: string,
@@ -229,10 +229,10 @@ export async function loadIdentityReferences(
   try {
     return await queryIdentityReferences(throne, { identityId, harnessId });
   } catch (error) {
-    // NOT_FOUND can also mean that an individual workspace disappeared during the query.
-    if (error instanceof Error && error.message === "PLUGIN_NOT_FOUND") return { available: false, items: [] };
-    if (isVortexError(error) && error.code === "NOT_FOUND" && throne.getPluginManifest &&
-        !await throne.getPluginManifest(WRITTEN_PLUGIN_ID)) return { available: false, items: [] };
+    // A nested lookup can report the same error while Written is still registered.
+    const notFound = (error instanceof Error && error.message === "PLUGIN_NOT_FOUND") ||
+      (isVortexError(error) && error.code === "NOT_FOUND");
+    if (notFound && (await throne.getPluginManifest(WRITTEN_PLUGIN_ID)) == null) return { available: false, items: [] };
     throw error;
   }
 }
