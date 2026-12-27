@@ -146,6 +146,8 @@ export interface AcpStdioSessionOptions {
   connection: AcpConnection;
   nativeSessionId: string;
   configOptions?: unknown;
+  expectedModel?: AcpSessionOpenOptions["model"];
+  initialModelUpdate?: unknown[];
   initialTranscript?: HarnessMessage[];
   initialUsage?: AcpUsageUpdate;
   initialCommands?: readonly HarnessNativeCommand[];
@@ -274,6 +276,7 @@ const observedAcpSessions = new WeakSet<JsonRpcPeer>();
 
 export function captureAcpCommands(peer: JsonRpcPeer) {
   const pending = new Map<string, HarnessNativeCommand[]>();
+  const models = new Map<string, unknown[]>();
   const observeSession = (params: Record<string, unknown>) => {
     if ([params.sessionId, asRecord(params.session)?.sessionId].some(id => typeof id === "string" && id.trim().length > 0)) {
       observedAcpSessions.add(peer);
@@ -285,10 +288,16 @@ export function captureAcpCommands(peer: JsonRpcPeer) {
     return { outcome: { outcome: "cancelled" } };
   });
   const offCommands = peer.onNotification("session/update", (params) => {
+    if (typeof params.sessionId !== "string") return;
     const commands = acpCommandsUpdate(params.update);
-    if (typeof params.sessionId === "string" && commands) pending.set(params.sessionId, commands);
+    if (commands) pending.set(params.sessionId, commands);
+    const update = asRecord(params.update);
+    if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)
+        && update.configOptions.some(opt => asRecord(opt)?.id === "model"))
+      models.set(params.sessionId, update.configOptions);
   });
   return {
+    modelUpdate: (sessionId: string) => models.get(sessionId),
     read: (sessionId: string, response: unknown) => pending.get(sessionId) ?? readAcpCommands(asRecord(response)?.availableCommands),
     dispose: () => { offNotifications(); offPermission(); offCommands(); },
   };
@@ -988,6 +997,8 @@ export class AcpStdioSession implements HarnessSession {
   private pendingSystemPrompt?: string;
   private closing?: Promise<void>;
   private servedModel?: string;
+  private expectedModel?: AcpSessionOpenOptions["model"];
+  private modelUpdate?: unknown[];
   private nativeContextWindow?: number;
   private lastMetrics?: HarnessSessionMetrics;
   private lastCommands?: readonly HarnessNativeCommand[];
@@ -1019,6 +1030,8 @@ export class AcpStdioSession implements HarnessSession {
       }
     }
     this.updateModel(options.configOptions);
+    this.expectedModel = options.expectedModel;
+    this.updateModel(options.initialModelUpdate);
     if (options.initialUsage) {
       if (options.initialUsage.contextWindowTokens !== undefined) {
         this.nativeContextWindow = options.initialUsage.contextWindowTokens;
@@ -1170,7 +1183,9 @@ export class AcpStdioSession implements HarnessSession {
 
   private updateModel(options: unknown): void {
     if (!Array.isArray(options)) return;
-    const raw = asString(options.map(asRecord).find((opt) => opt?.id === "model")?.currentValue);
+    const model = options.map(asRecord).find(opt => opt?.id === "model");
+    if (model && this.expectedModel) this.modelUpdate = options;
+    const raw = asString(model?.currentValue);
     if (!raw) return;
     const next = extractServedModel(raw);
     if (next === this.servedModel) return;
@@ -1207,6 +1222,22 @@ export class AcpStdioSession implements HarnessSession {
       }
     }
 
+    // Only use reports already received. Older peers may never echo the selected model.
+    if (this.expectedModel && this.modelUpdate) {
+      try {
+        const matched = findAcpModelOptionValue(this.modelUpdate, this.expectedModel, this.label);
+        const current = asString(this.modelUpdate.map(asRecord).find(opt => opt?.id === "model")?.currentValue);
+        const applied = matched ? current === matched : current && findAcpModelOptionValue(
+          [{ id: "model", options: [{ value: current }] }], this.expectedModel);
+        if (current && !applied)
+          throw failedPrecondition(`${this.label} did not apply the selected model. Refresh the model list and select again.`);
+      } catch (error) {
+        await this.close();
+        throw error;
+      }
+    }
+    this.expectedModel = undefined;
+    this.modelUpdate = undefined;
     const messageId = options.messageId ?? randomUUID();
     if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(userText);
     if (!this.readHistoryFn) {
@@ -1696,6 +1727,8 @@ export async function openAcpSession(
       connection,
       nativeSessionId,
       configOptions,
+      expectedModel: options.requireAdvertisedModel ? options.model : undefined,
+      initialModelUpdate: options.requireAdvertisedModel ? commands.modelUpdate(nativeSessionId) : undefined,
       initialTranscript,
       initialUsage,
       initialCommands: commands.read(nativeSessionId, attached),

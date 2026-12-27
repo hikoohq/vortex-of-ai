@@ -859,3 +859,42 @@ for (const stopReason of ["max_tokens", "max_turn_requests"]) {
     await session.close();
   });
 }
+
+test("W5-31 checks already received model updates before the first prompt only", async t => {
+  for (const scenario of ["stale", "only-auto", "during-open", "only-current", "matched", "other-session", "legacy", "after-first"]) {
+    await t.test(scenario, async t => {
+      const { connection, remote } = localAcp(t);
+      const choices = [{ value: "auto" }, { value: "vendor/selected" }];
+      const notify = () => remote.notify("session/update", {
+        sessionId: scenario === "other-session" ? "other" : "native",
+        update: { sessionUpdate: "config_option_update", configOptions: [{
+          id: "model",
+          currentValue: scenario === "only-auto" ? undefined : scenario === "matched" ? "vendor/selected" : "auto",
+          options: scenario === "only-current" ? [] : scenario === "only-auto" ? choices.slice(0, 1) : choices,
+        }] },
+      });
+      remote.onRequest("session/new", () => ({
+        sessionId: "native", configOptions: scenario === "only-auto" ? [] : [{ id: "model", currentValue: "auto", options: choices }],
+      }));
+      remote.onRequest("session/set_config_option", () => {
+        if (scenario === "during-open") notify();
+        return {};
+      });
+      const prompt = t.mock.fn(() => ({ stopReason: "end_turn" }));
+      remote.onRequest("session/prompt", prompt);
+      const session = await openAcpSession(connection, { ...agent, cwd: process.cwd(),
+        model: { model: "selected" }, requireAdvertisedModel: scenario !== "legacy" });
+      if (scenario === "after-first") await session.send("first");
+      if (scenario !== "during-open") notify();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (["stale", "only-auto", "during-open", "only-current"].includes(scenario)) {
+        await assert.rejects(session.send("blocked"), { code: "FAILED_PRECONDITION", message: /refresh.*model/i });
+        assert.equal(prompt.mock.callCount(), 0);
+        assert.ok(connection.peer.isClosed);
+      } else {
+        assert.equal((await session.send("ok")).complete, true);
+        await session.close();
+      }
+    });
+  }
+});
