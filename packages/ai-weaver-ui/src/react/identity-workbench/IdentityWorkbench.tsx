@@ -460,7 +460,7 @@ export function IdentityWorkbench({
             else ctrl.setSelection(null);
           }}
           onDraftChange={ctrl.updateDraft}
-          onSaveAll={() => void ctrl.saveDerivedIdentity()}
+          onSaveAll={() => ctrl.saveDerivedIdentity()}
           onResetAll={ctrl.resetDerivedIdentity}
           onCreateSave={() => void ctrl.createDerivedIdentity()}
           onJumpBase={(harnessId, subTab) => {
@@ -475,10 +475,11 @@ export function IdentityWorkbench({
           onOpenGateKeygen={surface === "embedded" ? handleOpenGateKeygen : undefined}
           onReloadAccounts={() => void ctrl.loadAll()}
           onRefreshCatalog={() => ctrl.loadAll({ throwOnCatalogError: true })}
-          onCopy={() => {
-            if (ctrl.selectedIdentity) {
+          onCopy={(savedIdentity) => {
+            const target = savedIdentity ?? ctrl.selectedIdentity;
+            if (target) {
               ctrl.setCopyError(null);
-              ctrl.setCopyTarget(ctrl.selectedIdentity);
+              ctrl.setCopyTarget(target);
             }
           }}
           onRemove={() => {
