@@ -620,6 +620,10 @@ test("NSIS stops the exact current and legacy executables before copying and rem
   const install = source.slice(source.indexOf('Section "${APP_NAME}"'), source.indexOf('Section "Uninstall"'));
   const uninstall = source.slice(source.indexOf('Section "Uninstall"'));
   assert.match(install, /StopHikooProcesses.*\$\{EXE\}.*\$\{LEGACY_DIR\}.*\n[\s\S]*File \/r/);
+  for (const pattern of ["*.tar.gz", "*.tar.gz.signature.json"]) {
+    const cleanup = install.indexOf(`Delete "$INSTDIR\\app\\resources\\bundled-plugins\\${pattern}"`);
+    assert.ok(cleanup > install.indexOf("StopHikooProcesses") && cleanup < install.indexOf("File /r"), pattern);
+  }
   assert.match(uninstall, /StopHikooProcesses.*\$\{EXE\}.*[\s\S]*RMDir \/r/);
   assert.match(source, /-ExecutionPolicy Bypass -File/);
   assert.doesNotMatch(source, /app\.asar|hikoo-stop\.mjs|ELECTRON_RUN_AS_NODE/);

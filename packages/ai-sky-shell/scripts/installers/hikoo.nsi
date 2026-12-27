@@ -138,6 +138,10 @@ Section "${APP_NAME}"
   ReadRegStr $1 HKCU "${UNINSTALL}" "UninstallString"
   !insertmacro StopHikooProcesses "${EXE}" '-Legacy "${LEGACY_DIR}\app\${APP_EXE}"'
 
+  ${If} ${FileExists} "$INSTDIR\app\resources\bundled-plugins\*.*"
+    Delete "$INSTDIR\app\resources\bundled-plugins\*.tar.gz"
+    Delete "$INSTDIR\app\resources\bundled-plugins\*.tar.gz.signature.json"
+  ${EndIf}
   SetOutPath "$INSTDIR\app"
   ClearErrors
   File /r "${APP_DIR}\*.*"

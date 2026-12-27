@@ -529,6 +529,30 @@ test("W4-13 a rolled-back bundled release stays dismissed across enable and rest
   assert.equal(await control.call(id, "probe", {}), "1.2.0");
 });
 
+test("bundled channels use the shipped manifest and only fall back to the newest version when absent", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-discord";
+  const manifest = join(bundle, "manifest.json");
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  const shipped = await packRelease(bundle, id, "1.9.0", f.official.privateKey);
+  await packRelease(bundle, id, "1.10.0", f.official.privateKey);
+  await writeFile(manifest, JSON.stringify({ specVersion: "1", releases: [basename(shipped.source)] }));
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  let control = await f.restart();
+  const version = async () => (await control.getPluginInventory()).plugins.find(p => p.id === id)?.activeVersion;
+  assert.equal(await version(), "1.9.0");
+  await control.installBundledPlugin({ id });
+  assert.equal(await control.call(id, "probe", {}), "1.9.0");
+
+  await control.uninstallPlugin({ id });
+  await rm(manifest);
+  assert.equal(await version(), "1.10.0");
+  await writeFile(manifest, "{");
+  const log = t.mock.method(console, "error");
+  control = await f.restart();
+  assert.equal(await version(), undefined);
+  assert.ok(log.mock.calls.some(call => String(call.arguments[0]).includes("manifest.json")));
+});
+
 test("shipped channel plugins show inventory metadata and only install on request", async t => {
   const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-discord";
   await mkdir(bundle);
