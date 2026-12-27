@@ -183,9 +183,9 @@ test("feedback shares the confirmed preview between loopback POST and ZIP export
   assert.deepEqual([received?.request.method, received?.request.url], ["POST", "/api/feedback"]);
   assert.match(received?.request.headers["content-type"] ?? "", /^multipart\/form-data; boundary=/);
   assert.match(String(received?.request.headers["idempotency-key"]), /^[0-9a-f-]{36}$/);
-  assert.match(String(received?.request.headers["user-agent"]), /^Hikoo\/\S+ \((macos|windows|linux); /);
+  assert.equal(received?.request.headers["user-agent"], "Hikoo");
   const fields = [...received!.body.matchAll(/Content-Disposition: form-data; name="([^"]+)"/g)].map(([, name]) => name);
-  assert.deepEqual(fields.sort(), ["app_version", "arch", "attachments", "category", "contact", "description", "locale", "origin_page_id", "os"]);
+  assert.deepEqual(fields.sort(), ["attachments", "category", "contact", "description", "origin_page_id"]);
   assert.match(received?.body ?? "", /name="attachments"; filename="attachment-1.png"\r\nContent-Type: image\/png/);
   assert.ok(received?.body.includes(Buffer.from(png, "base64").toString("latin1")));
   const refresh = "Refresh the feedback diagnostics preview and try again.";
@@ -202,10 +202,19 @@ test("feedback shares the confirmed preview between loopback POST and ZIP export
   await rejectsPreview({ ...checked, diagnostics: { ...preview, origin_page_id: "settings" } });
   await rejectsPreview({ ...checked, diagnostics: { ...preview, collected_at: new Date(0).toISOString() } });
   assert.deepEqual(await service.submitFeedback(selected), { ok: true, ...receipt });
+  const { app, environment } = preview;
+  assert.equal(received!.request.headers["user-agent"], "Hikoo/" + app.version + " (" + environment.os + "; " + environment.arch + ")");
+  const arch = ["x64", "arm64", "universal"].includes(environment.arch) ? environment.arch : "other";
+  for (const [field, value] of Object.entries({ app_version: app.version, os: environment.os, arch, locale: environment.locale })) {
+    assert.ok(received!.body.includes('name="' + field + '"\r\n\r\n' + value + '\r\n'), field);
+  }
   const sent = JSON.parse(received!.body.match(/name="diagnostics"\r\n\r\n([^\r\n]+)/)![1]);
   assert.equal(sent.environment.os_release, preview.environment.os_version);
   assert.deepEqual([preview.recent_shell_events, sent.recent_shell_events], [[event], [event]]);
   assert.doesNotMatch(received!.body, new RegExp('name="os_version"|"daemon_log_tail"|' + freeText));
+  assert.deepEqual(await service.submitFeedback({ ...selected, includeDiagnostics: false }), { ok: true, ...receipt });
+  assert.equal(received!.request.headers["user-agent"], "Hikoo");
+  assert.doesNotMatch(received!.body, /name="(diagnostics|app_version|arch|locale|os)"/);
   for (const includeDiagnostics of [true, false]) {
     assert.deepEqual(await service.exportFeedbackBundle({ ...selected, includeDiagnostics }), { canceled: false, filePath });
     const files = readStoreZip(await readFile(filePath));
@@ -228,6 +237,8 @@ test("feedback shares the confirmed preview between loopback POST and ZIP export
   const secretaryDiagnostics = JSON.parse(received!.body.match(/name="diagnostics"\r\n\r\n([^\r\n]+)/)![1]);
   assert.deepEqual(secretaryDiagnostics.recent_shell_events, ["[shell] window unresponsive ~/project"]);
   await service.submitSecretaryFeedback({ ...secretary, includeDiagnostics: false, publishPublicIssue: true, originPageId: "settings" });
+  assert.equal(received!.request.headers["user-agent"], "Hikoo");
+  assert.doesNotMatch(received!.body, /name="(app_version|arch|locale|os)"/);
   assert.match(received!.body, /name="publish_public_issue"\r\n\r\ntrue/);
   assert.doesNotMatch(received!.body, /name="diagnostics"/);
   const lastRequest = received;
