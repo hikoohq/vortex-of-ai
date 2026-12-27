@@ -201,6 +201,19 @@ export function selectBatchRefreshQuotaScopes(input: {
   return { gatewayIds, accountIds, harnessIds };
 }
 
+export function runIdentityNavigationGuard(
+  dirty: boolean,
+  action: () => void,
+  onRequireConfirm: (pending: () => void) => void,
+): boolean {
+  if (dirty) {
+    onRequireConfirm(action);
+    return false;
+  }
+  action();
+  return true;
+}
+
 export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
@@ -774,11 +787,7 @@ export function useIdentityWorkbenchController(options: {
   });
 
   const guardNavigation = useCallback((action: () => void) => {
-    if (anyDirtyRef.current) {
-      setPendingNav(() => action);
-      return;
-    }
-    action();
+    runIdentityNavigationGuard(anyDirtyRef.current, action, (pending) => setPendingNav(() => pending));
   }, []);
 
   const confirmPendingNav = useCallback(() => {
