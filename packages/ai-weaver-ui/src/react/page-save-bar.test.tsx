@@ -1156,4 +1156,34 @@ describe("PageSaveBar static CSS craft gates", () => {
       i18n.set(prevLocale);
     }
   });
+
+  it("reconcilePageDraftSync delegates dirty three-way merge to custom mergeDraft when supplied", () => {
+    interface NestedDraft {
+      basic: { name: string; lifecycle: string };
+      notes: string;
+    }
+    const baseline: NestedDraft = { basic: { name: "Alpha", lifecycle: "active" }, notes: "n1" };
+    const draft: NestedDraft = { basic: { name: "Alpha Renamed", lifecycle: "active" }, notes: "n1" };
+    const nextServer: NestedDraft = { basic: { name: "Alpha", lifecycle: "completed" }, notes: "n1" };
+    const out = reconcilePageDraftSync({
+      draft,
+      baseline,
+      nextServer,
+      entityChanged: false,
+      mergeDraft: ({ draft: d, baseline: b, nextServer: s }) => ({
+        draft: {
+          basic: {
+            name: d.basic.name !== b.basic.name ? d.basic.name : s.basic.name,
+            lifecycle: d.basic.lifecycle !== b.basic.lifecycle ? d.basic.lifecycle : s.basic.lifecycle,
+          },
+          notes: d.notes !== b.notes ? d.notes : s.notes,
+        },
+        synced: true,
+      }),
+    });
+    assert.equal(out.synced, true);
+    assert.equal(out.dirty, true);
+    assert.deepEqual(out.draft, { basic: { name: "Alpha Renamed", lifecycle: "completed" }, notes: "n1" });
+    assert.deepEqual(out.baseline, nextServer);
+  });
 });

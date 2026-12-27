@@ -18,6 +18,7 @@ export {
   usePageDraftState,
   useSaveBarBottomLift,
   type PageDraftCommitState,
+  type PageDraftMergeResult,
   type PageDraftState,
   type PageDraftSyncInput,
   type PageDraftSyncOutput,

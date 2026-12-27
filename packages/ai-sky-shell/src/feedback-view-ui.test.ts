@@ -2023,4 +2023,87 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       else delete g.FileReader;
     }
   });
+
+  it("W7-23: opting out of diagnostics honestly hides environment claims in zh-CN & en and omits diagnostics payload", async () => {
+    const { FeedbackView } = await loadModule();
+    const prevLocale = i18n.get();
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        await withFakeDom(async ({ container }) => {
+          const { bridge, submittedPayloads } = makeFeedbackBridge({ locale });
+          const draftRef: { current: unknown } = { current: null };
+          const root = createRoot(container as unknown as Element);
+          try {
+            await act(async () => {
+              root.render(
+                createElement(UiBridgeProvider, {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(PaperToastProvider, {
+                    children: createElement(FeedbackView, {
+                      active: true,
+                      lastOriginPageId: "written-chat",
+                      draftRef,
+                      prefill: null,
+                      onConsumePrefill: () => {},
+                      onRecapturePreviousPage: async () => {},
+                      onReturnPreviousPage: () => {},
+                    }),
+                  }),
+                }),
+              );
+              await flushMicrotasks();
+            });
+
+            // Toggle diagnostics off after preview has already loaded
+            const diagToggle = container.findAll((el) => el.classList.contains("hikoo-fb-diag-toggle"))[0]
+              ?.findAll((el) => el.tagName === "INPUT")[0];
+            assert.ok(diagToggle, "diagnostics toggle checkbox should exist");
+            const onToggle = getReactProps(diagToggle)?.onChange as ((event: { target: { checked: boolean } }) => void) | undefined;
+            assert.ok(onToggle);
+            await act(async () => { onToggle({ target: { checked: false } }); });
+
+            const diagNote = container.findAll((el) => el.classList.contains("hikoo-fb-diag-note"))[0]?.textContent ?? "";
+            const publicHint = container.findAll((el) => el.classList.contains("hikoo-fb-public-hint"))[0]?.textContent ?? "";
+            if (locale === "zh-CN") {
+              assert.match(diagNote, /不发送应用版本、系统类型、CPU 架构、界面语言/);
+              assert.doesNotMatch(diagNote, /仍会发送/);
+              assert.match(publicHint, /不包含应用版本、系统环境/);
+              assert.doesNotMatch(publicHint, /仅含工单号、分类、基础环境/);
+            } else {
+              assert.match(diagNote, /App version, OS type, CPU architecture, locale.*omitted/i);
+              assert.doesNotMatch(diagNote, /are still sent/i);
+              assert.match(publicHint, /app version, environment details.*omitted/i);
+              assert.doesNotMatch(publicHint, /only include the ticket number, category, basic environment/i);
+              assert.doesNotMatch(container.textContent, /[\u4e00-\u9fff]/, "English view must not leak Chinese");
+            }
+            assert.equal(container.findAll((el) => el.classList.contains("hikoo-fb-diag-pills")).length, 0);
+
+            const textarea = findTextarea(container);
+            const onDescChange = getReactProps(textarea)?.onChange as ((e: { target: { value: string } }) => void) | undefined;
+            assert.ok(onDescChange);
+            await act(async () => {
+              onDescChange({ target: { value: "Verify opt-out diagnostics does not send diagnostics payload." } });
+              await flushMicrotasks();
+            });
+
+            const submitBtn = findButtonByText(container, locale === "zh-CN" ? /^提交反馈$/ : /^Submit Feedback$/);
+            assert.ok(submitBtn);
+            await act(async () => {
+              (getReactProps(submitBtn)?.onClick as () => void)();
+              await flushMicrotasks(8);
+            });
+            assert.equal(submittedPayloads.length, 1);
+            assert.equal(submittedPayloads[0]?.includeDiagnostics, false);
+            assert.equal(submittedPayloads[0]?.diagnostics, undefined);
+          } finally {
+            await act(async () => { root.unmount(); });
+          }
+        });
+      }
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

@@ -15,6 +15,7 @@ import {
   sameStringList,
   stepTwoClickConfirm,
   type PageDraftCommitState,
+  type PageDraftMergeResult,
   type PageDraftState,
   type PageDraftSyncInput,
   type PageDraftSyncOutput,
@@ -31,6 +32,7 @@ export {
   reconcilePageDraftSync,
   stepTwoClickConfirm,
   type PageDraftCommitState,
+  type PageDraftMergeResult,
   type PageDraftState,
   type PageDraftSyncInput,
   type PageDraftSyncOutput,
@@ -102,9 +104,11 @@ export function usePageDraftState<TDraft>(
   serverSnapshot: TDraft,
   options: UsePageDraftStateOptions<TDraft> = {},
 ): PageDraftState<TDraft> {
-  const { isEqual = deepEqualSlice, entityKey, keepAlive = true } = options;
+  const { isEqual = deepEqualSlice, mergeDraft, entityKey, keepAlive = true } = options;
   const isEqualRef = useRef(isEqual);
   isEqualRef.current = isEqual;
+  const mergeDraftRef = useRef(mergeDraft);
+  mergeDraftRef.current = mergeDraft;
 
   const [state, setState] = useState<PageDraftCommitState<TDraft>>(() => ({
     draft: serverSnapshot,
@@ -136,6 +140,7 @@ export function usePageDraftState<TDraft>(
         nextServer: serverSnapshot,
         entityChanged,
         isEqual: eq,
+        mergeDraft: mergeDraftRef.current,
       });
       const remaining = entityChanged || !next.dirty
         ? []
