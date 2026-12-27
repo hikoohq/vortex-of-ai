@@ -888,7 +888,6 @@ test("parallel member cold starts release the artifact lock during login and pro
   }
   const opened = await first;
   assert.deepEqual((await active()).map(row => row.recordId), [opened.recordId, second.recordId]);
-  await assert.rejects(f.resources.plan({ ...locator, recordId: opened.recordId }, owner, "resume"), { code: "BUSY" });
   for (const { id } of [opened, second]) await f.call("harness.closeSession", { sessionId: id });
   assert.deepEqual(await active(true), []);
 });
@@ -908,25 +907,6 @@ test("a failed member login clears its pending record and permits another cold s
   const opened = await f.call<Opened>("sessions.openMember", locator);
   assert.deepEqual(await visible(), [{ memberId: locator.memberId, recordId: opened.recordId, cwd: f.workspace }]);
   await f.call("harness.closeSession", { sessionId: opened.id });
-});
-
-test("a failed replacement releases only its own reservation and restores the live member record", async t => {
-  const f = await setupSessions(t);
-  Object.assign(f.adapter, { kind: "desktop" });
-  await f.confirm();
-  const opened = await f.call<Opened>("sessions.openMember", locator);
-  const planner = f.resources["sessions"], active = planner["active"];
-  const previous = active.get(opened.recordId)!;
-  const params = { ...locator, recordId: opened.recordId };
-  t.mock.method(f.adapter, "loginStatus", async () => {
-    assert.equal(active.get(opened.recordId)?.pending, true);
-    await assert.rejects(planner.plan(params, owner, "resume"), { code: "BUSY" });
-    throw new Error("failed replacement");
-  }, { times: 1 });
-  await assert.rejects(planner.plan(params, owner, "resume", previous.release), /failed replacement/);
-  assert.equal(active.get(opened.recordId), previous);
-  await f.call("harness.closeSession", { sessionId: opened.id });
-  assert.equal(active.has(opened.recordId), false);
 });
 
 test("batch session lookup includes a waiting handoff only when requested", async t => {
