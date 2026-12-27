@@ -349,6 +349,19 @@ export async function resolveWindowsLaunch(command: string, args: string[], {
     : { command: file, args, env };
 }
 
+/** Prepare a resolved CLI entry for callers that manage their own child process. */
+export async function prepareSpawn(command: string, args: string[], {
+  cwd, env, platform = process.platform,
+}: { cwd: string; env: NodeJS.ProcessEnv; platform?: NodeJS.Platform }) {
+  if (platform !== "win32" || !windowsBatch.test(command)) {
+    return { command, args, env, windowsVerbatimArguments: false };
+  }
+  const resolved = await resolveWindowsLaunch(command, args, { cwd, env, platform });
+  const launchEnv = resolved.env ?? env;
+  const launch = windowsLaunch(resolved.command, resolved.args, launchEnv);
+  return { command: launch.command, args: launch.args, env: launchEnv, windowsVerbatimArguments: launch.verbatim };
+}
+
 /** Owns a POSIX process group or a Windows job when the native helper is available. */
 export async function spawnOwned(
   command: string, args: string[], { independentLifecycle = false, ...options }: SpawnOptions & { independentLifecycle?: boolean } = {},

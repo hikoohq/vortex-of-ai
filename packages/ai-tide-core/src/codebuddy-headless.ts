@@ -22,7 +22,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import type { GatewayConfigureOptions } from "./adapter-rpc.js";
 import { gatewayBaseUrl, reserveGatewayProfile } from "./gateway-profile.js";
-import { cachedFileSize, checkNativeSessionId } from "./history.js";
+import { cachedFileSize, checkNativeSessionId, pageHistory } from "./history.js";
 import { mountHarnessSkills } from "./native-assets.js";
 import { buildIsolatedEnv, spawnOwned, stopOwned } from "./process.js";
 import { ensureDir, writeJsonAtomic } from "./storage.js";
@@ -521,9 +521,7 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
       if (activeChild) await stopOwned(activeChild);
     },
     async history(options?: HarnessHistoryOptions): Promise<HarnessHistoryResult> {
-      const limit = options?.limit ?? transcript.length;
-      const messages = limit > 0 ? transcript.slice(-limit) : [];
-      return { messages, truncated: messages.length < transcript.length, oldestId: messages[0]?.id };
+      return pageHistory(transcript, options);
     },
     async fileSize() {
       if (closed) return null;

@@ -1,11 +1,11 @@
-import { deepStrictEqual, ok, strictEqual, throws } from "node:assert";
+import { deepStrictEqual, ok, rejects, strictEqual, throws } from "node:assert";
 import type { ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildIsolatedEnv, ensureMacLoginShellPath, findPathExecutables, planWindowsProcess, resolveWindowsCmdShim, resolveWindowsLaunch, runProcess, stopOwned, stopOwnedPid } from "./process.js";
+import { buildIsolatedEnv, ensureMacLoginShellPath, findPathExecutables, planWindowsProcess, prepareSpawn, resolveWindowsCmdShim, resolveWindowsLaunch, runProcess, stopOwned, stopOwnedPid } from "./process.js";
 
 test("Windows launch resolves PATHEXT and prefers a native sibling to a CLI script", () => {
   const directory = "C:\\Users\\测试 用户\\O'Neil's (Repo)";
@@ -329,4 +329,17 @@ test("W2-32 B2 a PATH shim prefers the native sibling before interpreting batch 
   const env = { PATH: root };
   deepStrictEqual(await resolveWindowsLaunch("fixture.cmd", args, { platform: "win32", env }),
     { command: await realpath(native), args, env });
+});
+
+test("prepareSpawn quotes plain Windows batch arguments and rejects multiline text", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "batch 工具-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const file = join(cwd, "custom.bat"), env = { ComSpec: "C:\\Windows\\System32\\cmd.exe" };
+  const options = { cwd, env, platform: "win32" as const };
+  await writeFile(file, "@echo custom\r\n");
+  deepStrictEqual(await prepareSpawn(file, ['say "hi"', "a&b|100%"], options), {
+    command: env.ComSpec, env, windowsVerbatimArguments: true,
+    args: ["/d", "/e:on", "/v:off", "/s", "/c", '""' + file + '" "say ""hi""" "a&b|100%%cd:~,%""'],
+  });
+  await rejects(prepareSpawn(file, ["first\r\nsecond"], options), /single-line arguments/);
 });
