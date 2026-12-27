@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
   type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalExitEvent, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, probeWorkspaceSandbox, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
-import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
+import { isProcessAlive, quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { openExternalAt, writeLauncher } from "../locations.js";
 import { NetworkService } from "../network-service.js";
 import { PtyManager } from "../pty-manager.js";
@@ -617,7 +617,11 @@ test("Linux standalone auth starts an isolated login, cancels and reports missin
     await stop(false);
     assert.equal(await readFile(out, "utf8"), root);
     const cancel = await openAuthTerminal(root, process.execPath, env, exited, undefined, ["-e", "setInterval(() => {}, 1000)"]);
+    const launchers = join(root, "launchers"), dir = (await readdir(launchers)).find(name => name.startsWith("tui-"))!;
+    const { childPid } = JSON.parse(await readFile(join(launchers, dir, "ready"), "utf8"));
+    assert.ok(isProcessAlive(childPid));
     await cancel(true);
+    assert.equal(isProcessAlive(childPid), false);
     assert.equal(exited.mock.callCount(), 1);
     await rm(terminal);
     await assert.rejects(openAuthTerminal(root, process.execPath, env, exited), { code: "UNAVAILABLE" });

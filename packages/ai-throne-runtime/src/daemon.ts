@@ -696,9 +696,14 @@ export async function startThroneDaemon(
       const transport = new LineTransport({ input: socket, output: socket });
       const peer = new JsonRpcPeer(transport);
       const timer = setTimeout(() => socket.destroy(), 5000);
-      const skippedTerminalBytes = new Map<string, { terminalId: string; attachId?: string; bytes: number }>();
+      const skippedTerminalBytes = new Map<string, { terminalId: string; attachId?: string; bytes: number; seq: number; owner?: string }>();
       const acknowledgeSkippedOutput = () => {
-        for (const { terminalId, attachId, bytes } of skippedTerminalBytes.values()) pty.ack(terminalId, bytes, attachId);
+        for (const { terminalId, attachId, bytes, seq, owner } of skippedTerminalBytes.values()) {
+          pty.ack(terminalId, bytes, attachId);
+          // Ordinary terminals have no attachment-level resync and the skipped chunk may be the last.
+          if (!attachId && !transport.isClosed)
+            peer.notify("event", { topic: "terminal.data", payload: { terminalId, seq, data: "", resync: true }, owner });
+        }
         skippedTerminalBytes.clear();
       };
       const deliver = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
@@ -731,10 +736,11 @@ export async function startThroneDaemon(
         ) {
           if (socket.writableLength > MAX_SOCKET_BACKLOG_BYTES && isDroppableStreamEvent(topic, payload)) {
             if (topic === "terminal.data") {
-              const { terminalId, data, attachId } = payload as TerminalDataEvent;
+              const { terminalId, data, attachId, seq } = payload as TerminalDataEvent;
               const key = attachId ?? terminalId;
               if (skippedTerminalBytes.size === 0) socket.once("drain", acknowledgeSkippedOutput);
-              skippedTerminalBytes.set(key, { terminalId, attachId, bytes: (skippedTerminalBytes.get(key)?.bytes ?? 0) + Buffer.byteLength(data) });
+              skippedTerminalBytes.set(key, { terminalId, attachId, seq, owner,
+                bytes: (skippedTerminalBytes.get(key)?.bytes ?? 0) + Buffer.byteLength(data) });
             }
             return;
           }
