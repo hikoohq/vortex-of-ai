@@ -157,6 +157,14 @@ export function hasBlockingTargetIssues(
   return inspection.normalizedTargets.some((row) => Boolean(row.parentSourcePath));
 }
 
+/** Localizes structured inspectTargets row errors so English UI never leaks raw Chinese messages (M-13b). */
+export function formatInspectTargetError(
+  error: Pick<WorkspaceInspectTargetsResult["errors"][number], "code" | "message">,
+): string {
+  if (error.code === "TARGET_PROTECTED") return wct("targets.err.protected");
+  return error.message || wct("targets.err.targetErrors");
+}
+
 /** Returns the exact blocking error message (or null) when validating selected targets before submission. */
 export function getTargetsBlockingError(
   state: WorkspaceTargetsInspectionState,
@@ -167,7 +175,7 @@ export function getTargetsBlockingError(
   if (state.error) return wct("targets.inspectFailed", { error: state.error });
   if (!state.result) return null;
   if (state.result.errors.length > 0) {
-    return state.result.errors[0]?.message || wct("targets.err.targetErrors");
+    return formatInspectTargetError(state.result.errors[0]);
   }
   if (state.result.normalizedTargets.some((row) => Boolean(row.parentSourcePath))) {
     return wct("targets.err.unresolvedOverlap");
@@ -867,7 +875,7 @@ export function WorkspaceTargetsEditor({
 
                     {rowErr && (
                       <div className="sp-wstargets-callout sp-wstargets-callout--error" role="alert">
-                        <span>{rowErr.message}</span>
+                        <span>{formatInspectTargetError(rowErr)}</span>
                         {rowErr.code === "TARGET_GIT_POINTER" && targetMode === "isolated-copy" && (
                           <Button
                             size="small"
