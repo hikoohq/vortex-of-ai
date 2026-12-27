@@ -306,6 +306,17 @@
 .sp-idselect-footer-btn:active { transform: scale(0.98); }
 .sp-qderive-form { display: grid; gap: 12px; min-width: 0; }
 .sp-qderive-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.sp-qderive-footer { display: grid; gap: 8px; width: 100%; min-width: 0; }
+.sp-qderive-submit-error {
+  padding: 8px 10px;
+  border: 1px solid var(--sp-tone-error-border);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-tone-error-soft);
+  color: var(--sp-tone-error-ink);
+  font-size: var(--sp-text-meta);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 .sp-qderive-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (max-width: 560px) { .sp-qderive-row { grid-template-columns: minmax(0, 1fr); } }
 

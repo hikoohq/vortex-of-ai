@@ -928,6 +928,14 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.qderive.errAccount": { "zh-CN": "请选择官方账号。", en: "Select an official account." },
   "shared.qderive.errGateway": { "zh-CN": "请选择模型网关。", en: "Select a model gateway." },
   "shared.qderive.errName": { "zh-CN": "请填写新身份名称。", en: "Enter a display name for the new identity." },
+  "shared.qderive.errLoginUnsupported": {
+    "zh-CN": "当前引擎未启用或不支持独立官方账号登录，无法创建账号顺序池身份。请改选「继承基类登录」或「网关模型组」，或先检查该引擎适配状态。",
+    en: "This engine does not support managed official account login, so an account-pool identity cannot be created. Switch to Base Native or Gateway Model Group, or check the engine adapter setup.",
+  },
+  "shared.qderive.errGatewayIncompatible": {
+    "zh-CN": "所选模型组与当前引擎协议不兼容，请改选兼容的模型组或切换供给方式。",
+    en: "The selected model group is incompatible with this engine's protocol. Pick a compatible group or switch supply mode.",
+  },
   "shared.qderive.modeAria": { "zh-CN": "派生方式", en: "Derivation mode" },
   "shared.origin.filterLabel": { "zh-CN": "来源", en: "Origin" },
   "shared.origin.market": { "zh-CN": "市场安装", en: "Market" },
@@ -1228,6 +1236,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.contextWindowInherit": { "zh-CN": "留空继承网关模型/引擎默认", en: "Inherit gateway or engine default" },
   "shared.identity.contextWindowInheritValue": { "zh-CN": "留空继承默认（当前 {value}）", en: "Inherit default ({value})" },
   "shared.identity.contextWindowUnsupported": { "zh-CN": "当前引擎不支持客户端覆写上下文窗口", en: "Client context window override unsupported" },
+  "shared.identity.contextWindowUnsupportedShort": { "zh-CN": "不支持覆写", en: "Not supported" },
   "shared.identity.contextWindowUnsupportedGatewayValue": { "zh-CN": "当前引擎不支持客户端覆写上下文；已自动沿用网关模型配置（{value}）。", en: "Client override unsupported; using Gateway model limit ({value})." },
   "shared.identity.contextWindowUnsupportedGatewayStatic": { "zh-CN": "当前引擎不支持客户端覆写上下文；当前按模型参考值显示 {value}（静态估算，非网关配置），可在网关模型行显式配置。", en: "Client override unsupported; showing static model estimate ({value}, not gateway-configured). Set context length in Gateway if needed." },
   "shared.identity.contextWindowUnsupportedGatewayHint": { "zh-CN": "当前引擎不支持客户端覆写上下文；可在网关模型行配置上下文窗口供统计展示。", en: "Client override unsupported; set context length per model in Gateway for display & metrics." },
