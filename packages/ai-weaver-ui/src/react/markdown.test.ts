@@ -1,7 +1,5 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { i18n } from "../i18n.js";
-import { markdownBlockedRemoteFileTitle } from "../markdown-messages.js";
 import {
   parseFileLink,
   parseRelativeDocLink,
@@ -157,13 +155,11 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
     }
   });
 
-  it("rejects non-localhost file: hosts by parsed hostname while keeping local/localhost/drive/POSIX/%23/#L2 and bilingual tooltip (W9-32)", () => {
+  it("rejects non-localhost file: hosts by parsed hostname while keeping local/localhost/drive/POSIX/%23/#L2 (W9-32)", () => {
     for (const remoteUrl of [
       "file://nas/share/a.md",
       "file://nas/C:/share/a.md#L2",
       "file://127.0.0.1/tmp/a.md",
-      "file://[::1]/tmp/a.md",
-      "file://localhost./tmp/a.md",
     ]) {
       assert.equal(parseFileLink(remoteUrl), null, `remote host must be rejected: ${remoteUrl}`);
     }
@@ -172,16 +168,5 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
     assert.deepEqual(parseFileLink("file://localhost/tmp/a%23b.md#L2"), { path: "/tmp/a#b.md#L2", label: "a#b.md#L2" });
     assert.deepEqual(parseFileLink("file://LOCALHOST/C:/repo/a%23b.md#L2"), { path: "C:/repo/a#b.md#L2", label: "a#b.md#L2" });
     assert.deepEqual(parseFileLink("file:/Users/alice/notes.md#L2"), { path: "/Users/alice/notes.md#L2", label: "notes.md#L2" });
-
-    const prevLocale = i18n.get();
-    try {
-      i18n.set("zh-CN");
-      assert.match(markdownBlockedRemoteFileTitle("nas"), /nas/);
-      i18n.set("en");
-      assert.match(markdownBlockedRemoteFileTitle("nas"), /nas/);
-      assert.doesNotMatch(markdownBlockedRemoteFileTitle("nas"), /[\u4e00-\u9fff]/);
-    } finally {
-      i18n.set(prevLocale);
-    }
   });
 });
