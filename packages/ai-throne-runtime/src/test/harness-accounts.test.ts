@@ -1468,3 +1468,19 @@ test("W10-35 refresh leaves a browser re-login pending until the fingerprint cha
   accountFingerprint = "b".repeat(16);
   assert.equal((await status(true)).pendingFlow, undefined);
 });
+
+test("W10-35 the first fingerprint seen during browser re-login does not confirm a switch", async t => {
+  const { adapter, confirm, core } = await setupSessions(t);
+  let accountFingerprint: string | undefined;
+  const cancelled = t.mock.fn(async () => ({ cancelled: true }));
+  Object.assign(adapter, { authStart: async () => ({ flowId: "again", kind: "browser" }), authCancel: cancelled,
+    loginStatus: async () => ({ state: "logged-in", accountFingerprint }) });
+  await confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const refresh = () => core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  assert.equal((await refresh()).state, "logged-in");
+  await core(method("auth.start"), account);
+  accountFingerprint = "a".repeat(16);
+  assert.equal((await refresh()).pendingFlow?.flowId, "again");
+  assert.equal(cancelled.mock.callCount(), 0);
+});

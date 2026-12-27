@@ -409,7 +409,8 @@ export class HarnessAccountManager {
       const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
       // The account captured at start may still be signed in while a replacement login is pending.
       if (flow && flow.result?.kind !== "terminal" && flow.account.lastAuthState === "logged-in" &&
-          (!isValidAccountFingerprint(status.accountFingerprint) || status.accountFingerprint === flow.account.accountFingerprint)) {
+          (!isValidAccountFingerprint(flow.account.accountFingerprint) || !isValidAccountFingerprint(status.accountFingerprint) ||
+            status.accountFingerprint === flow.account.accountFingerprint)) {
         return this.authStatus(account);
       }
       const updated = await this.recordLoginStatus(accountId, status, { notify: !flow, reauthenticated: Boolean(flow) });
