@@ -1,5 +1,9 @@
 import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import {
+  formatSecretaryIdentityMatchLabel,
+  parseSecretaryIdentityInUseDetails,
+} from "./market-uninstall-helpers.js";
 
 export interface VortexErrorIssue {
   readonly path?: string | readonly (string | number)[];
@@ -103,6 +107,38 @@ function readReferencedBy(err: VortexErrorLike): string[] {
   const raw = err.details?.referencedBy;
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+}
+
+function readGatewayModelReferences(err: VortexErrorLike): Array<{ modelId: string; identityId: string; name: string }> {
+  const raw = err.details?.references;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ modelId: string; identityId: string; name: string }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const modelId = typeof rec.modelId === "string" ? rec.modelId.trim() : "";
+    const identityId = typeof rec.identityId === "string" ? rec.identityId.trim() : "";
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : identityId;
+    if (modelId && (identityId || name)) out.push({ modelId, identityId: identityId || name, name });
+  }
+  return out;
+}
+
+function readMissingRouteModelId(err: VortexErrorLike): string {
+  const direct = readDetailLabel(err, "modelId", "virtualModelId");
+  if (direct) return direct;
+  const reasons = err.details?.reasons;
+  if (Array.isArray(reasons)) {
+    for (const r of reasons) {
+      if (typeof r !== "string") continue;
+      const sep = r.indexOf(":");
+      if (sep > 0 && /ROUTE|MODEL/i.test(r.slice(0, sep))) {
+        const suffix = r.slice(sep + 1).trim();
+        if (suffix) return suffix;
+      }
+    }
+  }
+  return "";
 }
 
 function readExportConflicts(err: VortexErrorLike): string[] {
@@ -357,12 +393,36 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   API_KEY_MISSING: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   GATEWAY_KEY_MISSING: "该模型网关尚未配置 API 密钥，请前往桌面壳「设置 → 凭据与授权」或网关设置录入密钥后再试。",
+  GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
+    const modelId = readMissingRouteModelId(err);
+    return modelId
+      ? `公开虚拟模型「${modelId}」已无可用启用路线，请至少启用一条有效路线，或取消勾选「对外暴露」下架该模型。`
+      : "模型组中存在已对外暴露但无可用启用路线的虚拟模型，请先恢复至少一条有效路线或下架该模型。";
+  },
   GATEWAY_IN_USE: (err) => {
+    const modelRefs = readGatewayModelReferences(err);
+    if (modelRefs.length > 0) {
+      const models = [...new Set(modelRefs.map((r) => r.modelId))].join("、");
+      const identities = [...new Set(modelRefs.map((r) => r.name))].join("、");
+      return `无法保存：公开模型「${models}」仍被身份「${identities}」直接绑定，请先前往「身份」为相关身份改绑其他模型后再重试。`;
+    }
     const refs = readReferencedBy(err);
     return refs.length > 0
       ? `该供应商正被模型组「${refs.join("、")}」引用，无法卸载或删除。请先前往「模型组」移除该路线后再重试。`
       : "该供应商正被模型组引用，无法卸载或删除。请先前往「模型组」移除对应路线后再重试。";
   },
+  SECRETARY_IDENTITY_IN_USE: (err) => {
+    const parsed = parseSecretaryIdentityInUseDetails(err);
+    if (parsed) {
+      const list = parsed.secretaries
+        .map((s) => `「${s.name}」（${formatSecretaryIdentityMatchLabel(s.match, false)}）`)
+        .join("、");
+      return `无法卸载该身份：秘书 ${list} 正在使用此身份。请先前往「我的秘书」改绑其他身份后再重试卸载。`;
+    }
+    return "无法卸载该身份：仍有秘书正在使用此身份。请先前往「我的秘书」为相关秘书改绑其他身份后再重试。";
+  },
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED:
+    "该秘书仍关联外部渠道绑定，请先在卸载确认中核对受影响账号及转交/解绑去向后再确认卸载。",
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "当前秘书是「秘书长」，无法直接卸载或删除。请先在「我的秘书」将秘书长移交给其他秘书后再试。",
   GATEWAY_KEY_DESTINATION_CHANGED:
@@ -607,12 +667,36 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   API_KEY_MISSING: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   GATEWAY_KEY_MISSING: "API key is not configured for this gateway. Add it in Desktop Settings → Credentials & Approvals and try again.",
+  GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
+    const modelId = readMissingRouteModelId(err);
+    return modelId
+      ? `Exposed virtual model "${modelId}" has no enabled routes. Enable at least one route or uncheck "Expose" to unlist it.`
+      : "This model group has an exposed virtual model with no enabled routes. Enable at least one route or unlist that model first.";
+  },
   GATEWAY_IN_USE: (err) => {
+    const modelRefs = readGatewayModelReferences(err);
+    if (modelRefs.length > 0) {
+      const models = [...new Set(modelRefs.map((r) => r.modelId))].join(", ");
+      const identities = [...new Set(modelRefs.map((r) => r.name))].join(", ");
+      return `Cannot save: public model(s) "${models}" are still directly bound by identit(ies) ${identities}. Rebind those identities in Identities first, then try again.`;
+    }
     const refs = readReferencedBy(err);
     return refs.length > 0
       ? `This provider is still referenced by model group(s) (${refs.join(", ")}). Remove its route from those model groups first, then try again.`
       : "This provider is still referenced by a model group. Remove its route from the referencing model group first, then try again.";
   },
+  SECRETARY_IDENTITY_IN_USE: (err) => {
+    const parsed = parseSecretaryIdentityInUseDetails(err);
+    if (parsed) {
+      const list = parsed.secretaries
+        .map((s) => `"${s.name}" (${formatSecretaryIdentityMatchLabel(s.match, true)})`)
+        .join(", ");
+      return `Cannot uninstall this identity: still used by secretar(ies) ${list}. Rebind those secretaries in My Secretaries first, then retry uninstall.`;
+    }
+    return "Cannot uninstall this identity because one or more secretaries still reference it. Rebind those secretaries in My Secretaries first, then retry.";
+  },
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED:
+    "This secretary still has linked external channel bindings. Review the affected accounts and transfer/unbind destination before confirming uninstall.",
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "This secretary is currently the Chief Secretary and cannot be removed directly. Hand off the Chief Secretary role to another secretary in My Secretaries first, then try again.",
   GATEWAY_KEY_DESTINATION_CHANGED:

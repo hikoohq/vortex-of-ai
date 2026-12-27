@@ -16,6 +16,18 @@ import { MarketOrgChartView, type MarketOrgMemberIdentityMeta } from "./market-o
 import { permissionModeBadgeLabel } from "./identity-workbench/model.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import {
+  describeSecretaryUninstallPreview,
+  formatSecretaryIdentityMatchLabel,
+  isNotFoundMarketError,
+  normalizeConfirmedChannels,
+  parseSecretaryChannelConfirmationDetails,
+  parseSecretaryDeletePreview,
+  parseSecretaryIdentityInUseDetails,
+  type MarketSecretaryConfirmedChannel,
+  type MarketSecretaryDeletePreview,
+  type MarketSecretaryIdentityInUseDetails,
+} from "./market-uninstall-helpers.js";
+import {
   buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore, sameMarketPin,
   type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
   type MarketIdentitySelectionPlan, type MarketInstaller, type MarketInstallResult, type MarketLocalReadyIdentityOption,
@@ -752,7 +764,10 @@ interface Props<P extends MarketPackage> {
   renderPackageControls?: (props: MarketPackageControls<P>) => ReactNode;
   renderResultActions?: (pkg: P) => ReactNode;
   onViewLocal?: (target: MarketTarget, pkg?: P) => void;
-  onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
+  onUninstallLocal?: (
+    target: MarketTarget,
+    options?: { removeBrowsers?: boolean; confirmedChannels?: readonly MarketSecretaryConfirmedChannel[] },
+  ) => Promise<void>;
   onManageInstalled?: (itemId?: string, tab?: "installed" | "market") => void;
   formatError?: (error: unknown) => string; refreshKey?: number;
 }
@@ -772,6 +787,15 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const [installed, setInstalled] = useState<Extract<MarketInstallResult<P>, { ok: true }>>();
   const [readbackError, setReadbackError] = useState(""); const [readingBack, setReadingBack] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null); const [removeBrowsers, setRemoveBrowsers] = useState(false); const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
+  const [secretaryPreview, setSecretaryPreview] = useState<
+    | null
+    | { status: "loading" }
+    | { status: "ready"; data: MarketSecretaryDeletePreview; staleChanged?: boolean }
+    | { status: "missing" }
+    | { status: "error"; message: string }
+  >(null);
+  const [identityInUse, setIdentityInUse] = useState<MarketSecretaryIdentityInUseDetails | null>(null);
+  const uninstallPreviewSeqRef = useRef(0);
   const [reinstallExpanded, setReinstallExpanded] = useState(false); const [securityConfirmOpen, setSecurityConfirmOpen] = useState(false);
   const savingRef = useRef(false); const wasActiveRef = useRef(active);
   const request = useMemo<MarketPreviewRequest>(() => Object.keys(options).length ? { ...pin, options } : { ...pin }, [pin, options, active, installer, expectedDigest]);
@@ -892,14 +916,77 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const showSetupForm = !alreadyInstalledUpToDate || reinstallExpanded;
   const pushActionError = (message: string) => { setActionFailed(true); toast.push({ id: "market-install-action-error", tone: "error", text: message }); };
 
+  const closeUninstallConfirm = () => {
+    uninstallPreviewSeqRef.current += 1;
+    setRemoveBrowsers(false);
+    setSecretaryPreview(null);
+    setIdentityInUse(null);
+    setConfirmUninstall(null);
+  };
+
+  const loadSecretaryPreview = (localId: string) => {
+    if (!bridge) return;
+    const seq = ++uninstallPreviewSeqRef.current;
+    setSecretaryPreview({ status: "loading" });
+    void bridge
+      .invoke<unknown>("market.secretaries.previewDelete", { id: localId })
+      .then((res) => {
+        if (seq !== uninstallPreviewSeqRef.current) return;
+        const parsed = parseSecretaryDeletePreview(res);
+        if (parsed) {
+          setSecretaryPreview({ status: "ready", data: parsed });
+        } else {
+          setSecretaryPreview({
+            status: "error",
+            message: en ? "Could not read linked channel bindings for this secretary." : "未能读取该秘书的关联外部渠道，请重试。",
+          });
+        }
+      })
+      .catch((failure) => {
+        if (seq !== uninstallPreviewSeqRef.current) return;
+        if (isNotFoundMarketError(failure)) {
+          setSecretaryPreview({ status: "missing" });
+        } else {
+          setSecretaryPreview({ status: "error", message: formatError(failure) });
+        }
+      });
+  };
+
+  const openUninstallConfirm = (copyTarget: MarketTarget) => {
+    clearErrors();
+    setRemoveBrowsers(false);
+    setIdentityInUse(null);
+    setSecretaryPreview(null);
+    setConfirmUninstall(copyTarget);
+    if (copyTarget.kind === "secretary" && bridge) {
+      loadSecretaryPreview(copyTarget.id);
+    }
+  };
+
   async function runUninstall(target: MarketTarget) {
     if (!onUninstallLocal || savingRef.current) return;
+    if (target.kind === "secretary" && bridge && (secretaryPreview?.status === "loading" || secretaryPreview?.status === "error")) {
+      return;
+    }
     const key = `${target.kind}:${target.id}`;
     const removedBrowser = target.kind === "identity" && removeBrowsers;
-    savingRef.current = true; setUninstallingKey(key); setActionFailed(false); onBusy(true);
+    const confirmedChannels =
+      target.kind === "secretary" &&
+      secretaryPreview?.status === "ready" &&
+      secretaryPreview.data.affectedChannels.length > 0
+        ? normalizeConfirmedChannels(secretaryPreview.data.affectedChannels)
+        : undefined;
+    savingRef.current = true; setUninstallingKey(key); setActionFailed(false); setIdentityInUse(null); onBusy(true);
     try {
-      await onUninstallLocal(target, target.kind === "identity" ? { removeBrowsers } : undefined);
-      setConfirmUninstall(null); setRemoveBrowsers(false); setReinstallExpanded(false);
+      await onUninstallLocal(
+        target,
+        target.kind === "identity"
+          ? { removeBrowsers }
+          : confirmedChannels
+            ? { confirmedChannels }
+            : undefined,
+      );
+      closeUninstallConfirm(); setReinstallExpanded(false);
       const text = target.kind === "plugin"
         ? (en ? `Uninstalled “${target.id}”. User data and settings in ~/.hikoo were preserved.` : `已卸载「${target.id}」，你在 ~/.hikoo 中的用户数据与配置已保留。`)
         : removedBrowser
@@ -907,7 +994,21 @@ export function MarketInstallPanel<P extends MarketPackage>({
           : (en ? `Uninstalled “${target.id}” and its own configuration. Other user data in ~/.hikoo was preserved.` : `已卸载「${target.id}」及其专属配置，~/.hikoo 中其余用户数据与本地文件已保留。`);
       toast.push({ id: "market-uninstall-ok", tone: "ok", text });
       setOptions({}); setAttempt((value) => value + 1);
-    } catch (failure) { pushActionError(formatError(failure)); }
+    } catch (failure) {
+      const stalePreview = parseSecretaryChannelConfirmationDetails(failure);
+      if (stalePreview) {
+        setSecretaryPreview({ status: "ready", data: stalePreview, staleChanged: true });
+        toast.push({ id: "market-uninstall-channel-confirm", tone: "warn", text: formatError(failure) });
+        return;
+      }
+      const inUse = parseSecretaryIdentityInUseDetails(failure);
+      if (inUse) {
+        setIdentityInUse(inUse);
+        toast.push({ id: "market-uninstall-identity-in-use", tone: "error", text: formatError(failure) });
+        return;
+      }
+      pushActionError(formatError(failure));
+    }
     finally { savingRef.current = false; setUninstallingKey(null); onBusy(false); }
   }
 
@@ -1335,7 +1436,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
                   <span className="market-installed-actions">
                     {onViewLocal && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
                     {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
-                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
+                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => openUninstallConfirm(copyTarget)}>{en ? "Uninstall" : "卸载"}</Button>}
                   </span>
                 </li>
               );
@@ -1461,19 +1562,121 @@ export function MarketInstallPanel<P extends MarketPackage>({
         </div>
       </details>
 
-      <ConfirmDialog open={Boolean(confirmUninstall)} danger busy={Boolean(uninstallingKey)}
-        title={en ? "Confirm uninstall" : "确认卸载"} confirmLabel={en ? "Confirm uninstall" : "确认卸载"} cancelLabel={en ? "Cancel" : "取消"}
-        text={confirmUninstall ? (<>
-          <span>{confirmUninstall.kind === "plugin"
-            ? (en ? `Uninstall “${confirmUninstall.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${confirmUninstall.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
-            : (en ? `Uninstall “${confirmUninstall.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${confirmUninstall.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
-          {confirmUninstall.kind === "identity" && (
-            <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={Boolean(uninstallingKey) || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
-              <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>
-          )}
-        </>) : undefined}
-        onConfirm={() => { if (confirmUninstall) void runUninstall(confirmUninstall); }}
-        onCancel={() => { if (!uninstallingKey) { setRemoveBrowsers(false); setConfirmUninstall(null); } }} />
+      {(() => {
+        const secPreviewCopy =
+          confirmUninstall?.kind === "secretary" && secretaryPreview?.status === "ready"
+            ? describeSecretaryUninstallPreview(secretaryPreview.data, heroTitle || confirmUninstall.id, en)
+            : null;
+        const secretaryPreviewBlocked = Boolean(
+          confirmUninstall?.kind === "secretary" &&
+          bridge &&
+          (secretaryPreview?.status === "loading" || secretaryPreview?.status === "error"),
+        );
+        const confirmBtnLabel = identityInUse
+          ? (en ? "Retry uninstall" : "重试卸载")
+          : secPreviewCopy
+            ? secPreviewCopy.confirmLabel
+            : (en ? "Confirm uninstall" : "确认卸载");
+        return (
+          <ConfirmDialog open={Boolean(confirmUninstall)} danger busy={Boolean(uninstallingKey)} confirmDisabled={secretaryPreviewBlocked}
+            title={en ? "Confirm uninstall" : "确认卸载"} confirmLabel={confirmBtnLabel} cancelLabel={en ? "Cancel" : "取消"}
+            text={confirmUninstall ? (<>
+              <span>{confirmUninstall.kind === "plugin"
+                ? (en ? `Uninstall “${confirmUninstall.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${confirmUninstall.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
+                : confirmUninstall.kind === "secretary" && secPreviewCopy
+                  ? secPreviewCopy.summaryText
+                  : confirmUninstall.kind === "secretary" && secretaryPreview?.status === "missing"
+                    ? (en ? `Secretary “${confirmUninstall.id}” was not found locally. Confirming will clean up its market adoption record.` : `本机未找到秘书「${confirmUninstall.id}」，确认后仅清理其市场安装记录。`)
+                    : (en ? `Uninstall “${confirmUninstall.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${confirmUninstall.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
+              {confirmUninstall.kind === "secretary" && secretaryPreview?.status === "loading" && (
+                <span className="market-uninstall-preview" role="status">
+                  <span className="market-uninstall-preview-note">
+                    {en ? "Checking linked external channel accounts…" : "正在检查该秘书关联的外部渠道账号…"}
+                  </span>
+                </span>
+              )}
+              {confirmUninstall.kind === "secretary" && secretaryPreview?.status === "error" && (
+                <span className="market-uninstall-preview is-error" role="alert">
+                  <span>{secretaryPreview.message}</span>
+                  <span className="market-uninstall-preview-actions">
+                    <Button size="small" variant="quiet" onClick={() => loadSecretaryPreview(confirmUninstall.id)}>
+                      {en ? "Retry check" : "重试检查"}
+                    </Button>
+                  </span>
+                </span>
+              )}
+              {confirmUninstall.kind === "secretary" && secPreviewCopy?.hasAffected && (
+                <span className="market-uninstall-preview" data-secretary-channel-preview="">
+                  {secretaryPreview?.status === "ready" && secretaryPreview.staleChanged && (
+                    <span className="market-uninstall-preview-stale">
+                      {en
+                        ? "Linked channel bindings changed before uninstall. Review the latest destination below and confirm again:"
+                        : "渠道绑定状态在提交前发生了变化，请核对最新去向后再次确认："}
+                    </span>
+                  )}
+                  <span className="market-uninstall-preview-list">
+                    {secPreviewCopy.accountLines.map((line, idx) => (
+                      <span key={idx} className="market-uninstall-preview-item">{line}</span>
+                    ))}
+                  </span>
+                  {bridge && (
+                    <span className="market-uninstall-preview-actions">
+                      <Button
+                        size="small"
+                        variant="quiet"
+                        onClick={() => {
+                          closeUninstallConfirm();
+                          void bridge.invoke("shell.navigate", { pageId: "written-secretary", section: "secretary", tab: "channels" }).catch(() => undefined);
+                        }}
+                      >
+                        {en ? "Manage channel bindings first ↗" : "先去处理外部渠道绑定 ↗"}
+                      </Button>
+                    </span>
+                  )}
+                </span>
+              )}
+              {confirmUninstall.kind === "identity" && (
+                <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={Boolean(uninstallingKey) || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
+                  <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>
+              )}
+              {confirmUninstall.kind === "identity" && identityInUse && (
+                <span className="market-uninstall-preview is-error" role="alert" data-identity-in-use="">
+                  <span>
+                    {en
+                      ? "Cannot uninstall yet: the following secretar(ies) still bind this identity. Rebind them to another identity first, then retry:"
+                      : "暂无法卸载：以下秘书仍绑定了该身份。请先前往为相关秘书改绑其他身份后再重试："}
+                  </span>
+                  <span className="market-uninstall-preview-list">
+                    {identityInUse.secretaries.map((sec) => (
+                      <span key={sec.id} className="market-uninstall-preview-item">
+                        <span>{sec.name} · {formatSecretaryIdentityMatchLabel(sec.match, en)}</span>
+                        {bridge && (
+                          <Button
+                            size="small"
+                            variant="quiet"
+                            onClick={() => {
+                              closeUninstallConfirm();
+                              void bridge.invoke("shell.navigate", {
+                                pageId: "written-secretary",
+                                section: "secretary",
+                                secretaryId: sec.id,
+                                tab: "mine",
+                              }).catch(() => undefined);
+                            }}
+                          >
+                            {en ? "Rebind ↗" : "去改绑 ↗"}
+                          </Button>
+                        )}
+                      </span>
+                    ))}
+                  </span>
+                </span>
+              )}
+            </>) : undefined}
+            onConfirm={() => { if (confirmUninstall) void runUninstall(confirmUninstall); }}
+            onCancel={() => { if (!uninstallingKey) closeUninstallConfirm(); }} />
+        );
+      })()}
 
       <LightDialog open={securityConfirmOpen} size="sm" busy={saving} eyebrow={en ? "Community security confirmation" : "社区资源安全确认"}
         title={en ? "Confirm before downloading" : "下载前安全确认"} onClose={() => { if (!saving) setSecurityConfirmOpen(false); }}
