@@ -21,6 +21,7 @@ import {
 } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CatalogCache } from "./catalog-cache.js";
+import { canCallCore, type CoreAuthority } from "./core-policy.js";
 import { summarizeHarnessCapabilities } from "./harness-capabilities.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { PluginLease } from "./session-helpers.js";
@@ -107,6 +108,7 @@ function withHarnessDisplayNames(resources: Catalog["resources"], names: Readonl
 
 interface IdentityServices {
   home: string;
+  authority: CoreAuthority;
   chase: Pick<ChaseRuntime, "listAdapters">;
   accounts: Pick<HarnessAccountManager, "records">;
   inspectHarness(harness: Harness): Promise<{ resolvedEntry: string; capabilities?: AdapterCapabilitySummary }>;
@@ -230,7 +232,7 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
   };
 }
 
-export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
+export function identityMethods({ home, authority, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
   toolingProvider, leasePlugin, pinLegacyIdentityPermission, missingSecretCount, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
 
@@ -551,7 +553,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const { identities, issues } = await read(parseWithSchema(listInput, params ?? {}, "identities.list"));
       return { identities, issues };
     },
-    "identities.catalog": async (params): Promise<IdentitiesCatalogResult> => {
+    "identities.catalog": async (params, caller): Promise<IdentitiesCatalogResult> => {
       parseWithSchema(catalogInput, params ?? {}, "identities.catalog");
       const { identities, issues, resources, adapterCapabilities, harnessCapabilities, tagStore, nativeLinks } =
         await read({ includeDocument: true }, true);
@@ -586,7 +588,8 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
         identities: identities.map(withDocument),
         harnesses: resources.filter((resource): resource is Harness => resource.kind === "harness"),
         tools,
-        toolingConfigAvailable: Boolean(toolingProvider?.()),
+        toolingConfigAvailable: Boolean(leasePlugin && toolingProvider?.()) &&
+          canCallCore("identities.tool.get", caller, authority) && canCallCore("identities.tool.save", caller, authority),
         gateways: catalogGateways,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])),
         adapterCapabilities, harnessCapabilities,

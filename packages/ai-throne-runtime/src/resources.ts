@@ -479,7 +479,7 @@ export class OpenResources {
       }),
     });
     this.identities = identityMethods({
-      home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
+      home, authority: this.authority, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
       cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
       toolingProvider: services.toolingProvider, leasePlugin: services.leasePlugin,
       pinLegacyIdentityPermission: async identityId => {
