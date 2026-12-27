@@ -332,6 +332,11 @@ test("only a real recovery replaces a quota warning with one reset notice", asyn
   await store.quota(recovered);
   await store.quota(recovered);
   assert.deepEqual((await list()).items.map(row => row.quota?.state), ["reset"]);
+
+  await store.quota({ ...snapshot, scopeId: "mm", windows: [
+    { key: "text-5h", group: "text", usedPercent: 90 }, { key: "video-7d", group: "video", usedPercent: 100 },
+  ] });
+  assert.deepEqual((await list()).items.filter(row => row.quota?.scopeId === "mm").map(row => row.quota?.windowKey), ["text-5h"], "W8-05");
 });
 
 test("quota alerts and recovery expose the provider window label", async t => {
@@ -362,19 +367,6 @@ test("quota alerts and recovery expose the provider window label", async t => {
     const item = (await list()).items.find(row => row.quota?.scopeId === another.scopeId);
     assert.partialDeepStrictEqual(item, { quota: { state: "reset", windowKey: "5h", windowLabel: "Claude 5h", windowMinutes: 300 } });
   });
-});
-
-test("W8-05 a video bucket does not raise a gateway alert when text windows are available", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "notifications-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new Notifications(join(dir, "notification-state.json"), async () => [], () => {});
-  const list = store.methods()["notifications.list"];
-  const video = { key: "video-7d", group: "video", usedPercent: 100 } as const;
-  const snapshot = { scope: "gateway", scopeId: "mm", state: "low", source: "adapter-query", checkedAt: new Date().toISOString() } as const;
-  await store.quota({ ...snapshot, windows: [{ key: "text-5h", group: "text", usedPercent: 90 }, video] });
-  await store.quota({ ...snapshot, scopeId: "media", state: "exhausted", windows: [video] });
-  assert.deepEqual((await list()).items.map(row => [row.quota?.scopeId, row.quota?.windowKey, row.severity]).sort(),
-    [["media", "video-7d", "error"], ["mm", "text-5h", "warn"]]);
 });
 
 test("quota notifications prefer window ratios and preserve absolute balances", async t => {

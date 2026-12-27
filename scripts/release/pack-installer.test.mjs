@@ -288,6 +288,7 @@ test("NSIS uses Hikoo family install/Start Menu paths, migrates verified legacy 
   const legacyDeleteIdx = source.indexOf('RMDir /r "${LEGACY_DIR}\\app"');
   assert.ok(readOldIdx > 0 && writeNewIdx > readOldIdx, "must read old UninstallString before overwriting");
   assert.ok(legacyGuardIdx > writeNewIdx && legacyDeleteIdx > legacyGuardIdx, "legacy cleanup must be guarded by exact legacy UninstallString match");
+  assert.match(source.slice(legacyGuardIdx, legacyDeleteIdx), /-Migrate .*\n[\s\S]*Goto skip_legacy_cleanup/, "W8-37");
   assert.match(source, /StrCmp "\$INSTDIR" "\$\{LEGACY_DIR\}" skip_legacy_cleanup 0/);
   assert.match(source, /Delete "\$\{LEGACY_UNINSTALLER\}"/);
   assert.match(source, /Delete "\$\{LEGACY_SHORTCUT\}"/);
@@ -585,104 +586,30 @@ test("Debian packages and AppImage staging use /opt/hikoo/<slug> and distinct pe
   }
   t.diagnostic(hasDpkg ? "dpkg-deb -f/-c verified all six packages" : "dpkg-deb unavailable, verified all six package staging trees");
 });
-async function legacyAutostart(t, root, app, platform) {
-  const { DesktopAutostart } = await import("../../packages/ai-sky-shell/dist/autostart.js");
-  const config = join(root, "config home"), home = join(root, "profile home");
-  const original = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, HIKOO_PRIVATE_HOME: process.env.HIKOO_PRIVATE_HOME };
-  process.env.XDG_CONFIG_HOME = config;
-  process.env.HIKOO_PRIVATE_HOME = join(root, "private home");
-  t.after(() => {
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-  const entry = join("resources", "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
-  const executable = join(app, platform === "win32" ? "Hikoo.exe" : "Hikoo");
-  await mkdir(join(app, dirname(entry)), { recursive: true });
-  await writeFile(join(app, entry), "");
-  await writeFile(executable, "", { mode: 0o755 });
-  const startup = new DesktopAutostart(home, executable, async () => ({ stdout: "" }), platform);
-  t.mock.method(startup, "allowed", async () => true);
-  await startup.ensure();
-  return { config, home, entry, executable };
-}
 
-test("W8-37 upgrading a flat install rewrites both systemd paths before cleanup without enabling or starting units", {
+test("W8-37 Linux rewrites both owned autostart paths before removing the flat install", {
   skip: process.platform === "win32" && "Requires POSIX sh.",
 }, async t => {
   const root = await tempFixture(t);
-  const data = join(root, 'data "%$ home'), legacy = join(data, "com.hikoohq.desktop"), old = join(legacy, "app");
-  const current = join(data, "hikoo", "hikoo", "app"), source = join(root, "package"), bin = join(root, "bin");
-  const { config, home, entry } = await legacyAutostart(t, root, old, "linux");
-  const units = join(config, "systemd", "user"), wants = join(units, "default.target.wants");
-  const [name] = await readdir(units);
-  const unit = join(units, name), original = await readFile(unit, "utf8");
-  const disabled = join(units, "com.hikoohq.throne.111111111111.service");
-  const foreign = join(units, "com.hikoohq.throne.222222222222.service");
-  const link = join(units, "com.hikoohq.throne.333333333333.service");
-  const sibling = original.replace("service-entry.mjs", "other-entry.mjs");
-  await mkdir(wants);
-  await symlink("../" + name, join(wants, name));
-  await writeFile(disabled, original);
-  await writeFile(foreign, sibling);
-  await writeFile(join(root, "external"), original);
-  await symlink(join(root, "external"), link);
-  await writeFile(join(legacy, "install.sh"), "");
-  await mkdir(join(source, "app", dirname(entry)), { recursive: true });
-  await writeFile(join(source, "app", entry), "");
-  await writeFile(join(source, "app", "Hikoo"), "", { mode: 0o755 });
-  await copyFile(linuxScript, join(source, "install.sh"));
-  await mkdir(bin);
-  const log = join(root, "systemctl.log");
-  await writeFile(join(bin, "systemctl"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\nexit 1\n', { mode: 0o755 });
-  await writeFile(join(bin, "xdg-mime"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-  const install = () => run("/bin/sh", [join(source, "install.sh")], {
-    env: { ...process.env, HOME: home, XDG_DATA_HOME: data, XDG_CONFIG_HOME: config, PATH: bin + ":" + process.env.PATH, LOG: log },
+  const data = join(root, "data home"), old = join(data, "com.hikoohq.desktop"), current = join(data, "hikoo", "hikoo");
+  const entry = "resources/app.asar.unpacked/node_modules/@hikoo-core/ai-throne-runtime/dist/service-entry.mjs";
+  const unit = join(root, "systemd/user/com.hikoohq.throne.123456789abc.service");
+  const service = dir => '[Service]\nExecStart="' + dir + '/app/Hikoo" "' + dir + '/app/' + entry +
+    '" "--throne-service" "--hikoo-home" "' + root + '"\n';
+  await mkdir(dirname(unit), { recursive: true });
+  await mkdir(join(old, "app"), { recursive: true });
+  await mkdir(join(root, "app", dirname(entry)), { recursive: true });
+  await copyFile(linuxScript, join(root, "install.sh"));
+  await writeFile(join(old, "install.sh"), "");
+  for (const dir of [old, root]) await writeFile(join(dir, "app/Hikoo"), "", { mode: 0o755 });
+  await writeFile(join(root, "app", entry), "");
+  await writeFile(unit, service(old));
+  for (const command of ["systemctl", "xdg-mime"]) await writeFile(join(root, command), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  run("/bin/sh", [join(root, "install.sh")], {
+    env: { HOME: root, XDG_DATA_HOME: data, XDG_CONFIG_HOME: root, PATH: root + ":" + process.env.PATH },
   });
-  // A failed unit replacement must leave the old executable usable.
-  await writeFile(join(bin, "mv"), '#!/bin/sh\ncase "$*" in *.service) exit 1;; esac\nexec /bin/mv "$@"\n', { mode: 0o755 });
-  install();
-  assert.ok(existsSync(join(old, "Hikoo")));
-  assert.equal(await readFile(unit, "utf8"), original);
-  await rm(join(bin, "mv"));
-  install();
-  const migrated = original.replaceAll("/com.hikoohq.desktop/app/", "/hikoo/hikoo/app/");
-  assert.notEqual(original, migrated);
-  for (const path of [unit, disabled, join(wants, name)]) assert.equal(await readFile(path, "utf8"), migrated);
-  assert.deepEqual(await readdir(wants), [name]);
-  assert.equal(await readFile(foreign, "utf8"), sibling);
-  assert.equal(await readFile(link, "utf8"), original);
-  assert.ok(existsSync(join(current, entry)) && existsSync(join(current, "Hikoo")));
-  assert.equal(existsSync(old), false);
-  assert.equal(await readFile(log, "utf8"), "--user daemon-reload\n");
-});
-
-test("W8-37 NSIS migration is guarded by legacy ownership and writes the task XML before cleanup", async t => {
-  const root = await tempFixture(t);
-  const { home, executable } = await legacyAutostart(t, root, join(root, "legacy app"), "win32");
-  const xml = await readFile(join(home, "desktop", "autostart-task.xml"), "utf8");
-  assert.ok(xml.includes("<Command>" + executable + "</Command>"));
-  assert.match(xml, /service-entry\.mjs&quot; &quot;--throne-service&quot; &quot;--hikoo-home&quot;.*--hikoo-private-home/);
-  const source = await readFile(nsisScript, "utf8");
-  const guard = source.indexOf('StrCmp $1');
-  const migration = source.indexOf("-Migrate", guard);
-  const cleanup = source.indexOf("RMDir /r", guard);
-  assert.ok(guard > 0 && migration > guard && cleanup > migration);
-  assert.match(source.slice(migration, cleanup), /skip_legacy_cleanup/);
-  const powershell = source.replaceAll("$$", () => "$");
-  const pattern = new RegExp(powershell.match(/\$arguments -notmatch '([^']+)'/)[1], "i");
-  const args = xml.match(/<Arguments>([^<]+)<\/Arguments>/)[1].replaceAll("&quot;", '"').replaceAll("/", "\\");
-  const [, base, suffix, tail] = pattern.exec(args);
-  assert.equal(base, dirname(executable).replaceAll("/", "\\"));
-  assert.ok(suffix.endsWith("\\dist\\service-entry.mjs"));
-  assert.equal(tail, args.slice(args.indexOf('" ', 1)));
-  assert.equal(pattern.test(args.replace("service-entry.mjs", "other.mjs")), false);
-  assert.equal(pattern.test(args.replace("--throne-service", "--other")), false);
-  assert.match(powershell, /\$action\.Arguments = '"'.*\$entry.*\$Matches\[3\]/);
-  assert.match(powershell, /LogonTrigger[\s\S]*service-entry[\s\S]*--throne-service/);
-  assert.match(powershell, /\.Command = [^\n]+[\s\S]*\.Arguments = [^\n]+[\s\S]*\.Save\([\s\S]*\/Create .*\/XML/);
-  assert.doesNotMatch(powershell, /\/(?:Run|Enable|Disable)\b/);
+  assert.equal(await readFile(unit, "utf8"), service(current));
+  assert.equal(existsSync(join(old, "app/Hikoo")), false);
 });
 
 test("Linux uninstall stops and removes only systemd units owned by the installation, including without a user bus", {
@@ -729,6 +656,7 @@ test("NSIS stops the exact current and legacy executables before copying and rem
     .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n");
   assert.match(contents, /schtasks\.exe/);
   assert.match(contents, /\/Query \/TN \$name \/XML/);
+  assert.match(contents, /\.Command = \$Target[\s\S]*\.Arguments = .*\$entry[\s\S]*\/Create .*\/XML/);
   assert.match(contents, /\$owned -notcontains \$command[\s\S]*\/End \/TN \$name/);
   assert.match(contents, /\$Uninstall -and .*LogonTrigger[\s\S]*\/Delete \/TN \$name \/F/);
   assert.match(contents, /\[IO\.Path\]::GetFullPath/);

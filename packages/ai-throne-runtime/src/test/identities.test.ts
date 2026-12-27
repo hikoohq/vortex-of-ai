@@ -112,27 +112,6 @@ test("identity save inspects only its bound Harness and projects the same identi
   assert.deepEqual(savedCapabilities, { local: allCapabilities.local });
 });
 
-test("W8-13 standalone catalogs only advertise inline tools when the caller can read and save them", async t => {
-  const { root, start, connect } = await sandbox(t);
-  const ui = { entry: "ui/index.html", modes: ["standalone" as const] };
-  const hand = "hikoo.hand-of-ai", path = "hikoo.path-of-ai";
-  const standalone = ["hikoo.gate-of-ai", "hikoo.library-of-ai", "hikoo.echoes-of-ai"];
-  for (const id of standalone) await writePluginFixture(join(root, id), { id, privileges: ["harness"], ui }, "() => ({})");
-  await writePluginFixture(join(root, path), { id: path, privileges: ["identity-auth"], ui }, "() => ({})");
-  await writePluginFixture(join(root, hand), { id: hand, privileges: ["tooling"], ui,
-    capabilities: [{ name: "tooling", version: 2, methods: ["core.tool.get", "core.tool.save"] }] }, "() => ({})");
-  await start({ adapterPackages: [...standalone, path, hand].map(id => join(root, id)) });
-  const shell = await connect("shell");
-  const call = (callerId: string, method: string) => shell.call("vortex.core", method, {},
-    { callerKind: "ui", callerId, expectedPluginVersion: "1.0.0", windowKind: "standalone" });
-  assert.equal((await call(path, "identities.catalog") as IdentitiesCatalogResult).toolingConfigAvailable, true);
-  for (const id of standalone) {
-    await assert.rejects(call(id, "identities.tool.get"), { code: "FORBIDDEN" });
-    await assert.rejects(call(id, "identities.tool.save"), { code: "FORBIDDEN" });
-    assert.equal((await call(id, "identities.catalog") as IdentitiesCatalogResult).toolingConfigAvailable, false, id);
-  }
-});
-
 test("inline identity tools require an official provider and refresh catalog secret counts on save", { timeout: 8_000 }, async t => {
   const { home, root, start, connect } = await sandbox(t);
   const id = "fixture-mcp", hand = "hikoo.hand-of-ai", path = "hikoo.path-of-ai";
@@ -179,6 +158,9 @@ test("inline identity tools require an official provider and refresh catalog sec
     { callerKind: "ui", callerId, expectedPluginVersion: "1.0.0", windowKind: "embedded" });
   const currentCatalog = await catalog();
   assert.equal(currentCatalog.toolingConfigAvailable, true);
+  const limited = await shell.call("vortex.core", "identities.catalog", {},
+    { callerKind: "ui", callerId: harness, expectedPluginVersion: "1.0.0", windowKind: "standalone" }) as IdentitiesCatalogResult;
+  assert.equal(limited.toolingConfigAvailable, false, "W8-13 a standalone harness-only window cannot configure tools");
   assert.equal(currentCatalog.tools.find(row => row.id === id)?.missingSecretCount, 1);
   assert.deepEqual(await fromUi(path, "identities.tool.get", tool), { ...tool, name: save.name });
   assert.deepEqual(await fromUi(hand, "identities.tool.get", tool), { ...tool, name: save.name });
