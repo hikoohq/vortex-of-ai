@@ -8,8 +8,13 @@ import { UiBridgeProvider } from "./bridge.js";
 import {
   buildIdentityReferenceNavigatePayload,
   IdentityReferencesSection,
+  isIdentityReferencesNavigable,
   type IdentityReferenceItem,
 } from "./identity-workbench/IdentityReferencesSection.js";
+import {
+  classifyIdentityReferencesOutcome,
+  resolveRemoveIdentityDeleteGate,
+} from "./identity-workbench/IdentityWorkbenchDrawers.js";
 
 class FakeNode {
   nodeType: number;
@@ -336,6 +341,63 @@ describe("IdentityReferencesSection", () => {
       });
     } finally {
       i18n.set(prevLocale);
+    }
+  });
+
+  it("governs standalone read-only references and informed delete unlock while preserving embedded & real-error blocks", () => {
+    assert.equal(isIdentityReferencesNavigable("embedded"), true);
+    assert.equal(isIdentityReferencesNavigable("standalone"), false);
+
+    assert.deepEqual(classifyIdentityReferencesOutcome({ available: true, items: [] }), { status: "ok", items: [] });
+    assert.deepEqual(classifyIdentityReferencesOutcome({ available: false, items: [] }), { status: "unavailable" });
+    assert.deepEqual(classifyIdentityReferencesOutcome(undefined), { status: "failed" });
+
+    // Standalone + missing provider: blocked until user explicitly acknowledges, then unlocked.
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "standalone",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: false,
+      }),
+      { blocked: true, canAcknowledgeUnavailable: true },
+    );
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "standalone",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: true,
+      }),
+      { blocked: false, canAcknowledgeUnavailable: true },
+    );
+
+    // Embedded + missing provider: keeps existing main-app protection (no bypass).
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "embedded",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: true,
+      }),
+      { blocked: true, canAcknowledgeUnavailable: false },
+    );
+
+    // Real lookup error stays blocked in both standalone and embedded surfaces.
+    for (const surface of ["standalone", "embedded"] as const) {
+      assert.deepEqual(
+        resolveRemoveIdentityDeleteGate({
+          hasIdentityId: true,
+          surface,
+          refsStatus: "failed",
+          refsMatched: true,
+          acknowledgedUnavailable: true,
+        }),
+        { blocked: true, canAcknowledgeUnavailable: false },
+      );
     }
   });
 });

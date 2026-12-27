@@ -653,6 +653,7 @@ export function IdentityWorkbench({
 
       <SharedRemoveIdentityDrawer
         target={ctrl.removeTarget}
+        surface={surface}
         busy={ctrl.removeBusy}
         error={ctrl.removeError}
         onClose={() => {
