@@ -855,6 +855,18 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.noRotatingItems"]?.["zh-CN"] ?? ""), /无轮播项/);
       assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.pinnedResumeRotation"]?.en ?? ""), /Pinned/);
       assert.match(String(QUOTA_FORECAST_MESSAGES["shared.quotaForecast.noRotatingItems"]?.en ?? ""), /No rotating/);
+
+      // Rework 02a: hover card supports taller viewport, scrollable list, scroll hint (0 forbidden copy, 0 hex, 0 transition:all)
+      const scrollHintMsg = QUOTA_FORECAST_MESSAGES["shared.quotaForecast.hoverScrollHint"];
+      assert.ok(scrollHintMsg, "hoverScrollHint message must exist");
+      assert.doesNotMatch(String(scrollHintMsg["zh-CN"] ?? ""), FORBIDDEN_COPY_RE);
+      assert.doesNotMatch(String(scrollHintMsg.en ?? ""), FORBIDDEN_COPY_RE);
+      const qfCss = readFileSync(join(pkgRoot, "styles", "quota-forecast.css"), "utf8");
+      assert.match(qfCss, /\.sp-qf-hover-card\s*\{[^}]*max-height:\s*min\(640px,\s*calc\(100dvh - 68px\)\)[^}]*overflow:\s*hidden;/s);
+      assert.match(qfCss, /\.sp-qf-hover-list\s*\{[^}]*overflow-y:\s*auto;/s);
+      assert.match(qfCss, /\.sp-qf-hover-scroll-hint\s*\{/);
+      assert.doesNotMatch(qfCss, /#[0-9a-fA-F]{3,8}\b/, "0 hardcoded hex colors in quota-forecast.css");
+      assert.doesNotMatch(qfCss, /transition\s*:\s*all\b/i, "0 transition:all in quota-forecast.css");
     } finally {
       i18n.set(prevLocale);
     }

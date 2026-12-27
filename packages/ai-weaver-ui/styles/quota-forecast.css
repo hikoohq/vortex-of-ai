@@ -218,8 +218,8 @@
   z-index: 2600;
   width: min(460px, calc(100vw - 16px));
   max-width: calc(100vw - 16px);
-  max-height: min(480px, calc(100dvh - 68px));
-  overflow-y: auto;
+  max-height: min(640px, calc(100dvh - 68px));
+  overflow: hidden;
   padding: 11px 13px;
   border: 1px solid var(--sp-line-strong);
   border-radius: var(--sp-radius-l);
@@ -285,9 +285,25 @@
 }
 
 .sp-qf-hover-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.sp-qf-hover-scroll-hint {
+  flex: none;
+  padding-top: 5px;
+  border-top: 1px solid var(--sp-line);
+  text-align: center;
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  color: var(--sp-ink-3);
+  pointer-events: none;
 }
 
 .sp-qf-hover-item {

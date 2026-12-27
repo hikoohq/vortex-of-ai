@@ -95,11 +95,13 @@ export function QuotaForecastCapsule({
   useUiLocale();
   const hoverCardId = useId();
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
+  const hoverListRef = useRef<HTMLDivElement | null>(null);
   const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [hovered, setHovered] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
+  const [hoverHasMore, setHoverHasMore] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [rotationIndex, setRotationIndex] = useState(0);
 
@@ -206,13 +208,34 @@ export function QuotaForecastCapsule({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [hoverOpen, clearHoverTimers]);
 
+  const syncHoverScroll = useCallback(() => {
+    const listEl = hoverListRef.current;
+    if (!listEl) {
+      setHoverHasMore(false);
+      return;
+    }
+    const { scrollHeight, clientHeight, scrollTop } = listEl;
+    if (!Number.isFinite(scrollHeight) || !Number.isFinite(clientHeight) || clientHeight <= 0) {
+      setHoverHasMore(false);
+      return;
+    }
+    const top = Number.isFinite(scrollTop) ? scrollTop : 0;
+    setHoverHasMore(scrollHeight - clientHeight - top > 2);
+  }, []);
+
   useLayoutEffect(() => {
-    if (!hoverOpen) return;
-    const sync = () => placeAnchoredFixed(buttonRef.current, hoverCardRef.current, 460);
+    if (!hoverOpen) {
+      setHoverHasMore(false);
+      return;
+    }
+    const sync = () => {
+      placeAnchoredFixed(buttonRef.current, hoverCardRef.current, 460);
+      syncHoverScroll();
+    };
     sync();
     window.addEventListener("resize", sync);
     return () => window.removeEventListener("resize", sync);
-  }, [hoverOpen, items.length, lookback, buttonRef]);
+  }, [hoverOpen, items.length, lookback, buttonRef, syncHoverScroll]);
 
   const handlePointerEnter = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
@@ -366,7 +389,7 @@ export function QuotaForecastCapsule({
 
             <ForecastWindowColumnHead />
 
-            <div className="sp-qf-hover-list">
+            <div ref={hoverListRef} className="sp-qf-hover-list" onScroll={syncHoverScroll}>
               {items.map((item) => {
                 const isCurrent = item.id === activeItem?.id;
                 const isExcluded = disabledSet.has(item.id) && item.id !== pinnedItem?.id;
@@ -389,6 +412,13 @@ export function QuotaForecastCapsule({
                 );
               })}
             </div>
+            {hoverHasMore && (
+              <div className="sp-qf-hover-scroll-hint" data-forecast-hover-scroll-hint="" aria-hidden="true">
+                {tr("shared.quotaForecast.hoverScrollHint", "下滑查看更多（共 {count} 项）↓", {
+                  count: items.length,
+                })}
+              </div>
+            )}
           </div>
         </PopoverPortal>
       )}

@@ -945,6 +945,10 @@ describe("PageSaveBar static CSS craft gates", () => {
     // Picks tallest visible overlapping save bar and clamps to <= 35% of viewport height
     const cleanBar = mkBar({ top: 704, bottom: 760, left: 320, right: 1260, width: 940, height: 56 });
     assert.equal(computeToastSaveBarOffset([cleanBar, dirtyBar], 800, 1280), 76);
+
+    // Rework 10d: Composer bottom action bar (data-sp-toast-avoid="true") lifts toast above Send button
+    const composerFoot = mkBar({ top: 619, bottom: 645, left: 363, right: 866, width: 503, height: 26 });
+    assert.equal(computeToastSaveBarOffset([composerFoot], 681, 1164), 22);
   });
 
   it("renders PaperCard badgeTooltip inside a portal-capable PaperTooltip anchor above card hit overlay", async () => {

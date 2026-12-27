@@ -34,6 +34,10 @@ export const QUOTA_FORECAST_MESSAGES: MessageBundle = {
   "shared.quotaForecast.hoverClickHint": { "zh-CN": "点击配置", en: "Click to configure" },
   "shared.quotaForecast.hoverPausedBadge": { "zh-CN": "轮播已暂停", en: "Paused" },
   "shared.quotaForecast.hoverPinnedBadge": { "zh-CN": "已钉住", en: "Pinned" },
+  "shared.quotaForecast.hoverScrollHint": {
+    "zh-CN": "下滑查看更多（共 {count} 项）↓",
+    en: "Scroll for more ({count} items) ↓",
+  },
 
   "shared.quotaForecast.configTitle": { "zh-CN": "额度耗尽预测配置", en: "Burn Forecast Settings" },
   "shared.quotaForecast.configAria": {
