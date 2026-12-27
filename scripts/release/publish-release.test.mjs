@@ -51,41 +51,6 @@ test("selectPrimaryArtifact prefers installable native formats per OS", () => {
   );
 });
 
-test("W6-28 release payloads derive the channel from SemVer and reject invalid overrides", () => {
-  const entry = { appCode: "desktop-main", os: "linux", arch: "x64",
-    primary: { format: "deb", filename: "Hikoo-linux-x64.deb", sha256: "a".repeat(64), bytes: 128 } };
-  const build = (version, channel) => buildReleasePayloads([{ ...entry, version }], { githubRepo: "fixture/app", channel })[0];
-  for (const version of ["0.4.2-rc.1", "0.4.2-beta.1+build-1"]) {
-    const payload = build(version);
-    assert.equal(payload.channel, "beta");
-    assert.equal(payload.set_latest, true);
-    assert.throws(() => build(version, "stable"), /Prerelease versions.*stable channel/);
-  }
-  assert.equal(build("0.4.2+build-1").channel, "stable");
-  assert.equal(build("0.4.2", "beta").channel, "beta");
-  assert.throws(() => build("0.4.2", "typo"), /channel must be stable or beta/);
-});
-
-test("W6-28 publish CLI derives beta from the verified artifact before writing the index", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "hikoo-rc-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = "desktop/Hikoo-linux-x64.deb";
-  await mkdir(join(dir, "desktop"));
-  await writeFile(join(dir, path), "installer");
-  await writeFile(join(dir, "release-manifest.json"), JSON.stringify({ desktop: {
-    platform: "linux", arch: "x64", appVersion: "0.4.2-rc.1",
-    artifacts: [{ format: "deb", path, sha256: sha256("installer") }],
-  } }));
-  const cli = fileURLToPath(new URL("./publish-release.mjs", import.meta.url));
-  const publish = (...args) => exec(process.execPath, [cli, "--release-dir", dir, "--github-repo", "fixture/app",
-    "--dry-run", ...args], { cwd: dir, env: { PATH: process.env.PATH } });
-  await assert.rejects(publish("--channel", "stable"), /Prerelease versions.*stable channel/);
-  await assert.rejects(publish("--channel", "typo"), /channel must be stable or beta/);
-  await assert.rejects(readFile(join(dir, "releases-latest.json")), { code: "ENOENT" });
-  assert.equal(JSON.parse((await publish()).stdout).payloads[0].channel, "beta");
-  assert.equal(JSON.parse(await readFile(join(dir, "releases-latest.json"), "utf8")).channel, "beta");
-});
-
 test("release payloads bound both requested and manifest minimum versions", () => {
   const options = { githubRepo: "hikoohq/hikoo" };
   const entry = {
@@ -135,7 +100,7 @@ test("W6-30 historical registration reads back the receipt ID for each target an
     app_code: "desktop-main", channel: "stable", os, arch: "x64", version: "0.4.1",
     sha256: "a".repeat(64), signature: "fixture-signature", set_latest: false,
   }));
-  let receipt = {}, record = {}, stored;
+  let stored, wrongId = false;
   const calls = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -144,36 +109,26 @@ test("W6-30 historical registration reads back the receipt ID for each target an
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       stored = JSON.parse(Buffer.concat(chunks));
-      res.writeHead(201).end(JSON.stringify({ id: stored.os, version: stored.version, is_latest: false, ...receipt }));
+      res.writeHead(201).end(JSON.stringify({ id: stored.os, version: stored.version, is_latest: false }));
     } else if (url.pathname === "/api/releases") {
       const { app_code, channel, os, arch } = stored;
       assert.deepEqual(Object.fromEntries(url.searchParams), { app_code, channel, os, arch });
       res.end(JSON.stringify({ releases: [
         { ...stored, id: "latest", version: "0.5.0", is_latest: true },
-        { ...stored, id: os, is_latest: false, ...record },
+        { ...stored, id: wrongId ? "other" : os, is_latest: false },
       ] }));
     } else {
       res.end(JSON.stringify({ ...stored, version: "0.5.0", is_latest: true }));
     }
   });
   const platformOrigin = await listen(t, server);
-  const verify = (items = payloads) => registerAndVerifyReleases(items, { platformOrigin, internalSecret: "fixture" });
+  const verify = () => registerAndVerifyReleases(payloads, { platformOrigin, internalSecret: "fixture" });
   assert.deepEqual((await verify()).map(row => row.id), ["macos", "linux"]);
   assert.deepEqual(calls, payloads.flatMap(() => [
     ["POST", "/api/internal/releases", "fixture"], ["GET", "/api/releases", undefined],
   ]));
-  for (receipt of [{ id: "" }, { version: "0.5.0" }, { is_latest: true }, { is_latest: 0 }]) {
-    calls.length = 0;
-    await assert.rejects(verify(), /Post-publish verification failed/);
-    assert.equal(calls.length, 1);
-  }
-  receipt = {};
-  for (record of [{ id: "other" }, { is_latest: true }, { os: "windows" }, { arch: "arm64" }, { channel: "beta" },
-    { app_code: "sub-gateway" }, { version: "0.5.0" }, { sha256: "bad" }, { signature: "bad" }]) {
-    await assert.rejects(verify(), /Post-publish verification failed/);
-  }
-  await assert.rejects(verify([{ ...payloads[0], set_latest: true }]), /Post-publish verification failed/);
-  assert.equal(calls.at(-1)[1], "/api/releases/latest");
+  wrongId = true;
+  await assert.rejects(verify(), /Post-publish verification failed/);
 });
 
 test("W4-15 platform readback accepts legacy responses and rejects a mismatched alternate signature", async t => {

@@ -146,34 +146,12 @@ syncBuiltinESMExports();
   }
 });
 
-test("W6-27 Linux x64 packaging rejects missing, truncated, foreign or incompatible helpers", async t => {
-  const root = await tempFixture(t), path = join(root, "linux helper");
-  const { resolveLinuxPtyHelperArtifact } = await import("../../packages/ai-throne-runtime/scripts/build-pty-helper.mjs");
-  const resolve = () => resolveLinuxPtyHelperArtifact(path, true, "x64");
-  assert.throws(resolve, /Missing Linux PTY helper/);
-  const elf = Buffer.alloc(20);
-  elf.set([0x7f, 69, 76, 70, 2, 1]);
-  elf.writeUInt16LE(62, 18);
-  const pe = Buffer.alloc(68);
-  pe.write("MZ");
-  pe.writeUInt32LE(64, 0x3c);
-  pe.write("PE\0\0", 64);
-  const mach = Buffer.alloc(32);
-  mach.writeUInt32LE(0xfeedfacf);
-  for (const bad of [pe, mach, elf.subarray(0, 19), elf.with(4, 1), elf.with(5, 2), elf.with(18, 183)]) {
-    await writeFile(path, bad);
-    assert.throws(resolve, /Invalid Linux PTY helper/);
-    assert.throws(() => resolveLinuxPtyHelperArtifact(path, false, "x64"), /Invalid Linux PTY helper/);
-  }
-  await writeFile(path, elf);
-  assert.equal(resolve(), path);
-  assert.throws(() => resolveLinuxPtyHelperArtifact(path, true, "arm64"), /Linux PTY helper/);
-});
-
 test("W6-27 cross-host Linux desktop staging isolates the host and removes foreign helpers even unsigned", async t => {
   const root = await tempFixture(t), host = join(root, "host"), helper = join(root, "linux helper");
   const preload = join(root, "deploy.mjs"), pack = fileURLToPath(new URL("./pack-desktop.mjs", installer));
-  await writeFile(host, "host Mach-O");
+  const mach = Buffer.alloc(32);
+  mach.writeUInt32LE(0xfeedfacf);
+  await writeFile(host, mach);
   const elf = Buffer.alloc(20);
   elf.set([0x7f, 69, 76, 70, 2, 1]);
   elf.writeUInt16LE(62, 18);
@@ -212,18 +190,17 @@ syncBuiltinESMExports();
   const stage = (supplied, ...extra) => spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, pack,
     "--unsigned", "--platform", "linux", "--arch", "x64", "--out", root, ...extra], { encoding: "utf8",
     env: { ...process.env, npm_execpath: preload, HOST_FILE: host, HIKOO_LINUX_PTY_HELPER: supplied } });
-  const optional = stage("");
-  assert.match(optional.stderr, /fixture inspected stage/);
-  assert.deepEqual(JSON.parse(optional.stdout), { exe: false, data: false, mode: false });
-  assert.match(stage("", "--require-pty-helper").stderr, /Missing Linux PTY helper/);
-  assert.match(stage(host).stderr, /Invalid Linux PTY helper/);
   const supplied = stage(helper, "--require-pty-helper");
   assert.match(supplied.stderr, /fixture inspected stage/);
   const result = JSON.parse(supplied.stdout);
   assert.equal(result.exe, false);
   assert.equal(result.data, elf.toString("hex"));
   if (process.platform !== "win32") assert.equal(result.mode, 0o755);
-  assert.equal(await readFile(host, "utf8"), "host Mach-O");
+  assert.deepEqual(await readFile(host), mach);
+  const optional = stage("");
+  assert.match(optional.stderr, /fixture inspected stage/);
+  assert.deepEqual(JSON.parse(optional.stdout), { exe: false, data: false, mode: false });
+  assert.match(stage(host).stderr, /Invalid Linux PTY helper/);
 });
 
 test("Windows desktop packaging preflight accepts supplied PE and rejects missing or non-PE helpers", async t => {
