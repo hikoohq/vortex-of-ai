@@ -1009,7 +1009,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.feedback.diagHideJson": { "zh-CN": "收起发送内容", en: "Hide payload" },
   "sky.feedback.diagLoading": { "zh-CN": "正在采集并脱敏诊断信息…", en: "Collecting diagnostics…" },
   "sky.feedback.diagNotReady": { "zh-CN": "诊断信息尚未就绪，请等待采集完成或取消勾选后再提交。", en: "Diagnostics preview is not ready yet. Wait for it to finish or uncheck diagnostics before continuing." },
-  "sky.feedback.diagDisabledNote": { "zh-CN": "已取消附带诊断信息：本次提交或导出仅包含你填写的问题描述、可选联系方式与已选截图，不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。", en: "Diagnostics excluded: only your description, optional contact info, and selected screenshots are included. App version, OS type, CPU architecture, locale, plugin inventory, and logs are omitted." },
+  "sky.feedback.diagDisabledNote": { "zh-CN": "已取消附带诊断信息：本次提交或导出包含分类、来源页、问题描述、可选联系方式、已选截图与公开 Issue 选项（如勾选），不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。", en: "Diagnostics excluded: this submission or export includes your category, origin page, description, optional contact info, selected screenshots, and public Issue opt-in (if checked). App version, OS type, CPU architecture, locale, plugin inventory, and logs are omitted." },
   "sky.feedback.diagSummaryPlugins": { "zh-CN": "{count} 项插件状态", en: "{count} plugins" },
   "sky.feedback.diagSummaryShellEvents": { "zh-CN": "{count} 条外壳生命周期事件", en: "{count} shell events" },
   "sky.feedback.diagJsonLabel": { "zh-CN": "以下为将要发送 / 导出的完整脱敏诊断 JSON（只读，可划选复制）：", en: "Exact sanitized diagnostics JSON to be sent or exported (read-only, selectable):" },

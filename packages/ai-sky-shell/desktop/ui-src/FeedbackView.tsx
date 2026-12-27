@@ -1646,7 +1646,7 @@ export function FeedbackView({
             <p className="hikoo-fb-diag-note">
               {tr(
                 "sky.feedback.diagDisabledNote",
-                "已取消附带诊断信息：本次提交或导出仅包含你填写的问题描述、可选联系方式与已选截图，不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。",
+                "已取消附带诊断信息：本次提交或导出包含分类、来源页、问题描述、可选联系方式、已选截图与公开 Issue 选项（如勾选），不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。",
               )}
             </p>
           ) : diagLoading && !diagnostics ? (

@@ -123,17 +123,19 @@ export interface PageDraftMergeResult<TDraft> {
   readonly conflictedKeys?: readonly string[];
 }
 
+export type PageDraftMergeFn<TDraft> = (input: {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly nextServer: TDraft;
+}) => PageDraftMergeResult<TDraft>;
+
 export interface PageDraftSyncInput<TDraft> {
   readonly draft: TDraft;
   readonly baseline: TDraft;
   readonly nextServer: TDraft;
   readonly entityChanged: boolean;
   readonly isEqual?: (a: TDraft, b: TDraft) => boolean;
-  readonly mergeDraft?: (input: {
-    readonly draft: TDraft;
-    readonly baseline: TDraft;
-    readonly nextServer: TDraft;
-  }) => PageDraftMergeResult<TDraft>;
+  readonly mergeDraft?: PageDraftMergeFn<TDraft>;
 }
 
 export interface PageDraftSyncOutput<TDraft> {
@@ -320,11 +322,7 @@ export function reconcilePageDraftCommit<TDraft>(
 export interface UsePageDraftStateOptions<TDraft> {
   isEqual?: (a: TDraft, b: TDraft) => boolean;
   /** Optional custom three-way merge when dirty local state receives a newer server snapshot. */
-  mergeDraft?: (input: {
-    readonly draft: TDraft;
-    readonly baseline: TDraft;
-    readonly nextServer: TDraft;
-  }) => PageDraftMergeResult<TDraft>;
+  mergeDraft?: PageDraftMergeFn<TDraft>;
   /** Entity identity key; changing it resets the draft cleanly to the new entity's server snapshot. */
   entityKey?: string | number | null;
   /** Automatically keep the enclosing embedded view alive while dirty (default true). */
