@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
   useState,
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
@@ -29,7 +30,7 @@ import {
 } from "../quota-subscription-model.js";
 
 const CALENDAR_ICON = (
-  <svg className="sp-sub-exp-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className="sp-sub-exp-icon" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.75" />
     <path d="M2.25 6.5h11.5M5.25 1.75v2.5M10.75 1.75v2.5" />
   </svg>
@@ -168,16 +169,16 @@ export function SubscriptionExpiryControl({
     },
   );
 
+  const latestMetaRef = useRef({ subscriptionExpiresAt, subscriptionOverride });
+  latestMetaRef.current = { subscriptionExpiresAt, subscriptionOverride };
+
   useEffect(() => {
     if (!open) return;
-    const defaults = resolveSubscriptionEditorDefaults(
-      { subscriptionExpiresAt, subscriptionOverride },
-      Date.now(),
-    );
+    const defaults = resolveSubscriptionEditorDefaults(latestMetaRef.current, Date.now());
     setDateDraft(defaults.date);
     setRenewalDraft(defaults.renewalMode);
     setErrorText("");
-  }, [open, subscriptionExpiresAt, subscriptionOverride]);
+  }, [open, scope, scopeId]);
 
   if (!expiry && hideWhenUnset) return null;
 

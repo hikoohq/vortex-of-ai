@@ -92,11 +92,22 @@ function hasMismatchedFingerprint(
   return Boolean(overlayFp && listFp && overlayFp !== listFp);
 }
 
+export function isObservationInvalidatedSnapshot(
+  snapshot: UnifiedQuotaSnapshot | null | undefined,
+): boolean {
+  return Boolean(
+    snapshot &&
+      (snapshot as UnifiedQuotaSnapshot & { observationInvalidated?: boolean })
+        .observationInvalidated === true,
+  );
+}
+
 function isOverlayFresher(
   overlay: Pick<QuotaOverlayEntry, "snapshot" | "accountFingerprint">,
   listSnapshot: UnifiedQuotaSnapshot | null | undefined,
 ): boolean {
   if (overlay.snapshot === null || !listSnapshot) return true;
+  if (isObservationInvalidatedSnapshot(overlay.snapshot)) return true;
   if (hasMismatchedFingerprint(overlay, listSnapshot)) return false;
   const overlayMs = Date.parse(overlay.snapshot.checkedAt);
   const listMs = Date.parse(listSnapshot.checkedAt);
@@ -115,6 +126,7 @@ export function recordQuotaOverlay(
   const existing = tracker.entries.get(key);
   if (
     snapshot !== null &&
+    !isObservationInvalidatedSnapshot(snapshot) &&
     existing?.snapshot &&
     !hasMismatchedFingerprint(existing, snapshot)
   ) {
