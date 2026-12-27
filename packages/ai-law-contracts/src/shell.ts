@@ -481,6 +481,8 @@ export interface SelectedDirectoryTarget {
 /** Transport-agnostic UI bridge for desktop, tablet, and future mobile/P2P shells (S-15). */
 export interface UiBridge {
   readonly platform?: string;
+  /** Only explicit false opts out of native preview on an existing bridge. */
+  readonly nativePreviewView?: boolean;
   readonly homeDir?: string;
   readonly hikooHome?: string;
   readonly nodeId?: string;

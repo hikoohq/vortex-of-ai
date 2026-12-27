@@ -126,6 +126,7 @@ export function createShellUiBridge(source?: ShellHostBridge | null): UiBridge |
 
   const bridge: UiBridge = {
     platform: raw.platform,
+    ...(typeof raw.nativePreviewView === "boolean" ? { nativePreviewView: raw.nativePreviewView } : {}),
     nodeId: raw.nodeId ?? "local",
     ...(raw.homeDir ? { homeDir: raw.homeDir } : {}),
     ...(raw.hikooHome ? { hikooHome: raw.hikooHome } : {}),
