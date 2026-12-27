@@ -24,19 +24,8 @@ interface LoadedDockModule {
     onSummaryChange?: (summary: { open: boolean; runningCount: number; tuiCount: number; embeddedSupported?: boolean }) => void;
   }>;
   shouldTerminalDockDismissOnEscape: (
-    event: {
-      key: string;
-      defaultPrevented: boolean;
-      isComposing: boolean;
-      keyCode: number;
-      altKey: boolean;
-      ctrlKey: boolean;
-      metaKey: boolean;
-      shiftKey: boolean;
-      target: unknown;
-    },
+    event: Record<string, unknown>,
     shellEl: { querySelector(selector: string): unknown } | null,
-    activeElement?: unknown,
   ) => boolean;
   useSkyChrome: (input: Record<string, unknown>) => void;
   SKY_MESSAGES: MessageBundle;
@@ -758,36 +747,13 @@ describe("TerminalDock Windows honest degradation", () => {
     assert.equal(css.includes(':root[data-sp-reduced-motion="true"]'), true);
   });
 
-  it("M-01: leaves Escape for active xterm input while preserving confirm dialog and header dismissal", async () => {
+  it("M-01: leaves Escape for active terminal input while keeping confirm dialog and header dismissal", async () => {
     const { shouldTerminalDockDismissOnEscape } = await loadDockModule();
-    const baseEvent = {
-      key: "Escape",
-      defaultPrevented: false,
-      isComposing: false,
-      keyCode: 27,
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      shiftKey: false,
-    };
-    const noDialogShell = { querySelector: () => null };
-    const withDialogShell = { querySelector: () => ({}) };
-    const activeTermTextarea = {
-      closest: (sel: string) => (sel === '.sp-term-slot[data-active="true"]' ? {} : null),
-    };
-    const headerButton = { closest: () => null };
-
-    assert.equal(
-      shouldTerminalDockDismissOnEscape({ ...baseEvent, target: activeTermTextarea }, noDialogShell),
-      false,
-    );
-    assert.equal(
-      shouldTerminalDockDismissOnEscape({ ...baseEvent, target: headerButton }, withDialogShell),
-      false,
-    );
-    assert.equal(
-      shouldTerminalDockDismissOnEscape({ ...baseEvent, target: headerButton }, noDialogShell),
-      true,
-    );
+    const esc = { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+    const activeSlot = { closest: (sel: string) => (sel === '.sp-term-slot[data-active="true"]' ? {} : null) };
+    const headerBtn = { closest: () => null };
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: activeSlot }, { querySelector: () => null }), false);
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: headerBtn }, { querySelector: () => ({}) }), false);
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: headerBtn }, { querySelector: () => null }), true);
   });
 });

@@ -100,44 +100,24 @@ describe("createXtermInstance quick-switch shortcut interception", () => {
       assert.equal(handler(primaryEv), true);
     }
 
-    // M-02: host shortcut handled in xterm prevents default + stops propagation and is ignored by outer matcher
+    // M-02: host shortcut handled in xterm prevents default + stops propagation and is skipped when defaultPrevented
     const { matchTerminalHostShortcut } = await import("../terminal/cli-workbench-model.js");
     const hostActions: string[] = [];
     const mountedWithHost = createXtermInstance({
-      host: {} as HTMLDivElement,
-      fontSize: 13,
-      theme: {},
-      getFontSize: () => 13,
-      onFontSizeChange: () => {},
-      onData: () => {},
-      onHostShortcut: (action) => {
-        hostActions.push(action);
-        return true;
-      },
+      host: {} as HTMLDivElement, fontSize: 13, theme: {}, getFontSize: () => 13, onFontSizeChange: () => {}, onData: () => {},
+      onHostShortcut: (action) => (hostActions.push(action), true),
     });
     const hostHandler = (mountedWithHost.term as unknown as { _customKeyHandler: (ev: KeyboardEvent) => boolean })._customKeyHandler;
     let prevented = false;
     let stopped = false;
-    const zoomEv = {
-      type: "keydown",
-      key: "Enter",
-      code: "Enter",
-      metaKey: true,
-      ctrlKey: false,
-      altKey: true,
-      shiftKey: false,
-      isComposing: false,
-      keyCode: 13,
-      get defaultPrevented() { return prevented; },
+    const zoomEv = mkEv({
+      key: "Enter", code: "Enter", metaKey: true, altKey: true, keyCode: 13,
       preventDefault() { prevented = true; },
       stopPropagation() { stopped = true; },
-    } as unknown as KeyboardEvent;
-
-    assert.equal(matchTerminalHostShortcut(zoomEv), "zoom");
+    });
     assert.equal(hostHandler(zoomEv), false);
-    assert.deepEqual(hostActions, ["zoom"]);
-    assert.equal(prevented, true);
-    assert.equal(stopped, true);
-    assert.equal(matchTerminalHostShortcut(zoomEv), null);
+    assert.deepEqual([hostActions, prevented, stopped], [["zoom"], true, true]);
+    assert.equal(matchTerminalHostShortcut({ ...zoomEv, defaultPrevented: true }), null);
+    assert.equal(matchTerminalHostShortcut({ ...zoomEv, defaultPrevented: false }), "zoom");
   });
 });

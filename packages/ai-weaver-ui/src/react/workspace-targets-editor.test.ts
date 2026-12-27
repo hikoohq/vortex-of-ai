@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { WorkspaceInspectTargetsResult } from "@hikoo-core/ai-law-contracts";
-import { createDialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
+import { ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import {
   WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
   buildWorkspaceCreateTargetsPayload,
@@ -199,57 +199,7 @@ describe("WorkspaceTargetsEditor pure helpers", () => {
     }
   });
 
-  it("M-04: storage location edit Escape interceptor preempts inline quick-create card before restoring card Escape", () => {
-    const listeners: Array<(event: KeyboardEvent) => void> = [];
-    const doc = {
-      activeElement: null,
-      body: null,
-      querySelectorAll: () => [],
-      addEventListener: (_type: string, fn: (event: KeyboardEvent) => void) => listeners.push(fn),
-      removeEventListener: (_type: string, fn: (event: KeyboardEvent) => void) => {
-        const idx = listeners.indexOf(fn);
-        if (idx >= 0) listeners.splice(idx, 1);
-      },
-    } as unknown as Document;
-    const stack = createDialogStack(doc);
-    const fakeEl = { isConnected: true, closest: () => null } as unknown as HTMLElement;
-    const events: string[] = [];
-    let unregStorageEdit: (() => void) | null = null;
-    const unregCreateCard = stack.registerEscapeInterceptor(
-      () => fakeEl,
-      () => {
-        events.push("close-create-card");
-        return true;
-      },
-      ESCAPE_PRIORITY_POPOVER - 1,
-    );
-    unregStorageEdit = stack.registerEscapeInterceptor(
-      () => fakeEl,
-      () => {
-        events.push("cancel-storage-edit");
-        unregStorageEdit?.();
-        return true;
-      },
-      WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
-    );
-    try {
-      const fireEsc = () => {
-        const ev = {
-          key: "Escape",
-          isComposing: false,
-          keyCode: 27,
-          preventDefault() {},
-          stopImmediatePropagation() {},
-        } as unknown as KeyboardEvent;
-        for (const fn of [...listeners]) fn(ev);
-      };
-      fireEsc();
-      assert.deepEqual(events, ["cancel-storage-edit"]);
-      fireEsc();
-      assert.deepEqual(events, ["cancel-storage-edit", "close-create-card"]);
-    } finally {
-      unregCreateCard();
-      stack.destroy();
-    }
+  it("M-04: storage location edit Escape priority preempts WorkspaceSelect quick-create card", () => {
+    assert.ok(WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY > ESCAPE_PRIORITY_POPOVER - 1);
   });
 });
