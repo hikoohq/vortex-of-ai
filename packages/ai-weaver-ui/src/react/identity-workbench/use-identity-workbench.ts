@@ -919,10 +919,10 @@ export function useIdentityWorkbenchController(options: {
     setNotice(null);
   }, []);
 
-  const saveDerivedIdentity = useCallback(async () => {
-    if (!bridge || !selectedIdentity || selectedIdentity.default || savingRef.current) return;
+  const saveDerivedIdentity = useCallback(async (): Promise<IdentityWorkbenchItem | null> => {
+    if (!bridge || !selectedIdentity || selectedIdentity.default || savingRef.current) return null;
     const identityId = selectedIdentity.ref.identity;
-    if (!identityId) return;
+    if (!identityId) return null;
     const submittedIdentity = selectedIdentity;
     const submittedName = selectedIdentity.name || identityId;
     const submittedDraft = draftRef.current;
@@ -972,6 +972,7 @@ export function useIdentityWorkbenchController(options: {
         });
       }
       onChanged?.({ savedIdentity: saved });
+      return stillViewingSame ? saved : null;
     } catch (error) {
       const stillViewingSame =
         selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;
@@ -980,6 +981,7 @@ export function useIdentityWorkbenchController(options: {
         tone: "error",
         text: stillViewingSame ? errText : `${submittedName}: ${errText}`,
       });
+      return null;
     } finally {
       savingRef.current = false;
       setSaving(false);

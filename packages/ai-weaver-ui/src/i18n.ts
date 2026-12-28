@@ -1560,6 +1560,12 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.copyNewId": { "zh-CN": "新身份 ID", en: "New Identity ID" },
   "shared.identity.copyName": { "zh-CN": "新显示名称", en: "Display Name" },
   "shared.identity.copyNotice": { "zh-CN": "将生成一份独立的派生身份配置，不修改原身份，也不复制原身份浏览器数据。", en: "Creates an independent derived identity without modifying the source or copying browser data." },
+  "shared.identity.copyUnsavedTitle": { "zh-CN": "先保存当前修改再复制？", en: "Save changes before duplicating?" },
+  "shared.identity.copyUnsavedText": {
+    "zh-CN": "当前身份存在未保存的改动，复制会以已保存配置为准。是否先保存当前改动，再继续复制？",
+    en: "This identity has unsaved edits, and duplicating uses the saved configuration. Save your changes first before continuing?",
+  },
+  "shared.identity.copyUnsavedConfirm": { "zh-CN": "保存后继续", en: "Save & Continue" },
   "shared.identity.removeEyebrow": { "zh-CN": "删除派生身份", en: "DELETE IDENTITY" },
   "shared.identity.removeTitle": { "zh-CN": "删除「{name}」", en: "Delete “{name}”" },
   "shared.identity.removeConfirmTitle": { "zh-CN": "确定删除派生身份「{name}」？", en: "Delete derived identity “{name}”?" },
