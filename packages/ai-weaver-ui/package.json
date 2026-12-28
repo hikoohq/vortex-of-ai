@@ -20,6 +20,10 @@
       "types": "./dist/terminal/index.d.ts",
       "import": "./dist/terminal/index.js"
     },
+    "./testing/dom": {
+      "types": "./testing/dom.d.mts",
+      "import": "./testing/dom.mjs"
+    },
     "./styles": "./styles/all.css",
     "./styles/*": "./styles/*",
     "./assets/*": "./assets/*"
