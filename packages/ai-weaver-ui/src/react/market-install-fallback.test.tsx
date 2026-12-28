@@ -8,13 +8,12 @@ import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
 import { filterMarketItems } from "./market-model.js";
-import { formatMarketFieldLabel, MarketInstallPanel } from "./market-install-panel.js";
+import { formatMarketFieldLabel, MarketInstallPanel, prunePackageChoices } from "./market-install-panel.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
   buildNewBindChoiceForRoute,
   buildQuickModeBindings,
   partitionMarketConfirmations,
-  prunePackageFieldChoice,
   resolveSecretaryIdentityConflictState,
   type MarketChange,
   type MarketIdentitySelectionPlan,
@@ -198,11 +197,11 @@ describe("4-choice placement & readable label pure helpers", () => {
     assert.equal(adoptedUpstream?.resolvedLocalId, "id-a");
 
     assert.equal(
-      prunePackageFieldChoice({ "secretary-templates/chief": { identity: "keep-local" } }, "secretary-templates/chief", "identity"),
+      prunePackageChoices({ "secretary-templates/chief": { identity: "keep-local" } }, ["secretary-templates/chief"], "identity"),
       undefined,
     );
     assert.deepEqual(
-      prunePackageFieldChoice({ "secretary-templates/chief": { identity: "keep-local", soul: "use-upstream" } }, "secretary-templates/chief", "identity"),
+      prunePackageChoices({ "secretary-templates/chief": { identity: "keep-local", soul: "use-upstream" } }, ["secretary-templates/chief"], "identity"),
       { "secretary-templates/chief": { soul: "use-upstream" } },
     );
   });
