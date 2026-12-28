@@ -243,8 +243,8 @@ export async function startThroneDaemon(
       }
       return (topic !== CLI_DISCONNECTED_EVENT && !isOfficialEvent(topic)) || Boolean(authorityRef?.isOfficial(pluginId));
     },
-    resolveCallerPrivileges: (pluginId) =>
-      installerRef?.isOfficial(pluginId) ? (runtime.getPluginManifest(pluginId)?.privileges ?? []) : [],
+    resolveCallerPrivileges: (pluginId, manifest = runtime.getPluginManifest(pluginId)) =>
+      installerRef?.isOfficial(pluginId) ? (manifest?.privileges ?? []) : [],
     beforeStart: async (manifest) => {
       if (manifest.activation === "eager" && manifest.kind !== "harness-adapter" && installerRef?.isOfficial(manifest.id)) {
         await adaptersReady;

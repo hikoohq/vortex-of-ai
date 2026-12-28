@@ -471,6 +471,27 @@ test("installing an intermediate version after rollback keeps the last lower rel
   await assert.rejects(lstat(f.directory("3.0.0")), { code: "ENOENT" });
 });
 
+test("W6-08 market calls use the verified caller manifest after re-enable and upgrade", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.as-ai-has-written";
+  await mkdir(bundle);
+  const caller = `ctx => ({ methods: { probe: () => ctx.host.callCapability("market", "market.list", {},
+    { pluginId: "${MARKET_PLUGIN_ID}" }) } })`;
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey, "groups", caller, ["groups", "avatar"]);
+  await packRelease(bundle, MARKET_PLUGIN_ID, "1.0.0", f.official.privateKey, "market",
+    '() => ({ methods: { "market.list": (_p, c) => ({ caller: c.callerId, privileges: c.callerPrivileges ?? [] }) } })', ["market"]);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  const control = await f.restart();
+  const probe = () => control.call(id, "probe", {});
+  const initial = { caller: id, privileges: ["groups", "avatar"] };
+  assert.deepEqual(await probe(), initial);
+  await control.setPluginEnabled({ id, enabled: false });
+  await assert.rejects(probe(), { code: "NOT_FOUND" });
+  await control.setPluginEnabled({ id, enabled: true });
+  assert.deepEqual(await probe(), initial);
+  await control.installPlugin(await packRelease(f.root, id, "1.1.0", f.official.privateKey, "groups", caller, ["groups"]));
+  assert.deepEqual(await probe(), { caller: id, privileges: ["groups"] });
+});
+
 test("cold startup verifies bundles and respects disable and uninstall across restarts", async t => {
   const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.test-bundled";
   await mkdir(bundle);

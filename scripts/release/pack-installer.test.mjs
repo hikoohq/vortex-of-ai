@@ -146,6 +146,63 @@ syncBuiltinESMExports();
   }
 });
 
+test("W6-27 cross-host Linux desktop staging isolates the host and removes foreign helpers even unsigned", async t => {
+  const root = await tempFixture(t), host = join(root, "host"), helper = join(root, "linux helper");
+  const preload = join(root, "deploy.mjs"), pack = fileURLToPath(new URL("./pack-desktop.mjs", installer));
+  const mach = Buffer.alloc(32);
+  mach.writeUInt32LE(0xfeedfacf);
+  await writeFile(host, mach);
+  const elf = Buffer.alloc(20);
+  elf.set([0x7f, 69, 76, 70, 2, 1]);
+  elf.writeUInt16LE(62, 18);
+  await writeFile(helper, elf, { mode: 0o600 });
+  // Simulate a pnpm deployment with a hard-linked host binary and inspect the staged files before Electron packaging.
+  await writeFile(preload, String.raw`
+import cp from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+Object.defineProperty(process, "platform", { value: "darwin" });
+let staged;
+cp.spawn = (_, args) => {
+  const dir = join(args.at(-1), "node_modules", "@hikoo-core", "ai-throne-runtime", "dist");
+  fs.mkdirSync(dir, { recursive: true });
+  staged = join(dir, "hikoo-pty-helper");
+  fs.linkSync(process.env.HOST_FILE, staged);
+  fs.writeFileSync(staged + ".exe", "PE");
+  const child = new EventEmitter();
+  queueMicrotask(() => child.emit("exit", 0));
+  return child;
+};
+const read = fs.promises.readFile;
+fs.promises.readFile = async (file, ...args) => {
+  if (staged && String(file).endsWith(join("desktop", "package.json"))) {
+    const present = fs.existsSync(staged);
+    console.log(JSON.stringify({ exe: fs.existsSync(staged + ".exe"),
+      data: present && fs.readFileSync(staged).toString("hex"), mode: present && (fs.statSync(staged).mode & 0o777) }));
+    throw Error("fixture inspected stage");
+  }
+  return read(file, ...args);
+};
+syncBuiltinESMExports();
+`);
+  const stage = (supplied, ...extra) => spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, pack,
+    "--unsigned", "--platform", "linux", "--arch", "x64", "--out", root, ...extra], { encoding: "utf8",
+    env: { ...process.env, npm_execpath: preload, HOST_FILE: host, HIKOO_LINUX_PTY_HELPER: supplied } });
+  const supplied = stage(helper, "--require-pty-helper");
+  assert.match(supplied.stderr, /fixture inspected stage/);
+  const result = JSON.parse(supplied.stdout);
+  assert.equal(result.exe, false);
+  assert.equal(result.data, elf.toString("hex"));
+  if (process.platform !== "win32") assert.equal(result.mode, 0o755);
+  assert.deepEqual(await readFile(host), mach);
+  const optional = stage("");
+  assert.match(optional.stderr, /fixture inspected stage/);
+  assert.deepEqual(JSON.parse(optional.stdout), { exe: false, data: false, mode: false });
+  assert.match(stage(host).stderr, /Invalid Linux PTY helper/);
+});
+
 test("Windows desktop packaging preflight accepts supplied PE and rejects missing or non-PE helpers", async t => {
   const root = await tempFixture(t), helper = join(root, "test helper.exe");
   assert.throws(() => resolveWindowsPtyHelperArtifact(helper, true), /Missing Windows PTY helper/);

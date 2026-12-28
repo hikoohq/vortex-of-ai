@@ -47,7 +47,7 @@ export interface ThroneRuntimeOptions {
   loggerFactory?: (pluginId: string) => PluginLogger;
   publishEvent?: (topic: string, payload: unknown, owner?: string) => void;
   canObserveEvent?: (topic: string, pluginId: string) => boolean;
-  resolveCallerPrivileges?: (pluginId: string) => readonly OfficialPrivilege[];
+  resolveCallerPrivileges?: (pluginId: string, manifest?: PluginManifest) => readonly OfficialPrivilege[];
   isCliConnectionLive?: (callerId: string, connectionId: string) => boolean;
   beforeStart?: (manifest: PluginManifest) => Promise<void> | void;
   idleTimeoutMs?: number;
@@ -689,7 +689,7 @@ export class ThroneRuntime {
   private createHostBridge(entry: RegisteredPlugin): PluginHostBridge {
     const callerPluginId = entry.manifest.id;
     const communitySession = entry.session?.id;
-    const callerPrivileges = this.options.resolveCallerPrivileges?.(callerPluginId);
+    const callerPrivileges = this.options.resolveCallerPrivileges?.(callerPluginId, entry.manifest);
     const callerContext: RpcCallContext = {
       callerId: callerPluginId,
       callerKind: "plugin",
@@ -699,7 +699,7 @@ export class ThroneRuntime {
       callCapability: async <T>(capability: string, method: string, params?: Record<string, unknown>, options?: { pluginId?: string }) => {
         // A worker may receive a forwarded call after its connection's disconnect event.
         if (capability === "hikoo.core" && method === "externalMcp.connectionAlive" && !options?.pluginId &&
-            callerPluginId === WRITTEN_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("groups")) {
+            callerPluginId === WRITTEN_PLUGIN_ID && callerPrivileges?.includes("groups")) {
           const { callerId, connectionId } = params ?? {};
           return (typeof callerId === "string" && typeof connectionId === "string" &&
             this.options.isCliConnectionLive?.(callerId, connectionId) === true) as T;
@@ -714,9 +714,9 @@ export class ThroneRuntime {
       emitEvent: (topic, payload) => {
         this.scheduleIdle(entry);
         if (topic === MARKET_CATALOG_REFRESHED_EVENT) {
-          if (callerPluginId === MARKET_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("market"))
+          if (callerPluginId === MARKET_PLUGIN_ID && callerPrivileges?.includes("market"))
             this.emitEvent(topic, payload, callerKey(callerContext));
-        } else if (adapterEvent(topic) && this.getPluginManifest(callerPluginId)?.kind === "harness-adapter") {
+        } else if (adapterEvent(topic) && entry.manifest.kind === "harness-adapter") {
           this.emitEvent(topic, { provider: callerPluginId, payload, ...(communitySession ? { communitySession } : {}) });
         }
         else if (topic === "harness.session.event" && callerPluginId === "vortex.chase") this.emitEvent(topic, payload, (payload as { ownerCallerId?: string })?.ownerCallerId);

@@ -95,6 +95,42 @@ test("W4-15 Linux release publication includes independently signed installers i
   assert.equal(cryptoVerify(null, statement, publicKey, Buffer.from(row.signature, "base64")), false);
 });
 
+test("W6-30 historical registration reads back the receipt ID for each target and verifies the record", async t => {
+  const payloads = ["macos", "linux"].map(os => ({
+    app_code: "desktop-main", channel: "stable", os, arch: "x64", version: "0.4.1",
+    sha256: "a".repeat(64), signature: "fixture-signature", set_latest: false,
+  }));
+  let stored, wrongId = false;
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    calls.push([req.method, url.pathname, req.headers["x-internal-secret"]]);
+    if (req.method === "POST") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      stored = JSON.parse(Buffer.concat(chunks));
+      res.writeHead(201).end(JSON.stringify({ id: stored.os, version: stored.version, is_latest: false }));
+    } else if (url.pathname === "/api/releases") {
+      const { app_code, channel, os, arch } = stored;
+      assert.deepEqual(Object.fromEntries(url.searchParams), { app_code, channel, os, arch });
+      res.end(JSON.stringify({ releases: [
+        { ...stored, id: "latest", version: "0.5.0", is_latest: true },
+        { ...stored, id: wrongId ? "other" : os, is_latest: false },
+      ] }));
+    } else {
+      res.end(JSON.stringify({ ...stored, version: "0.5.0", is_latest: true }));
+    }
+  });
+  const platformOrigin = await listen(t, server);
+  const verify = () => registerAndVerifyReleases(payloads, { platformOrigin, internalSecret: "fixture" });
+  assert.deepEqual((await verify()).map(row => row.id), ["macos", "linux"]);
+  assert.deepEqual(calls, payloads.flatMap(() => [
+    ["POST", "/api/internal/releases", "fixture"], ["GET", "/api/releases", undefined],
+  ]));
+  wrongId = true;
+  await assert.rejects(verify(), /Post-publish verification failed/);
+});
+
 test("W4-15 platform readback accepts legacy responses and rejects a mismatched alternate signature", async t => {
   const root = await mkdtemp(join(tmpdir(), "hikoo-release-readback-"));
   t.after(() => rm(root, { recursive: true, force: true }));

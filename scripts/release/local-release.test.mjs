@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   prepareCleanRemoteWorkspace,
   validateLocalWorkspace,
@@ -66,6 +67,89 @@ async function pushRemoteCommit(bareDir, tmpBase, files) {
     await rm(cloneDir, { recursive: true, force: true });
   }
 }
+
+// Run the CLI offline. Only its subprocesses and the checked-out desktop version are simulated.
+async function localCli(t) {
+  const base = await mkdtemp(join(tmpdir(), "hikoo-local-cli-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const pins = join(base, "pins.json"), config = join(base, "env"), mock = join(base, "commands.mjs");
+  const sha = "a".repeat(40);
+  for (const repo of ALL_PINNED_REPOS) await mkdir(join(base, repo, ".git"), { recursive: true });
+  await writeFile(pins, JSON.stringify({ schemaVersion: 1, repos: Object.fromEntries(ALL_PINNED_REPOS.map(k => [k, sha])) }));
+  await writeFile(config, Object.entries({
+    HIKOO_RELEASE_KEY_FILE: config, HIKOO_RELEASE_PUB_FILE: config, MACOS_SIGN_IDENTITY: "fixture",
+    APPLE_API_KEY: config, APPLE_API_KEY_ID: "fixture", APPLE_API_ISSUER: "fixture",
+    MACOS_CERTIFICATE_P12_FILE: config, MACOS_CERTIFICATE_PASSWORD: "fixture",
+  }).map(([key, value]) => key + "=" + value).join("\n"), { mode: 0o600 });
+  await writeFile(mock, String.raw`
+import cp from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { FAIL, SHA } = process.env;
+const read = fs.readFileSync;
+fs.readFileSync = (path, ...args) => String(path).replaceAll("\\", "/").endsWith("/desktop/package.json")
+  ? JSON.stringify({ version: "0.4.2-rc.1" }) : read(path, ...args);
+Object.defineProperty(process, "platform", { value: "darwin" });
+const log = (...items) => console.log("TRACE " + JSON.stringify(items));
+cp.execFileSync = (cmd, args) => {
+  if (cmd === "git") {
+    if (args[2] === "rev-parse") return SHA;
+    if (args[2] === "ls-remote") return SHA + "\trefs/heads/main";
+  }
+  if (cmd === "pnpm") log("pnpm", ...args);
+  if (cmd === process.execPath && args[0].endsWith("publish-release.mjs")) log("publish", args[args.indexOf("--channel") + 1]);
+  if (cmd === "security") {
+    const op = args[0];
+    if (op === "list-keychains" && args.includes("-s")) {
+      log("set", ...args.slice(args.indexOf("-s") + 1));
+      return "";
+    }
+    log(op);
+    if (op === "list-keychains") return '   "/Team Keys"\n  "/login"\n  "/Archive"\n';
+    if (op === "find-identity") {
+      if (FAIL === "SIGINT") process.emit(FAIL);
+      if (FAIL === "sign") throw Error("sign failed");
+      return "1 valid identities found";
+    }
+  }
+  return "";
+};
+syncBuiltinESMExports();
+`);
+  const cli = fileURLToPath(new URL("./local-release.mjs", import.meta.url));
+  const run = ({ args = [], FAIL = "" } = {}) => {
+    const result = spawnSync(process.execPath, ["--import", pathToFileURL(mock).href, cli, "--local-workspace", "--dry-run",
+      "--workspace", base, "--env-file", config, "--pins", pins, "--targets", "macos-x64", "--out", join(base, "out"), ...args],
+    { encoding: "utf8", env: { PATH: process.env.PATH, TMPDIR: base, HOME: base, SHA: sha, FAIL } });
+    const trace = result.stdout.split("\n").filter(s => s.startsWith("TRACE ")).map(s => JSON.parse(s.slice(6)));
+    return { ...result, trace };
+  };
+  return { base, run };
+}
+
+test("W6-28 local release publishes RCs to beta and rejects explicit stable before building", async t => {
+  const { run } = await localCli(t);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.trace.find(([op]) => op === "publish"), ["publish", "beta"]);
+  const failure = run({ args: ["--channel", "stable"] });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /Prerelease versions.*stable channel/);
+  assert.deepEqual(failure.trace, []);
+});
+
+test("W6-29 local signing preserves the complete ordered search list on success, failure and SIGINT", async t => {
+  const { base, run } = await localCli(t);
+  const original = ["set", "/Team Keys", "/login", "/Archive"];
+  for (const [FAIL, status] of [["", 0], ["sign", 1], ["SIGINT", 130]]) {
+    const { trace, stderr, status: actual } = run({ FAIL });
+    assert.equal(actual, status, stderr);
+    assert.deepEqual(trace.slice(0, 2), [["list-keychains"], ["create-keychain"]]);
+    assert.deepEqual(trace.find(([op]) => op === "set"),
+      ["set", join(base, "out", "hikoo-signing.keychain-db"), ...original.slice(1)]);
+    assert.deepEqual(trace.slice(-2), [original, ["delete-keychain"]]);
+  }
+});
 
 async function createLocalReleaseFixture(t) {
   const base = await mkdtemp(join(tmpdir(), "hikoo-local-release-"));

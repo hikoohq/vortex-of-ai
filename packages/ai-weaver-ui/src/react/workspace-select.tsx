@@ -330,6 +330,37 @@ export function filterAndSortWorkspaces(
   return { visible: matched, activeTotal, archivedTotal, archivedMatchCount };
 }
 
+/** Pure check for whether a workspace dropdown option cannot be directly selected. */
+export function isWorkspaceOptionDisabled(
+  option: Pick<WorkspaceOption, "disabled" | "archived">,
+  disallowArchivedSelection = false,
+): boolean {
+  return Boolean(option.disabled || (disallowArchivedSelection && option.archived));
+}
+
+/** Pure check for whether picking `entry` succeeds and therefore cancels any open inline quick-create card. */
+export function shouldExitQuickCreateOnWorkspacePick(
+  entry: WorkspaceOption | null | undefined,
+  disallowArchivedSelection = false,
+): boolean {
+  if (entry === undefined) return false;
+  if (entry === null) return true;
+  return !isWorkspaceOptionDisabled(entry, disallowArchivedSelection);
+}
+
+/** Pure check for whether a duplicate-path match requires explicit user unarchive consent before submitting. */
+export function requiresExplicitUnarchiveConfirmation(
+  matchedExisting: Pick<WorkspaceOption, "archived"> | undefined,
+  disallowArchivedSelection = false,
+): boolean {
+  return Boolean(disallowArchivedSelection && matchedExisting?.archived);
+}
+
+/** Pure guard ensuring a late async unarchive resolution only applies when no newer user intent superseded it. */
+export function shouldApplyUnarchiveSelection(startedSeq: number, currentSeq: number): boolean {
+  return startedSeq === currentSeq;
+}
+
 export interface WorkspaceSelectHandle {
   /** True while the inline quick-create card is currently open. */
   isCreateOpen: () => boolean;
@@ -391,6 +422,12 @@ export interface WorkspaceSelectProps {
   }) => Promise<WorkspaceInspectTargetsResult>;
   /** Optional handler to unarchive an already-registered archived workspace detected by path. */
   onUnarchiveWorkspace?: (workspaceId: string) => Promise<void>;
+  /**
+   * When true, archived workspaces cannot be selected directly from the dropdown (and cannot be
+   * silently auto-unarchived on form submit). If `onUnarchiveWorkspace` is supplied, each archived
+   * row shows an explicit "Restore & Select" action; otherwise a restore hint is shown.
+   */
+  disallowArchivedSelection?: boolean;
   /** Full workspace catalog (including filtered-out items such as already-grouped workspaces) for path collision detection. */
   allWorkspaces?: readonly WorkspaceOption[];
   /** Optional explanation when a directory matches an entry in `allWorkspaces` that is not in `options`. */
@@ -482,6 +519,7 @@ export function WorkspaceSelect({
   onCreateWorkspace,
   onInspectTargets,
   onUnarchiveWorkspace,
+  disallowArchivedSelection = false,
   allWorkspaces,
   duplicateUnavailableHint,
   actionRef,
@@ -500,6 +538,8 @@ export function WorkspaceSelect({
 
   // Inline quick-create state (inverted target-first flow)
   const [createOpen, setCreateOpen] = useState(false);
+  const [unarchivingId, setUnarchivingId] = useState<string | null>(null);
+  const selectionIntentSeqRef = useRef(0);
   const [draftTargetPaths, setDraftTargetPaths] = useState<string[]>([]);
   const [draftPendingTargetInput, setDraftPendingTargetInput] = useState("");
   const [draftTargetMode, setDraftTargetMode] = useState<WorkspaceTargetMode>("isolated-copy");
@@ -561,6 +601,10 @@ export function WorkspaceSelect({
     );
   }, [createOpen, createBusy, anchorRef]);
 
+  useEffect(() => () => {
+    selectionIntentSeqRef.current += 1;
+  }, []);
+
   const fieldLabel = label ?? tr("shared.workspace.selectLabel", "选择工作区");
   const resolvedPlaceholder = placeholder ?? emptyLabel ?? tr("shared.workspace.placeholder", "请选择工作区…");
   const resolvedEmptyLabel = emptyLabel ?? tr("shared.workspace.none", "不限工作区");
@@ -610,6 +654,9 @@ export function WorkspaceSelect({
     }
   }, [activeTag, tagBuckets]);
 
+  const isEntryDisabled = (entry: WorkspaceOption): boolean =>
+    isWorkspaceOptionDisabled(entry, disallowArchivedSelection);
+
   const openMenu = () => {
     if (disabled) return;
     if (!loading && options.length === 0 && !allowEmpty && onCreateWorkspace) {
@@ -617,14 +664,22 @@ export function WorkspaceSelect({
       return;
     }
     setStoredRecent(readRecentWorkspaceIds());
-    const idx = entries.findIndex((entry) => (entry === null ? value === "" : entry.id === value && !entry.disabled));
-    setActive(idx >= 0 ? idx : 0);
+    const idx = entries.findIndex((entry) =>
+      entry === null ? value === "" : entry.id === value && !isEntryDisabled(entry),
+    );
+    if (idx >= 0) {
+      setActive(idx);
+    } else {
+      const firstEnabled = entries.findIndex((entry) => entry === null || !isEntryDisabled(entry));
+      setActive(firstEnabled >= 0 ? firstEnabled : 0);
+    }
     setOpen(true);
     requestAnimationFrame(() => searchRef.current?.focus());
   };
 
   const openQuickCreate = (prefillPath?: string) => {
     if (disabled || !onCreateWorkspace) return;
+    selectionIntentSeqRef.current += 1;
     setOpen(false);
     setQuery("");
     setActiveTag("");
@@ -736,20 +791,47 @@ export function WorkspaceSelect({
       : null;
 
   const pick = (entry: WorkspaceOption | null | undefined) => {
-    if (entry === undefined) return;
+    if (entry === undefined || createBusy) return;
+    if (!shouldExitQuickCreateOnWorkspacePick(entry, disallowArchivedSelection)) return;
+    selectionIntentSeqRef.current += 1;
+    if (createOpen) {
+      setCreateOpen(false);
+      setCreateSubmitted(false);
+    }
     if (entry === null) {
       onChange("");
       close(true);
       return;
     }
-    if (entry.disabled) return;
     if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(entry.id));
     onChange(entry.id);
     close(true);
   };
 
+  const handleUnarchiveAndPick = async (entry: WorkspaceOption) => {
+    if (!onUnarchiveWorkspace || unarchivingId || createBusy) return;
+    const intentSeq = ++selectionIntentSeqRef.current;
+    setUnarchivingId(entry.id);
+    try {
+      await onUnarchiveWorkspace(entry.id);
+      if (!shouldApplyUnarchiveSelection(intentSeq, selectionIntentSeqRef.current)) return;
+      setCreateOpen(false);
+      setCreateSubmitted(false);
+      if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(entry.id));
+      onChange(entry.id);
+      close(true);
+    } catch (err) {
+      if (shouldApplyUnarchiveSelection(intentSeq, selectionIntentSeqRef.current)) {
+        pushCreateError(formatVortexError(err));
+      }
+    } finally {
+      setUnarchivingId((prev) => (prev === entry.id ? null : prev));
+    }
+  };
+
   const handleReuseExisting = async (): Promise<string | null> => {
     if (!matchedExisting || !matchedSelectable || createBusy) return null;
+    selectionIntentSeqRef.current += 1;
     setCreateBusy(true);
     try {
       if (matchedExisting.archived && onUnarchiveWorkspace) {
@@ -758,6 +840,7 @@ export function WorkspaceSelect({
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(matchedExisting.id));
       onChange(matchedExisting.id);
       setCreateOpen(false);
+      setCreateSubmitted(false);
       setDraftPendingTargetInput("");
       anchorRef.current?.focus();
       return matchedExisting.id;
@@ -779,6 +862,14 @@ export function WorkspaceSelect({
     }
     if (matchedExisting) {
       if (matchedSelectable) {
+        if (requiresExplicitUnarchiveConfirmation(matchedExisting, disallowArchivedSelection)) {
+          const msg = tr(
+            "shared.workspace.errArchivedConfirmRequired",
+            "该目录对应的工作区已归档，请点击上方「取消归档并选用」恢复后再提交。",
+          );
+          pushCreateError(msg);
+          return msg;
+        }
         return null;
       }
       const msg =
@@ -901,9 +992,11 @@ export function WorkspaceSelect({
         ...(effectiveStorageParentDir ? { storageParentDir: effectiveStorageParentDir } : {}),
         ...(draftTags.length ? { tags: draftTags } : {}),
       });
+      selectionIntentSeqRef.current += 1;
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(created.id));
       onChange(created.id);
       setCreateOpen(false);
+      setCreateSubmitted(false);
       setDraftPendingTargetInput("");
       anchorRef.current?.focus();
       return created.id;
@@ -926,7 +1019,9 @@ export function WorkspaceSelect({
       return null;
     }
     if (matchedExisting) {
-      if (matchedSelectable) return handleReuseExisting();
+      if (matchedSelectable && !requiresExplicitUnarchiveConfirmation(matchedExisting, disallowArchivedSelection)) {
+        return handleReuseExisting();
+      }
       validatePendingCreate();
       return null;
     }
@@ -962,7 +1057,7 @@ export function WorkspaceSelect({
     for (let i = 0; i < entries.length; i += 1) {
       next = (next + step + entries.length) % entries.length;
       const item = entries[next];
-      if (item === null || !item.disabled) return next;
+      if (item === null || !isEntryDisabled(item)) return next;
     }
     return from;
   };
@@ -1284,6 +1379,8 @@ export function WorkspaceSelect({
                     const isSelected = entry.id === value;
                     const isActive = index === activeIndex;
                     const isArchived = Boolean(entry.archived);
+                    const isArchivedBlocked = Boolean(disallowArchivedSelection && isArchived);
+                    const isRowDisabled = isEntryDisabled(entry);
                     const isRecent = !isArchived && !query.trim() && !activeTag && recentSet.has(entry.id);
                     const tags = cleanUserTags(entry);
                     const shownTags = tags.slice(0, MAX_VISIBLE_ROW_TAGS);
@@ -1313,19 +1410,24 @@ export function WorkspaceSelect({
                         key={entry.id}
                         id={`${baseId}-opt-${index}`}
                         data-opt-index={index}
+                        data-ws-id={entry.id}
                         role="option"
                         tabIndex={-1}
                         title={fullTitle}
-                        className={`sp-wsselect-option${isActive ? " is-active" : ""}${isArchived ? " is-archived" : ""}`}
+                        className={`sp-wsselect-option${isActive && !isRowDisabled ? " is-active" : ""}${isArchived ? " is-archived" : ""}${isArchivedBlocked ? " sp-wsselect-option--archived-blocked" : ""}`}
                         aria-label={
                           entry.groupName && entry.groupName !== entry.name
                             ? `${entry.name} · ${entry.groupName}`
                             : entry.name
                         }
                         aria-selected={isSelected}
-                        aria-disabled={entry.disabled || undefined}
-                        onFocus={() => setActive(index)}
-                        onPointerEnter={() => setActive(index)}
+                        aria-disabled={isRowDisabled || undefined}
+                        onFocus={() => {
+                          if (!isRowDisabled) setActive(index);
+                        }}
+                        onPointerEnter={() => {
+                          if (!isRowDisabled) setActive(index);
+                        }}
                         onClick={() => pick(entry)}
                       >
                         <div className="sp-wsselect-option-body">
@@ -1363,7 +1465,24 @@ export function WorkspaceSelect({
                           </div>
                           <div className="sp-wsselect-option-meta">{metaLine}</div>
                         </div>
-                        <span className="paper-select-check" aria-hidden="true" />
+                        {isArchivedBlocked && onUnarchiveWorkspace ? (
+                          <Button
+                            size="small"
+                            variant="default"
+                            className="sp-wsselect-unarchive-btn"
+                            data-wsselect-unarchive={entry.id}
+                            busy={unarchivingId === entry.id}
+                            disabled={Boolean(unarchivingId) || createBusy || Boolean(entry.disabled)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleUnarchiveAndPick(entry);
+                            }}
+                          >
+                            {tr("shared.workspace.unarchiveAndUse", "取消归档并选用")}
+                          </Button>
+                        ) : (
+                          <span className="paper-select-check" aria-hidden="true" />
+                        )}
                       </div>
                     );
                   })}

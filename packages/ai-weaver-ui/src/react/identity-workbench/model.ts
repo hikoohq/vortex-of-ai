@@ -825,6 +825,44 @@ export function matchHarnessNativeAssets(
   return nativeAssets.id === harnessId ? nativeAssets : null;
 }
 
+/**
+ * Resolves a `(model, reasoningEffort)` pair selection on a derived identity draft:
+ * - Explicit effort choices (including choosing "Follow default" / clearing effort -> `""`)
+ *   are always respected verbatim with zero silent clamping from the previous effort.
+ * - Automatic model-only switches preserve the existing nearest-supported effort migration rule.
+ */
+export function resolveDerivedModelEffortPair(params: {
+  prevModel: string;
+  prevEffort: string;
+  nextModel: string;
+  nextEffort: string;
+  effortSource?: "explicit" | "auto";
+  supportedEfforts?: readonly string[];
+  clampEffort: (requested: string, model: string) => string;
+}): { model: string; reasoningEffort: string } {
+  const trimmedNext = params.nextEffort.trim();
+  if (trimmedNext) {
+    return {
+      model: params.nextModel,
+      reasoningEffort: params.clampEffort(trimmedNext, params.nextModel),
+    };
+  }
+  if (params.effortSource === "explicit") {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  if (params.nextModel === params.prevModel || !params.prevEffort.trim()) {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  const prevClamp = clampReasoningEffort(params.prevEffort, params.supportedEfforts);
+  if (prevClamp.reason === "unsupported-empty") {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  return {
+    model: params.nextModel,
+    reasoningEffort: prevClamp.value ?? "",
+  };
+}
+
 /** Builds the complete identity document combining basic + tools/prompt fields for single-RPC `identities.save`. */
 export function buildIdentityFullDocument(
   draft: IdentityDraft,

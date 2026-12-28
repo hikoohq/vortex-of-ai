@@ -9,7 +9,7 @@ export const CASCADING_MODEL_MESSAGES: MessageBundle = {
   "shared.cmodel.searchAria": { "zh-CN": "搜索模型", en: "Search models" },
   "shared.cmodel.clearSearch": { "zh-CN": "清除搜索", en: "Clear search" },
   "shared.cmodel.noMatches": { "zh-CN": "未找到匹配的预设模型", en: "No matching preset models" },
-  "shared.cmodel.useCustom": { "zh-CN": "使用自定义模型 ID：", en: "Use custom model ID:" },
+  "shared.cmodel.useCustom": { "zh-CN": "使用自定义模型 ID：", en: "Use custom model ID: " },
   "shared.cmodel.customHint": { "zh-CN": "回车或点击直接应用自定义 ID", en: "Press Enter or click to apply custom ID" },
   "shared.cmodel.applyCustom": { "zh-CN": "应用", en: "Apply" },
   "shared.cmodel.clear": { "zh-CN": "清空", en: "Clear" },

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
@@ -15,6 +15,7 @@ import { tr } from "../i18n.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { extractVortexErrorCode, formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
@@ -350,6 +351,7 @@ export function NotificationCenterPanel({
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [quickRestartOpen, setQuickRestartOpen] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
   const setGlobalError = useCallback(
     (msg: string) => {
       if (msg) toast.push({ tone: "error", text: msg });
@@ -448,19 +450,33 @@ export function NotificationCenterPanel({
   });
 
   useEffect(() => {
+    if (!visible) setConfirmKey(null);
+  }, [visible]);
+
+  // Register inline restart confirmation Escape cancellation ahead of outer overlay close
+  // (`useOverlayFocusAndEscape` uses `ESCAPE_PRIORITY_POPOVER` in capture phase via `dialogStack`).
+  useLayoutEffect(() => {
+    if (!visible || !confirmKey) return;
+    return dialogStack.registerEscapeInterceptor(
+      () => panelRef.current,
+      () => {
+        setConfirmKey(null);
+        return true;
+      },
+      ESCAPE_PRIORITY_POPOVER + 1,
+    );
+  }, [visible, confirmKey]);
+
+  useEffect(() => {
     if (!visible || !onClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
-      if (confirmKey) {
-        setConfirmKey(null);
-        return;
-      }
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, onClose, confirmKey]);
+  }, [visible, onClose]);
 
   const activeItems = useMemo(
     () => snapshot.items.filter((item) => !item.dismissed),
@@ -624,6 +640,7 @@ export function NotificationCenterPanel({
 
   return (
     <section
+      ref={panelRef}
       className="sp-nc-root"
       role="dialog"
       aria-label={tr("shared.notifications.title", "消息中心")}

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const windowsBinary = fileURLToPath(new URL("../dist/hikoo-pty-helper.exe", import.meta.url));
+const unixBinary = fileURLToPath(new URL("../dist/hikoo-pty-helper", import.meta.url));
 const script = fileURLToPath(import.meta.url);
 const run = promisify(execFile);
 
@@ -25,6 +26,26 @@ export function resolveWindowsPtyHelperArtifact(supplied, required = false) {
     } finally { closeSync(file); }
   }
   throw new Error(`Invalid Windows PTY helper PE file: ${artifact}`);
+}
+
+export function resolveLinuxPtyHelperArtifact(supplied, required = false, arch = "x64") {
+  const native = process.platform === "linux" && process.arch === arch;
+  const artifact = supplied ? resolve(supplied) : native && unixBinary;
+  if (!artifact || !existsSync(artifact)) {
+    if (supplied || required) throw new Error(`Missing Linux PTY helper for ${arch}. Supply HIKOO_LINUX_PTY_HELPER.`);
+    return;
+  }
+  if (statSync(artifact).isFile()) {
+    if (arch !== "x64") return artifact;
+    const file = openSync(artifact, "r");
+    try {
+      const header = Buffer.alloc(20);
+      // ELF64, little-endian, EM_X86_64.
+      if (readSync(file, header, 0, header.length, 0) === header.length && header.readUInt32BE(0) === 0x7f454c46 &&
+          header[4] === 2 && header[5] === 1 && header.readUInt16LE(18) === 62) return artifact;
+    } finally { closeSync(file); }
+  }
+  throw new Error(`Invalid Linux PTY helper ELF file for ${arch}: ${artifact}`);
 }
 
 async function validMacCache(binary, universal) {
@@ -47,7 +68,7 @@ export async function buildPtyHelper({ force = false } = {}) {
   const windows = process.platform === "win32";
   if (!linux && !darwin && !windows) throw new Error("PTY helper requires macOS, Linux or Windows.");
   const source = fileURLToPath(new URL(windows ? "../native/hikoo-pty-helper.cs" : "../native/hikoo-pty-helper.c", import.meta.url));
-  const binary = windows ? windowsBinary : fileURLToPath(new URL("../dist/hikoo-pty-helper", import.meta.url));
+  const binary = windows ? windowsBinary : unixBinary;
   const darwinDefault = darwin && !process.env.CC && !process.env.SDKROOT;
   const signIdentity = process.env.MACOS_SIGN_IDENTITY?.trim() || "-";
   const releaseSigning = darwin && signIdentity !== "-";

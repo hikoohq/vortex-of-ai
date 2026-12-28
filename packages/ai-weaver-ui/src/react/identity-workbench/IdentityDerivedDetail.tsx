@@ -105,6 +105,7 @@ import {
   isIdentityUserTagsDirty,
   readIdentityMarketCategories,
   resolveDerivedCoreSpecs,
+  resolveDerivedModelEffortPair,
   resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
   type CrossGatewayFillSuggestion,
@@ -2107,31 +2108,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }
           effortValue={draft.reasoningEffort}
           onEffortChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
-          onPairChange={(model, reasoningEffort) =>
-            onDraftChange((prev) => {
-              const trimmedNext = reasoningEffort.trim();
-              if (trimmedNext) {
-                return { ...prev, model, reasoningEffort: clampDraftEffortForModel(trimmedNext, model) };
-              }
-              if (model === prev.model || !prev.reasoningEffort.trim()) {
-                return { ...prev, model, reasoningEffort: "" };
-              }
-              const supported = supportedEffortsFor(model);
-              const prevClamp = clampReasoningEffort(prev.reasoningEffort, supported);
-              if (prevClamp.reason === "exact") {
-                return { ...prev, model, reasoningEffort: "" };
-              }
-              return {
-                ...prev,
-                model,
-                reasoningEffort:
-                  prevClamp.reason === "unsupported-empty"
-                    ? ""
-                    : prevClamp.clamped && prevClamp.value
-                      ? prevClamp.value
-                      : "",
-              };
-            })
+          onPairChange={(model, reasoningEffort, meta) =>
+            onDraftChange((prev) => ({
+              ...prev,
+              ...resolveDerivedModelEffortPair({
+                prevModel: prev.model,
+                prevEffort: prev.reasoningEffort,
+                nextModel: model,
+                nextEffort: reasoningEffort,
+                effortSource: meta?.effortSource,
+                supportedEfforts: supportedEffortsFor(model),
+                clampEffort: clampDraftEffortForModel,
+              }),
+            }))
           }
           effortInheritLabel={
             inheritedBaseEffort
