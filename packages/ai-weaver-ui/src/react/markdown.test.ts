@@ -7,6 +7,7 @@ import {
   sanitizeExternalUrl,
   type FileLinkTarget,
 } from "../markdown.js";
+import { scanBareFileUrl, unescapeLinkDestination } from "../markdown-inline.js";
 
 interface FakeMdEl {
   tag: string;
@@ -171,5 +172,44 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
       );
       assert.equal(elems.some((el) => el.tag === "img"), false);
     });
+  });
+
+  it("W8-18: preserves paired parentheses in bare file:// links, leaves outer punctuation in prose, and unescapes Markdown destinations", () => {
+    // Core capture: paired ASCII, full-width, nested, and trailing parens stay in file path; outer prose parens & punctuation stay outside
+    assert.equal(scanBareFileUrl("file:///movies/clip(1).mp4", 0), "file:///movies/clip(1).mp4");
+    assert.equal(scanBareFileUrl("file:///movies/视频（1）.mp4", 0), "file:///movies/视频（1）.mp4");
+    assert.equal(scanBareFileUrl("file:///movies/clip(a(1)).mp4", 0), "file:///movies/clip(a(1)).mp4");
+    assert.equal(scanBareFileUrl("file:///movies/clip(1)", 0), "file:///movies/clip(1)");
+    assert.equal(scanBareFileUrl("file:///movies/clip(1,2).mp4", 0), "file:///movies/clip(1,2).mp4");
+    assert.equal(scanBareFileUrl("file:///movies/视频（上，终版）.mp4", 0), "file:///movies/视频（上，终版）.mp4");
+    const wrappedComma = "见 file:///movies/clip(1,2).mp4，下一段";
+    const commaMatch = scanBareFileUrl(wrappedComma, wrappedComma.indexOf("file://"));
+    assert.equal(commaMatch, "file:///movies/clip(1,2).mp4");
+    assert.equal(wrappedComma.slice(wrappedComma.indexOf("file://") + commaMatch!.length), "，下一段");
+    const wrappedAscii = "(见 file:///movies/clip(1).mp4).";
+    const asciiMatch = scanBareFileUrl(wrappedAscii, wrappedAscii.indexOf("file://"));
+    assert.equal(asciiMatch, "file:///movies/clip(1).mp4");
+    assert.equal(wrappedAscii.slice(wrappedAscii.indexOf("file://") + asciiMatch!.length), ").");
+    const wrappedFull = "（见 file:///movies/视频（1）.mp4。）";
+    const fullMatch = scanBareFileUrl(wrappedFull, wrappedFull.indexOf("file://"));
+    assert.equal(fullMatch, "file:///movies/视频（1）.mp4");
+    assert.equal(wrappedFull.slice(wrappedFull.indexOf("file://") + fullMatch!.length), "。）");
+
+    // Boundary 1: Markdown escaped parens resolve identically to unescaped and percent-encoded URLs (FileLinkTarget path/#hash intact)
+    const escaped = parseFileLink(unescapeLinkDestination("file:///movies/my%20clip%20\\(1\\).mp4#t=5"));
+    const encoded = parseFileLink("file:///movies/my%20clip%20%281%29.mp4#t=5");
+    assert.deepEqual(escaped, { path: "/movies/my clip (1).mp4#t=5", label: "my clip (1).mp4#t=5" });
+    assert.deepEqual(escaped, encoded);
+    assert.deepEqual(parseFileLink(unescapeLinkDestination("file:///movies/clip\\(a\\(1\\)\\).mp4")), {
+      path: "/movies/clip(a(1)).mp4",
+      label: "clip(a(1)).mp4",
+    });
+
+    // Boundary 2: unsafe escaped schemes stay blocked while regular HTTPS URLs unescape cleanly
+    assert.equal(sanitizeExternalUrl(unescapeLinkDestination("javascript:alert\\(1\\)")), null);
+    assert.equal(
+      sanitizeExternalUrl(unescapeLinkDestination("https://en.wikipedia.org/wiki/Foo_\\(bar\\)")),
+      "https://en.wikipedia.org/wiki/Foo_(bar)",
+    );
   });
 });

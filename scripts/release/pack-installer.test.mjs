@@ -345,6 +345,7 @@ test("NSIS uses Hikoo family install/Start Menu paths, migrates verified legacy 
   const legacyDeleteIdx = source.indexOf('RMDir /r "${LEGACY_DIR}\\app"');
   assert.ok(readOldIdx > 0 && writeNewIdx > readOldIdx, "must read old UninstallString before overwriting");
   assert.ok(legacyGuardIdx > writeNewIdx && legacyDeleteIdx > legacyGuardIdx, "legacy cleanup must be guarded by exact legacy UninstallString match");
+  assert.match(source.slice(legacyGuardIdx, legacyDeleteIdx), /-Migrate .*\n[\s\S]*Goto skip_legacy_cleanup/, "W8-37");
   assert.match(source, /StrCmp "\$INSTDIR" "\$\{LEGACY_DIR\}" skip_legacy_cleanup 0/);
   assert.match(source, /Delete "\$\{LEGACY_UNINSTALLER\}"/);
   assert.match(source, /Delete "\$\{LEGACY_SHORTCUT\}"/);
@@ -642,6 +643,32 @@ test("Debian packages and AppImage staging use /opt/hikoo/<slug> and distinct pe
   }
   t.diagnostic(hasDpkg ? "dpkg-deb -f/-c verified all six packages" : "dpkg-deb unavailable, verified all six package staging trees");
 });
+
+test("W8-37 Linux rewrites both owned autostart paths before removing the flat install", {
+  skip: process.platform === "win32" && "Requires POSIX sh.",
+}, async t => {
+  const root = await tempFixture(t);
+  const data = join(root, "data home"), old = join(data, "com.hikoohq.desktop"), current = join(data, "hikoo", "hikoo");
+  const entry = "resources/app.asar.unpacked/node_modules/@hikoo-core/ai-throne-runtime/dist/service-entry.mjs";
+  const unit = join(root, "systemd/user/com.hikoohq.throne.123456789abc.service");
+  const service = dir => '[Service]\nExecStart="' + dir + '/app/Hikoo" "' + dir + '/app/' + entry +
+    '" "--throne-service" "--hikoo-home" "' + root + '"\n';
+  await mkdir(dirname(unit), { recursive: true });
+  await mkdir(join(old, "app"), { recursive: true });
+  await mkdir(join(root, "app", dirname(entry)), { recursive: true });
+  await copyFile(linuxScript, join(root, "install.sh"));
+  await writeFile(join(old, "install.sh"), "");
+  for (const dir of [old, root]) await writeFile(join(dir, "app/Hikoo"), "", { mode: 0o755 });
+  await writeFile(join(root, "app", entry), "");
+  await writeFile(unit, service(old));
+  for (const command of ["systemctl", "xdg-mime"]) await writeFile(join(root, command), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  run("/bin/sh", [join(root, "install.sh")], {
+    env: { HOME: root, XDG_DATA_HOME: data, XDG_CONFIG_HOME: root, PATH: root + ":" + process.env.PATH },
+  });
+  assert.equal(await readFile(unit, "utf8"), service(current));
+  assert.equal(existsSync(join(old, "app/Hikoo")), false);
+});
+
 test("Linux uninstall stops and removes only systemd units owned by the installation, including without a user bus", {
   skip: process.platform === "win32",
 }, async t => {
@@ -686,6 +713,7 @@ test("NSIS stops the exact current and legacy executables before copying and rem
     .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n");
   assert.match(contents, /schtasks\.exe/);
   assert.match(contents, /\/Query \/TN \$name \/XML/);
+  assert.match(contents, /\.Command = \$Target[\s\S]*\.Arguments = .*\$entry[\s\S]*\/Create .*\/XML/);
   assert.match(contents, /\$owned -notcontains \$command[\s\S]*\/End \/TN \$name/);
   assert.match(contents, /\$Uninstall -and .*LogonTrigger[\s\S]*\/Delete \/TN \$name \/F/);
   assert.match(contents, /\[IO\.Path\]::GetFullPath/);

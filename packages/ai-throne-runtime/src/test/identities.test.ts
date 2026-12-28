@@ -175,6 +175,9 @@ test("inline identity tools require an official provider and refresh catalog sec
     { callerKind: "ui", callerId, expectedPluginVersion: "1.0.0", windowKind: "embedded" });
   const currentCatalog = await catalog();
   assert.equal(currentCatalog.toolingConfigAvailable, true);
+  const limited = await shell.call("vortex.core", "identities.catalog", {},
+    { callerKind: "ui", callerId: harness, expectedPluginVersion: "1.0.0", windowKind: "standalone" }) as IdentitiesCatalogResult;
+  assert.equal(limited.toolingConfigAvailable, false, "W8-13 a standalone harness-only window cannot configure tools");
   assert.equal(currentCatalog.tools.find(row => row.id === id)?.missingSecretCount, 1);
   assert.deepEqual(await fromUi(path, "identities.tool.get", tool), { ...tool, name: save.name });
   assert.deepEqual(await fromUi(hand, "identities.tool.get", tool), { ...tool, name: save.name });

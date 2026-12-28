@@ -332,6 +332,11 @@ test("only a real recovery replaces a quota warning with one reset notice", asyn
   await store.quota(recovered);
   await store.quota(recovered);
   assert.deepEqual((await list()).items.map(row => row.quota?.state), ["reset"]);
+
+  await store.quota({ ...snapshot, scopeId: "mm", windows: [
+    { key: "text-5h", group: "text", usedPercent: 90 }, { key: "video-7d", group: "video", usedPercent: 100 },
+  ] });
+  assert.deepEqual((await list()).items.filter(row => row.quota?.scopeId === "mm").map(row => row.quota?.windowKey), ["text-5h"], "W8-05");
 });
 
 test("quota alerts and recovery expose the provider window label", async t => {

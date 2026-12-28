@@ -55,7 +55,7 @@ UninstPage instfiles
   ${If} ${Errors}
     Abort "无法准备 ${APP_NAME} 安装程序的退出检查。"
   ${EndIf}
-  FileWrite $2 `param([string]$$Target, [string]$$Legacy, [switch]$$Uninstall)$\r$\n`
+  FileWrite $2 `param([string]$$Target, [string]$$Legacy, [switch]$$Uninstall, [switch]$$Migrate)$\r$\n`
   FileWrite $2 `function Get-FullExecutablePath([string]$$File) {$\r$\n`
   FileWrite $2 `  if ([string]::IsNullOrWhiteSpace($$File)) { return }$\r$\n`
   FileWrite $2 `  $$path = $$File.Trim().Trim('"')$\r$\n`
@@ -70,24 +70,44 @@ UninstPage instfiles
   FileWrite $2 `if (!$$Uninstall -and !($$owned | Where-Object { Test-Path -LiteralPath $$_ -PathType Leaf })) { exit 0 }$\r$\n`
   FileWrite $2 `$$schtasks = Join-Path $$env:SystemRoot 'System32\schtasks.exe'$\r$\n`
   FileWrite $2 `$$tasks = @()$\r$\n`
-  FileWrite $2 `try { $$tasks = @(& $$schtasks /Query /FO CSV /NH 2>$$null) } catch {}$\r$\n`
+  FileWrite $2 `try {$\r$\n`
+  FileWrite $2 `  $$tasks = @(& $$schtasks /Query /FO CSV /NH 2>$$null)$\r$\n`
+  FileWrite $2 `  if ($$Migrate -and $$LASTEXITCODE -ne 0) { exit 1 }$\r$\n`
+  FileWrite $2 `} catch { if ($$Migrate) { exit 1 } }$\r$\n`
   FileWrite $2 `foreach ($$line in $$tasks) {$\r$\n`
   FileWrite $2 `  if ($$line -notmatch '^\s*"(\\com\.hikoohq\.throne\.[^"\\]+)",') { continue }$\r$\n`
   FileWrite $2 `  $$name = $$Matches[1]$\r$\n`
   FileWrite $2 `  try {$\r$\n`
   FileWrite $2 `    $$raw = & $$schtasks /Query /TN $$name /XML 2>$$null$\r$\n`
-  FileWrite $2 `    if ($$LASTEXITCODE -ne 0) { continue }$\r$\n`
+  FileWrite $2 `    if ($$LASTEXITCODE -ne 0) { if ($$Migrate) { exit 1 }; continue }$\r$\n`
   FileWrite $2 `    $$task = [xml]($$raw -join [Environment]::NewLine)$\r$\n`
   FileWrite $2 `    $$actions = $$task.SelectNodes("//*[local-name()='Actions']/*")$\r$\n`
   FileWrite $2 `    if ($$actions.Count -ne 1 -or $$actions[0].LocalName -ne 'Exec') { continue }$\r$\n`
   FileWrite $2 `    $$command = Get-FullExecutablePath ([Environment]::ExpandEnvironmentVariables([string]$$actions[0].Command))$\r$\n`
   FileWrite $2 `    if ($$owned -notcontains $$command) { continue }$\r$\n`
+  FileWrite $2 `    if ($$Migrate) {$\r$\n`
+  FileWrite $2 `      if ($$command -ne $$Legacy -or !$$task.SelectSingleNode("//*[local-name()='Triggers']/*[local-name()='LogonTrigger']")) { continue }$\r$\n`
+  FileWrite $2 `      $$action = $$actions[0]$\r$\n`
+  FileWrite $2 `      $$arguments = [string]$$action.Arguments$\r$\n`
+  FileWrite $2 `      if ($$arguments -notmatch '^"([^"]+)(\\resources\\[^\\"]+\\node_modules\\@hikoo-core\\ai-throne-runtime\\dist\\service-entry\.mjs)(" "--throne-service" "--hikoo-home" .+)$$') { continue }$\r$\n`
+  FileWrite $2 `      if ($$Matches[1] -ne [IO.Path]::GetDirectoryName($$Legacy)) { continue }$\r$\n`
+  FileWrite $2 `      $$entry = [IO.Path]::GetDirectoryName($$Target) + $$Matches[2]$\r$\n`
+  FileWrite $2 `      if (!(Test-Path -LiteralPath $$entry -PathType Leaf)) { exit 1 }$\r$\n`
+  FileWrite $2 `      $$action.Command = $$Target$\r$\n`
+  FileWrite $2 `      $$action.Arguments = '"' + $$entry + $$Matches[3]$\r$\n`
+  FileWrite $2 `      $$file = Join-Path $$PSScriptRoot 'hikoo-task.xml'$\r$\n`
+  FileWrite $2 `      $$task.Save($$file)$\r$\n`
+  FileWrite $2 `      & $$schtasks /Create /TN $$name /XML $$file /F | Out-Null$\r$\n`
+  FileWrite $2 `      if ($$LASTEXITCODE -ne 0) { exit 1 }$\r$\n`
+  FileWrite $2 `      continue$\r$\n`
+  FileWrite $2 `    }$\r$\n`
   FileWrite $2 `    & $$schtasks /End /TN $$name 2>$$null | Out-Null$\r$\n`
   FileWrite $2 `    if ($$Uninstall -and $$task.SelectSingleNode("//*[local-name()='Triggers']/*[local-name()='LogonTrigger']")) {$\r$\n`
   FileWrite $2 `      & $$schtasks /Delete /TN $$name /F 2>$$null | Out-Null$\r$\n`
   FileWrite $2 `    }$\r$\n`
-  FileWrite $2 `  } catch {}$\r$\n`
+  FileWrite $2 `  } catch { if ($$Migrate) { exit 1 } }$\r$\n`
   FileWrite $2 `}$\r$\n`
+  FileWrite $2 `if ($$Migrate) { exit 0 }$\r$\n`
   FileWrite $2 `$$items = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($$Target)) -ErrorAction SilentlyContinue | ForEach-Object {$\r$\n`
   FileWrite $2 `  $$path = Get-FullExecutablePath $$_.Path$\r$\n`
   FileWrite $2 `  if ($$owned -contains $$path) { @{ Process = $$_; Path = $$path } }$\r$\n`
@@ -122,11 +142,11 @@ UninstPage instfiles
   ${If} ${Errors}
     Abort "无法准备 ${APP_NAME} 安装程序的退出检查。"
   ${EndIf}
-  StrCpy $2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  StrCpy $3 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-    StrCpy $2 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy $3 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  nsExec::ExecToLog /TIMEOUT=30000 '"$2" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\hikoo-stop.ps1" -Target "${target}" ${extra}'
+  nsExec::ExecToLog /TIMEOUT=30000 '"$3" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\hikoo-stop.ps1" -Target "${target}" ${extra}'
   Pop $2
   ${If} $2 != "0"
     Abort "无法退出 ${APP_NAME}。请在系统托盘选择「退出 Hikoo 与后台服务」后重试。"
@@ -165,6 +185,12 @@ install_files_ok:
   ; Migrate verified legacy flat install (Programs\<AppName>) without ever recursively deleting the Hikoo family parent.
   StrCmp $1 '"${LEGACY_UNINSTALLER}"' 0 skip_legacy_cleanup
   StrCmp "$INSTDIR" "${LEGACY_DIR}" skip_legacy_cleanup 0
+  nsExec::ExecToLog /TIMEOUT=30000 '"$3" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\hikoo-stop.ps1" -Migrate -Target "${EXE}" -Legacy "${LEGACY_DIR}\app\${APP_EXE}"'
+  Pop $2
+  ${If} $2 != "0"
+    DetailPrint "自启任务迁移失败，已保留旧版程序。"
+    Goto skip_legacy_cleanup
+  ${EndIf}
   ClearErrors
   RMDir /r "${LEGACY_DIR}\app"
   Delete "${LEGACY_UNINSTALLER}"

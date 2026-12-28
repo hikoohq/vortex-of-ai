@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  classifyQuotaState, quotaAlertLevel, quotaAlertRemainingPercent, quotaScopeKey, SHELL_BOOKMARK_PAGE_IDS,
+  classifyQuotaState, effectiveQuotaWindows, quotaAlertLevel, quotaAlertRemainingPercent, quotaScopeKey, SHELL_BOOKMARK_PAGE_IDS,
   type DesktopRestartTarget, type HostMcpStaleStatus, type NotificationAction, type NotificationCenterItem,
   type NotificationCenterSnapshot, type NotificationUpsertInput, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -234,7 +234,8 @@ export class Notifications {
     if ((this.checkedQuota.get(scopeKey) ?? "") > snapshot.checkedAt) return false;
     this.checkedQuota.set(scopeKey, snapshot.checkedAt);
     const prefix = "quota:" + scopeKey + ":";
-    const windows = new Map((snapshot.windows ?? []).map(window => [window.key,
+    const relevant = scope === "gateway" ? effectiveQuotaWindows(snapshot.windows) : snapshot.windows ?? [];
+    const windows = new Map(relevant.map(window => [window.key,
       { window, state: classifyQuotaState({ windows: [window] }) }]));
     const { remaining, limit, unit, resetsAt } = snapshot;
     const balance = windows.get("balance")?.window ?? { key: "balance", remaining, limit, unit, resetsAt };
