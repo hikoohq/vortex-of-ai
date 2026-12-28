@@ -8,7 +8,7 @@ import {
   type HarnessAdapter, type HarnessSubscriptionProfile,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, isProviderGateway, readResource, type Gateway } from "@hikoo-core/ai-scroll-spec";
-import { openExternalBrowser, planBrowser } from "./launchers.js";
+import { openExternalBrowser, planBrowser, type BrowserOpenMonitor } from "./launchers.js";
 import { isLoopbackHost, oauthRequest, oauthUrl } from "./oauth-http.js";
 import type { SecretVault } from "./vault.js";
 
@@ -51,7 +51,7 @@ interface Options {
   vault: SecretVault;
   adapterFor(targetId: string): HarnessAdapter | undefined | Promise<HarnessAdapter | undefined>;
   emit?(event: { gatewayId: string; state: GatewayAuthState; reason?: string }): void;
-  openBrowser?(url: string, gatewayId: string): Promise<boolean>;
+  openBrowser?(url: string, gatewayId: string, monitor: BrowserOpenMonitor): Promise<boolean>;
 }
 
 const nonempty = (value: unknown) => typeof value === "string" && value.trim() ? value : undefined;
@@ -90,14 +90,17 @@ function post(url: string, form: Record<string, string>, proxy: unknown, allowLo
   });
 }
 
-async function openSubscriptionBrowser(home: string, url: string, gatewayId: string) {
+async function openSubscriptionBrowser(home: string, url: string, gatewayId: string, monitor: BrowserOpenMonitor) {
   if (process.platform === "darwin") {
     const profileId = "gateway-" + gatewayId;
     const plan = await planBrowser(home, profileId.length <= 64 ? profileId :
       "gateway-" + createHash("sha256").update(gatewayId).digest("hex").slice(0, 56)).catch(() => undefined);
     if (plan?.isolated && (await openExternalBrowser(url, { args: plan.args })).code === 0) return true;
   }
-  if ((await openExternalBrowser(url)).code !== 0) throw unavailable("Could not open the subscription browser.");
+  if ((await openExternalBrowser(url, { monitor })).code !== 0) {
+    monitor.onFailure();
+    throw unavailable("Could not open the subscription browser.");
+  }
   return false;
 }
 
@@ -250,8 +253,11 @@ export class GatewayAuthManager {
         ...(profile.resource ? { resource: profile.resource } : {}),
       })) authorize.searchParams.set(key, value);
       signal.throwIfAborted();
-      const isolated = await (this.options.openBrowser ?? ((url, id) => openSubscriptionBrowser(this.options.home, url, id)))(
-        authorize.href, gatewayId);
+      const monitor = { signal, onFailure: () => {
+        if (!flow.exchanging && this.finish(gatewayId, flow)) this.notify(gatewayId, tokenState(this.record(gatewayId)), "LOGIN_FAILED");
+      } };
+      const isolated = this.options.openBrowser ? await this.options.openBrowser(authorize.href, gatewayId, monitor)
+        : await openSubscriptionBrowser(this.options.home, authorize.href, gatewayId, monitor);
       return { flowId: flow.flowId, ...(!isolated ? { warnings: [{ code: "BROWSER_NOT_ISOLATED" }] } : {}) };
     } catch (error) {
       this.finish(gatewayId, flow);

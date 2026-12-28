@@ -49,7 +49,12 @@ test("gateway OAuth uses the saved subscription, rotates Vault tokens and revoke
   issuer = await listenLoopback(t, oidc);
   const proxy = { mode: "default", url: issuer, auth: { username: "proxy-user", password: "proxy-password" } };
   const official: RpcCallContext = { callerKind: "plugin", callerId: "hikoo.gate-of-ai" };
-  const auth = { openBrowser: async (url: string) => { authorization.push(new URL(url)); return true; }, emit: (event: unknown) => events.push(event) };
+  let openerFailed!: () => void;
+  const auth = { openBrowser: async (url: string, _id: string, monitor: { onFailure(): void }) => {
+    openerFailed = monitor.onFailure;
+    authorization.push(new URL(url));
+    return true;
+  }, emit: (event: unknown) => events.push(event) };
   const { home, vault, core, adapter } = await setupSessions(t, { pluginId: official.callerId, auth });
   const baseUrl = issuer + "/v1", gatewayId = "subscription", dynamicClientId = "dynamic_agent_client", clientId = "oaiapp_fixture";
   const profile: HarnessSubscriptionProfile = { issuer, baseUrl: baseUrl + "/", protocols: ["openai-responses"],
@@ -81,12 +86,15 @@ test("gateway OAuth uses the saved subscription, rotates Vault tokens and revoke
       await assert.rejects(core(method, { gatewayId, providerId: official.callerId }, caller), { code: "FORBIDDEN" });
   const direct = await start({ mode: "direct" });
   assert.deepEqual([tunnels, (await status()).pendingFlow?.flowId], [0, direct.flowId]);
+  const firstOpenerFailed = openerFailed;
   await assert.rejects(start(), { code: "BUSY" });
   assert.equal(await callback(clientId, undefined, "invalid.example"), 403);
   assert.equal(await callback(clientId, "bad-state"), 400);
   assert.equal(await callback(dynamicClientId), 400);
   assert.deepEqual([vault.oauthHas("gateway", gatewayId), exchanges.length], [false, 0]);
   await start();
+  firstOpenerFailed();
+  assert.ok((await status()).pendingFlow);
   const query = authorization.at(-1)!.searchParams;
   assert.deepEqual(["client_id", "agent_name_hint", "resource", "code_challenge_method"].map(key => query.get(key)),
     [dynamicClientId, profile.clientName, baseUrl, "S256"]);

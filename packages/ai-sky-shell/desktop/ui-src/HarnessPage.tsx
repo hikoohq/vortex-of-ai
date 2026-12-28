@@ -62,7 +62,7 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
           onInstalled={async result => {
           const release = result.target.pluginRelease;
           const inventory = await bridge?.invoke<PluginInventory>("throne.plugins.inventory");
-          const installed = inventory?.plugins.find(p => p.id === release?.pluginId);
+          const installed = inventory?.plugins.find(p => p.id === release?.pluginId && p.source !== "available");
           if (!release || !installed || installed.activeVersion !== release.version || installed.activeTarget !== release.target ||
             installed.activeSha256 !== release.archiveSha256) {
             throw new Error(tr("sky.harness.adapterReceiptMismatch", "宿主活动适配器与采用回执不符。"));

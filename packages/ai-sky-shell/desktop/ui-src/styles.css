@@ -230,6 +230,26 @@ body {
 }
 .hikoo-embed-placeholder { display: grid; place-items: center; width: 100%; height: 100%; padding: 2rem; }
 .hikoo-embed-placeholder-inner { width: min(26rem, 100%); display: grid; gap: 12px; }
+.sky-market-recovery-confirm {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--sp-tone-waiting) 44%, var(--sp-line));
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-ink);
+}
+.sky-market-recovery-confirm-text {
+  margin: 0;
+  font-size: var(--sp-text-body-small, 0.875rem);
+  line-height: 1.5;
+}
+.sky-market-recovery-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
 
 /* Collector's Codex Catalog Page (scoped on class so page-turn clones keep all tokens) */
 #panel-catalog {

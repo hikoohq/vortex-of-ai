@@ -4,7 +4,7 @@ import { ThroneClient } from "./client.js";
 
 const usage = `Usage: hikoo [status|start|quit]
        hikoo trust <id> <public-key-file>
-       hikoo install <source> <signature-file> [--allow-adapter]
+       hikoo install <source> <signature-file>
        hikoo rollback <id> <version> [target]
        hikoo call <plugin-id> <method>  (JSON on stdin)`;
 const argv = process.argv.slice(2);
@@ -13,8 +13,6 @@ if (argv.includes("-h") || argv.includes("--help")) {
   process.exit(0);
 }
 const [command = "status", ...args] = argv;
-const allowAdapter = command === "install" && args.at(-1) === "--allow-adapter";
-if (allowAdapter) args.pop();
 const valid = (["status", "start", "quit"].includes(command) && args.length === 0)
   || (["trust", "install", "call"].includes(command) && args.length === 2)
   || (command === "rollback" && (args.length === 2 || args.length === 3));
@@ -36,7 +34,6 @@ try {
     result = await client.request("plugins.install", {
       source: arg,
       signature: JSON.parse(await readFile(rest[0], "utf8")),
-      allowAdapter,
     });
   else if (command === "trust")
     result = await client.request("plugins.trust", { id: arg, publicKey: await readFile(rest[0], "utf8") });

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { supportsEmbeddedTerminal, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { theme, tr } from "@hikoo-core/ai-weaver-ui";
 import {
@@ -13,10 +13,13 @@ import type { TerminalDockSummary } from "./TerminalDock.js";
 import {
   fullPageTitle,
   isSlotInstalled,
+  resolveMarketRecoveryPlan,
   slotDescription,
   slotForPageId,
   slotTitle,
   toolForSlot,
+  type MarketRecoveryPlan,
+  type PluginInventoryItem,
   type ShellBookmarkSlot,
   type ToolEntry,
 } from "./types.js";
@@ -386,8 +389,12 @@ export function EmbeddedPlaceholder({
   hasViews,
   catalogLoading = false,
   loadError,
+  marketPlugin,
+  availableBundled = false,
   onOpenTool,
   onOpenPlugins,
+  onInstallBundled,
+  installingBundled = false,
   onRecoverMarket,
   recoveringMarket = false,
   onRetry,
@@ -397,16 +404,97 @@ export function EmbeddedPlaceholder({
   hasViews: boolean;
   catalogLoading?: boolean;
   loadError?: string;
+  marketPlugin?: PluginInventoryItem;
+  availableBundled?: boolean;
   onOpenTool: (targetId: string) => void;
   onOpenPlugins: () => void;
-  onRecoverMarket?: () => void;
+  onInstallBundled?: () => void;
+  installingBundled?: boolean;
+  onRecoverMarket?: (plan: MarketRecoveryPlan) => void;
   recoveringMarket?: boolean;
   onRetry?: () => void;
 }) {
   useUiLocale();
+  const [confirmingRecovery, setConfirmingRecovery] = useState(false);
   const title = slotTitle(slot);
   const desc = slotDescription(slot);
   const isMarketSlot = slot.pageId === "market";
+  const recoveryPlan = isMarketSlot ? resolveMarketRecoveryPlan(marketPlugin) : null;
+
+  useEffect(() => {
+    setConfirmingRecovery(false);
+  }, [slot.pageId, recoveryPlan?.kind, recoveryPlan?.targetVersion, installed, loadError]);
+
+  const recoveryVersionMeta =
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? tr("sky.chrome.marketRecoverVersionMeta", "当前版本：v{current} → 恢复目标：v{target}", {
+          current: recoveryPlan.currentVersion,
+          target: recoveryPlan.targetVersion,
+        })
+      : null;
+
+  const recoveryTriggerLabel =
+    recoveryPlan?.kind === "rollback" && recoveryPlan.targetVersion
+      ? tr("sky.chrome.marketRollbackBtn", "回滚至已验证版本 v{version}", { version: recoveryPlan.targetVersion })
+      : recoveryPlan?.kind === "bundled-downgrade" && recoveryPlan.targetVersion
+        ? tr("sky.chrome.marketRestoreBundledVersionBtn", "恢复随壳内置市场 (v{version})", { version: recoveryPlan.targetVersion })
+        : tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场");
+
+  const recoveryConfirmText =
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? recoveryPlan.kind === "rollback"
+        ? tr(
+            "sky.chrome.marketRollbackConfirmDesc",
+            "确认将「插件与市场」从 v{current} 回滚至已验证历史版本 v{target}？确认后将切换版本并重新载入。",
+            { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
+          )
+        : tr(
+            "sky.chrome.marketBundledDowngradeConfirmDesc",
+            "当前无可用历史版本。确认将「插件与市场」从 v{current} 恢复为随壳内置官方版本 v{target}？",
+            { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
+          )
+      : "";
+
+  const handleRecoveryClick = () => {
+    if (!onRecoverMarket || !recoveryPlan || recoveringMarket) return;
+    if (recoveryPlan.kind !== "bundled") {
+      setConfirmingRecovery(true);
+      return;
+    }
+    onRecoverMarket(recoveryPlan);
+  };
+
+  const renderRecoveryConfirmBox = () => {
+    if (!confirmingRecovery || !recoveryPlan || recoveryPlan.kind === "bundled" || !onRecoverMarket) return null;
+    return (
+      <div className="sky-market-recovery-confirm" role="alert">
+        <p className="sky-market-recovery-confirm-text">{recoveryConfirmText}</p>
+        <div className="sky-market-recovery-confirm-actions">
+          <Button
+            size="small"
+            variant="primary"
+            data-action="confirm-recover-market"
+            busy={recoveringMarket}
+            disabled={recoveringMarket}
+            onClick={() => onRecoverMarket(recoveryPlan)}
+          >
+            {recoveryPlan.kind === "rollback"
+              ? tr("sky.chrome.confirmRollbackMarket", "确认回滚")
+              : tr("sky.chrome.confirmRestoreMarket", "确认恢复")}
+          </Button>
+          <Button
+            size="small"
+            variant="quiet"
+            data-action="cancel-recover-market"
+            disabled={recoveringMarket}
+            onClick={() => setConfirmingRecovery(false)}
+          >
+            {tr("sky.chrome.cancelRecovery", "取消")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="hikoo-embed-placeholder">
@@ -425,40 +513,66 @@ export function EmbeddedPlaceholder({
           </div>
         ) : !installed ? (
           isMarketSlot ? (
-            <EmptyState
-              center
-              title={tr("sky.chrome.marketUnavailableTitle", "「插件与市场」中心暂不可用")}
-              text={tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")}
-              actions={
-                <>
-                  {onRecoverMarket && (
-                    <Button
-                      size="small"
-                      variant="primary"
-                      data-action="recover-bundled-market"
-                      busy={recoveringMarket}
-                      onClick={onRecoverMarket}
-                    >
-                      {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
-                    </Button>
-                  )}
-                  {onRetry && (
-                    <Button size="small" disabled={recoveringMarket} onClick={onRetry}>
-                      {tr("sky.chrome.reload", "重新载入")}
-                    </Button>
-                  )}
-                </>
-              }
-            />
+            <>
+              <EmptyState
+                center
+                title={tr("sky.chrome.marketUnavailableTitle", "「插件与市场」中心暂不可用")}
+                text={
+                  recoveryVersionMeta
+                    ? `${tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")} ${recoveryVersionMeta}`
+                    : tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")
+                }
+                actions={
+                  <>
+                    {onRecoverMarket && !confirmingRecovery && (
+                      <Button
+                        size="small"
+                        variant="primary"
+                        data-action="recover-bundled-market"
+                        busy={recoveringMarket}
+                        onClick={handleRecoveryClick}
+                      >
+                        {recoveryTriggerLabel}
+                      </Button>
+                    )}
+                    {onRetry && (
+                      <Button size="small" disabled={recoveringMarket} onClick={onRetry}>
+                        {tr("sky.chrome.reload", "重新载入")}
+                      </Button>
+                    )}
+                  </>
+                }
+              />
+              {renderRecoveryConfirmBox()}
+            </>
           ) : (
             <EmptyState
               center
               title={tr("sky.chrome.notInstalledTitle", "尚未安装「{title}」", { title })}
               text={desc}
               actions={
-                <Button size="small" variant="primary" onClick={onOpenPlugins}>
-                  {tr("sky.chrome.installInPlugins", "前往插件与市场安装")}
-                </Button>
+                <>
+                  {availableBundled && onInstallBundled && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="install-bundled-slot"
+                      busy={installingBundled}
+                      disabled={installingBundled}
+                      onClick={onInstallBundled}
+                    >
+                      {tr("sky.chrome.installBundledPlugin", "一键安装随壳内置")}
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    variant={availableBundled && onInstallBundled ? "quiet" : "primary"}
+                    disabled={installingBundled}
+                    onClick={onOpenPlugins}
+                  >
+                    {tr("sky.chrome.installInPlugins", "前往插件与市场安装")}
+                  </Button>
+                </>
               }
             />
           )
@@ -469,35 +583,38 @@ export function EmbeddedPlaceholder({
             text={tr("sky.chrome.desktopOnly", "嵌入视图需要在 Hikoo 桌面壳内运行。")}
           />
         ) : loadError ? (
-          <Notice
-            tone="error"
-            title={tr("sky.chrome.loadFailed", "无法加载插件页面")}
-            text={loadError}
-            actions={
-              <>
-                {onRetry && (
-                  <Button size="small" variant="primary" disabled={recoveringMarket} onClick={onRetry}>
-                    {tr("sky.chrome.reload", "重新载入")}
-                  </Button>
-                )}
-                {isMarketSlot && onRecoverMarket && (
-                  <Button
-                    size="small"
-                    data-action="recover-bundled-market"
-                    busy={recoveringMarket}
-                    onClick={onRecoverMarket}
-                  >
-                    {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
-                  </Button>
-                )}
-                {slot.canStandalone && slot.standaloneTarget && (
-                  <Button size="small" onClick={() => onOpenTool(slot.standaloneTarget!)}>
-                    {tr("sky.chrome.tryStandalone", "尝试独立窗口打开")}
-                  </Button>
-                )}
-              </>
-            }
-          />
+          <>
+            <Notice
+              tone="error"
+              title={tr("sky.chrome.loadFailed", "无法加载插件页面")}
+              text={recoveryVersionMeta ? `${loadError} · ${recoveryVersionMeta}` : loadError}
+              actions={
+                <>
+                  {onRetry && (
+                    <Button size="small" variant="primary" disabled={recoveringMarket} onClick={onRetry}>
+                      {tr("sky.chrome.reload", "重新载入")}
+                    </Button>
+                  )}
+                  {isMarketSlot && onRecoverMarket && !confirmingRecovery && (
+                    <Button
+                      size="small"
+                      data-action="recover-bundled-market"
+                      busy={recoveringMarket}
+                      onClick={handleRecoveryClick}
+                    >
+                      {recoveryTriggerLabel}
+                    </Button>
+                  )}
+                  {slot.canStandalone && slot.standaloneTarget && (
+                    <Button size="small" onClick={() => onOpenTool(slot.standaloneTarget!)}>
+                      {tr("sky.chrome.tryStandalone", "尝试独立窗口打开")}
+                    </Button>
+                  )}
+                </>
+              }
+            />
+            {renderRecoveryConfirmBox()}
+          </>
         ) : (
           <div
             className="sp-skeleton"

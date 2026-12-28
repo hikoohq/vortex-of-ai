@@ -924,7 +924,7 @@ export async function startThroneDaemon(
         return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
       }, true);
       handle("plugins.rollback", pluginHost.rollback, true);
-      handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id")), true);
+      handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id"), p.allowRecoveryDowngrade === true), true);
       handle("plugins.preinstallBundled", async (p) => {
         const dir = nonEmptyString(p.dir, "dir");
         if (!isAbsolute(dir) || !(await stat(dir).catch(() => undefined))?.isDirectory())

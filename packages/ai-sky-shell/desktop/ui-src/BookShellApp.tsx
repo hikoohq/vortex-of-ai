@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import {
   FEEDBACK_PREFILL_EVENT,
   HARNESS_ACCOUNTS_CHANGED_EVENT,
+  MARKET_PLUGIN_ID,
   NOTIFICATIONS_CHANGED_EVENT,
   supportsEmbeddedTerminal,
   type FeedbackOriginPageId,
@@ -99,19 +100,25 @@ import {
 } from "./update-ui-helpers.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
+  MAIN_APP_PLUGIN_ID,
   SHELL_SLOTS,
+  buildMarketRecoveryRpc,
   coreCall,
   hasPluginIssue,
   isSlotInstalled,
   normalizeFocusPayload,
+  resolveMarketTargetForPlugin,
   slotForPageId,
   slotFullTitle,
   slotRailLabel,
+  slotTitle,
   summarizeWorkbenchCliSessions,
   toolForSlot,
   viewIdForPageId,
+  type MarketRecoveryPlan,
   type PluginInventory,
   type ResourceItem,
+  type ShellBookmarkSlot,
   type ShellFocusPayload,
   type ToolEntry,
 } from "./types.js";
@@ -282,7 +289,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [resourcesLoaded, setResourcesLoaded] = useState(false);
   const [landingResolved, setLandingResolved] = useState(false);
   const [pluginInventory, setPluginInventory] = useState<PluginInventory | null>(null);
+  const pluginInventoryRef = useRef<PluginInventory | null>(pluginInventory);
+  pluginInventoryRef.current = pluginInventory;
   const [recoveringMarket, setRecoveringMarket] = useState(false);
+  const [installingBundledPluginId, setInstallingBundledPluginId] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [hubError, setHubError] = useState("");
   const [activePageId, setActivePageId] = useState("catalog");
@@ -1581,7 +1591,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         tone: "warn",
         text: tr("sky.chrome.writtenRequiredForCli", "请先在「插件与市场」安装「如AI所书」以使用 CLI 组。"),
       });
-      const marketPayload: ShellFocusPayload = { pageId: "market", tab: "installed" };
+      const marketTarget = resolveMarketTargetForPlugin(MAIN_APP_PLUGIN_ID, pluginInventoryRef.current);
+      const marketPayload: ShellFocusPayload = { pageId: "market", ...marketTarget };
       pendingFocusRef.current = marketPayload;
       if (activePageRef.current === "market") {
         void dispatchFocusForPage("market", marketPayload);
@@ -1639,19 +1650,47 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [dispatchFocusForPage, redirectMissingWrittenCliGroups, requestExternalMcpFocus]);
 
   const handleOpenMarketInstalled = useCallback((itemId?: string) => {
-    const id = typeof itemId === "string" && itemId.trim() ? itemId.trim() : undefined;
-    handleGotoPage("market", { tab: "installed", ...(id ? { itemId: id } : {}) });
+    const target = resolveMarketTargetForPlugin(itemId, pluginInventoryRef.current);
+    handleGotoPage("market", target);
   }, [handleGotoPage]);
 
-  const handleRecoverMarket = useCallback(async () => {
+  const handleInstallBundledSlot = useCallback(async (slot: ShellBookmarkSlot) => {
+    const pluginId = slot.pluginId;
+    if (!bridge || !pluginId || installingBundledPluginId) return;
+    setInstallingBundledPluginId(pluginId);
+    try {
+      await bridge.invoke("throne.plugins.installBundled", { id: pluginId });
+      toast.push({
+        id: `sky-install-bundled-${pluginId}`,
+        tone: "ok",
+        text: tr("sky.chrome.installBundledOk", "已重新安装随壳内置插件「{title}」，正在载入…", {
+          title: slotTitle(slot),
+        }),
+      });
+      await runRefresh({ tools: true, inventory: true, resources: false });
+      await retryView(slot.pageId, toolsRef.current);
+    } catch (error) {
+      toast.push({ id: `sky-install-bundled-err-${pluginId}`, tone: "error", text: formatVortexError(error) });
+    } finally {
+      setInstallingBundledPluginId(null);
+    }
+  }, [bridge, installingBundledPluginId, retryView, runRefresh, toast]);
+
+  const handleRecoverMarket = useCallback(async (plan: MarketRecoveryPlan) => {
     if (!bridge || recoveringMarket) return;
+    const rpc = buildMarketRecoveryRpc(plan);
     setRecoveringMarket(true);
     try {
-      await bridge.invoke("throne.plugins.installBundled", { id: "hikoo.market" });
+      await bridge.invoke(rpc.method, rpc.params);
       toast.push({
         id: "sky-recover-market-ok",
         tone: "ok",
-        text: tr("sky.chrome.restoreMarketOk", "已恢复随壳内置「插件与市场」中心，正在重新载入…"),
+        text:
+          plan.kind === "rollback" && plan.targetVersion
+            ? tr("sky.chrome.rollbackMarketOk", "已将「插件与市场」回滚至 v{version}，正在重新载入…", {
+                version: plan.targetVersion,
+              })
+            : tr("sky.chrome.restoreMarketOk", "已恢复随壳内置「插件与市场」中心，正在重新载入…"),
       });
       await runRefresh({ tools: true, inventory: true, resources: false });
       await retryView("market", toolsRef.current);
@@ -2362,7 +2401,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               onOpenGateProxy={() =>
                 gateInstalled
                   ? handleGotoPage("plugin-hikoo-gate-of-ai", { tab: "proxy" })
-                  : handleOpenMarketInstalled()
+                  : handleOpenMarketInstalled("hikoo.gate-of-ai")
               }
               onHarnessChanged={() => {
                 invalidateSharedHarnessesList(bridge);
@@ -2397,6 +2436,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           const installed = isSlotInstalled(slot, tools);
           const loadError = embedErrors[viewId];
           if (installed && views && !loadError && loadedViewIds[viewId]) return null;
+          const marketPlugin =
+            slot.pageId === "market"
+              ? pluginInventory?.plugins.find((p) => p.id === MARKET_PLUGIN_ID)
+              : undefined;
+          const slotPlugin = slot.pluginId
+            ? pluginInventory?.plugins.find((p) => p.id === slot.pluginId)
+            : undefined;
+          const availableBundled = Boolean(slotPlugin?.source === "available");
           return createPortal(
             <EmbeddedPlaceholder
               key={`${slot.pageId}:${viewId}`}
@@ -2405,9 +2452,17 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               hasViews={Boolean(views)}
               catalogLoading={!toolsLoaded}
               loadError={loadError}
+              marketPlugin={marketPlugin}
+              availableBundled={availableBundled}
               onOpenTool={handleOpenTool}
-              onOpenPlugins={() => handleOpenMarketInstalled()}
-              onRecoverMarket={slot.pageId === "market" ? () => void handleRecoverMarket() : undefined}
+              onOpenPlugins={() => handleOpenMarketInstalled(slot.pluginId)}
+              onInstallBundled={
+                availableBundled && slot.pluginId
+                  ? () => void handleInstallBundledSlot(slot)
+                  : undefined
+              }
+              installingBundled={Boolean(slot.pluginId && installingBundledPluginId === slot.pluginId)}
+              onRecoverMarket={slot.pageId === "market" ? (plan) => void handleRecoverMarket(plan) : undefined}
               recoveringMarket={recoveringMarket}
               onRetry={() => void retryView(slot.pageId, toolsRef.current)}
             />,

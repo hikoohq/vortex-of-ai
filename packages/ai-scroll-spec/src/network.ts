@@ -11,9 +11,11 @@ import {
 import { resolveHikooHome } from "./files.js";
 import { assertWritableSpecVersion, checkId, object, rejectSecretFields, shortLine, strings, type Document } from "./primitives.js";
 import { normalizeUserTags } from "./user-tags.js";
-import { hostname, isLiteralLoopbackHost, matchesDomainPattern, parseHost, parsePattern, validateDomainPatterns } from "./network-patterns.js";
+import { hostname, resolveEgressRoute } from "./egress-route.js";
+import { parseHost, parsePattern, validateDomainPatterns } from "./network-patterns.js";
 
-export { isLiteralLoopbackHost, matchesDomainPattern, parsePattern } from "./network-patterns.js";
+export { isLiteralLoopbackHost, matchesDomainPattern, resolveEgressRoute } from "./egress-route.js";
+export { parsePattern } from "./network-patterns.js";
 
 export function networkRoutingPath(home?: string): string {
   return join(resolveHikooHome(home), "network-routing.json");
@@ -177,6 +179,9 @@ export function validateNetworkRoutingSave({ config, nodeAuth, nodeUserTags, lis
     throw invalidArgument("Supply listenPort alongside config through the Gateway.");
   const routing = validateNetworkRoutingConfig(document);
   const nodes = new Map(routing.nodes.map(node => [node.id, node]));
+  for (const nodeId of [routing.defaultNodeId, ...routing.rules.filter(rule => rule.enabled !== false).map(rule => rule.nodeId)]) {
+    if (nodes.get(nodeId)?.enabled === false) throw invalidArgument("Cannot route through a disabled proxy node.", { nodeId });
+  }
   const credentials = new Map<string, ProxyNodeSecret | null>();
   if (nodeAuth !== undefined) for (const [id, secret] of Object.entries(object(nodeAuth, "nodeAuth"))) {
     const node = nodes.get(id);
@@ -253,10 +258,5 @@ export async function writeNetworkRoutingConfig(home: string, value: unknown): P
 }
 
 export function resolveEgressNode(host: string, config: NetworkRoutingConfig): string {
-  if (isLiteralLoopbackHost(host)) return PROXY_NODE_DIRECT;
-  for (const rule of config.rules) {
-    if (rule.enabled === false) continue;
-    if (rule.domains.some(pattern => matchesDomainPattern(host, pattern))) return rule.nodeId;
-  }
-  return config.defaultNodeId || PROXY_NODE_SYSTEM;
+  return resolveEgressRoute(host, config).nodeId;
 }
