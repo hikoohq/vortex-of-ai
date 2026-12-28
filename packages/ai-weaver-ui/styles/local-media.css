@@ -54,8 +54,20 @@
   background: var(--sp-pane-tint);
 }
 
+.sp-local-media-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2);
+  margin-inline-start: auto;
+}
+
 .sp-local-media-bar-action {
   margin-inline-start: auto;
+}
+
+.sp-local-media-bar-actions > .sp-local-media-bar-action {
+  margin-inline-start: 0;
 }
 
 .sp-local-media-audio-card {

@@ -230,6 +230,7 @@ export function LocalMediaPlayer({
   className = "",
 }: LocalMediaPlayerProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const scopeActive = useSurfaceScopeActive();
   const playbackActive = active && scopeActive;
 
@@ -239,6 +240,7 @@ export function LocalMediaPlayer({
   const [errorForKey, setErrorForKey] = useState<string | null>(null);
   const [dimensionsState, setDimensionsState] = useState<MediaDimensionsState | null>(null);
   const [openingDefault, handleOpenDefault] = useGuardedAsyncAction(onOpenDefaultApp);
+  const [revealingFolder, handleRevealFolder] = useGuardedAsyncAction(onRevealInFolder);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -258,9 +260,13 @@ export function LocalMediaPlayer({
   const activeDimensions = dimensionsState?.key === mediaKey ? dimensionsState : null;
 
   const canOfferOpen = Boolean(onOpenDefaultApp) && canOfferSystemDefaultOpen(fileName);
+  const canOfferReveal = Boolean(onRevealInFolder);
   const openLabel = openingDefault
     ? tr("shared.localMedia.opening", "正在打开…")
     : tr("shared.localMedia.openDefaultApp", "用系统默认应用打开");
+  const revealLabel = isMacShortcutPlatform(bridge?.platform)
+    ? tr("shared.localMedia.revealFinder", "在访达中显示")
+    : tr("shared.localMedia.revealFileManager", "在文件管理器中显示");
 
   const kindLabel =
     kind === "video"
@@ -352,17 +358,32 @@ export function LocalMediaPlayer({
         {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
         {resolutionText && <span className="sp-local-media-pill sp-local-media-pill--mono">{resolutionText}</span>}
       </div>
-      {canOfferOpen && (
-        <Button
-          size="small"
-          variant="default"
-          className="sp-local-media-bar-action"
-          busy={openingDefault}
-          data-local-media-action="open-default"
-          onClick={() => void handleOpenDefault()}
-        >
-          {openLabel}
-        </Button>
+      {(canOfferOpen || canOfferReveal) && (
+        <div className="sp-local-media-bar-actions">
+          {canOfferOpen && (
+            <Button
+              size="small"
+              variant="default"
+              className="sp-local-media-bar-action"
+              busy={openingDefault}
+              data-local-media-action="open-default"
+              onClick={() => void handleOpenDefault()}
+            >
+              {openLabel}
+            </Button>
+          )}
+          {canOfferReveal && (
+            <Button
+              size="small"
+              variant="default"
+              busy={revealingFolder}
+              data-local-media-action="reveal"
+              onClick={() => void handleRevealFolder()}
+            >
+              {revealLabel}
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );

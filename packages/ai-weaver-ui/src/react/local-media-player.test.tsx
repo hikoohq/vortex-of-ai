@@ -412,8 +412,8 @@ describe("LocalMediaPlayer guards & errors", () => {
         /文件管理器中定位.*AP-1104/,
       );
       const protectedZh = formatVortexError({ code: "FORBIDDEN", details: { code: "LOCAL_FILE_PROTECTED" } });
-      assert.match(protectedZh, /安全保护.*受保护目录.*符号链接.*AP-1160/);
-      assert.doesNotMatch(protectedZh, /当前上下文无权执行此操作/);
+      assert.match(protectedZh, /受保护目录.*符号链接.*AP-1160/);
+      assert.doesNotMatch(protectedZh, /出于安全保护|当前上下文无权执行此操作/);
 
       i18n.set("en");
       assert.match(
@@ -429,8 +429,8 @@ describe("LocalMediaPlayer guards & errors", () => {
         /revealing files in your file manager is unavailable.*AP-1104/i,
       );
       const protectedEn = formatVortexError({ code: "FORBIDDEN", details: { code: "LOCAL_FILE_PROTECTED" } });
-      assert.match(protectedEn, /protected directories.*symbolic links.*AP-1160/i);
-      assert.doesNotMatch(protectedEn, /permission denied in the current context/i);
+      assert.match(protectedEn, /protected directories.*symbolic links.*played.*AP-1160/i);
+      assert.doesNotMatch(protectedEn, /For security|streamed|permission denied in the current context/i);
     } finally {
       i18n.set(prevLocale);
     }
@@ -483,6 +483,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
         !readyOpenBtn.className.includes("sp-button--quiet") && readyOpenBtn.className.includes("sp-local-media-bar-action"),
         `Expected bordered right-aligned action button, got class="${readyOpenBtn.className}"`,
       );
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "reveal").length, 1);
 
       // Simulate loadedmetadata -> renders resolution without duplicate duration pill
       videos[0]!.videoWidth = 1280;
@@ -502,6 +503,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
       assert.match(host.textContent, /内置播放器暂不支持该编码格式/);
       assert.match(host.textContent, /用系统默认应用打开/);
       assert.match(host.textContent, /在访达中显示/);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "reveal").length, 1);
 
       // Click Open Default App twice while pending -> busy re-entry guard keeps call count at 1
       const openBtn = findElements(host, (el) => el.getAttribute("data-local-media-action") === "open-default")[0]!;
