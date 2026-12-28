@@ -6,14 +6,17 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { crc32 } from "node:zlib";
 import { DETAIL_CODES, XRAY_VERSION, type ProxyNode } from "@hikoo-core/ai-law-contracts";
 import { readUserTagsFile, validateNetworkRoutingConfig } from "@hikoo-core/ai-scroll-spec";
+import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { openProxyConnection, probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { NetworkService } from "../network-service.js";
 import { downloadHttps } from "../public-download.js";
+import { hostCallTimeoutMs } from "../turn-rpc.js";
 import { UserTagsService } from "../user-tags-service.js";
 import { SecretVault } from "../vault.js";
 import { extractXrayBinary, verifyXrayDigest } from "../xray-kernel.js";
@@ -21,6 +24,23 @@ import { XrayManager } from "../xray-manager.js";
 import { setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
 const uuid = "00000000-0000-4000-8000-000000000001";
+
+test("W16-M26 both kernel download RPCs wait for a slow install beyond 120 seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const input = new PassThrough(), output = new PassThrough();
+  const client = new JsonRpcPeer(new LineTransport({ input, output }));
+  const server = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+  t.after(() => { client.close(); server.close(); });
+  const outer = "gateway.network.kernel.install", inner = "network.kernel.install";
+  const params = { mode: "download" };
+  server.onRequest(outer, () => server.call(inner, params, hostCallTimeoutMs(inner, params)));
+  client.onRequest(inner, () => new Promise(resolve => setTimeout(() => resolve({ installed: true }), 150_000)));
+  const result = client.call(outer, {}, hostCallTimeoutMs(outer, {}));
+  t.mock.timers.tick(150_000);
+  assert.deepEqual(await result, { installed: true });
+  assert.equal(hostCallTimeoutMs(inner, { mode: "local" }), 120_000);
+});
+
 const password = "demo-pass-placeholder";
 const realityKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 

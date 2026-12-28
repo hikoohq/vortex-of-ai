@@ -296,6 +296,8 @@ export interface HarnessModelEndpoint {
   baseUrl: string;
   apiKey: string;
   defaultModelId?: string;
+  /** Catalog ID selected before an external alias was mapped to its request name. */
+  selectedModelId?: string;
   models?: Array<{ id: string; requestModel?: string; contextLength?: number; maxOutputTokens?: number }>;
 }
 

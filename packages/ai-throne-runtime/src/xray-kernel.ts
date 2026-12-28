@@ -160,7 +160,10 @@ export class XrayKernel {
       const hash = createHash("sha256");
       const failure = () => unavailable("Could not download the official Xray release.", { code: DETAIL_CODES.PROXY_KERNEL_DOWNLOAD_FAILED });
       try {
-        const response = await downloadHttps(XRAY_REPOSITORY + "/releases/download/" + XRAY_VERSION + "/" + file, 300_000, this.proxy, signal);
+        const downloadTimeout = 300_000;
+        const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(downloadTimeout)]);
+        const response = await downloadHttps(XRAY_REPOSITORY + "/releases/download/" + XRAY_VERSION + "/" + file,
+          downloadTimeout, this.proxy, downloadSignal);
         if (response.statusCode !== 200) { response.destroy(); throw failure(); }
         let bytes = 0;
         const meter = new Transform({
@@ -174,7 +177,7 @@ export class XrayKernel {
         });
         const idle = setTimeout(() => meter.destroy(failure()), 40_000).unref();
         try {
-          await pipeline(response, meter, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal });
+          await pipeline(response, meter, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: downloadSignal });
         } finally { clearTimeout(idle); }
       } catch { throw failure(); }
       verifyXrayDigest(hash.digest(), expected);

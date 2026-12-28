@@ -613,7 +613,12 @@ function parseGatewayModels(raw: unknown): GatewayModelMapping[] | undefined {
 }
 
 function validateProviderEndpoint(doc: Document, gateway: Parameters<typeof effectiveGatewayAuth>[0]): ProviderProtocolEndpoint {
-  const upstreamUrl = normalizeGatewayUpstreamUrl(doc.upstreamUrl);
+  let upstreamUrl: string;
+  try { upstreamUrl = normalizeGatewayUpstreamUrl(doc.upstreamUrl); }
+  catch (error) {
+    throw invalidArgument(error instanceof Error ? error.message : "Invalid upstreamUrl",
+      { field: "upstreamUrl", protocol: gateway.protocol });
+  }
   const authHeader = effectiveGatewayAuth(gateway).authHeader;
   let headers: Record<string, string> | undefined;
   if (doc.headers !== undefined) {
