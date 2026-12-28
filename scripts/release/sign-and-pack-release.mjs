@@ -5,6 +5,7 @@ import { copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink,
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { createGzip } from "node:zlib";
@@ -385,9 +386,23 @@ function notaryAuthArgs(notaryProfile) {
   );
 }
 
+export async function stapleWithRetry(artifactPath, { run: execute = run, sleep: wait = sleep } = {}) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      return await execute("xcrun", ["stapler", "staple", artifactPath]);
+    } catch (err) {
+      // After acceptance, a ticket still propagating can produce just "Error 65".
+      const fatal = /not (?:code[- ])?signed|unsigned|permission denied|read-only|no such file|does not exist|invalid (?:path|ticket)|revoked/i;
+      if (attempt === 5 || err?.code !== 65 || fatal.test([err.message, err.stderr, err.stdout].join("\n"))) throw err;
+      const ms = 4_000 * 2 ** (attempt - 1);
+      console.warn(`[stapler] ${basename(artifactPath)} attempt ${attempt}/5 failed with Error 65; retrying in ${ms / 1_000}s...`);
+      await wait(ms);
+    }
+  }
+}
+
 export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg, zip, identity, notarize, notaryProfile }) {
   const authArgs = notarize ? notaryAuthArgs(notaryProfile) : [];
-  const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
   const parseNotaryJson = (stdout) => {
     const trimmed = String(stdout ?? "").trim();
     const start = trimmed.indexOf("{");
@@ -479,7 +494,7 @@ export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg
     await run("ditto", ["-ck", "--keepParent", app, submitZip]);
     await notarizeWithRetry(submitZip);
     await rm(submitZip, { force: true });
-    await run("xcrun", ["stapler", "staple", app]);
+    await stapleWithRetry(app);
     await run("xcrun", ["stapler", "validate", app]);
     await run("spctl", ["--assess", "--type", "execute", "--verbose=2", app]);
   }
@@ -526,7 +541,7 @@ export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg
     }
     if (notarize) {
       await notarizeWithRetry(dmgPath);
-      await run("xcrun", ["stapler", "staple", dmgPath]);
+      await stapleWithRetry(dmgPath);
       await run("xcrun", ["stapler", "validate", dmgPath]);
     }
   }

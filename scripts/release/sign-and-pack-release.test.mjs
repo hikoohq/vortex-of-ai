@@ -11,7 +11,7 @@ import { gunzipSync } from "node:zlib";
 import { releaseStatement, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR } from "../../packages/ai-law-contracts/dist/plugin.js";
 import { verifyReleaseDir } from "./publish-release.mjs";
 import { APPS } from "./release-catalog.mjs";
-import { packPluginPayload } from "./sign-and-pack-release.mjs";
+import { packPluginPayload, stapleWithRetry } from "./sign-and-pack-release.mjs";
 
 const assembler = fileURLToPath(new URL("./assemble-release.mjs", import.meta.url));
 const signer = fileURLToPath(new URL("./sign-and-pack-release.mjs", import.meta.url));
@@ -199,6 +199,38 @@ syncBuiltinESMExports();
   assert.equal(preset.status, 0, preset.stderr);
   await verifyReleaseDir(join(presetOut, "desktop-main"), { requireChecksums: true });
   assert.ok((await readFile(keyPath, "utf8")) === privatePem, "the caller's preset release key stays intact");
+});
+
+test("stapler retries a generic Error 65 on the same artifact", async () => {
+  const calls = [], waits = [];
+  await stapleWithRetry("Test App.app", {
+    async run(command, args) {
+      calls.push([command, ...args]);
+      if (calls.length === 1) throw Object.assign(new Error("The staple and validate action failed! Error 65."), { code: 65 });
+    },
+    sleep: ms => waits.push(ms),
+  });
+  assert.deepEqual(calls, Array(2).fill(["xcrun", "stapler", "staple", "Test App.app"]));
+  assert.deepEqual(waits, [4_000]);
+});
+
+test("stapler propagates the fifth failure without another delay", async () => {
+  const waits = [];
+  let calls = 0, last;
+  await assert.rejects(stapleWithRetry("Test.dmg", {
+    async run() { calls++; last = Object.assign(new Error("Error 65"), { code: 65 }); throw last; },
+    sleep: ms => waits.push(ms),
+  }), error => error === last);
+  assert.equal(calls, 5);
+  assert.deepEqual(waits, [4_000, 8_000, 16_000, 32_000]);
+});
+
+test("stapler fails immediately for non-65 and explicit local failures", async t => {
+  for (const error of [{ code: 66 }, { code: 65, stderr: "Permission denied" }]) {
+    const run = t.mock.fn(async () => { throw error; });
+    await assert.rejects(stapleWithRetry("Test.dmg", { run, sleep: assert.fail }), caught => caught === error);
+    assert.equal(run.mock.callCount(), 1);
+  }
 });
 
 test("native plugin payload is deterministically repacked as USTAR with executable mode preserved", async t => {
