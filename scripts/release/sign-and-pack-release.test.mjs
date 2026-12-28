@@ -202,15 +202,17 @@ syncBuiltinESMExports();
 });
 
 test("stapler retries a generic Error 65 on the same artifact", async () => {
+  const artifact = join("unsigned", "Test App.app");
   const calls = [], waits = [];
-  await stapleWithRetry("Test App.app", {
+  await stapleWithRetry(artifact, {
     async run(command, args) {
       calls.push([command, ...args]);
-      if (calls.length === 1) throw Object.assign(new Error("The staple and validate action failed! Error 65."), { code: 65 });
+      if (calls.length === 1) throw Object.assign(
+        new Error(`Command failed: ${command} ${args.join(" ")}\nThe staple and validate action failed! Error 65.`), { code: 65 });
     },
     sleep: ms => waits.push(ms),
   });
-  assert.deepEqual(calls, Array(2).fill(["xcrun", "stapler", "staple", "Test App.app"]));
+  assert.deepEqual(calls, Array(2).fill(["xcrun", "stapler", "staple", artifact]));
   assert.deepEqual(waits, [4_000]);
 });
 

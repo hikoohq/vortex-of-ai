@@ -392,8 +392,12 @@ export async function stapleWithRetry(artifactPath, { run: execute = run, sleep:
       return await execute("xcrun", ["stapler", "staple", artifactPath]);
     } catch (err) {
       // After acceptance, a ticket still propagating can produce just "Error 65".
+      if (attempt === 5 || err?.code !== 65) throw err;
+      // execFile echoes the command, and stapler can repeat the artifact path in its output.
+      const diagnostic = [err.message, err.stderr, err.stdout].join("\n")
+        .replaceAll(`Command failed: xcrun stapler staple ${artifactPath}`, "").replaceAll(artifactPath, "");
       const fatal = /not (?:code[- ])?signed|unsigned|permission denied|read-only|no such file|does not exist|invalid (?:path|ticket)|revoked/i;
-      if (attempt === 5 || err?.code !== 65 || fatal.test([err.message, err.stderr, err.stdout].join("\n"))) throw err;
+      if (fatal.test(diagnostic)) throw err;
       const ms = 4_000 * 2 ** (attempt - 1);
       console.warn(`[stapler] ${basename(artifactPath)} attempt ${attempt}/5 failed with Error 65; retrying in ${ms / 1_000}s...`);
       await wait(ms);
