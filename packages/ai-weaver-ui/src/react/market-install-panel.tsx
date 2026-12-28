@@ -127,11 +127,12 @@ const PACKAGE_TARGET_KIND: Record<string, string> = {
 const targetKindForPackageType = (type: string) => PACKAGE_TARGET_KIND[type] ?? "plugin";
 
 function summarizeLocalChanges(changes: readonly MarketChange[], en: boolean): string {
-  const n = (action: MarketChange["action"]) => changes.filter((c) => c.action === action).length;
-  const parts = (en
-    ? [n("create") && `create ${n("create")}`, n("replace") && `update ${n("replace")}`, n("reuse") && `reuse ${n("reuse")}`]
-    : [n("create") && `新建 ${n("create")} 项`, n("replace") && `更新 ${n("replace")} 项`, n("reuse") && `复用 ${n("reuse")} 项`]
-  ).filter(Boolean);
+  const created = changes.filter((c) => c.action === "create").length;
+  const replaced = changes.filter((c) => c.action === "replace").length;
+  const reused = changes.filter((c) => c.action === "reuse").length;
+  const parts = en
+    ? [created > 0 && `create ${created}`, replaced > 0 && `update ${replaced}`, reused > 0 && `reuse ${reused}`].filter(Boolean)
+    : [created > 0 && `新建 ${created} 项`, replaced > 0 && `更新 ${replaced} 项`, reused > 0 && `复用 ${reused} 项`].filter(Boolean);
   return en ? `Local writes: ${parts.join(", ")}` : `本机写入变更：${parts.join("、")}`;
 }
 
@@ -332,13 +333,13 @@ function ConflictChoiceCard({ item, conflicts, selectedChoices, onSelectChoice, 
               </div>
               <div className="market-conflict-compare">
                 <div className="market-conflict-col"><span className="market-conflict-col-title">{en ? "Current local" : "本机当前"}</span><div className="market-conflict-col-val">{renderVal(field.local, field.path, isSecId)}</div></div>
-                <div className="market-conflict-col"><span className="market-conflict-col-title">{isSecId ? (en ? "Selected for upgrade" : "本次选定") : (en ? "Market new" : "市场新版")}</span><div className="market-conflict-col-val">{renderVal(field.upstream, field.path, isSecId)}</div></div>
+                <div className="market-conflict-col"><span className="market-conflict-col-title">{isSecId ? (en ? "Selected" : "本次选定") : (en ? "Market new" : "市场新版")}</span><div className="market-conflict-col-val">{renderVal(field.upstream, field.path, isSecId)}</div></div>
               </div>
               {isSecId && (
                 <p className="market-field-note" data-identity-conflict-status={currentChoice ?? "pending"}>
                   {!currentChoice
-                    ? (en ? "Decision required before upgrade — neither identity is applied yet." : "请先在上方选择最终绑定身份，确认前不会生效。")
-                    : (en ? `Final bound identity after upgrade: ${chosenName ?? currentChoice}` : `本次升级最终将绑定身份：「${chosenName ?? currentChoice}」`)}
+                    ? (en ? "Decision required before applying — neither identity is applied yet." : "请先在上方选择最终绑定身份，确认前不会生效。")
+                    : (en ? `Final bound identity: ${chosenName ?? currentChoice}` : `确认后最终将绑定身份：「${chosenName ?? currentChoice}」`)}
                 </p>
               )}
             </div>
@@ -878,9 +879,11 @@ export function MarketInstallPanel<P extends MarketPackage>({
       for (const id of new Set([...Object.keys(previous.localIds ?? {}), ...Object.keys(next.localIds ?? {})])) {
         if ((previous.localIds?.[id] ?? "") !== (next.localIds?.[id] ?? "")) changedLocalIdPkgs.add(id);
       }
-      const keepExisting = next.keepExisting?.length && changedLocalIdPkgs.size > 0
-        ? (next.keepExisting.filter((id) => !changedLocalIdPkgs.has(id)).length ? next.keepExisting.filter((id) => !changedLocalIdPkgs.has(id)) : undefined)
-        : next.keepExisting;
+      let keepExisting = next.keepExisting;
+      if (keepExisting?.length && changedLocalIdPkgs.size > 0) {
+        const remaining = keepExisting.filter((id) => !changedLocalIdPkgs.has(id));
+        keepExisting = remaining.length > 0 ? remaining : undefined;
+      }
       let nextChoices = prunePackageChoices(next.choices, [...changedLocalIdPkgs]);
       if (next.identityBindings !== previous.identityBindings) nextChoices = prunePackageChoices(nextChoices, [pin.id], "identity");
       return { ...next, keepExisting, ...(changedLocalIdPkgs.has(pin.id) ? { identityBindings: undefined } : {}), choices: nextChoices, confirmations: [] };
@@ -927,6 +930,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const installedCopies = useMemo(() => collectInstalledCopies(preview?.target, preview?.changes, options.keepExisting), [preview?.target, preview?.changes, options.keepExisting]);
   const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
   const secIdentityConflict = useMemo(() => resolveSecretaryIdentityConflictState(preview, options), [preview, options]);
+  const onlySecIdentityConflict = Boolean(secIdentityConflict && conflictEntries.length === 1 && conflictEntries[0].conflicts.length === 1);
   const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
   const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(() => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []), [preview?.reviews, preview?.changes]);
@@ -963,7 +967,12 @@ export function MarketInstallPanel<P extends MarketPackage>({
           : (en ? `Uninstalled “${target.id}” and its own configuration.${tail}` : `已卸载「${target.id}」及其专属配置${tail}`);
       toast.push({ id: "market-uninstall-ok", tone: "ok", text });
       setOptions({}); setAttempt((value) => value + 1);
-    } catch (failure) { setConfirmUninstall(null); setRemoveBrowsers(false); pushActionError(formatError(failure)); }
+    } catch (failure) {
+      setConfirmUninstall(null); setRemoveBrowsers(false);
+      const code = (failure as { details?: { code?: string } } | null)?.details?.code;
+      if (renderInstalledFooter && (code === "TOOL_IN_USE" || code === "GROUP_IDENTITY_IN_USE")) setActionFailed(true);
+      else pushActionError(formatError(failure));
+    }
     finally { savingRef.current = false; setUninstallingKey(null); onBusy(false); }
   }
 
@@ -1402,9 +1411,9 @@ export function MarketInstallPanel<P extends MarketPackage>({
           ))}
           {authNoticePkgs.map((p) => <p key={`auth-${p.id}`} className="market-field-note">{en ? `${p.name}: enter the full Authorization header value in the local credentials panel after install.` : `${p.name}：安装后请在本机凭据面板填写完整的 Authorization 值。`}</p>)}
           {conflictEntries.length > 0 && (
-            <section className="market-conflict-section" aria-label={en ? "Resolve update conflicts" : "处理更新字段冲突"}>
-              <h3>{en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突"}</h3>
-              <p className="market-field-note">{en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版："}</p>
+            <section className="market-conflict-section" aria-label={secIdentityConflict ? (en ? "Resolve identity binding conflicts" : "处理身份绑定与配置冲突") : (en ? "Resolve update conflicts" : "处理更新字段冲突")}>
+              <h3>{onlySecIdentityConflict ? (en ? "Identity binding conflict" : "检测到身份绑定冲突") : secIdentityConflict ? (en ? "Identity & configuration conflicts" : "检测到身份绑定与配置冲突") : (en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突")}</h3>
+              <p className="market-field-note">{onlySecIdentityConflict ? (en ? "Your local secretary currently binds a different identity from the one selected above. Choose which identity to apply:" : "本机当前绑定的身份与本次选择不同，请选择保留本机或采纳本次选定的身份：") : secIdentityConflict ? (en ? "The bound identity or configuration differs from your local settings. Choose which value to apply for each item:" : "以下绑定身份或配置与本机当前值存在差异，请逐项选择保留本机或采纳所选方案：") : (en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版：")}</p>
               <div className="market-overwrite-list">
                 {conflictEntries.map(({ item, conflicts }) => (
                   <ConflictChoiceCard key={`${item.packageId}:${item.localId}`} item={item} conflicts={conflicts} selectedChoices={options.choices?.[item.packageId]} onSelectChoice={(fieldId, choice) => setConflictChoice(item.packageId, fieldId, choice)} resolveIdentName={resolveIdentName} en={en} />
