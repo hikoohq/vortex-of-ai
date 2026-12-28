@@ -145,12 +145,66 @@ export function syncMediaPlaybackOnActiveChange(
   return true;
 }
 
+export type MediaPlaybackErrorDisposition = "decode" | "stream" | "refresh-then-decode";
+
+/**
+ * Classifies an HTMLMediaElement error to separate stream/grant expiry failures from genuine codec errors:
+ * - `MEDIA_ERR_DECODE (3)` or missing MediaError: immediate `"decode"`.
+ * - `MEDIA_ERR_NETWORK (2)` / `MEDIA_ERR_ABORTED (1)`: `"stream"` (attempt stream refresh; if still failing, show stream error).
+ * - `MEDIA_ERR_SRC_NOT_SUPPORTED (4)`: `"stream"` after metadata already loaded, otherwise `"refresh-then-decode"`.
+ */
+export function classifyMediaPlaybackError(input: {
+  errorCode?: number | null;
+  hasLoadedMetadata: boolean;
+}): MediaPlaybackErrorDisposition {
+  const code = input.errorCode;
+  if (code === 3 || code === undefined || code === null) return "decode";
+  if (code === 2 || code === 1) return "stream";
+  if (code === 4) return input.hasLoadedMetadata ? "stream" : "refresh-then-decode";
+  return "decode";
+}
+
+export interface MediaRestoreSnapshot {
+  time: number;
+  shouldPlay: boolean;
+}
+
+/** Restores playback position and play/pause intent onto a refreshed media element. */
+export function applyMediaRestoreSnapshot(
+  mediaEl: { currentTime: number; readonly duration?: number; play?: () => Promise<void> | void },
+  snapshot: MediaRestoreSnapshot,
+  playbackActive: boolean,
+): void {
+  if (Number.isFinite(snapshot.time) && snapshot.time > 0) {
+    const dur = mediaEl.duration;
+    const clamped =
+      typeof dur === "number" && Number.isFinite(dur) && dur > 0
+        ? Math.min(snapshot.time, Math.max(0, dur - 0.1))
+        : snapshot.time;
+    mediaEl.currentTime = clamped;
+  }
+  if (snapshot.shouldPlay && playbackActive) {
+    try {
+      const res = mediaEl.play?.();
+      if (res && typeof (res as Promise<void>).catch === "function") {
+        void (res as Promise<void>).catch(() => undefined);
+      }
+    } catch {
+      // Autoplay/gesture guard; keep restored position cleanly.
+    }
+  }
+}
+
 export interface LocalMediaPlayerProps {
   kind: "video" | "audio";
   /** 受权本地媒体流 URL；远端或不支持时为空 */
   src?: string | null;
   mimeType?: string;
   fileName: string;
+  /** Logical file identifier across stream URL refreshes (defaults to fileName). */
+  fileKey?: string;
+  /** Re-requests a fresh local media stream URL when an expired/broken stream fails. */
+  onRefreshStream?: () => Promise<string | null | undefined>;
   /** 远端节点或当前壳不支持流预览时的诚实降级原因 */
   unavailableReason?: "remote" | "unsupported";
   /** 仅桌面本机环境可用时传入；未传入时不渲染对应按钮（零死按钮） */
@@ -223,6 +277,8 @@ export function LocalMediaPlayer({
   src,
   mimeType,
   fileName,
+  fileKey,
+  onRefreshStream,
   unavailableReason,
   onOpenDefaultApp,
   onRevealInFolder,
@@ -233,30 +289,181 @@ export function LocalMediaPlayer({
   const bridge = useUiBridge();
   const scopeActive = useSurfaceScopeActive();
   const playbackActive = active && scopeActive;
+  const playbackActiveRef = useRef(playbackActive);
+  playbackActiveRef.current = playbackActive;
 
   const normalizedSrc = typeof src === "string" && src.trim() ? src.trim() : "";
+  const fileIdentityKey = `${kind}\0${fileKey ?? fileName}`;
+  const fileIdentityKeyRef = useRef(fileIdentityKey);
+  fileIdentityKeyRef.current = fileIdentityKey;
   const mediaKey = `${kind}\0${normalizedSrc}\0${fileName}`;
 
-  const [errorForKey, setErrorForKey] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ key: string; kind: "decode" | "stream" } | null>(null);
+  const [recovering, setRecovering] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [dimensionsState, setDimensionsState] = useState<MediaDimensionsState | null>(null);
   const [openingDefault, handleOpenDefault] = useGuardedAsyncAction(onOpenDefaultApp);
   const [revealingFolder, handleRevealFolder] = useGuardedAsyncAction(onRevealInFolder);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mountedRef = useRef(true);
+  const hasLoadedMetadataRef = useRef(false);
+  const lastKnownTimeRef = useRef(0);
+  const intentPlayingRef = useRef(false);
+  const pendingRestoreRef = useRef<{ fileKey: string; snapshot: MediaRestoreSnapshot } | null>(null);
+  const lastSavedRestoreRef = useRef<MediaRestoreSnapshot>({ time: 0, shouldPlay: false });
+  const autoRetriedSrcRef = useRef<string | null>(null);
+  const refreshGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    refreshGenRef.current += 1;
+    hasLoadedMetadataRef.current = false;
+    lastKnownTimeRef.current = 0;
+    intentPlayingRef.current = false;
+    pendingRestoreRef.current = null;
+    lastSavedRestoreRef.current = { time: 0, shouldPlay: false };
+    autoRetriedSrcRef.current = null;
+    setRecovering(false);
+    setErrorState(null);
+    setRetryNonce(0);
+  }, [fileIdentityKey]);
 
   useEffect(() => {
     const mediaEl = kind === "video" ? videoRef.current : audioRef.current;
     syncMediaPlaybackOnActiveChange(mediaEl, playbackActive);
-  }, [playbackActive, kind, normalizedSrc]);
+  }, [playbackActive, kind, normalizedSrc, retryNonce]);
 
   const handleGuardedPlay = useCallback(
     (mediaEl: HTMLMediaElement) => {
-      syncMediaPlaybackOnActiveChange(mediaEl, playbackActive);
+      if (syncMediaPlaybackOnActiveChange(mediaEl, playbackActive)) return;
+      intentPlayingRef.current = true;
     },
     [playbackActive],
   );
 
-  const decodeError = errorForKey === mediaKey;
+  const handleMediaPause = useCallback((mediaEl: HTMLMediaElement) => {
+    if (!mediaEl.error) intentPlayingRef.current = false;
+  }, []);
+
+  const handleMediaEnded = useCallback(() => {
+    intentPlayingRef.current = false;
+  }, []);
+
+  const handleTrackTime = useCallback((mediaEl: HTMLMediaElement) => {
+    if (Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime >= 0) {
+      lastKnownTimeRef.current = mediaEl.currentTime;
+    }
+  }, []);
+
+  const handleLoadedMetadata = useCallback(
+    (el: HTMLMediaElement) => {
+      hasLoadedMetadataRef.current = true;
+      autoRetriedSrcRef.current = null;
+      setRecovering(false);
+      const videoEl = el as HTMLVideoElement;
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        setDimensionsState({ key: mediaKey, width: videoEl.videoWidth, height: videoEl.videoHeight });
+      }
+      const pending = pendingRestoreRef.current;
+      if (pending && pending.fileKey === fileIdentityKey) {
+        pendingRestoreRef.current = null;
+        applyMediaRestoreSnapshot(el, pending.snapshot, playbackActiveRef.current);
+      }
+    },
+    [fileIdentityKey, mediaKey],
+  );
+
+  const requestFreshStream = useCallback(
+    async (opts: {
+      snapshot: MediaRestoreSnapshot;
+      allowSameUrl: boolean;
+      emptyFallbackKind: "decode" | "stream";
+    }) => {
+      if (!onRefreshStream) {
+        setErrorState({ key: mediaKey, kind: opts.emptyFallbackKind });
+        return;
+      }
+      const gen = ++refreshGenRef.current;
+      const expectedFileKey = fileIdentityKey;
+      setRecovering(true);
+      try {
+        const nextUrlRaw = await onRefreshStream();
+        if (!mountedRef.current || gen !== refreshGenRef.current || fileIdentityKeyRef.current !== expectedFileKey) {
+          return;
+        }
+        const nextUrl = typeof nextUrlRaw === "string" && nextUrlRaw.trim() ? nextUrlRaw.trim() : "";
+        if (nextUrl && (opts.allowSameUrl || nextUrl !== normalizedSrc)) {
+          autoRetriedSrcRef.current = nextUrl;
+          pendingRestoreRef.current = { fileKey: expectedFileKey, snapshot: opts.snapshot };
+          setErrorState(null);
+          if (nextUrl === normalizedSrc) setRetryNonce((n) => n + 1);
+          setRecovering(false);
+          return;
+        }
+        setRecovering(false);
+        setErrorState({ key: mediaKey, kind: opts.emptyFallbackKind });
+      } catch {
+        if (!mountedRef.current || gen !== refreshGenRef.current || fileIdentityKeyRef.current !== expectedFileKey) {
+          return;
+        }
+        setRecovering(false);
+        setErrorState({ key: mediaKey, kind: "stream" });
+      }
+    },
+    [fileIdentityKey, mediaKey, normalizedSrc, onRefreshStream],
+  );
+
+  const handleMediaError = useCallback(
+    async (mediaEl: HTMLMediaElement) => {
+      const disposition = classifyMediaPlaybackError({
+        errorCode: mediaEl.error?.code,
+        hasLoadedMetadata: hasLoadedMetadataRef.current,
+      });
+      const capturedTime =
+        Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime > 0
+          ? mediaEl.currentTime
+          : lastKnownTimeRef.current;
+      const snapshot: MediaRestoreSnapshot = {
+        time: capturedTime,
+        shouldPlay: (!mediaEl.paused || intentPlayingRef.current) && playbackActiveRef.current,
+      };
+      lastSavedRestoreRef.current = snapshot;
+
+      if (disposition === "decode") {
+        setErrorState({ key: mediaKey, kind: "decode" });
+        return;
+      }
+
+      const fallbackKind: "decode" | "stream" = disposition === "refresh-then-decode" ? "decode" : "stream";
+      const alreadyRetriedThisUrl =
+        autoRetriedSrcRef.current !== null && autoRetriedSrcRef.current === normalizedSrc;
+      if (!onRefreshStream || alreadyRetriedThisUrl) {
+        setErrorState({ key: mediaKey, kind: fallbackKind });
+        return;
+      }
+      await requestFreshStream({ snapshot, allowSameUrl: false, emptyFallbackKind: fallbackKind });
+    },
+    [mediaKey, normalizedSrc, onRefreshStream, requestFreshStream],
+  );
+
+  const handleManualRetry = useCallback(async () => {
+    if (!onRefreshStream || recovering) return;
+    await requestFreshStream({
+      snapshot: lastSavedRestoreRef.current,
+      allowSameUrl: true,
+      emptyFallbackKind: "stream",
+    });
+  }, [onRefreshStream, recovering, requestFreshStream]);
+
+  const activeError = errorState?.key === mediaKey ? errorState.kind : null;
   const activeDimensions = dimensionsState?.key === mediaKey ? dimensionsState : null;
 
   const canOfferOpen = Boolean(onOpenDefaultApp) && canOfferSystemDefaultOpen(fileName);
@@ -277,50 +484,67 @@ export function LocalMediaPlayer({
 
   const rootClass = `sp-local-media${className ? ` ${className}` : ""}`;
 
-  // 1) Unified fallback state: remote / unsupported stream (never mounts <video>/<audio>) or codec decode failure
+  // 1) Unified fallback state: remote / unsupported stream (never mounts <video>/<audio>), stream load failure, or codec decode failure
   const isUnavailable = unavailableReason === "remote" || unavailableReason === "unsupported" || !normalizedSrc;
-  if (isUnavailable || decodeError) {
+  if (isUnavailable || activeError !== null) {
     const state = isUnavailable
       ? unavailableReason === "remote"
         ? "remote"
         : "unsupported"
-      : "error";
+      : activeError === "stream"
+        ? "stream-error"
+        : "error";
     const isRemote = state === "remote";
-    const isError = state === "error";
+    const isStreamError = state === "stream-error";
+    const isError = state === "error" || isStreamError;
     const fallbackOpen = !isRemote && canOfferOpen ? onOpenDefaultApp : undefined;
     const fallbackReveal = !isRemote ? onRevealInFolder : undefined;
     const hasActions = Boolean(fallbackOpen || fallbackReveal);
     const title = isRemote
       ? tr("shared.localMedia.remoteUnavailableTitle", "当前为远端或网页环境，暂不支持本机音视频流")
-      : isError
-        ? tr("shared.localMedia.decodeErrorTitle", "内置播放器暂不支持该编码格式")
-        : tr("shared.localMedia.unsupportedTitle", "当前环境暂不支持直接播放该音视频");
+      : isStreamError
+        ? tr("shared.localMedia.streamErrorTitle", "媒体流已失效或加载失败")
+        : isError
+          ? tr("shared.localMedia.decodeErrorTitle", "内置播放器暂不支持该编码格式")
+          : tr("shared.localMedia.unsupportedTitle", "当前环境暂不支持直接播放该音视频");
     const text = isRemote
       ? tr(
           "shared.localMedia.remoteUnavailableText",
           "出于安全隔离，本机音视频流预览与系统默认应用打开仅在桌面端本机运行时可用。",
         )
-      : isError
-        ? hasActions
+      : isStreamError
+        ? hasActions || onRefreshStream
           ? tr(
-              "shared.localMedia.decodeErrorText",
-              "「{name}」使用了浏览器内置解码器暂不支持的编码或容器（如部分 H.265/HEVC 或特殊音轨），可使用系统默认应用直接播放。",
+              "shared.localMedia.streamErrorText",
+              "「{name}」的本地媒体流已失效或读取中断，可点击重新加载恢复播放，或使用系统默认应用打开。",
               { name: fileName },
             )
           : tr(
-              "shared.localMedia.decodeErrorNoActionsText",
-              "「{name}」使用了浏览器内置解码器暂不支持的编码或容器，当前环境暂无法直接播放。",
+              "shared.localMedia.streamErrorNoActionsText",
+              "「{name}」的本地媒体流已失效或读取中断，请重新打开文件或检查文件是否存在。",
               { name: fileName },
             )
-        : hasActions
-          ? tr(
-              "shared.localMedia.unsupportedText",
-              "未能获取本地媒体流地址，可使用系统默认应用打开或在文件管理器中查看。",
-            )
-          : tr(
-              "shared.localMedia.unsupportedNoActionsText",
-              "未能获取该文件的本地媒体流地址，当前环境暂不支持直接播放。",
-            );
+        : isError
+          ? hasActions
+            ? tr(
+                "shared.localMedia.decodeErrorText",
+                "「{name}」使用了浏览器内置解码器暂不支持的编码或容器（如部分 H.265/HEVC 或特殊音轨），可使用系统默认应用直接播放。",
+                { name: fileName },
+              )
+            : tr(
+                "shared.localMedia.decodeErrorNoActionsText",
+                "「{name}」使用了浏览器内置解码器暂不支持的编码或容器，当前环境暂无法直接播放。",
+                { name: fileName },
+              )
+          : hasActions
+            ? tr(
+                "shared.localMedia.unsupportedText",
+                "未能获取本地媒体流地址，可使用系统默认应用打开或在文件管理器中查看。",
+              )
+            : tr(
+                "shared.localMedia.unsupportedNoActionsText",
+                "未能获取该文件的本地媒体流地址，当前环境暂不支持直接播放。",
+              );
 
     return (
       <div
@@ -341,11 +565,47 @@ export function LocalMediaPlayer({
             <span className="sp-local-media-pill">{kindLabel}</span>
             {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
           </div>
-          <LocalFileFallbackActions
-            fileName={fileName}
-            onOpenDefaultApp={fallbackOpen}
-            onRevealInFolder={fallbackReveal}
-          />
+          {isStreamError && onRefreshStream ? (
+            <div className="sp-local-media-actions">
+              <Button
+                size="small"
+                variant="primary"
+                busy={recovering}
+                data-local-media-action="retry-stream"
+                onClick={() => void handleManualRetry()}
+              >
+                {tr("shared.localMedia.retryStream", "重新加载")}
+              </Button>
+              {fallbackOpen && (
+                <Button
+                  size="small"
+                  variant="default"
+                  busy={openingDefault}
+                  data-local-media-action="open-default"
+                  onClick={() => void handleOpenDefault()}
+                >
+                  {openLabel}
+                </Button>
+              )}
+              {fallbackReveal && (
+                <Button
+                  size="small"
+                  variant="default"
+                  busy={revealingFolder}
+                  data-local-media-action="reveal"
+                  onClick={() => void handleRevealFolder()}
+                >
+                  {revealLabel}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <LocalFileFallbackActions
+              fileName={fileName}
+              onOpenDefaultApp={fallbackOpen}
+              onRevealInFolder={fallbackReveal}
+            />
+          )}
         </div>
       </div>
     );
@@ -357,6 +617,11 @@ export function LocalMediaPlayer({
         <span className="sp-local-media-pill">{kindLabel}</span>
         {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
         {resolutionText && <span className="sp-local-media-pill sp-local-media-pill--mono">{resolutionText}</span>}
+        {recovering && (
+          <span className="sp-local-media-pill" role="status">
+            {tr("shared.localMedia.recovering", "正在重新连接媒体流…")}
+          </span>
+        )}
       </div>
       {(canOfferOpen || canOfferReveal) && (
         <div className="sp-local-media-bar-actions">
@@ -388,6 +653,8 @@ export function LocalMediaPlayer({
     </div>
   );
 
+  const elementKey = `${normalizedSrc}\0${retryNonce}`;
+
   // 2) Ready playback state
   if (kind === "video") {
     return (
@@ -399,7 +666,7 @@ export function LocalMediaPlayer({
       >
         <div className="sp-local-media-video-stage">
           <video
-            key={normalizedSrc}
+            key={elementKey}
             ref={videoRef}
             className="sp-local-media-video"
             controls
@@ -408,13 +675,13 @@ export function LocalMediaPlayer({
             src={normalizedSrc}
             aria-label={tr("shared.localMedia.videoAria", "视频播放器：{name}", { name: fileName })}
             onPlay={(event) => handleGuardedPlay(event.currentTarget)}
-            onLoadedMetadata={(event) => {
-              const el = event.currentTarget;
-              if (el.videoWidth > 0 && el.videoHeight > 0) {
-                setDimensionsState({ key: mediaKey, width: el.videoWidth, height: el.videoHeight });
-              }
-            }}
-            onError={() => setErrorForKey(mediaKey)}
+            onPause={(event) => handleMediaPause(event.currentTarget)}
+            onEnded={handleMediaEnded}
+            onTimeUpdate={(event) => handleTrackTime(event.currentTarget)}
+            onSeeking={(event) => handleTrackTime(event.currentTarget)}
+            onSeeked={(event) => handleTrackTime(event.currentTarget)}
+            onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
+            onError={(event) => void handleMediaError(event.currentTarget)}
           />
         </div>
         {readyBar}
@@ -431,7 +698,7 @@ export function LocalMediaPlayer({
     >
       <div className="sp-local-media-audio-card">
         <audio
-          key={normalizedSrc}
+          key={elementKey}
           ref={audioRef}
           className="sp-local-media-audio"
           controls
@@ -439,7 +706,13 @@ export function LocalMediaPlayer({
           src={normalizedSrc}
           aria-label={tr("shared.localMedia.audioAria", "音频播放器：{name}", { name: fileName })}
           onPlay={(event) => handleGuardedPlay(event.currentTarget)}
-          onError={() => setErrorForKey(mediaKey)}
+          onPause={(event) => handleMediaPause(event.currentTarget)}
+          onEnded={handleMediaEnded}
+          onTimeUpdate={(event) => handleTrackTime(event.currentTarget)}
+          onSeeking={(event) => handleTrackTime(event.currentTarget)}
+          onSeeked={(event) => handleTrackTime(event.currentTarget)}
+          onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
+          onError={(event) => void handleMediaError(event.currentTarget)}
         />
         {readyBar}
       </div>

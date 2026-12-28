@@ -7,7 +7,9 @@ import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
 import {
+  applyMediaRestoreSnapshot,
   canOfferSystemDefaultOpen,
+  classifyMediaPlaybackError,
   isUnrecognizedKeyRpcError,
   LocalFileFallbackActions,
   LocalMediaPlayer,
@@ -694,5 +696,28 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
     assert.equal(syncMediaPlaybackOnActiveChange(media, true), false);
     assert.equal(media.paused, true);
     assert.equal(media.pauseCalls, 1);
+  });
+
+  it("W17-D2-07/D4-03: classifies stream vs decode errors and restores time + play/pause intent cleanly", () => {
+    assert.equal(classifyMediaPlaybackError({ errorCode: 3, hasLoadedMetadata: true }), "decode");
+    assert.equal(classifyMediaPlaybackError({ errorCode: 2, hasLoadedMetadata: false }), "stream");
+    assert.equal(classifyMediaPlaybackError({ errorCode: 4, hasLoadedMetadata: true }), "stream");
+    assert.equal(classifyMediaPlaybackError({ errorCode: 4, hasLoadedMetadata: false }), "refresh-then-decode");
+
+    let playCalls = 0;
+    const pausedTarget = { currentTime: 0, duration: 300, play: () => { playCalls += 1; } };
+    applyMediaRestoreSnapshot(pausedTarget, { time: 142.5, shouldPlay: false }, true);
+    assert.equal(pausedTarget.currentTime, 142.5);
+    assert.equal(playCalls, 0);
+
+    const playingTarget = { currentTime: 0, duration: 300, play: () => { playCalls += 1; } };
+    applyMediaRestoreSnapshot(playingTarget, { time: 90, shouldPlay: true }, true);
+    assert.equal(playingTarget.currentTime, 90);
+    assert.equal(playCalls, 1);
+
+    // Inactive pane must restore time without resuming playback.
+    applyMediaRestoreSnapshot(playingTarget, { time: 110, shouldPlay: true }, false);
+    assert.equal(playingTarget.currentTime, 110);
+    assert.equal(playCalls, 1);
   });
 });

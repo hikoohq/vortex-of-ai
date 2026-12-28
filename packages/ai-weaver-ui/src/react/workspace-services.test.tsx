@@ -27,6 +27,7 @@ import {
   formatServiceSystemLog,
   formatWorkspaceServiceError,
   isOpenableHttpUrl,
+  isServiceRestartRequired,
   parseEnvLines,
   slugifyServiceId,
   validatePortRangeInputs,
@@ -1569,6 +1570,14 @@ describe("WorkspaceServicesPanel React behavior", () => {
 });
 
 describe("WorkspaceServicesPanel static CSS craft gates", () => {
+  it("W17-D4-02: isServiceRestartRequired activates only on running/starting snapshots flagged restartRequired", () => {
+    const baseSpec: WorkspaceServiceSpec = { id: "web", name: "Web", command: "pnpm dev" };
+    assert.equal(isServiceRestartRequired({ spec: baseSpec, status: "ready", restartRequired: true }), true);
+    assert.equal(isServiceRestartRequired({ spec: baseSpec, status: "starting", restartRequired: true }), true);
+    assert.equal(isServiceRestartRequired({ spec: baseSpec, status: "stopped", restartRequired: true }), false);
+    assert.equal(isServiceRestartRequired({ spec: baseSpec, status: "ready" }), false);
+  });
+
   it("has zero hardcoded hex colors and zero transition: all", async () => {
     const css = await readFile(join(pkgRoot, "styles", "workspace-services.css"), "utf8");
     const hexMatches = css.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [];

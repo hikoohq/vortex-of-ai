@@ -214,6 +214,32 @@ export function runIdentityNavigationGuard(
   action();
 }
 
+/**
+ * Restores the active derived/create draft back to its persisted baseline once the user
+ * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix or Market).
+ */
+export function resolveDraftAfterConfirmedDiscard(input: {
+  selection: WorkbenchSelection;
+  identities: readonly IdentityWorkbenchItem[];
+  harnesses: readonly HarnessEntry[];
+  currentDraft: IdentityDraft;
+}): IdentityDraft {
+  const { selection, identities, harnesses, currentDraft } = input;
+  const fallbackHarness = harnesses[0]?.id ?? "";
+  if (selection?.kind === "derived") {
+    const saved = identities.find((item) => !item.default && item.ref.identity === selection.identityId);
+    if (saved) return createDraftFromIdentity(fallbackHarness, saved);
+  }
+  if (selection?.kind === "create-derived") {
+    const parent =
+      selection.parentHarnessId && harnesses.some((h) => h.id === selection.parentHarnessId)
+        ? selection.parentHarnessId
+        : fallbackHarness;
+    return createDraftFromIdentity(parent);
+  }
+  return currentDraft;
+}
+
 export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
@@ -794,10 +820,27 @@ export function useIdentityWorkbenchController(options: {
   const confirmPendingNav = useCallback(() => {
     const fn = pendingNav;
     setPendingNav(null);
+    const sel = selectionRef.current;
+    if (sel?.kind === "derived" || sel?.kind === "create-derived") {
+      const nextDraft = resolveDraftAfterConfirmedDiscard({
+        selection: sel,
+        identities: identitiesRef.current,
+        harnesses: harnessesRef.current,
+        currentDraft: draftRef.current,
+      });
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      setDraftChangeToken((n) => n + 1);
+      if (sel.kind === "create-derived") {
+        createSeqRef.current += 1;
+        setCreateSeq(createSeqRef.current);
+      }
+    }
     setCreateDirty(false);
     setHarnessPaneDirty(false);
+    setNotice(null);
     fn?.();
-  }, [pendingNav]);
+  }, [pendingNav, setNotice]);
 
   const selectBase = useCallback(
     (harnessId: string) => {

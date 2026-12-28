@@ -53,6 +53,26 @@ export const LOCAL_MEDIA_MESSAGES: MessageBundle = {
     "zh-CN": "「{name}」使用了浏览器内置解码器暂不支持的编码或容器，当前环境暂无法直接播放。",
     en: "“{name}” uses a codec or container unsupported by the built-in decoder and cannot be played directly in this environment.",
   },
+  "shared.localMedia.recovering": {
+    "zh-CN": "正在重新连接媒体流…",
+    en: "Reconnecting media stream…",
+  },
+  "shared.localMedia.retryStream": {
+    "zh-CN": "重新加载",
+    en: "Reload",
+  },
+  "shared.localMedia.streamErrorTitle": {
+    "zh-CN": "媒体流已失效或加载失败",
+    en: "Media stream expired or failed to load",
+  },
+  "shared.localMedia.streamErrorText": {
+    "zh-CN": "「{name}」的本地媒体流已失效或读取中断，可点击重新加载恢复播放，或使用系统默认应用打开。",
+    en: "The local media stream for “{name}” expired or was interrupted. Reload to resume playback, or open it with your system default app.",
+  },
+  "shared.localMedia.streamErrorNoActionsText": {
+    "zh-CN": "「{name}」的本地媒体流已失效或读取中断，请重新打开文件或检查文件是否存在。",
+    en: "The local media stream for “{name}” expired or was interrupted. Reopen the file or verify it still exists.",
+  },
   "shared.localMedia.remoteUnavailableTitle": {
     "zh-CN": "当前为远端或网页环境，暂不支持本机音视频流",
     en: "Local media playback is unavailable in remote or web mode",

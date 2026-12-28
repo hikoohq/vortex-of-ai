@@ -133,6 +133,12 @@ export function isOpenableHttpUrl(
   return /^https?:\/\/\S+$/i.test(url.trim());
 }
 
+/** Whether a running/starting service has saved config changes that require a restart to apply. */
+export function isServiceRestartRequired(snapshot: WorkspaceServiceSnapshot): boolean {
+  if (snapshot.status !== "ready" && snapshot.status !== "starting") return false;
+  return snapshot.restartRequired === true;
+}
+
 export function serviceStatusTone(status: WorkspaceServiceStatus): StatusTone {
   switch (status) {
     case "ready":

@@ -53,6 +53,7 @@ import {
   type IdentityGatewaySummary,
   type IdentityWorkbenchItem,
 } from "./identity-workbench/model.js";
+import { resolveDraftAfterConfirmedDiscard } from "./identity-workbench/use-identity-workbench.js";
 import {
   buildMigrationRecoveryRequest,
   classifyTerminalSeq,
@@ -1991,5 +1992,43 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
     assert.equal(merged.supplyMode, "gateway");
     assert.equal(merged.gateway, "gw-1");
     assert.equal(merged.accountId, "");
+  });
+
+  it("W17-D5-04: confirmed discard restores derived draft from saved document so subsequent rename never submits discarded prompt", () => {
+    const savedIdentity = {
+      id: "dev-1",
+      name: "Dev",
+      ref: { identity: "dev-1" },
+      default: false,
+      harnessId: "codex-main",
+      document: { specVersion: "1", name: "Dev", harness: "codex-main", systemPrompt: "saved prompt" },
+    } as unknown as IdentityWorkbenchItem;
+    const harnesses = [{ id: "codex-main", name: "Codex" }] as unknown as HarnessEntry[];
+    const dirtyDraft = {
+      ...createDraftFromIdentity("codex-main", savedIdentity),
+      systemPrompt: "discarded prompt edit",
+    };
+
+    const restored = resolveDraftAfterConfirmedDiscard({
+      selection: { kind: "derived", identityId: "dev-1" },
+      identities: [savedIdentity],
+      harnesses,
+      currentDraft: dirtyDraft,
+    });
+    assert.equal(restored.systemPrompt, "saved prompt");
+    const renamedSave = buildDerivedIdentitySaveRequest({ ...restored, name: "Dev Renamed" }, savedIdentity);
+    assert.equal(renamedSave.document.name, "Dev Renamed");
+    assert.equal(renamedSave.document.systemPrompt, "saved prompt");
+
+    // Canceling discard keeps currentDraft untouched (only confirm calls resolveDraftAfterConfirmedDiscard);
+    // creating-derived discard resets to blank draft for parent harness.
+    const resetCreate = resolveDraftAfterConfirmedDiscard({
+      selection: { kind: "create-derived", parentHarnessId: "codex-main" },
+      identities: [savedIdentity],
+      harnesses,
+      currentDraft: { ...dirtyDraft, name: "Unsaved New" },
+    });
+    assert.equal(resetCreate.name, "");
+    assert.equal(resetCreate.systemPrompt, "");
   });
 });
