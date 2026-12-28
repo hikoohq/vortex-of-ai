@@ -12,7 +12,6 @@ import {
   formatServiceRuntimeError,
   formatServiceSystemLog,
   isOpenableHttpUrl,
-  isServiceRestartRequired,
   serviceStatusLabel,
   serviceStatusTone,
 } from "./types.js";
@@ -65,10 +64,10 @@ export function ServiceCard({
   useUiLocale();
   const { spec, status } = snapshot;
   const isActive = status === "ready" || status === "starting";
-  const restartRequired = isServiceRestartRequired(snapshot);
+  const restartRequired = Boolean(snapshot.restartRequired);
   const protocol = spec.port?.protocol ?? "http";
   const url = snapshot.url;
-  const canOpen = isOpenableHttpUrl(url, protocol);
+  const canOpen = isOpenableHttpUrl(url, restartRequired ? undefined : protocol);
   const urlCopyKey = `svc-url:${spec.id}`;
   const logsCopyKey = `svc-logs:${spec.id}`;
   const cmdDisplay = formatCommandDisplay(spec.command);

@@ -24,7 +24,6 @@ import {
   formatServiceSystemLog,
   formatWorkspaceServiceError,
   isOpenableHttpUrl,
-  isServiceRestartRequired,
   MAX_DECLARED_SERVICES,
   samePortRange,
   summarizeWorkspaceServices,
@@ -642,7 +641,7 @@ export function WorkspaceServicesPanel({
       setModalSubmitError(null);
       setModalDirty(false);
       onStatusRef.current?.(
-        savedSnapshot && isServiceRestartRequired(savedSnapshot)
+        savedSnapshot?.restartRequired
           ? tr(
               "shared.services.toast.savedRestartRequired",
               "已保存「{name}」的新配置；旧进程仍在运行，重启后生效。",
@@ -828,10 +827,6 @@ export function WorkspaceServicesPanel({
     () => ports.filter((lease) => lease.kind === "external"),
     [ports],
   );
-  const restartRequiredCount = useMemo(
-    () => services.filter(isServiceRestartRequired).length,
-    [services],
-  );
   const existingIds = useMemo(() => services.map((row) => row.spec.id), [services]);
   const canMutateDeclared = !readOnly && hasValidSnapshot;
   const canAddMore = canMutateDeclared && services.length < MAX_DECLARED_SERVICES;
@@ -881,13 +876,6 @@ export function WorkspaceServicesPanel({
           {summary.errorCount > 0 && (
             <span className="sp-ws-pill" data-tone="error">
               {tr("shared.services.summary.errors", "{count} 异常", { count: summary.errorCount })}
-            </span>
-          )}
-          {restartRequiredCount > 0 && (
-            <span className="sp-ws-pill" data-tone="waiting" data-testid="services-restart-required-summary">
-              {tr("shared.services.summary.restartRequired", "{count} 待重启", {
-                count: restartRequiredCount,
-              })}
             </span>
           )}
         </div>

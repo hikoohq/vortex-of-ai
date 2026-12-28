@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { isUnsafeSystemOpenTarget } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { isMacShortcutPlatform } from "../quick-switch-shortcut.js";
@@ -72,6 +72,8 @@ function useGuardedAsyncAction(fn?: () => void | Promise<void>): [boolean, () =>
 export interface LocalFileFallbackActionsProps {
   /** File name or path used for L0 unsafe-suffix filtering before showing "Open with Default App". */
   fileName?: string;
+  /** Optional primary leading action (e.g. stream reload button) rendered before Open/Reveal buttons. */
+  leadingAction?: ReactNode;
   onOpenDefaultApp?: () => void | Promise<void>;
   onRevealInFolder?: () => void | Promise<void>;
   /** When true (e.g. symlink cards), reveals the checked parent directory with matching copy. */
@@ -81,6 +83,7 @@ export interface LocalFileFallbackActionsProps {
 
 export function LocalFileFallbackActions({
   fileName,
+  leadingAction,
   onOpenDefaultApp,
   onRevealInFolder,
   revealParentFolder = false,
@@ -91,9 +94,10 @@ export function LocalFileFallbackActions({
   const [opening, runOpen] = useGuardedAsyncAction(onOpenDefaultApp);
   const [revealing, runReveal] = useGuardedAsyncAction(onRevealInFolder);
 
+  const hasLeading = Boolean(leadingAction);
   const allowOpen = Boolean(onOpenDefaultApp) && (fileName === undefined || canOfferSystemDefaultOpen(fileName));
   const allowReveal = Boolean(onRevealInFolder);
-  if (!allowOpen && !allowReveal) return null;
+  if (!hasLeading && !allowOpen && !allowReveal) return null;
 
   const isMac = isMacShortcutPlatform(bridge?.platform);
   const openLabel = opening
@@ -109,10 +113,11 @@ export function LocalFileFallbackActions({
 
   return (
     <div className={`sp-local-media-actions${className ? ` ${className}` : ""}`}>
+      {leadingAction}
       {allowOpen && (
         <Button
           size="small"
-          variant="primary"
+          variant={hasLeading ? "default" : "primary"}
           busy={opening}
           data-local-media-action="open-default"
           onClick={() => void runOpen()}
@@ -123,7 +128,7 @@ export function LocalFileFallbackActions({
       {allowReveal && (
         <Button
           size="small"
-          variant={allowOpen ? "default" : "primary"}
+          variant={hasLeading || allowOpen ? "default" : "primary"}
           busy={revealing}
           data-local-media-action="reveal"
           onClick={() => void runReveal()}
@@ -145,22 +150,18 @@ export function syncMediaPlaybackOnActiveChange(
   return true;
 }
 
-export type MediaPlaybackErrorDisposition = "decode" | "stream" | "refresh-then-decode";
+export type MediaPlaybackErrorDisposition = "decode" | "stream";
 
 /**
- * Classifies an HTMLMediaElement error to separate stream/grant expiry failures from genuine codec errors:
- * - `MEDIA_ERR_DECODE (3)` or missing MediaError: immediate `"decode"`.
- * - `MEDIA_ERR_NETWORK (2)` / `MEDIA_ERR_ABORTED (1)`: `"stream"` (attempt stream refresh; if still failing, show stream error).
- * - `MEDIA_ERR_SRC_NOT_SUPPORTED (4)`: `"stream"` after metadata already loaded, otherwise `"refresh-then-decode"`.
+ * Classifies an HTMLMediaElement error into `"stream"` (network failure or post-metadata source failure)
+ * vs `"decode"` (codec/container unsupported or synthetic error without MediaError).
  */
 export function classifyMediaPlaybackError(input: {
   errorCode?: number | null;
   hasLoadedMetadata: boolean;
 }): MediaPlaybackErrorDisposition {
   const code = input.errorCode;
-  if (code === 3 || code === undefined || code === null) return "decode";
-  if (code === 2 || code === 1) return "stream";
-  if (code === 4) return input.hasLoadedMetadata ? "stream" : "refresh-then-decode";
+  if (code === 2 || (code === 4 && input.hasLoadedMetadata)) return "stream";
   return "decode";
 }
 
@@ -294,52 +295,44 @@ export function LocalMediaPlayer({
 
   const normalizedSrc = typeof src === "string" && src.trim() ? src.trim() : "";
   const fileIdentityKey = `${kind}\0${fileKey ?? fileName}`;
-  const fileIdentityKeyRef = useRef(fileIdentityKey);
-  fileIdentityKeyRef.current = fileIdentityKey;
   const mediaKey = `${kind}\0${normalizedSrc}\0${fileName}`;
 
-  const [errorState, setErrorState] = useState<{ key: string; kind: "decode" | "stream" } | null>(null);
+  const [errorState, setErrorState] = useState<{
+    fileKey: string;
+    kind: MediaPlaybackErrorDisposition;
+    failedSrc: string;
+  } | null>(null);
   const [recovering, setRecovering] = useState(false);
-  const [retryNonce, setRetryNonce] = useState(0);
   const [dimensionsState, setDimensionsState] = useState<MediaDimensionsState | null>(null);
   const [openingDefault, handleOpenDefault] = useGuardedAsyncAction(onOpenDefaultApp);
   const [revealingFolder, handleRevealFolder] = useGuardedAsyncAction(onRevealInFolder);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const mountedRef = useRef(true);
   const hasLoadedMetadataRef = useRef(false);
   const lastKnownTimeRef = useRef(0);
   const intentPlayingRef = useRef(false);
-  const pendingRestoreRef = useRef<{ fileKey: string; snapshot: MediaRestoreSnapshot } | null>(null);
-  const lastSavedRestoreRef = useRef<MediaRestoreSnapshot>({ time: 0, shouldPlay: false });
+  const restoreSnapshotRef = useRef<(MediaRestoreSnapshot & { pending: boolean }) | null>(null);
   const autoRetriedSrcRef = useRef<string | null>(null);
   const refreshGenRef = useRef(0);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      refreshGenRef.current += 1;
-    };
-  }, []);
 
   useEffect(() => {
     refreshGenRef.current += 1;
     hasLoadedMetadataRef.current = false;
     lastKnownTimeRef.current = 0;
     intentPlayingRef.current = false;
-    pendingRestoreRef.current = null;
-    lastSavedRestoreRef.current = { time: 0, shouldPlay: false };
+    restoreSnapshotRef.current = null;
     autoRetriedSrcRef.current = null;
     setRecovering(false);
     setErrorState(null);
-    setRetryNonce(0);
+    return () => {
+      refreshGenRef.current += 1;
+    };
   }, [fileIdentityKey]);
 
   useEffect(() => {
     const mediaEl = kind === "video" ? videoRef.current : audioRef.current;
     syncMediaPlaybackOnActiveChange(mediaEl, playbackActive);
-  }, [playbackActive, kind, normalizedSrc, retryNonce]);
+  }, [playbackActive, kind, normalizedSrc]);
 
   const handleGuardedPlay = useCallback(
     (mediaEl: HTMLMediaElement) => {
@@ -363,107 +356,118 @@ export function LocalMediaPlayer({
     }
   }, []);
 
+  const handlePlaybackProgress = useCallback((mediaEl: HTMLMediaElement) => {
+    if (mediaEl.error || mediaEl.seeking) return;
+    if (Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime >= 0) {
+      lastKnownTimeRef.current = mediaEl.currentTime;
+    }
+    autoRetriedSrcRef.current = null;
+    if (restoreSnapshotRef.current && !restoreSnapshotRef.current.pending) {
+      restoreSnapshotRef.current = null;
+    }
+  }, []);
+
   const handleLoadedMetadata = useCallback(
     (el: HTMLMediaElement) => {
       hasLoadedMetadataRef.current = true;
-      autoRetriedSrcRef.current = null;
       setRecovering(false);
       const videoEl = el as HTMLVideoElement;
       if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
         setDimensionsState({ key: mediaKey, width: videoEl.videoWidth, height: videoEl.videoHeight });
       }
-      const pending = pendingRestoreRef.current;
-      if (pending && pending.fileKey === fileIdentityKey) {
-        pendingRestoreRef.current = null;
-        applyMediaRestoreSnapshot(el, pending.snapshot, playbackActiveRef.current);
+      const restore = restoreSnapshotRef.current;
+      if (restore?.pending) {
+        restoreSnapshotRef.current = { ...restore, pending: false };
+        applyMediaRestoreSnapshot(el, restore, playbackActiveRef.current);
       }
     },
-    [fileIdentityKey, mediaKey],
+    [mediaKey],
   );
 
-  const requestFreshStream = useCallback(
-    async (opts: {
-      snapshot: MediaRestoreSnapshot;
-      allowSameUrl: boolean;
-      emptyFallbackKind: "decode" | "stream";
-    }) => {
-      if (!onRefreshStream) {
-        setErrorState({ key: mediaKey, kind: opts.emptyFallbackKind });
+  const requestFreshStream = useCallback(async () => {
+    if (!onRefreshStream) {
+      setErrorState({ fileKey: fileIdentityKey, kind: "stream", failedSrc: normalizedSrc });
+      return;
+    }
+    const gen = ++refreshGenRef.current;
+    setRecovering(true);
+    try {
+      const nextUrlRaw = await onRefreshStream();
+      if (gen !== refreshGenRef.current) return;
+      const nextUrl = typeof nextUrlRaw === "string" && nextUrlRaw.trim() ? nextUrlRaw.trim() : "";
+      if (nextUrl && nextUrl !== normalizedSrc) {
+        autoRetriedSrcRef.current = nextUrl;
+        setErrorState(null);
+        setRecovering(false);
         return;
       }
-      const gen = ++refreshGenRef.current;
-      const expectedFileKey = fileIdentityKey;
-      setRecovering(true);
-      try {
-        const nextUrlRaw = await onRefreshStream();
-        if (!mountedRef.current || gen !== refreshGenRef.current || fileIdentityKeyRef.current !== expectedFileKey) {
-          return;
-        }
-        const nextUrl = typeof nextUrlRaw === "string" && nextUrlRaw.trim() ? nextUrlRaw.trim() : "";
-        if (nextUrl && (opts.allowSameUrl || nextUrl !== normalizedSrc)) {
-          autoRetriedSrcRef.current = nextUrl;
-          pendingRestoreRef.current = { fileKey: expectedFileKey, snapshot: opts.snapshot };
-          setErrorState(null);
-          if (nextUrl === normalizedSrc) setRetryNonce((n) => n + 1);
-          setRecovering(false);
-          return;
-        }
-        setRecovering(false);
-        setErrorState({ key: mediaKey, kind: opts.emptyFallbackKind });
-      } catch {
-        if (!mountedRef.current || gen !== refreshGenRef.current || fileIdentityKeyRef.current !== expectedFileKey) {
-          return;
-        }
-        setRecovering(false);
-        setErrorState({ key: mediaKey, kind: "stream" });
-      }
-    },
-    [fileIdentityKey, mediaKey, normalizedSrc, onRefreshStream],
-  );
+      setRecovering(false);
+      setErrorState({ fileKey: fileIdentityKey, kind: "stream", failedSrc: normalizedSrc });
+    } catch {
+      if (gen !== refreshGenRef.current) return;
+      setRecovering(false);
+      setErrorState({ fileKey: fileIdentityKey, kind: "stream", failedSrc: normalizedSrc });
+    }
+  }, [fileIdentityKey, normalizedSrc, onRefreshStream]);
 
   const handleMediaError = useCallback(
     async (mediaEl: HTMLMediaElement) => {
+      const errCode = mediaEl.error?.code;
+      if (errCode === 1) return;
       const disposition = classifyMediaPlaybackError({
-        errorCode: mediaEl.error?.code,
+        errorCode: errCode,
         hasLoadedMetadata: hasLoadedMetadataRef.current,
       });
-      const capturedTime =
-        Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime > 0
-          ? mediaEl.currentTime
-          : lastKnownTimeRef.current;
-      const snapshot: MediaRestoreSnapshot = {
-        time: capturedTime,
-        shouldPlay: (!mediaEl.paused || intentPlayingRef.current) && playbackActiveRef.current,
-      };
-      lastSavedRestoreRef.current = snapshot;
 
       if (disposition === "decode") {
-        setErrorState({ key: mediaKey, kind: "decode" });
+        setErrorState({ fileKey: fileIdentityKey, kind: "decode", failedSrc: normalizedSrc });
         return;
       }
 
-      const fallbackKind: "decode" | "stream" = disposition === "refresh-then-decode" ? "decode" : "stream";
       const alreadyRetriedThisUrl =
         autoRetriedSrcRef.current !== null && autoRetriedSrcRef.current === normalizedSrc;
+      if (!alreadyRetriedThisUrl || !restoreSnapshotRef.current) {
+        const capturedTime =
+          Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime > 0
+            ? mediaEl.currentTime
+            : lastKnownTimeRef.current;
+        restoreSnapshotRef.current = {
+          time: capturedTime,
+          shouldPlay: (!mediaEl.paused || intentPlayingRef.current) && playbackActiveRef.current,
+          pending: true,
+        };
+      } else {
+        restoreSnapshotRef.current = { ...restoreSnapshotRef.current, pending: true };
+      }
+
       if (!onRefreshStream || alreadyRetriedThisUrl) {
-        setErrorState({ key: mediaKey, kind: fallbackKind });
+        setErrorState({ fileKey: fileIdentityKey, kind: "stream", failedSrc: normalizedSrc });
         return;
       }
-      await requestFreshStream({ snapshot, allowSameUrl: false, emptyFallbackKind: fallbackKind });
+      await requestFreshStream();
     },
-    [mediaKey, normalizedSrc, onRefreshStream, requestFreshStream],
+    [fileIdentityKey, normalizedSrc, onRefreshStream, requestFreshStream],
   );
 
   const handleManualRetry = useCallback(async () => {
     if (!onRefreshStream || recovering) return;
-    await requestFreshStream({
-      snapshot: lastSavedRestoreRef.current,
-      allowSameUrl: true,
-      emptyFallbackKind: "stream",
-    });
+    const prev = restoreSnapshotRef.current;
+    restoreSnapshotRef.current = prev
+      ? { ...prev, pending: true }
+      : {
+          time: lastKnownTimeRef.current,
+          shouldPlay: intentPlayingRef.current && playbackActiveRef.current,
+          pending: true,
+        };
+    await requestFreshStream();
   }, [onRefreshStream, recovering, requestFreshStream]);
 
-  const activeError = errorState?.key === mediaKey ? errorState.kind : null;
+  const activeError =
+    errorState &&
+    errorState.fileKey === fileIdentityKey &&
+    (!normalizedSrc || normalizedSrc === errorState.failedSrc)
+      ? errorState.kind
+      : null;
   const activeDimensions = dimensionsState?.key === mediaKey ? dimensionsState : null;
 
   const canOfferOpen = Boolean(onOpenDefaultApp) && canOfferSystemDefaultOpen(fileName);
@@ -484,16 +488,17 @@ export function LocalMediaPlayer({
 
   const rootClass = `sp-local-media${className ? ` ${className}` : ""}`;
 
-  // 1) Unified fallback state: remote / unsupported stream (never mounts <video>/<audio>), stream load failure, or codec decode failure
-  const isUnavailable = unavailableReason === "remote" || unavailableReason === "unsupported" || !normalizedSrc;
-  if (isUnavailable || activeError !== null) {
-    const state = isUnavailable
-      ? unavailableReason === "remote"
-        ? "remote"
-        : "unsupported"
+  // 1) Unified fallback state: remote (always wins), active stream/decode failure (retained per file even on empty refresh), or unsupported
+  const isRemoteUnavailable = unavailableReason === "remote";
+  const isUnsupportedUnavailable = !isRemoteUnavailable && activeError === null && (unavailableReason === "unsupported" || !normalizedSrc);
+  if (isRemoteUnavailable || activeError !== null || isUnsupportedUnavailable) {
+    const state = isRemoteUnavailable
+      ? "remote"
       : activeError === "stream"
         ? "stream-error"
-        : "error";
+        : activeError === "decode"
+          ? "error"
+          : "unsupported";
     const isRemote = state === "remote";
     const isStreamError = state === "stream-error";
     const isError = state === "error" || isStreamError;
@@ -565,47 +570,24 @@ export function LocalMediaPlayer({
             <span className="sp-local-media-pill">{kindLabel}</span>
             {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
           </div>
-          {isStreamError && onRefreshStream ? (
-            <div className="sp-local-media-actions">
-              <Button
-                size="small"
-                variant="primary"
-                busy={recovering}
-                data-local-media-action="retry-stream"
-                onClick={() => void handleManualRetry()}
-              >
-                {tr("shared.localMedia.retryStream", "重新加载")}
-              </Button>
-              {fallbackOpen && (
+          <LocalFileFallbackActions
+            fileName={fileName}
+            leadingAction={
+              isStreamError && onRefreshStream ? (
                 <Button
                   size="small"
-                  variant="default"
-                  busy={openingDefault}
-                  data-local-media-action="open-default"
-                  onClick={() => void handleOpenDefault()}
+                  variant="primary"
+                  busy={recovering}
+                  data-local-media-action="retry-stream"
+                  onClick={() => void handleManualRetry()}
                 >
-                  {openLabel}
+                  {tr("shared.localMedia.retryStream", "重新加载")}
                 </Button>
-              )}
-              {fallbackReveal && (
-                <Button
-                  size="small"
-                  variant="default"
-                  busy={revealingFolder}
-                  data-local-media-action="reveal"
-                  onClick={() => void handleRevealFolder()}
-                >
-                  {revealLabel}
-                </Button>
-              )}
-            </div>
-          ) : (
-            <LocalFileFallbackActions
-              fileName={fileName}
-              onOpenDefaultApp={fallbackOpen}
-              onRevealInFolder={fallbackReveal}
-            />
-          )}
+              ) : undefined
+            }
+            onOpenDefaultApp={fallbackOpen}
+            onRevealInFolder={fallbackReveal}
+          />
         </div>
       </div>
     );
@@ -653,8 +635,6 @@ export function LocalMediaPlayer({
     </div>
   );
 
-  const elementKey = `${normalizedSrc}\0${retryNonce}`;
-
   // 2) Ready playback state
   if (kind === "video") {
     return (
@@ -666,7 +646,7 @@ export function LocalMediaPlayer({
       >
         <div className="sp-local-media-video-stage">
           <video
-            key={elementKey}
+            key={normalizedSrc}
             ref={videoRef}
             className="sp-local-media-video"
             controls
@@ -675,11 +655,12 @@ export function LocalMediaPlayer({
             src={normalizedSrc}
             aria-label={tr("shared.localMedia.videoAria", "视频播放器：{name}", { name: fileName })}
             onPlay={(event) => handleGuardedPlay(event.currentTarget)}
+            onPlaying={(event) => handlePlaybackProgress(event.currentTarget)}
             onPause={(event) => handleMediaPause(event.currentTarget)}
             onEnded={handleMediaEnded}
             onTimeUpdate={(event) => handleTrackTime(event.currentTarget)}
             onSeeking={(event) => handleTrackTime(event.currentTarget)}
-            onSeeked={(event) => handleTrackTime(event.currentTarget)}
+            onSeeked={(event) => handlePlaybackProgress(event.currentTarget)}
             onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
             onError={(event) => void handleMediaError(event.currentTarget)}
           />
@@ -698,7 +679,7 @@ export function LocalMediaPlayer({
     >
       <div className="sp-local-media-audio-card">
         <audio
-          key={elementKey}
+          key={normalizedSrc}
           ref={audioRef}
           className="sp-local-media-audio"
           controls
@@ -706,11 +687,12 @@ export function LocalMediaPlayer({
           src={normalizedSrc}
           aria-label={tr("shared.localMedia.audioAria", "音频播放器：{name}", { name: fileName })}
           onPlay={(event) => handleGuardedPlay(event.currentTarget)}
+          onPlaying={(event) => handlePlaybackProgress(event.currentTarget)}
           onPause={(event) => handleMediaPause(event.currentTarget)}
           onEnded={handleMediaEnded}
           onTimeUpdate={(event) => handleTrackTime(event.currentTarget)}
           onSeeking={(event) => handleTrackTime(event.currentTarget)}
-          onSeeked={(event) => handleTrackTime(event.currentTarget)}
+          onSeeked={(event) => handlePlaybackProgress(event.currentTarget)}
           onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
           onError={(event) => void handleMediaError(event.currentTarget)}
         />

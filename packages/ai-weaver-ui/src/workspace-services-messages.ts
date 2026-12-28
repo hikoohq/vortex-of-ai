@@ -39,10 +39,6 @@ export const WORKSPACE_SERVICES_MESSAGES: MessageBundle = {
     "zh-CN": "{count} 异常",
     en: { one: "{count} error", other: "{count} errors" },
   },
-  "shared.services.summary.restartRequired": {
-    "zh-CN": "{count} 待重启",
-    en: { one: "{count} restart pending", other: "{count} restarts pending" },
-  },
 
   "shared.services.status.ready": { "zh-CN": "运行就绪", en: "Ready" },
   "shared.services.status.starting": { "zh-CN": "启动中", en: "Starting" },

@@ -698,11 +698,12 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
     assert.equal(media.pauseCalls, 1);
   });
 
-  it("W17-D2-07/D4-03: classifies stream vs decode errors and restores time + play/pause intent cleanly", () => {
+  it("W17-D2-07/D4-03: classifies binary stream/decode errors, restores time+intent, stops continuous auto-retry at manual reload, and preserves error on empty refresh", async () => {
     assert.equal(classifyMediaPlaybackError({ errorCode: 3, hasLoadedMetadata: true }), "decode");
+    assert.equal(classifyMediaPlaybackError({ errorCode: 1, hasLoadedMetadata: true }), "decode");
+    assert.equal(classifyMediaPlaybackError({ errorCode: 4, hasLoadedMetadata: false }), "decode");
     assert.equal(classifyMediaPlaybackError({ errorCode: 2, hasLoadedMetadata: false }), "stream");
     assert.equal(classifyMediaPlaybackError({ errorCode: 4, hasLoadedMetadata: true }), "stream");
-    assert.equal(classifyMediaPlaybackError({ errorCode: 4, hasLoadedMetadata: false }), "refresh-then-decode");
 
     let playCalls = 0;
     const pausedTarget = { currentTime: 0, duration: 300, play: () => { playCalls += 1; } };
@@ -719,5 +720,69 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
     applyMediaRestoreSnapshot(playingTarget, { time: 110, shouldPlay: true }, false);
     assert.equal(playingTarget.currentTime, 110);
     assert.equal(playCalls, 1);
+
+    // Reuses existing FakeDom: continuous read failure after loadedmetadata lands on manual retry (no infinite loop),
+    // empty refresh retains stream-error + manual reload CTA, and code===1 abort triggers 0 refresh calls.
+    await withFakeDom(async (_doc, host) => {
+      const root = createRoot(host as unknown as Element);
+      const bridge = makeMockBridge("darwin");
+      let refreshCalls = 0;
+      let nextUrl: string | null = "http://127.0.0.1:43210/media/tok-2";
+      let currentSrc: string | undefined = "http://127.0.0.1:43210/media/tok-1";
+      const renderPlayer = async () => {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <LocalMediaPlayer
+                kind="video"
+                src={currentSrc}
+                fileName="long.mp4"
+                fileKey="/tmp/long.mp4"
+                unavailableReason={!currentSrc ? "unsupported" : undefined}
+                onRefreshStream={async () => {
+                  refreshCalls += 1;
+                  currentSrc = nextUrl ?? undefined;
+                  return nextUrl;
+                }}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+      };
+      await renderPlayer();
+      const v1 = findElements(host, (el) => el.tagName === "VIDEO")[0]!;
+      // code===1 abort must be ignored without RPC or unmount
+      (v1 as unknown as Record<string, unknown>).error = { code: 1 };
+      await act(async () => { triggerReactHandler(v1, "onError"); });
+      assert.equal(refreshCalls, 0);
+      assert.equal(findElements(host, (el) => el.tagName === "VIDEO").length, 1);
+
+      // loadedmetadata -> network error -> auto-refreshes once to tok-2
+      (v1 as unknown as Record<string, unknown>).error = null;
+      await act(async () => { triggerReactHandler(v1, "onLoadedMetadata"); });
+      (v1 as unknown as Record<string, unknown>).error = { code: 2 };
+      await act(async () => { triggerReactHandler(v1, "onError"); });
+      assert.equal(refreshCalls, 1);
+      await renderPlayer();
+
+      // tok-2 loads metadata (no seeked/playing progress yet) then fails again -> MUST stop auto-retry & show retry-stream
+      const v2 = findElements(host, (el) => el.tagName === "VIDEO")[0]!;
+      await act(async () => { triggerReactHandler(v2, "onLoadedMetadata"); });
+      (v2 as unknown as Record<string, unknown>).error = { code: 2 };
+      await act(async () => { triggerReactHandler(v2, "onError"); });
+      assert.equal(refreshCalls, 1);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-media-state") === "stream-error").length, 1);
+      const retryBtn = findElements(host, (el) => el.getAttribute("data-local-media-action") === "retry-stream")[0]!;
+      assert.ok(retryBtn);
+
+      // Manual retry returns null/empty mediaStreamUrl -> stays stream-error with manual reload CTA intact
+      nextUrl = null;
+      await act(async () => { triggerReactHandler(retryBtn, "onClick"); });
+      await renderPlayer();
+      assert.equal(refreshCalls, 2);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-media-state") === "stream-error").length, 1);
+      assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "retry-stream").length, 1);
+      await act(async () => { root.unmount(); });
+    });
   });
 });
