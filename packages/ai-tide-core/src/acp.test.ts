@@ -232,7 +232,7 @@ test("AcpTurnStream merges text, reasoning, and tool updates", () => {
   assert.deepEqual(stream.toAssistantParts().map(({ type }) => type), ["reasoning", "tool", "text"]);
 });
 
-function promptSession(t: TestContext, promptIdleTimeoutMs?: number) {
+function promptSession(t: TestContext, promptIdleTimeoutMs?: number, steering = false) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const input = new PassThrough(), output = new PassThrough();
   const peer = new JsonRpcPeer(new LineTransport({ input, output }));
@@ -242,7 +242,7 @@ function promptSession(t: TestContext, promptIdleTimeoutMs?: number) {
   const cancel = t.mock.fn();
   remote.onNotification("session/cancel", cancel);
   const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", blockingToolWarnDelayMs: 20, promptIdleTimeoutMs,
-    connection: { peer, agentCapabilities: {}, steering: false, closeSession: false, failureContext: () => undefined,
+    connection: { peer, agentCapabilities: {}, steering, closeSession: false, failureContext: () => undefined,
       stop: async () => peer.close() } });
   const events: HarnessTurnEvent[] = [];
   session.onEvent(event => events.push(event));
@@ -897,4 +897,42 @@ test("W5-31 checks already received model updates before the first prompt only",
       }
     });
   }
+});
+
+test("ACP retains the current provider for ambiguous bare model names", () => {
+  const currentValue = "same(anthropic)", options = ["same(openai)", currentValue].map(value => ({ value, name: "same" }));
+  assert.equal(findAcpModelOptionValue([{ id: "model", currentValue, options }], { model: "same" }), currentValue);
+});
+
+test("ACP records only confirmed steering once per message in live history and bytes", async t => {
+  const f = promptSession(t, undefined, true);
+  let outcome = "injected";
+  f.remote.onRequest("_session/steering", () => ({ outcome }));
+  const turn = f.session.send("Q");
+  for (let i = 0; i < 2; i++) assert.ok((await f.session.steer(" 追加 ", { messageId: "one" })).accepted);
+  outcome = "promptRequired";
+  assert.equal((await f.session.steer("late", { messageId: "two" })).accepted, false);
+  const { messages } = await f.session.history(), bytes = await f.session.fileSize();
+  f.finish();
+  await turn;
+  assert.deepEqual(messages.map(m => [m.role, textOf(m.parts[0])]), [["user", "Q"], ["user", "追加"]]);
+  assert.equal(bytes, Buffer.byteLength("Q追加"));
+});
+
+for (const text of ["分片", ""]) test("ACP prompt failure retains only received output: " + (text || "empty"), async t => {
+  const f = promptSession(t);
+  f.remote.onRequest("session/prompt", async ({ sessionId }) => {
+    await Promise.resolve(); // Let send() register the active turn before the in-memory peer replies.
+    if (text) f.remote.notify("session/update", { sessionId, update: chunk("agent_message", text) });
+    throw new Error("prompt interrupted");
+  });
+  await assert.rejects(f.session.send("Q"));
+  assert.deepEqual(f.events.map(e => e.type), ["turn-started", ...(text ? ["text-delta"] : []), "turn-failed"]);
+  const { messages } = await f.session.history();
+  assert.deepEqual(messages.map(m => m.role), text ? ["user", "assistant"] : ["user"]);
+  if (text) {
+    assert.deepEqual(messages[1].parts.map(part => part.type), ["text", "notice"]);
+    assert.equal(textOf(messages[1].parts[0]), text);
+  }
+  assert.equal(await f.session.fileSize(), Buffer.byteLength("Q" + text));
 });

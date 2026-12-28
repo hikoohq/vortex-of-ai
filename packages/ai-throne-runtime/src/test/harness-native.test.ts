@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { HarnessAdapter, HarnessLoginShareOptions, HarnessNativeAssetsResult } from "@hikoo-core/ai-law-contracts";
 import { harnessNativeLinksPath, readCatalog, readGroup, readHarnessNativeLinks, readResource, readSessionIndex, validateGateway, writeGroup,
   writeResource, type Harness } from "@hikoo-core/ai-scroll-spec";
+import { discoverStandardNativeAssets } from "@hikoo-core/ai-tide-core/adapter";
 import { HarnessNative } from "../harness-native.js";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
 import { host, setupSessions } from "./session-fixture.js";
@@ -230,4 +231,29 @@ test("issued virtual models keep token limits only for exposed group models", ()
     assert.throws(() => validateIssuedGatewayEndpoint(gateway, { ...endpoint, models: [model] }, protocol),
       { code: "FAILED_PRECONDITION", details: { code: "GATEWAY_ENDPOINT_INVALID", gatewayId: "pool" } });
   }
+});
+
+test("Zed JSONC updates MCP links, unreadable settings preserve them until confirmed deletion", async t => {
+  const { root, home, adapter, vault } = await setupSessions(t);
+  const path = join(root, "settings.json"), spec = { path, keys: ["context_servers"], format: "jsonc" as const };
+  Object.assign(adapter, { discoverNativeAssets: () => discoverStandardNativeAssets({ mcpFiles: [spec] }) });
+  const harness = await readResource(home, "harness", "local") as Harness;
+  const native = new HarnessNative(home, vault, () => adapter, () => {});
+  const config = (command: string) => JSON.stringify({ context_servers: { fixture: { command, env: { TEST_TOKEN: "fixture" } } } });
+  await writeFile(path, config("before"));
+  const [{ id }] = (await native.sync(harness)).mcps, managed = join(home, "mcp", id + ".json");
+  await writeFile(path, "// Zed\n" + config("after").slice(0, -1) + ",}");
+  assert.equal((await native.sync(harness)).mcps[0]?.id, id);
+  const saved = await readFile(managed, "utf8");
+  assert.equal(JSON.parse(saved).command, "after");
+  await writeFile(path, "{");
+  assert.ok((await native.sync(harness)).warnings.length);
+  assert.equal((await readHarnessNativeLinks(home)).mcps[id]?.sourcePath, path);
+  assert.equal(await readFile(managed, "utf8"), saved);
+  assert.equal(vault.mcpSecretRead(id, "TEST_TOKEN").value, "fixture");
+  await writeFile(path, "{}");
+  await native.sync(harness);
+  assert.equal((await readHarnessNativeLinks(home)).mcps[id], undefined);
+  await assert.rejects(lstat(managed), { code: "ENOENT" });
+  assert.equal(vault.mcpSecretsStatus(id, ["TEST_TOKEN"])[0].configured, false);
 });

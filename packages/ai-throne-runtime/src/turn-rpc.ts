@@ -29,6 +29,7 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
 
 export function sessionOpenRpcTimeoutMs(method: unknown, params?: unknown): number | undefined {
   if (method === "worktrees.create") return WORKTREE_CREATE_RPC_TIMEOUT_MS;
+  if (method === "cliGroups.createPaneWorktree") return WORKTREE_CREATE_RPC_TIMEOUT_MS + 60_000;
   if (typeof method === "string" && sessionOpenMethods.has(method)) return SESSION_OPEN_RPC_TIMEOUT_MS;
   if (method !== "hostMcp.call" || typeof params !== "object" || params === null) return;
   const { tool, arguments: args } = params as Record<string, unknown>;

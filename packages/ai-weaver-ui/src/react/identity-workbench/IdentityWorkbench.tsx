@@ -39,6 +39,7 @@ export interface IdentityWorkbenchFocusRequest {
   derivedSubTab?: DerivedSubTab;
   tab?: string;
   scan?: boolean;
+  openMarket?: boolean;
   returnPageId?: ShellBookmarkPageId;
 }
 
@@ -47,6 +48,7 @@ export interface IdentityWorkbenchProps {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
   focusRequest?: IdentityWorkbenchFocusRequest | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   refreshKey?: number;
   /** Host-injected in-flight-shared catalog loader; defaults to direct `core.identities.catalog` invoke. */
   loadCatalog?: (opts?: { forceFresh?: boolean }) => Promise<IdentityCatalogResponse>;
@@ -68,6 +70,7 @@ export function IdentityWorkbench({
   active = true,
   initialRef,
   focusRequest,
+  onConsumeFocusRequest,
   refreshKey = 0,
   loadCatalog,
   onCatalogLoaded,
@@ -127,6 +130,10 @@ export function IdentityWorkbench({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const subTabSeqRef = useRef(0);
   const lastFocusSeqRef = useRef<number | null>(null);
+  const onOpenMarketRef = useRef(onOpenMarket);
+  onOpenMarketRef.current = onOpenMarket;
+  const onConsumeFocusRequestRef = useRef(onConsumeFocusRequest);
+  onConsumeFocusRequestRef.current = onConsumeFocusRequest;
   const pendingReturnPageRef = useRef<ShellBookmarkPageId | null>(null);
   pendingReturnPageRef.current = pendingReturnPageId;
 
@@ -194,6 +201,17 @@ export function IdentityWorkbench({
   useEffect(() => {
     if (!focusRequest || focusRequest.seq === lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = focusRequest.seq;
+    if (focusRequest.openMarket) {
+      onConsumeFocusRequestRef.current?.(focusRequest.seq);
+      const openMarket = onOpenMarketRef.current;
+      if (openMarket) {
+        ctrl.guardNavigation(() => {
+          setMatrixOpen(false);
+          openMarket();
+        });
+      }
+      return;
+    }
     setMatrixOpen(false);
     if (focusRequest.scan) {
       setPendingReturnPageId(focusRequest.returnPageId ?? null);

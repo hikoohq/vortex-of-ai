@@ -209,6 +209,8 @@ export interface NativeMcpAsset { name: string; sourcePath: string; config: Reco
 export interface NativePluginAsset { name: string; sourcePath: string; scope: "native-only" }
 export interface HarnessNativeAssets {
   skills: NativeSkillAsset[]; mcps: NativeMcpAsset[]; plugins: NativePluginAsset[]; warnings?: string[];
+  /** Resolved MCP sources whose contents could not be read or parsed this scan. */
+  unreadableMcpSources?: string[];
 }
 export interface HarnessDiscoverNativeAssetsOptions { harnessId: string; entryPath: string }
 export interface HarnessNativeLinkView {

@@ -493,6 +493,22 @@ test("workbench activity settles silently, clears stale prompts on input and sto
   assert.equal(states.at(-1)?.activity, "exited");
 });
 
+test("a skipped ordinary terminal tail requests replay on drain without another output event", async t => {
+  const f = await sandbox(t), onData = t.mock.method(PtyManager.prototype, "onData");
+  t.mock.method(PtyManager.prototype, "isAttached", () => true);
+  const ack = t.mock.method(PtyManager.prototype, "ack");
+  await f.start();
+  const main = await f.connect("shell"), publish = onData.mock.calls[0].arguments[0];
+  const hints: TerminalDataEvent[] = [], terminalId = "ordinary", data = "x".repeat(16 * 1024);
+  main.onEvent((topic, payload) => {
+    if (topic === "terminal.data" && (payload as TerminalDataEvent).resync) hints.push(payload as TerminalDataEvent);
+  });
+  for (let seq = 1; seq <= 512; seq++) publish({ terminalId, data, seq });
+  await until(() => ack.mock.callCount() > 0);
+  await main.request("daemon.status");
+  assert.deepEqual(hints, [{ terminalId, seq: 512, data: "", resync: true }]);
+});
+
 test("the daemon forwards terminal state only to shell scopes that can see the terminal", async t => {
   const f = await sandbox(t), onState = t.mock.method(PtyManager.prototype, "onState");
   await f.start();

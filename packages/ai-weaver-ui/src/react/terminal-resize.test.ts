@@ -1,6 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  classifyTerminalSeq,
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
   fitXtermLocal,
@@ -388,5 +389,18 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "MacIntel", "default"), null);
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "Win32", "default"), 9);
     assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "Win32", "default"), null);
+  });
+
+  it("M-23: classifies sequential apply, sequence gap, and unattached ignore", () => {
+    assert.equal(classifyTerminalSeq(null, 1), "ignore");
+    assert.equal(classifyTerminalSeq(4, 5), "apply");
+    assert.equal(classifyTerminalSeq(5, 8), "gap");
+  });
+
+  it("M-23: treats empty resync signal as gap and ignores duplicate chunks", () => {
+    assert.equal(classifyTerminalSeq(5, 5, false), "ignore");
+    assert.equal(classifyTerminalSeq(5, 4), "ignore");
+    assert.equal(classifyTerminalSeq(5, 5, true), "gap");
+    assert.equal(classifyTerminalSeq(5, 8, true), "gap");
   });
 });

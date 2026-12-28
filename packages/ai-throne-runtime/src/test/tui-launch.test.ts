@@ -242,3 +242,20 @@ test("TUI uses the new account profile and records a successor when the pool win
     assert.equal(metadata.resolvedAccountId, "next");
     assert.equal(metadata.predecessorRecordId, original.recordId);
   });
+
+test("live TUI plan retains the endpoint-specific launcher across the Chase plugin", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const plan = f.resources.plan.bind(f.resources), scoped = join(f.root, "scoped");
+  const tuiLauncher = t.mock.fn(async (_endpoint: string) => scoped);
+  t.mock.method(f.resources, "plan", async (...args: Parameters<typeof plan>) => ({ ...await plan(...args), tuiLauncher }));
+  const { id } = await f.call<{ id: string }>("sessions.open", { harness: "local", cwd: f.root });
+  const live = f.chase.tuiPlan(id, callerKey(owner))!;
+  const connection = { mode: "attach" as const, url: "http://127.0.0.1:12345", env: {} };
+  f.adapter.prepareTuiLaunch = async () => ({ ...basicLaunch, mode: "attach" });
+  const attached = await prepareTuiLaunch(live, f.adapter, connection);
+  assert.equal(attached.launch.command, scoped);
+  assert.deepEqual(tuiLauncher.mock.calls.map(c => c.arguments[0]), [connection.url]);
+  const ordinary = await prepareTuiLaunch({ ...live, tuiLauncher: undefined }, f.adapter, connection);
+  assert.equal(ordinary.launch.command, live.options.environment?.env?.HIKOO_SANDBOX_EXEC ?? f.entryPath);
+});

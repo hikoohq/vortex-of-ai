@@ -527,14 +527,21 @@ export function findAcpModelOptionValue(
   }
   if (exactTuple && candidates.some((c) => c.value === exactTuple)) return exactTuple;
   if (exactSlash && candidates.some((c) => c.value === exactSlash)) return exactSlash;
-  const exactModel = candidates.find((c) => c.value === target.model || c.name === target.model);
-  if (exactModel) return exactModel.value;
-  const byExtracted = candidates.find((c) => extractServedModel(c.value) === target.model);
-  if (byExtracted) return byExtracted.value;
-  const bySuffix = candidates.find((c) => c.value.endsWith(`/${target.model}`));
-  if (!bySuffix && candidates.length && requiredBy)
+  if (target.provider) {
+    const qualified = `${target.model}(${target.provider})`;
+    const match = candidates.find(c => c.value.replace(RUNTIME_MODEL_PREFIX, "") === qualified);
+    if (match) return match.value;
+  }
+  const matches = candidates.filter(c => {
+    if (c.value === target.model) return true;
+    if (target.provider && MODEL_AUTH_SUFFIX.test(c.value)) return false;
+    return c.name === target.model || extractServedModel(c.value) === target.model || c.value.endsWith(`/${target.model}`);
+  });
+  const current = asString(modelOption.currentValue);
+  const matched = matches.length > 1 ? matches.find(c => c.value === current) : matches[0];
+  if (!matched && candidates.length && requiredBy)
     throw failedPrecondition(`${requiredBy} does not offer the selected model. Refresh the model list and select again.`);
-  return bySuffix?.value;
+  return matched?.value;
 }
 
 export function unwrapWorkspaceSandboxPlan<T extends HarnessLaunchPlan>(plan: T): T {
@@ -993,6 +1000,7 @@ export class AcpStdioSession implements HarnessSession {
   private readonly toolCallNames = new Map<string, string>();
   private readonly blockingTools: AcpBlockingToolWatchdog;
   private nextHistorySeq = 0;
+  private readonly injectedMessageIds = new Set<string>();
   private activeTurn?: ActiveTurn;
   private pendingSystemPrompt?: string;
   private closing?: Promise<void>;
@@ -1206,6 +1214,14 @@ export class AcpStdioSession implements HarnessSession {
       ...(this.lastCommands && { availableCommands: this.lastCommands }) };
   }
 
+  private recordUserText(text: string) {
+    if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(text);
+    if (!this.readHistoryFn) this.transcript.push({
+      id: `acp-${this.nextHistorySeq++}`, role: "user", createdAt: new Date().toISOString(),
+      parts: [{ type: "text", text }],
+    });
+  }
+
   async send(text: string, options: HarnessSendOptions = {}): Promise<HarnessTurnResult> {
     options.signal?.throwIfAborted();
     const userText = text.trim();
@@ -1239,15 +1255,7 @@ export class AcpStdioSession implements HarnessSession {
     this.expectedModel = undefined;
     this.modelUpdate = undefined;
     const messageId = options.messageId ?? randomUUID();
-    if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(userText);
-    if (!this.readHistoryFn) {
-      this.transcript.push({
-        id: `acp-${this.nextHistorySeq++}`,
-        role: "user",
-        createdAt: new Date().toISOString(),
-        parts: [{ type: "text", text: userText }],
-      });
-    }
+    this.recordUserText(userText);
 
     const stream = new AcpTurnStream(messageId, (event) => this.emit(event));
     const promptText = this.pendingSystemPrompt ? `[System Instructions]\n${this.pendingSystemPrompt}\n\n${userText}` : userText;
@@ -1264,6 +1272,20 @@ export class AcpStdioSession implements HarnessSession {
     const onAbort = () => { void this.interrupt().catch(() => {}); };
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
+    let finalized = false;
+    const finishTranscript = (incomplete: boolean) => {
+      if (finalized || (this.readHistoryFn && this.readFileSize && !this.pendingSystemPrompt)) return;
+      finalized = true;
+      const parts = stream.toAssistantParts();
+      if (!parts.length) return;
+      // Any output confirms the peer consumed the system prompt, even if the RPC failed.
+      this.pendingSystemPrompt = undefined;
+      if (!this.readFileSize) this.transcriptBytes += transcriptPartBytes(parts);
+      if (!this.readHistoryFn) {
+        if (incomplete) parts.push({ type: "notice", level: "warn", text: "本轮回答未完成。" });
+        this.transcript.push({ id: `acp-${this.nextHistorySeq++}`, role: "assistant", createdAt: new Date().toISOString(), parts });
+      }
+    };
     try {
       this.emit({ type: "turn-started", messageId });
       const response = asRecord(await turn.prompt.response);
@@ -1273,18 +1295,7 @@ export class AcpStdioSession implements HarnessSession {
       const error = stopReason ? `${this.label} reached ${stopReason}. The response is incomplete.`
         : reason === "cancelled" ? "Turn interrupted."
         : !reason || !COMPLETE_STOPS.has(reason) ? `${this.label} did not report a completed turn.` : undefined;
-      if (!this.readHistoryFn || !this.readFileSize) {
-        const assistantParts = stream.toAssistantParts();
-        if (!this.readFileSize) this.transcriptBytes += transcriptPartBytes(assistantParts);
-        if (!this.readHistoryFn && assistantParts.length > 0) {
-          this.transcript.push({
-            id: `acp-${this.nextHistorySeq++}`,
-            role: "assistant",
-            createdAt: new Date().toISOString(),
-            parts: assistantParts,
-          });
-        }
-      }
+      finishTranscript(Boolean(error));
       let turnUsage: HarnessTurnResult["turnUsage"];
       if (!error || stopReason) {
         const promptUsage = extractAcpPromptUsage(response);
@@ -1348,10 +1359,7 @@ export class AcpStdioSession implements HarnessSession {
       } : { type: "turn-completed", result });
       return result;
     } catch (error) {
-      // Output confirms the peer accepted the prompt before the RPC failed.
-      if (this.pendingSystemPrompt && stream.toAssistantParts().length > 0) {
-        this.pendingSystemPrompt = undefined;
-      }
+      finishTranscript(true);
       this.flushMetrics();
       const classified = classifyAcpError(error, { label: this.label, usingGateway: this.usingGateway });
       this.emit({ type: "turn-failed", messageId, error: classified.message });
@@ -1379,7 +1387,13 @@ export class AcpStdioSession implements HarnessSession {
         sessionId: this.nativeSessionId,
         prompt: [{ type: "text", text: text.trim() }],
       }));
-      if (res?.outcome === "injected") return { accepted: true, mode: "native" };
+      if (res?.outcome === "injected") {
+        if (!options.messageId || !this.injectedMessageIds.has(options.messageId)) {
+          if (options.messageId) this.injectedMessageIds.add(options.messageId);
+          this.recordUserText(text.trim());
+        }
+        return { accepted: true, mode: "native" };
+      }
       if (res?.outcome === "promptRequired") {
         return { accepted: false, outcome: "not-sent", reason: HARNESS_STEER_REASONS.TURN_ENDED };
       }

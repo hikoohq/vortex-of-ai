@@ -255,6 +255,12 @@ export class HarnessNative {
       return this.view(harness, ledger, adapter, assets, warnings);
     }
     const keep = new Set<string>(), excluded = new Set(Object.hasOwn(ledger.excluded, id) ? ledger.excluded[id] : []);
+    if (assets.unreadableMcpSources?.length) {
+      const unreadable = new Set(assets.unreadableMcpSources.map(path => resolve(path)));
+      for (const [key, source] of Object.entries(ledger.links.mcps)) {
+        if (source.harnessId === id && unreadable.has(resolve(source.sourcePath))) keep.add(key);
+      }
+    }
     await this.directory("local", true);
     for (const asset of assets.skills) {
       const key = managedId(id, "skill", asset.name, asset.sourcePath);

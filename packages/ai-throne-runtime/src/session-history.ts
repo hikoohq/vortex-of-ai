@@ -12,7 +12,7 @@ import { checkNativeSessionId, limitHistory } from "@hikoo-core/ai-tide-core/ada
 import { existingLocation, memberWorkspace, SessionRecords, type IndexedSessionRecord } from "./session-records.js";
 import type { SessionDestination } from "./sessions.js";
 import { existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
-import { accountProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
+import { accountProfilesPath, cleanProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
   poolAccountProfile, savedPoolAccountId } from "./session-helpers.js";
 import type { SecretVault } from "./vault.js";
 import { readCommunityHistory } from "./community-history.js";
@@ -173,7 +173,7 @@ export class SessionHistory {
     const installation = { targetId: harness.targetId, displayName: adapter.displayName, kind: adapter.kind,
       entryPath: entry, version: null, available: true };
     const harnessDir = row?.record.harnessDir;
-    const saved = row?.record["x-vortex"] as { route?: unknown } | undefined;
+    const saved = row?.record["x-vortex"] as { route?: unknown; isolatedNative?: boolean } | undefined;
     const route = parseSessionRoute(saved?.route);
     if (!route) throw failedPrecondition("Invalid saved session route.", { code: DETAIL_CODES.SESSION_ROUTE_CHANGED });
     const accountId = route.mode === "account" ? route.accountId : route.mode === "account-pool" ? savedPoolAccountId(row!.record) : undefined;
@@ -199,9 +199,11 @@ export class SessionHistory {
       }
     }
     const gatewayRoot = join(this.home, "runtime", "gateway-profiles");
-    if (harnessDir && (row?.workspace || isPathWithin(gatewayRoot, harnessDir))) {
-      await existingLocation(row?.workspace?.root ?? gatewayRoot, harnessDir);
-      const isolatedConfig = !row?.workspace ||
+    const cleanRoot = cleanProfilesPath(this.home);
+    const clean = route.mode === "native" && !row?.workspace && harnessDir === join(cleanRoot, harness.targetId, harness.id);
+    if (harnessDir && (row?.workspace || clean || isPathWithin(gatewayRoot, harnessDir))) {
+      await existingLocation(row?.workspace?.root ?? (clean ? cleanRoot : gatewayRoot), harnessDir);
+      const isolatedConfig = !row?.workspace || (route.mode === "native" && saved?.isolatedNative === true) ||
         harnessDir === join(harnessPath(row.workspace.root, row.workspace.memberId, harness.targetId), "gateway");
       const { environment } = await adapter.resolveLocation({ installation, harnessDir, isolatedConfig });
       return { adapter, entryPath: entry, environment };

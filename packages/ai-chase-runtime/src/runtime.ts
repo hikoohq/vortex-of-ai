@@ -179,6 +179,7 @@ interface SessionEntry {
   bindNative?: SessionPlan["bindNative"];
   rollbackOpen?: SessionPlan["rollbackOpen"];
   prepareNextTurn?: SessionPlan["prepareNextTurn"];
+  tuiLauncher?: SessionPlan["tuiLauncher"];
   continuation?: string;
   boundNativeId?: string;
   binding?: { nativeId: string; done: Promise<string | undefined> };
@@ -472,7 +473,7 @@ export class ChaseRuntime {
     options: HarnessSessionOptions,
     owner: string,
     { release, bindNative, rollbackOpen, onInvalidated, retryOnLaunchError, recordId, serializeOpen, quotaScope, initialPrompt,
-      usageAttribution, configuredContextWindowTokens, prepareNextTurn, continuation }: SessionMeta,
+      usageAttribution, configuredContextWindowTokens, prepareNextTurn, continuation, tuiLauncher }: SessionMeta,
     replacement?: { id: string; previous: SessionEntry },
   ) {
     let cleanup: Promise<void> | undefined;
@@ -770,7 +771,7 @@ export class ChaseRuntime {
           ...(!omitTools && !assessmentWorkspace && permissionMode !== undefined && { permissionMode }),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }) },
         release: releaseOnce, bindNative, rollbackOpen, boundNativeId, off, offInvalidated,
-        prepareNextTurn, continuation, sending: replacement?.previous.sending,
+        prepareNextTurn, continuation, tuiLauncher, sending: replacement?.previous.sending,
         lastMetrics: commitTurnMetrics(undefined, initialMetrics, configuredContextWindowTokens) });
       offNative = s.onNativeSession?.((nativeId) => {
         if (this.sessions.get(id)?.session === s) void this.syncNativeId(id, nativeId).catch(() => {});
@@ -825,6 +826,7 @@ export class ChaseRuntime {
     const entry = this.sessions.get(id);
     if (entry?.owner !== owner || !entry.session.nativeSessionId) return;
     return { targetId: entry.session.targetId, recordId: entry.recordId,
+      ...(entry.tuiLauncher && { tuiLauncher: entry.tuiLauncher }),
       options: { ...entry.launch, action: "resume", nativeSessionId: entry.session.nativeSessionId } };
   }
   reserveTui(targetId: string, nativeSessionId: string) {
