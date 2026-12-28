@@ -38,6 +38,8 @@ import {
   partitionSidebarOverrideChips,
   permissionModeBadgeLabel,
   permissionModeLabel,
+  readIdentityUserTags,
+  reconcileIdentityDraftAfterCreate,
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
   resolveDerivedModelEffortPair,
@@ -1956,5 +1958,38 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
     );
     assert.equal(saved.model, "model-b");
     assert.equal("reasoningEffort" in saved, false);
+  });
+
+  it("W7-20: reconcileIdentityDraftAfterCreate carries post-submit edits while keeping saved id immutable and supply fields atomic", () => {
+    const submitted = {
+      ...createDraftFromIdentity("codex-main"),
+      id: "arch-1",
+      name: "Arch v1",
+      systemPrompt: "v1",
+      supplyMode: "native" as const,
+    };
+    const savedBase = {
+      ...submitted,
+      name: "Arch v1",
+      model: "gpt-5",
+      draftUserTags: ["base"],
+    };
+    const current = {
+      ...submitted,
+      id: "mutated-id-ignored",
+      name: "Arch v2",
+      systemPrompt: "follow-up rules",
+      supplyMode: "gateway" as const,
+      gateway: "gw-1",
+    };
+    const merged = reconcileIdentityDraftAfterCreate(current, submitted, savedBase);
+    assert.equal(merged.id, "arch-1");
+    assert.equal(merged.name, "Arch v2");
+    assert.equal(merged.systemPrompt, "follow-up rules");
+    assert.equal(merged.model, "gpt-5");
+    assert.deepEqual(merged.draftUserTags, ["base"]);
+    assert.equal(merged.supplyMode, "gateway");
+    assert.equal(merged.gateway, "gw-1");
+    assert.equal(merged.accountId, "");
   });
 });

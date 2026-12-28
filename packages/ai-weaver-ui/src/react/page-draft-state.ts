@@ -117,12 +117,25 @@ export function deepEqualSlice(a: unknown, b: unknown): boolean {
   return true;
 }
 
+export interface PageDraftMergeResult<TDraft> {
+  readonly draft: TDraft;
+  readonly synced: boolean;
+  readonly conflictedKeys?: readonly string[];
+}
+
+export type PageDraftMergeFn<TDraft> = (input: {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly nextServer: TDraft;
+}) => PageDraftMergeResult<TDraft>;
+
 export interface PageDraftSyncInput<TDraft> {
   readonly draft: TDraft;
   readonly baseline: TDraft;
   readonly nextServer: TDraft;
   readonly entityChanged: boolean;
   readonly isEqual?: (a: TDraft, b: TDraft) => boolean;
+  readonly mergeDraft?: PageDraftMergeFn<TDraft>;
 }
 
 export interface PageDraftSyncOutput<TDraft> {
@@ -153,6 +166,7 @@ export function reconcilePageDraftSync<TDraft>({
   nextServer,
   entityChanged,
   isEqual = deepEqualSlice,
+  mergeDraft,
 }: PageDraftSyncInput<TDraft>): PageDraftSyncOutput<TDraft> {
   if (entityChanged) {
     return { draft: nextServer, baseline: nextServer, dirty: false, synced: true };
@@ -161,6 +175,18 @@ export function reconcilePageDraftSync<TDraft>({
   if (wasClean) {
     const changed = !isEqual(baseline, nextServer);
     return { draft: nextServer, baseline: nextServer, dirty: false, synced: changed };
+  }
+  if (mergeDraft) {
+    const merged = mergeDraft({ draft, baseline, nextServer });
+    return {
+      draft: merged.draft,
+      baseline: nextServer,
+      dirty: !isEqual(merged.draft, nextServer),
+      synced: merged.synced,
+      ...(merged.conflictedKeys && merged.conflictedKeys.length > 0
+        ? { conflictedKeys: merged.conflictedKeys }
+        : {}),
+    };
   }
   if (isPlainRecord(draft) && isPlainRecord(baseline) && isPlainRecord(nextServer)) {
     const keys = new Set<string>([
@@ -295,6 +321,8 @@ export function reconcilePageDraftCommit<TDraft>(
 
 export interface UsePageDraftStateOptions<TDraft> {
   isEqual?: (a: TDraft, b: TDraft) => boolean;
+  /** Optional custom three-way merge when dirty local state receives a newer server snapshot. */
+  mergeDraft?: PageDraftMergeFn<TDraft>;
   /** Entity identity key; changing it resets the draft cleanly to the new entity's server snapshot. */
   entityKey?: string | number | null;
   /** Automatically keep the enclosing embedded view alive while dirty (default true). */

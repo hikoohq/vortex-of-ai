@@ -235,22 +235,23 @@ function bundleZip(feedback: FeedbackRequest, diagnostics?: FeedbackDiagnostics)
   ]);
 }
 
-function makeMultipart(feedback: FeedbackRequest, app: FeedbackDiagnostics["app"],
-  env: FeedbackDiagnostics["environment"], diagnostics?: FeedbackDiagnostics) {
-  const arch = ["x64", "arm64", "universal"].includes(env.arch) ? env.arch : "other";
+function makeMultipart(feedback: FeedbackRequest, diagnostics?: FeedbackDiagnostics) {
+  let userAgent = "Hikoo";
   const fields: Record<string, string | undefined> = {
     category: feedback.category,
     description: feedback.description,
     contact: feedback.contact || undefined,
     origin_page_id: feedback.originPageId,
-    app_version: app.version,
-    os: env.os,
-    arch,
-    locale: env.locale,
     publish_public_issue: feedback.publishPublicIssue ? "true" : undefined,
   };
   if (diagnostics) {
     const { app, environment: e, origin_page_id, plugins, collected_at } = diagnostics;
+    const arch = ["x64", "arm64", "universal"].includes(e.arch) ? e.arch : "other";
+    userAgent = "Hikoo/" + app.version + " (" + e.os + "; " + e.arch + ")";
+    fields.app_version = app.version;
+    fields.os = e.os;
+    fields.arch = arch;
+    fields.locale = e.locale;
     fields.diagnostics = JSON.stringify({
       schema_version: 1, collected_at,
       app: { version: app.version, build: app.build, electron: e.electron_version, node: e.node_version },
@@ -277,7 +278,7 @@ function makeMultipart(feedback: FeedbackRequest, app: FeedbackDiagnostics["app"
       "Content-Type": "multipart/form-data; boundary=" + boundary,
       "Content-Length": String(body.length),
       "Idempotency-Key": feedback.idempotencyKey ?? randomUUID(),
-      "User-Agent": "Hikoo/" + app.version + " (" + env.os + "; " + env.arch + ")",
+      "User-Agent": userAgent,
     },
   };
 }
@@ -450,8 +451,7 @@ export class FeedbackService {
       const diagnostics = secretary
         ? (feedback.includeDiagnostics ? await this.collectFeedbackDiagnostics(feedback.originPageId, { cachePreview: false }) : undefined)
         : this.diagnosticsFor(feedback);
-      multipart = makeMultipart(feedback, diagnostics?.app ?? await this.application(),
-        diagnostics?.environment ?? this.environment(), diagnostics);
+      multipart = makeMultipart(feedback, diagnostics);
     } catch (error) {
       if (!isVortexError(error)) throw error;
       return failure(error.details?.code === "PAYLOAD_TOO_LARGE" ? "PAYLOAD_TOO_LARGE" : "VALIDATION_ERROR", error.message);

@@ -939,6 +939,52 @@ export function shouldApplyIdentitySaveToDraft(input: {
   return JSON.stringify(input.currentDraft) === JSON.stringify(input.submittedDraft);
 }
 
+/**
+ * Reconciles edits typed while a derived-identity creation RPC and its follow-up catalog refresh
+ * were in flight, carrying post-submit edits onto the newly created derived identity draft while
+ * keeping the persisted identity ID immutable.
+ */
+export function reconcileIdentityDraftAfterCreate(
+  currentDraft: IdentityDraft,
+  submittedDraft: IdentityDraft,
+  savedBaseDraft: IdentityDraft,
+): IdentityDraft {
+  const supplyEdited =
+    currentDraft.supplyMode !== submittedDraft.supplyMode ||
+    currentDraft.accountPool !== submittedDraft.accountPool ||
+    currentDraft.accountId !== submittedDraft.accountId ||
+    currentDraft.gateway !== submittedDraft.gateway;
+  const tagsEdited = JSON.stringify(currentDraft.draftUserTags) !== JSON.stringify(submittedDraft.draftUserTags);
+  const toolsEdited =
+    JSON.stringify(normalizeToolsList(currentDraft.tools)) !==
+    JSON.stringify(normalizeToolsList(submittedDraft.tools));
+  return {
+    id: savedBaseDraft.id,
+    name: currentDraft.name !== submittedDraft.name ? currentDraft.name : savedBaseDraft.name,
+    avatar: currentDraft.avatar !== submittedDraft.avatar ? currentDraft.avatar : savedBaseDraft.avatar,
+    harness: currentDraft.harness !== submittedDraft.harness ? currentDraft.harness : savedBaseDraft.harness,
+    model: currentDraft.model !== submittedDraft.model ? currentDraft.model : savedBaseDraft.model,
+    reasoningEffort:
+      currentDraft.reasoningEffort !== submittedDraft.reasoningEffort
+        ? currentDraft.reasoningEffort
+        : savedBaseDraft.reasoningEffort,
+    contextWindowTokens:
+      currentDraft.contextWindowTokens !== submittedDraft.contextWindowTokens
+        ? currentDraft.contextWindowTokens
+        : savedBaseDraft.contextWindowTokens,
+    supplyMode: supplyEdited ? currentDraft.supplyMode : savedBaseDraft.supplyMode,
+    accountPool: supplyEdited ? currentDraft.accountPool : savedBaseDraft.accountPool,
+    accountId: supplyEdited ? currentDraft.accountId : savedBaseDraft.accountId,
+    gateway: supplyEdited ? currentDraft.gateway : savedBaseDraft.gateway,
+    systemPrompt:
+      currentDraft.systemPrompt !== submittedDraft.systemPrompt
+        ? currentDraft.systemPrompt
+        : savedBaseDraft.systemPrompt,
+    draftUserTags: tagsEdited ? [...currentDraft.draftUserTags] : [...savedBaseDraft.draftUserTags],
+    tools: toolsEdited ? [...currentDraft.tools] : [...savedBaseDraft.tools],
+  };
+}
+
 export function buildIdentityCreateDocument(
   draft: IdentityDraft,
   options?: { supportsContextWindowOverride?: boolean },

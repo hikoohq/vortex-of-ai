@@ -2023,4 +2023,11 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       else delete g.FileReader;
     }
   });
+
+  it("W7-23: diagnostics opt-out copy honestly reflects included fields and omitted environment data", async () => {
+    const { SKY_MESSAGES } = await loadModule();
+    const note = SKY_MESSAGES["sky.feedback.diagDisabledNote"];
+    assert.match(String(note?.["zh-CN"] ?? ""), /^(?!.*仅包含).*分类.*来源页.*公开 Issue[\s\S]*不发送应用版本、系统类型、CPU 架构、界面语言/);
+    assert.match(String(note?.en ?? ""), /^(?!.*\bonly\b).*category.*origin page.*public Issue[\s\S]*App version, OS type, CPU architecture, locale.*omitted/i);
+  });
 });
