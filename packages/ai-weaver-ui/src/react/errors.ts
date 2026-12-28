@@ -1,5 +1,6 @@
 import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { formatTargetDisplayLabel } from "./readable-label.js";
 
 export interface VortexErrorIssue {
   readonly path?: string | readonly (string | number)[];
@@ -289,6 +290,24 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「身份」检查可执行路径与状态后再试。",
   HARNESS_UNCONFIGURED: "该身份尚未配置 AI 引擎（待配置），请先前往「身份」为其绑定本机 AI 引擎后再试。",
+  ADAPTER_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} 当前不支持挂载 MCP 工具（包含群聊等宿主工具），因此无法启动需要 MCP 的会话；无 MCP 的独立会话仍可正常使用。`
+      : "当前所选 AI 引擎不支持挂载 MCP 工具（包含群聊等宿主工具），因此无法启动需要 MCP 的会话；无 MCP 的独立会话仍可正常使用。";
+  },
+  TUI_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} 隔离终端当前不支持挂载 MCP 工具（包含宿主工具），请移除 MCP 配置或改用支持 MCP 的 AI 引擎。`
+      : "当前隔离终端不支持挂载 MCP 工具（包含宿主工具），请移除 MCP 配置或改用支持 MCP 的 AI 引擎。";
+  },
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -539,6 +558,24 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Identities.",
   HARNESS_UNCONFIGURED: "This identity does not have an AI engine configured yet. Configure an engine in Identities first.",
+  ADAPTER_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} does not support MCP tools (including host tools such as group chat), so sessions requiring MCP cannot start; standalone sessions without MCP still work.`
+      : "The selected AI engine does not support MCP tools (including host tools such as group chat), so sessions requiring MCP cannot start; standalone sessions without MCP still work.";
+  },
+  TUI_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} isolated terminal does not support MCP tools (including host tools). Remove MCP configuration or choose an engine that supports MCP.`
+      : "This isolated terminal does not support MCP tools (including host tools). Remove MCP configuration or choose an engine that supports MCP.";
+  },
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";

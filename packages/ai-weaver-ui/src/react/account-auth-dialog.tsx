@@ -62,7 +62,11 @@ export function harnessAccountStateMeta(
   state: HarnessAuthState | undefined,
   pending?: boolean,
 ): { tone: StatusTone; label: string } {
-  if (pending) return { tone: "working", label: tr("shared.harnessAccounts.state.pending", "登录中") };
+  if (pending) {
+    return state === "logged-in"
+      ? { tone: "working", label: tr("shared.harnessAccounts.state.reloginPending", "重新登录中") }
+      : { tone: "working", label: tr("shared.harnessAccounts.state.pending", "登录中") };
+  }
   switch (state) {
     case "logged-in":
       return { tone: "ok", label: tr("shared.harnessAccounts.state.loggedIn", "已登录") };
@@ -169,7 +173,7 @@ export function resolveAccountEngineName(targetId?: string, fallbackName?: strin
 }
 
 export function formatAccountStatusRefresh(
-  res: Pick<HarnessAccountAuthStatusResult, "state" | "supported" | "reason" | "targetId">,
+  res: Pick<HarnessAccountAuthStatusResult, "state" | "supported" | "reason" | "targetId" | "pendingFlow">,
   accountLabel?: string,
 ): { text: string; isError: boolean } {
   const engine = resolveAccountEngineName(res.targetId);
@@ -215,7 +219,18 @@ export function formatAccountStatusRefresh(
           ),
     };
   }
-  const meta = harnessAccountStateMeta(res.state);
+  if (res.pendingFlow && res.state === "logged-in") {
+    const base = tr(
+      "shared.harnessAccounts.reloginStillPending",
+      "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
+    );
+    const isZh = i18n.get().toLowerCase().startsWith("zh");
+    return {
+      isError: false,
+      text: accountLabel ? (isZh ? `「${accountLabel}」${base}` : `${accountLabel}: ${base}`) : base,
+    };
+  }
+  const meta = harnessAccountStateMeta(res.state, Boolean(res.pendingFlow));
   return {
     isError: false,
     text: accountLabel
@@ -225,6 +240,83 @@ export function formatAccountStatusRefresh(
         })
       : tr("shared.identity.accountRefreshed", "账号登录态已刷新：{state}。", { state: meta.label }),
   };
+}
+
+export type AuthStatusRefreshOutcome =
+  | { kind: "still-pending"; flow: NonNullable<HarnessAccountAuthStatusResult["pendingFlow"]>; warnReason?: string }
+  | { kind: "logged-in"; accountLabel?: string }
+  | { kind: "failed"; reason?: string }
+  | { kind: "status-read-failed" }
+  | { kind: "warn"; reason: string }
+  | { kind: "noop" };
+
+export function resolveAuthStatusRefreshOutcome(
+  status: Pick<HarnessAccountAuthStatusResult, "state" | "reason" | "accountLabel" | "pendingFlow">,
+  ctx: { flowKind?: HarnessAuthFlowKind },
+): AuthStatusRefreshOutcome {
+  if (status.pendingFlow) {
+    return {
+      kind: "still-pending",
+      flow: status.pendingFlow,
+      ...(status.reason ? { warnReason: status.reason } : {}),
+    };
+  }
+  if (status.reason === "LOGIN_EXPIRED" || status.reason === "LOGIN_FAILED") {
+    return { kind: "failed", reason: status.reason };
+  }
+  if (status.state === "logged-in") {
+    return { kind: "logged-in", accountLabel: status.accountLabel };
+  }
+  if (status.state === "unknown" && !status.reason) {
+    return { kind: "status-read-failed" };
+  }
+  if (ctx.flowKind !== "terminal") {
+    return { kind: "failed", reason: status.reason };
+  }
+  if (status.reason) {
+    return { kind: "warn", reason: status.reason };
+  }
+  return { kind: "noop" };
+}
+
+export type AuthCancelFallbackOutcome =
+  | { kind: "still-pending"; flow: NonNullable<HarnessAccountAuthStatusResult["pendingFlow"]> }
+  | { kind: "failed"; reason: string }
+  | { kind: "logged-in"; accountLabel?: string }
+  | { kind: "cancelled" };
+
+export function resolveAuthCancelFallbackOutcome(
+  cached: Pick<HarnessAccountAuthStatusResult, "state" | "reason" | "accountLabel" | "pendingFlow"> | null | undefined,
+  ctx: { startedFromLoggedIn: boolean },
+): AuthCancelFallbackOutcome {
+  if (cached?.pendingFlow) {
+    return { kind: "still-pending", flow: cached.pendingFlow };
+  }
+  if (cached?.reason === "LOGIN_EXPIRED" || cached?.reason === "LOGIN_FAILED") {
+    return { kind: "failed", reason: cached.reason };
+  }
+  if (cached?.state === "logged-in" && !ctx.startedFromLoggedIn) {
+    return { kind: "logged-in", accountLabel: cached.accountLabel };
+  }
+  return { kind: "cancelled" };
+}
+
+export type PendingResumeOutcome =
+  | { kind: "resume"; flow: NonNullable<HarnessAccountAuthStatusResult["pendingFlow"]> }
+  | { kind: "logged-in"; accountLabel?: string }
+  | { kind: "ready"; state?: HarnessAuthState };
+
+export function resolvePendingResumeOutcome(
+  status: Pick<HarnessAccountAuthStatusResult, "state" | "accountLabel" | "pendingFlow"> | null | undefined,
+  ctx: { startedFromLoggedIn: boolean },
+): PendingResumeOutcome {
+  if (status?.pendingFlow) {
+    return { kind: "resume", flow: status.pendingFlow };
+  }
+  if (status?.state === "logged-in" && !ctx.startedFromLoggedIn) {
+    return { kind: "logged-in", accountLabel: status.accountLabel };
+  }
+  return { kind: "ready", state: status?.state };
 }
 
 export function formatAccountError(error: unknown): string {
@@ -325,6 +417,9 @@ export function AccountAuthDialog({
   openRef.current = open;
   const activeAccountRef = useRef(activeAccount);
   activeAccountRef.current = activeAccount;
+  const activeAccountStateRef = useRef(activeAccountState);
+  activeAccountStateRef.current = activeAccountState;
+  const startedFromLoggedInRef = useRef(false);
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const cancellingRef = useRef(false);
@@ -440,6 +535,7 @@ export function AccountAuthDialog({
       if (seq !== attemptSeqRef.current) return;
       activeAccountRef.current = target;
       setActiveAccount(target);
+      startedFromLoggedInRef.current = activeAccountStateRef.current === "logged-in";
       phaseRef.current = "starting";
       setPhase("starting");
       setNeedsManualRefresh(false);
@@ -514,7 +610,9 @@ export function AccountAuthDialog({
       setLabel("");
       activeAccountRef.current = null;
       setActiveAccount(null);
+      activeAccountStateRef.current = undefined;
       setActiveAccountState(undefined);
+      startedFromLoggedInRef.current = false;
       phaseRef.current = "ready";
       setPhase("ready");
       return;
@@ -529,7 +627,9 @@ export function AccountAuthDialog({
     setLabel(account.label);
     activeAccountRef.current = target;
     setActiveAccount(target);
+    activeAccountStateRef.current = account.lastAuthState;
     setActiveAccountState(account.lastAuthState);
+    startedFromLoggedInRef.current = account.lastAuthState === "logged-in";
 
     if (account.pendingFlow) {
       const initAttemptSeq = attemptSeqRef.current;
@@ -546,17 +646,18 @@ export function AccountAuthDialog({
             ) {
               return;
             }
-            if (status?.pendingFlow) {
-              resumePendingFlow(status.pendingFlow);
-            } else if (typeof status?.state === "string") {
-              if (status.state === "logged-in") {
-                settleLoggedIn(target, status.accountLabel);
-              } else {
-                setFlow(null);
-                setActiveAccountState(status.state);
-                phaseRef.current = "ready";
-                setPhase("ready");
-              }
+            const outcome = resolvePendingResumeOutcome(status, {
+              startedFromLoggedIn: startedFromLoggedInRef.current,
+            });
+            if (outcome.kind === "resume") {
+              resumePendingFlow(outcome.flow);
+            } else if (outcome.kind === "logged-in") {
+              settleLoggedIn(target, outcome.accountLabel);
+            } else {
+              setFlow(null);
+              if (outcome.state) setActiveAccountState(outcome.state);
+              phaseRef.current = "ready";
+              setPhase("ready");
             }
           })
           .catch(() => undefined);
@@ -594,16 +695,16 @@ export function AccountAuthDialog({
     const openSeq = openSeqRef.current;
     const eventSeq = attemptSeqRef.current;
 
-    if (event.state === "logged-in") {
-      settleLoggedIn(current);
-      return;
-    }
     if (event.reason === "LOGIN_EXPIRED" || event.reason === "LOGIN_FAILED") {
       settleFailed(event.reason);
       return;
     }
     if (event.reason === "STATUS_READ_FAILED") {
       notifyStatusReadFailed();
+      return;
+    }
+    if (event.state === "logged-in" && (!startedFromLoggedInRef.current || !bridge)) {
+      settleLoggedIn(current);
       return;
     }
 
@@ -621,14 +722,39 @@ export function AccountAuthDialog({
           ) {
             return;
           }
+          if (status.pendingFlow) {
+            resumePendingFlow(status.pendingFlow);
+            return;
+          }
           if (status.state === "logged-in") {
-            if (event.state === "unknown") {
-              // B3: Do not treat stale cached logged-in as verification when event reported unknown.
-              notifyStatusReadFailed();
-            } else {
+            if (event.state === "logged-in") {
               settleLoggedIn(current, status.accountLabel ?? current.accountLabel);
+            } else if (event.state === "unknown") {
+              if (startedFromLoggedInRef.current && !event.reason) {
+                attemptSeqRef.current += 1;
+                setFlow(null);
+                setNeedsManualRefresh(false);
+                setHasFailedAttempt(false);
+                phaseRef.current = "ready";
+                setPhase("ready");
+                toast.push({
+                  id: INFO_TOAST_ID,
+                  tone: "info",
+                  text: tr("shared.harnessAccounts.authCancelled", "已取消本次登录授权。"),
+                });
+              } else {
+                // B3: Do not treat stale cached logged-in as verification when event reported unknown.
+                notifyStatusReadFailed();
+              }
+            } else if (!startedFromLoggedInRef.current) {
+              settleLoggedIn(current, status.accountLabel ?? current.accountLabel);
+            } else {
+              setFlow(null);
+              setNeedsManualRefresh(false);
+              phaseRef.current = "ready";
+              setPhase("ready");
             }
-          } else if (!status.pendingFlow) {
+          } else {
             if (status.reason) {
               settleFailed(status.reason);
             } else if (status.state === "unknown" || event.state === "unknown") {
@@ -710,19 +836,38 @@ export function AccountAuthDialog({
       ) {
         return;
       }
-      if (status.state === "logged-in") {
-        settleLoggedIn(current, status.accountLabel ?? current.accountLabel);
-      } else if (status.reason === "LOGIN_EXPIRED" || status.reason === "LOGIN_FAILED") {
-        settleFailed(status.reason);
-      } else if (!status.pendingFlow && status.state === "unknown" && !status.reason) {
+      const outcome = resolveAuthStatusRefreshOutcome(status, {
+        flowKind: flow?.kind,
+      });
+      if (outcome.kind === "still-pending") {
+        resumePendingFlow(outcome.flow);
+        if (outcome.warnReason) {
+          toast.push({
+            id: WARN_TOAST_ID,
+            tone: "warn",
+            text: describeAccountAuthReason(outcome.warnReason),
+          });
+        } else if (startedFromLoggedInRef.current) {
+          toast.push({
+            id: INFO_TOAST_ID,
+            tone: "info",
+            text: tr(
+              "shared.harnessAccounts.reloginStillPending",
+              "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
+            ),
+          });
+        }
+      } else if (outcome.kind === "logged-in") {
+        settleLoggedIn(current, outcome.accountLabel ?? current.accountLabel);
+      } else if (outcome.kind === "failed") {
+        settleFailed(outcome.reason);
+      } else if (outcome.kind === "status-read-failed") {
         notifyStatusReadFailed();
-      } else if (!status.pendingFlow && flow?.kind !== "terminal") {
-        settleFailed(status.reason);
-      } else if (status.reason) {
+      } else if (outcome.kind === "warn") {
         toast.push({
           id: WARN_TOAST_ID,
           tone: "warn",
-          text: describeAccountAuthReason(status.reason),
+          text: describeAccountAuthReason(outcome.reason),
         });
       }
     } catch {
@@ -774,15 +919,22 @@ export function AccountAuthDialog({
           .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: current.id })
           .catch(() => null);
         if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
-        if (cached?.state === "logged-in") {
-          settleLoggedIn(current, cached.accountLabel ?? current.accountLabel);
+        const cancelOutcome = resolveAuthCancelFallbackOutcome(cached, {
+          startedFromLoggedIn: startedFromLoggedInRef.current,
+        });
+        if (cancelOutcome.kind === "logged-in") {
+          settleLoggedIn(current, cancelOutcome.accountLabel ?? current.accountLabel);
           return;
         }
-        if (cached?.pendingFlow) {
-          resumePendingFlow(cached.pendingFlow);
+        if (cancelOutcome.kind === "still-pending") {
+          resumePendingFlow(cancelOutcome.flow);
           pushAuthError(
             tr("shared.harnessAccounts.cancelFailed", "暂时未能取消本次登录，请稍后重试或刷新状态。"),
           );
+          return;
+        }
+        if (cancelOutcome.kind === "failed") {
+          settleFailed(cancelOutcome.reason);
           return;
         }
       }
@@ -981,8 +1133,20 @@ export function AccountAuthDialog({
           <div className="sp-ha-dialog-flow">
             <div className="sp-ha-dialog-flow-head">
               <strong className="sp-ha-dialog-account-name">{activeAccount?.label}</strong>
-              <StatusBadge tone="working">{tr("shared.harnessAccounts.state.pending", "登录中")}</StatusBadge>
+              <StatusBadge tone="working">
+                {harnessAccountStateMeta(activeAccountState, true).label}
+              </StatusBadge>
             </div>
+
+            {activeAccountState === "logged-in" && (
+              <Notice
+                tone="info"
+                text={tr(
+                  "shared.harnessAccounts.reloginPreserveNote",
+                  "当前保留原有登录状态，完成本次新授权后将更新；取消或失败不影响原有登录。",
+                )}
+              />
+            )}
 
             {hasBrowserFallback && (
               <Notice
