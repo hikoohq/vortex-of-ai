@@ -13,10 +13,12 @@ export interface ContextFormatOptions {
   maxChars?: number;
   maxPartChars?: number;
   includeTools?: boolean;
+  includeEntries?: boolean;
   headSummary?: string;
   maxHeadChars?: number;
 }
-export interface ContextFormatResult {
+export interface ContextFormatResult<Role extends ContextTranscriptEntry["role"] = ContextTranscriptEntry["role"]> {
+  entries?: { role: Role; text: string }[];
   body: string;
   truncated: boolean;
   includedCount: number;
@@ -31,8 +33,8 @@ const block = (speaker: string, lines: string[]) => lines.length ? `### ${speake
 const limit = (value: number | undefined, fallback: number) =>
   typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback;
 
-function format<T>(entries: readonly T[], options: ContextFormatOptions,
-  render: (entry: T, part: (text: string) => string) => string): ContextFormatResult {
+function format<T extends Pick<ContextTranscriptEntry, "role">>(entries: readonly T[], options: ContextFormatOptions,
+  render: (entry: T, part: (text: string) => string) => string): ContextFormatResult<T["role"]> {
   const maxChars = limit(options.maxChars, 24_000), maxPart = limit(options.maxPartChars, 2_000);
   let truncated = false;
   const fit = (text: string, budget: number) => {
@@ -48,25 +50,31 @@ function format<T>(entries: readonly T[], options: ContextFormatOptions,
   };
   const summary = fit(options.headSummary?.trim() ?? "", limit(options.maxHeadChars, 3_000));
   const head = summary ? fit(`[前文摘要]\n${summary}`, maxChars) : "";
-  const blocks = entries.map(entry => render(entry, part)).filter(Boolean);
+  const blocks = entries.map(entry => ({ role: entry.role, value: render(entry, part) })).filter(row => row.value);
   let remaining = maxChars - (head ? head.length + 2 : 0);
-  const selected: string[] = [];
+  const selected: typeof blocks = [];
   // Keep a contiguous suffix in chronological order.
   for (let index = blocks.length - 1; index >= 0; index--) {
     const current = blocks[index];
-    if (current.length > remaining) {
+    if (current.value.length > remaining) {
       truncated = true;
-      if (!selected.length && remaining > 0) selected.push(fit(current, remaining));
+      if (!selected.length && remaining > 0) selected.push({ ...current, value: fit(current.value, remaining) });
       break;
     }
     selected.push(current);
-    remaining -= current.length + 2;
+    remaining -= current.value.length + 2;
   }
-  const body = [head, ...selected.reverse()].filter(Boolean).join("\n\n");
-  return { body, truncated, includedCount: selected.length, omittedCount: blocks.length - selected.length, charCount: body.length };
+  const body = [head, ...selected.reverse().map(row => row.value)].filter(Boolean).join("\n\n");
+  const result: ContextFormatResult<T["role"]> = {
+    body, truncated, includedCount: selected.length, omittedCount: blocks.length - selected.length, charCount: body.length,
+  };
+  if (options.includeEntries) result.entries = selected.map(({ role, value }) => ({
+    role, text: value.slice(value.indexOf("\n") + 1),
+  }));
+  return result;
 }
 
-export function formatContextEntries(entries: readonly ContextTranscriptEntry[], options: ContextFormatOptions = {}): ContextFormatResult {
+export function formatContextEntries<T extends ContextTranscriptEntry>(entries: readonly T[], options: ContextFormatOptions = {}): ContextFormatResult<T["role"]> {
   return format(entries, options, (entry, part) => {
     const text = part(entry.text ?? ""), summary = part(entry.subagentSummary ?? "");
     const lines = [text, summary && `[子代理结论] ${summary}`,
@@ -76,7 +84,7 @@ export function formatContextEntries(entries: readonly ContextTranscriptEntry[],
   });
 }
 
-export function formatHarnessMessagesForHandoff(messages: readonly HarnessMessage[], options: ContextFormatOptions = {}): ContextFormatResult {
+export function formatHarnessMessagesForHandoff(messages: readonly HarnessMessage[], options: ContextFormatOptions = {}): ContextFormatResult<HarnessMessage["role"]> {
   return format(messages, options, (message, part) => {
     const lines = message.parts.map(item => {
       if (item.type === "text") return part(item.text);

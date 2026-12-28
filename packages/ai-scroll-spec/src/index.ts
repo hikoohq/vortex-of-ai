@@ -15,7 +15,7 @@ export * from "./identity-document.js";
 export * from "./native-links.js";
 export * from "./market-merge.js";
 export {
-  MARKET_CATALOG_LAYOUT, assertPublicMarketAsset, cleanMarketSkillMarkdown,
+  MARKET_CATALOG_LAYOUT, assertPublicMarketAsset, cleanMarketSkillMarkdown, isPublicMarketSkillPath,
   evaluationLocalScenariosDir, evaluationRunsDir, evaluationStateDir,
   marketCatalogCacheDir, marketIntakeCacheDir, marketPackageCacheDir, marketPathParts,
   marketSkillFiles, marketStateDir, readLocalMarketAsset, readMarketAdoptedIds,

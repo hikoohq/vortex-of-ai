@@ -135,6 +135,7 @@ export interface MarketChange {
   packageId: string; target: MarketTarget; action: "create" | "reuse" | "replace";
   fields: { path: string; before?: unknown; after?: unknown }[];
   confirmationId?: string; confirmed: boolean; canKeepExisting?: boolean; suggestedLocalId?: string; collision?: true;
+  danglingCombinations?: readonly { id: string; name: string }[];
 }
 interface MarketIssue { code: string; message: string; packageId?: string; field?: string }
 export interface MarketPreview<P extends MarketPackage = MarketPackage> {
@@ -220,4 +221,25 @@ export function buildQuickModeBindings(
     }
   }
   return out;
+}
+
+export function isDanglingChangeConfirmed(
+  change: MarketChange,
+  reviews: readonly Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">[],
+): boolean {
+  if (!change.confirmationId || !change.confirmed) return false;
+  const matched = reviews.find((r) => r.confirmationId === change.confirmationId);
+  return matched ? matched.confirmed : true;
+}
+
+export function partitionMarketConfirmations<R extends Pick<MarketPreview["reviews"][number], "confirmationId" | "confirmed">>(
+  reviews: readonly R[], changes: readonly MarketChange[],
+) {
+  const danglingChanges = changes.filter((c) => c.action === "create" && Boolean(c.danglingCombinations?.length));
+  const danglingIds = new Set(danglingChanges.map((c) => c.confirmationId).filter((id): id is string => Boolean(id)));
+  return {
+    danglingChanges,
+    unconfirmedDanglingChanges: danglingChanges.filter((c) => !isDanglingChangeConfirmed(c, reviews)),
+    unconfirmedSecurityReviews: reviews.filter((r) => !r.confirmed && !danglingIds.has(r.confirmationId)),
+  };
 }

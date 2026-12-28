@@ -13,6 +13,8 @@ import { PaperToastProvider } from "./paper-toast.js";
 import {
   buildNewBindChoiceForRoute,
   buildQuickModeBindings,
+  partitionMarketConfirmations,
+  type MarketChange,
   type MarketIdentitySelectionPlan,
   type MarketInstaller,
   type MarketLocalReadyRouteOption,
@@ -110,6 +112,53 @@ describe("4-choice placement & readable label pure helpers", () => {
     assert.equal(formatMarketFieldLabel("group-template", "members[tech-lead].fallbackIdentities", false), "岗位「tech-lead」替补身份链");
     assert.equal(formatMarketFieldLabel("group-template", "members[tech-lead].fallbackIdentities", true), 'Role "tech-lead" · Fallback identities');
     assert.equal(formatMarketFieldLabel("secretary", "fallbackIdentityHints[saintess].model", false), "替补「saintess」推荐 · 模型");
+  });
+
+  it("partitionMarketConfirmations isolates dangling-combination reviews from generic security reviews", () => {
+    const danglingChange: MarketChange = {
+      packageId: "mcps/playwright",
+      target: { kind: "mcp", id: "playwright" },
+      action: "create",
+      fields: [],
+      confirmed: false,
+      confirmationId: "rev-dangling-1",
+      suggestedLocalId: "playwright-2",
+      danglingCombinations: [{ id: "combo-web", name: "网页工具组" }],
+    };
+    const reviews = [
+      { confirmationId: "rev-dangling-1", confirmed: false },
+      { confirmationId: "rev-community-mcp", confirmed: false },
+    ];
+
+    const pending = partitionMarketConfirmations(reviews, [danglingChange]);
+    assert.equal(pending.danglingChanges.length, 1);
+    assert.equal(pending.unconfirmedDanglingChanges.length, 1);
+    assert.deepEqual(
+      pending.unconfirmedSecurityReviews.map((r) => r.confirmationId),
+      ["rev-community-mcp"],
+    );
+
+    const danglingConfirmed = partitionMarketConfirmations(
+      [
+        { confirmationId: "rev-dangling-1", confirmed: true },
+        { confirmationId: "rev-community-mcp", confirmed: false },
+      ],
+      [{ ...danglingChange, confirmed: true }],
+    );
+    assert.equal(danglingConfirmed.unconfirmedDanglingChanges.length, 0);
+    assert.deepEqual(
+      danglingConfirmed.unconfirmedSecurityReviews.map((r) => r.confirmationId),
+      ["rev-community-mcp"],
+    );
+
+    // Combination set changed (new confirmationId) or missing confirmationId must stay fail-closed.
+    const changed = partitionMarketConfirmations(
+      [{ confirmationId: "rev-dangling-2", confirmed: false }],
+      [{ ...danglingChange, confirmed: true, confirmationId: "rev-dangling-2" }],
+    );
+    assert.equal(changed.unconfirmedDanglingChanges.length, 1);
+    const missingId = partitionMarketConfirmations([], [{ ...danglingChange, confirmed: true, confirmationId: undefined }]);
+    assert.equal(missingId.unconfirmedDanglingChanges.length, 1);
   });
 });
 

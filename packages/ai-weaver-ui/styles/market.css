@@ -535,6 +535,7 @@
   background: var(--sp-paper-raised);
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 .market-overwrite-head {
   display: flex;
