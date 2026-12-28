@@ -107,6 +107,8 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("TOOLING_PROVIDER_UNAVAILABLE", "ID-1110", "FAILED_PRECONDITION"),
   entry("ISOLATED_PROFILE_INVALID", "ID-1120", "FAILED_PRECONDITION"),
   entry("INVALID_AVATAR_URI", "ID-1131", "INVALID_ARGUMENT"),
+  // Shared by project members and tool combinations. Keep the original public reference.
+  entry("TOOL_CONFLICT", "AW-1646", "INVALID_ARGUMENT"),
   // GW: Model gateways and text completion
   entry("EMPTY_TEXT_RESPONSE", "GW-1009", "UNAVAILABLE", true),
   entry("GATEWAY_AUTH_FAILED", "GW-1011", "FAILED_PRECONDITION"),
