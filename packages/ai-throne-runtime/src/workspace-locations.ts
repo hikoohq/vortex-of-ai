@@ -1,9 +1,9 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { dirname, join, posix, win32 } from "node:path";
+import { dirname, join, posix, relative, sep, win32 } from "node:path";
 import {
   DETAIL_CODES, LOCAL_MEDIA_HEADER_BYTES, detectLocalMediaFormat, forbidden, invalidArgument, isUnsafeSystemOpenTarget,
-  isVortexError, notFound, notSupported, timeoutError, type RpcCallContext,
+  isValidHikooId, isVortexError, notFound, notSupported, timeoutError, type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
 import {
   canonicalSandboxPath, checkId, inspectWorkspacePath, isWorkspaceVolumeRoot, otherWorkspaceLocations, readWorkspaceFile, verifyWorkspacePath,
@@ -63,6 +63,24 @@ function assertSafeSystemOpen(path: string, header: Uint8Array) {
   if (isUnsafeSystemOpenTarget(path, header))
     throw forbidden("出于安全保护，禁止直接打开可执行程序或脚本文件，请在文件管理器中查看。",
       { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
+}
+
+const sensitiveLocalNames = new Set([
+  "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ecdsa_sk", "id_ed25519_sk",
+  ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+]);
+
+function isSensitiveLocalFilename(name: string) {
+  const lower = name.trim().toLowerCase();
+  if (/^\.env(?:\..+)?$/.test(lower)) return !/^\.env\.(?:example|sample|template|defaults|dist)$/.test(lower);
+  return sensitiveLocalNames.has(lower) || /\.(?:pem|key|p12|pfx|p8|ppk|jks|keystore)$/.test(lower);
+}
+
+function isSecretaryLocalFile(homeRoot: string, path: string) {
+  const parts = relative(homeRoot, path).split(sep);
+  const [scope, items, id, folder] = parts;
+  return parts.length > 4 && scope === "secretary" && items === "items" && isValidHikooId(id) &&
+    (folder === "workspace" || folder === "attachments") && !isSensitiveLocalFilename(parts[parts.length - 1]);
 }
 
 function mediaTarget(canonicalPath: string, info: BigIntStats, header: Uint8Array) {
@@ -127,10 +145,14 @@ export class WorkspaceLocations {
     if (Object.keys(params).some(key => key !== "path")) throw invalidArgument("Unexpected local file location parameter.");
     const input = resolveLocalFilePath(params.path);
     const original = await lstat(input, { bigint: true }).catch(localFileError);
-    if (original.isSymbolicLink()) throw forbidden("Local file links are protected.");
+    if (original.isSymbolicLink()) throw forbidden("Local file links are protected.", { code: DETAIL_CODES.LOCAL_FILE_PROTECTED });
     const path = await realpath(input).catch(localFileError);
-    const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(this.home), this.privateRoot].map(canonicalSandboxPath));
-    if (protectedPaths.some(parent => isPathWithin(parent, path))) throw forbidden("The local file is in a protected location.");
+    // Only the configured home and its duplicate default entry can admit secretary files.
+    const [homeRoot, defaultHome, ...strictRoots] = await Promise.all(
+      [...workspaceSandboxProtectedPaths(this.home), this.privateRoot].map(canonicalSandboxPath));
+    if (defaultHome !== homeRoot) strictRoots.push(defaultHome);
+    if (strictRoots.some(root => isPathWithin(root, path)) || (isPathWithin(homeRoot, path) && !isSecretaryLocalFile(homeRoot, path)))
+      throw forbidden("The local file is in a protected location.", { code: DETAIL_CODES.LOCAL_FILE_PROTECTED });
     return { path, ...await inspectFile(path, original, headerBytes) };
   }
 

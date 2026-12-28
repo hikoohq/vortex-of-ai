@@ -243,6 +243,35 @@ test("local file actions accept platform path separators and reject traversal an
   await assert.rejects(f.core("media.issueLocalFileStream", { path: raw("别名.mp4") }, written), forbidden);
 });
 
+test("local media and desktop actions admit only safe secretary work and attachment files under home", async t => {
+  const f = await fixture(t);
+  setTestEnv(t, "HIKOO_DISABLE_EXTERNAL_OPEN", "1");
+  const item = join(f.home, "secretary", "items", "assistant"), work = join(item, "workspace");
+  for (const dir of [work, join(item, "attachments", "media")]) {
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, name);
+    await writeFile(path, mp4);
+    const { streamUrl } = await f.core<LocalMediaStreamResponse>("media.issueLocalFileStream", { path }, written);
+    assert.equal((await requestMedia(streamUrl)).status, 200);
+    assert.deepEqual(await f.core("locations.openLocalFile", { path }, written), { opened: true });
+    assert.deepEqual(await f.core("locations.revealLocalFile", { path }, written), { revealed: true });
+  }
+  const blocked = { code: "FORBIDDEN", details: { code: "LOCAL_FILE_PROTECTED" } };
+  const vault = join(f.home, "vault"), link = join(work, "link.mp4"), alias = join(work, "alias");
+  await mkdir(vault, { recursive: true });
+  for (const path of [join(item, "SOUL.md"), join(item, "chat.jsonl"), join(vault, name), join(work, ".env")]) {
+    await writeFile(path, mp4);
+    await assert.rejects(f.core("locations.revealLocalFile", { path }, written), blocked);
+  }
+  await symlink(join(work, name), link, "file");
+  await symlink(vault, alias, "junction");
+  await assert.rejects(f.core("media.issueLocalFileStream", { path: link }, written), blocked);
+  await assert.rejects(f.core("locations.openLocalFile", { path: join(alias, name) }, written), blocked);
+  const path = join(work, "demo.sh");
+  await writeFile(path, "echo demo");
+  await assert.rejects(f.core("locations.openLocalFile", { path }, written), unsafe);
+});
+
 test("Windows file URI paths accept forward slashes and reject either form of traversal separator", () => {
   assert.equal(resolveLocalFilePath("C:/Users/本机/影片 # %.mp4", "win32"), "C:\\Users\\本机\\影片 # %.mp4");
   for (const path of ["C:/Users/../movie.mp4", "C:\\Users\\..\\movie.mp4", "C:movie.mp4", "C:/clip\x00.mp4"]) {
