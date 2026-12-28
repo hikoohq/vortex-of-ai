@@ -114,6 +114,8 @@ export const CORE_BASE_POLICY = {
   "quota.list": observabilityPolicy,
   "quota.get": observabilityPolicy,
   "quota.refresh": observabilityPolicy,
+  "quota.subscription.list": { plugin: "gateway" },
+  "quota.subscription.set": { host: true, ui: observabilityPolicy.ui },
   "usage.runtime.summary": { host: true, plugin: "groups" },
   "usage.runtime.entries": hostOrGateway,
   "usage.unified.summary": observabilityPolicy,

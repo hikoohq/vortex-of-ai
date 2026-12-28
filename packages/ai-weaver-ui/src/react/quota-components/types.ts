@@ -88,6 +88,13 @@ export interface QuotaInlineBadgeProps {
   className?: string;
 }
 
+export interface QuotaMetricGridSubscriptionTarget {
+  scope: QuotaScopeKind;
+  scopeId: string;
+  subjectName?: string;
+  onSaved?: (snapshot: UnifiedQuotaSnapshot | null) => void;
+}
+
 export interface QuotaMetricGridProps {
   snapshot?: QuotaDisplaySnapshot | null;
   /** Untrimmed provider/account snapshot; used to expand full-bucket hover tooltips. */
@@ -111,6 +118,8 @@ export interface QuotaMetricGridProps {
   onRefresh?: () => void | Promise<unknown>;
   onSwitchGateway?: () => void;
   onRepairAuth?: () => void;
+  /** Optional target enabling inline subscription expiry display & in-place popover editing. */
+  subscriptionTarget?: QuotaMetricGridSubscriptionTarget;
   actions?: ReactNode;
   variant?: "default" | "overview" | "compact";
   showHonestEmpty?: boolean;
@@ -132,6 +141,8 @@ export interface QuotaPoolMatrixRow {
   activeReason?: string;
   statusOverride?: { tone: StatusTone; label: string };
   snapshot?: QuotaDisplaySnapshot | null;
+  /** Optional inline subscription expiry badge/editor rendered beside the quota pill. */
+  subscriptionSlot?: ReactNode;
   canRefresh?: boolean;
   refreshing?: boolean;
   refreshDisabledReason?: string;

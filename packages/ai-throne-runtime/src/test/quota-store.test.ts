@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
@@ -697,6 +697,118 @@ test("W0-B07 retained short windows expire at their original sample time across 
   assert.deepEqual(written.items[0].windows.map((window: { key: string }) => window.key), ["5h", "spark-5h"]);
 });
 
+test("subscription override survives reload and clears back to the unmodified quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "monthly" };
+  const set = (input: typeof value | null) => f.core<QuotaGetResult>("quota.subscription.set", { ...ref, value: input });
+  const fingerprint = t.mock.fn(async () => "a".repeat(16));
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  Object.assign(f.adapter, { readAccountFingerprint: fingerprint, readQuotaOffline: async () => ({
+    state: "ok", source: "adapter-query", accountFingerprint: "a".repeat(16), checkedAt, remaining: 5, subscriptionExpiresAt,
+  }) });
+  await set(value);
+  await f.resources.recover();
+  const [empty] = (await f.core<QuotaListResult>("quota.list", {})).items;
+  assert.deepEqual((await f.core<QuotaGetResult>("quota.get", ref)).snapshot, empty);
+  assert.deepEqual([empty.subscriptionOverride, Date.parse(empty.checkedAt), fingerprint.mock.callCount()], [value, 0, 0]);
+  await f.confirm();
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.deepEqual([snapshot?.subscriptionOverride, snapshot?.subscriptionExpiresAt], [value, subscriptionExpiresAt]);
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  const cleared = (await set(null)).snapshot;
+  assert.deepEqual([cleared?.subscriptionOverride, cleared?.subscriptionExpiresAt, cleared?.checkedAt], [undefined, subscriptionExpiresAt, checkedAt]);
+  assert.deepEqual(events.map(e => e.snapshot), [cleared, { ...cleared, scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) }]);
+  await assert.rejects(set({ ...value, date: "2027-02-29" }), { code: "INVALID_ARGUMENT" });
+});
+
+test("only Gate can list the scoped gateway subscription overrides", async t => {
+  const pluginId = "hikoo.fixture-gateway", { core, home } = await setupSessions(t, { pluginId });
+  const scope = "gateway", scopeId = "provider", value = { date: "2027-01-31", renewalMode: "once" };
+  await writeResource(home, scope, scopeId, { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
+  await core("quota.subscription.set", { scope, scopeId, value });
+  const list = "quota.subscription.list";
+  await assert.rejects(core(list, { scope }, { callerKind: "ui", callerId: pluginId }), { code: "FORBIDDEN" });
+  assert.deepEqual(await core(list, { scope }, { callerKind: "plugin", callerId: pluginId }), { items: [{ scope, scopeId, ...value }] });
+});
+
+test("automatic expiry alone never replaces a quota reading or survives loss of the claim", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), checkedAt = new Date().toISOString(), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  let reading: HarnessQuotaUpdate | null = { accountFingerprint, checkedAt, state: "ok", remaining: 5, source: "adapter-query" };
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  const refresh = () => f.core<QuotaGetResult>("quota.refresh", ref).then(result => result.snapshot);
+  const original = await refresh();
+  reading = { accountFingerprint, checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt };
+  const current = await refresh();
+  assert.deepEqual([current?.remaining, current?.checkedAt, current?.subscriptionExpiresAt], [5, checkedAt, subscriptionExpiresAt]);
+  reading = null;
+  assert.deepEqual(await refresh(), original);
+});
+
+test("cached automatic dates verify the current profile on list, get and manual clear", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const profile = join(cleanProfilesPath(f.home), f.adapter.targetId, "local");
+  await mkdir(profile, { recursive: true });
+  await writeResource(f.home, "harness", "local", { targetId: f.adapter.targetId, entryPath: f.entryPath, nativeExtensions: false });
+  let accountFingerprint = "a".repeat(16);
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => ({
+    accountFingerprint, state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionExpiresAt,
+  }) });
+  await f.confirm();
+  const seed = async () => assert.equal((await f.core<QuotaGetResult>("quota.refresh", ref)).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  await seed();
+  accountFingerprint = "b".repeat(16);
+  assert.deepEqual(await f.core("quota.list", { scope: ref.scope }), { items: [] });
+  await seed();
+  await f.core("quota.subscription.set", { ...ref, value: { date: "2027-01-31", renewalMode: "once" } });
+  accountFingerprint = "c".repeat(16);
+  assert.deepEqual(await f.core("quota.subscription.set", { ...ref, value: null }), { snapshot: null });
+  await seed();
+  await rename(profile, profile + "-moved");
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: null });
+});
+
+test("same-account claim loss on a cached read preserves the measured quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  let valid = true;
+  Object.assign(f.adapter, {
+    readAccountFingerprint: async (opts?: { expectedSubscriptionExpiresAt?: string }) =>
+      !valid && opts?.expectedSubscriptionExpiresAt === subscriptionExpiresAt ? null : accountFingerprint,
+    readQuotaOffline: async () => ({ state: "ok", source: "adapter-query", remaining: 5, checkedAt, accountFingerprint, subscriptionExpiresAt, planLabel: "Plus" }),
+  });
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  valid = false;
+  const { subscriptionExpiresAt: expiry, planLabel, ...reading } = snapshot!;
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: reading });
+});
+
+test("account switch marks only manual invalidation events for the native mirror and its buckets", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "once" };
+  let accountFingerprint = "a".repeat(16);
+  const reading = { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 5,
+    accountFingerprint, planLabel: "Plus", subscriptionExpiresAt: "2027-02-01T00:00:00.000Z" } as const;
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  await f.core("quota.refresh", ref);
+  f.resources["quota"].record("harness", "local", { ...reading, bucket: "spark" });
+  await f.core("quota.subscription.set", { ...ref, value });
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  accountFingerprint = "b".repeat(16);
+  const manual = { state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionOverride: value };
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: { ...ref, ...manual } });
+  const mirror = { scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) };
+  assert.deepEqual(events, [{}, { bucket: "spark" }].flatMap(bucket => [ref, mirror].map(subject => ({
+    ...subject, ...bucket, snapshot: { ...subject, ...bucket, ...manual, observationInvalidated: true },
+  }))));
+});
+
 test("quota RPC reads active native sessions and stays cold without a profile", async t => {
   const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
   const offline = t.mock.fn(async () => null);
@@ -953,6 +1065,22 @@ test("B07 background quota shares a native target and account transitions clear 
   adapter.login = "logged-out";
   await core("harnessAccounts.auth.status", { accountId: nativeId, refresh: true });
   assert.deepEqual(await list(), ["isolated"]);
+});
+
+test("Codex startup reads a signed-in account's subscription before the first tick without going online", async t => {
+  const { adapter, core, confirm, resources } = await setupSessions(t, undefined, undefined, "codex-cli");
+  adapter.capabilities.quotaMode = "offline";
+  await confirm();
+  await core("harnessAccounts.create", { id: "team", targetId: adapter.targetId, label: "Team" });
+  await core("harnessAccounts.auth.status", { accountId: "team", refresh: true });
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  const read = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions) => environment?.configDir ? {
+    checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt,
+  } : null);
+  Object.assign(adapter, { readQuotaOffline: read });
+  await resources.startQuotaPolling();
+  assert.equal((await core<QuotaGetResult>("quota.get", { scope: "account", scopeId: "team" })).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  assert.ok(read.mock.calls.every(call => !call.arguments[0].allowOnline));
 });
 
 test("background quota polling obeys the saved switch, deduplicates native reads, and caps contention and retry", { timeout: 5000 }, async t => {

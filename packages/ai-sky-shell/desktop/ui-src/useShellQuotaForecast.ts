@@ -15,14 +15,17 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import {
   buildQuotaForecastItems,
+  buildSubscriptionExpirySubjects,
   createQuotaOverlayTracker,
   mergeQuotaOverlayList,
   recordQuotaOverlay,
+  selectUrgentSubscriptionSubjects,
   useQuotaLocalClock,
   useUiBridge,
   useUiEvent,
   type QuotaForecastItem,
   type QuotaOverlayTracker,
+  type SubscriptionExpirySubject,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { ResourceItem } from "./types.js";
 
@@ -42,7 +45,9 @@ function isExplicitGatewayInvalidation(
     snapshot.remaining === undefined &&
     snapshot.limit === undefined &&
     (!snapshot.windows || snapshot.windows.length === 0) &&
-    snapshot.errorKind === undefined
+    snapshot.errorKind === undefined &&
+    !snapshot.subscriptionExpiresAt &&
+    !snapshot.subscriptionOverride
   );
 }
 
@@ -116,6 +121,8 @@ export interface UseShellQuotaForecastOptions {
 
 export interface UseShellQuotaForecastResult {
   items: readonly QuotaForecastItem[];
+  subscriptionSubjects: readonly SubscriptionExpirySubject[];
+  urgentSubscriptionCount: number;
   lookback: QuotaForecastLookback;
   windowPolicy: QuotaForecastWindowPolicy;
   capsuleVisible: boolean;
@@ -139,9 +146,17 @@ export function useShellQuotaForecast({
   const bridge = useUiBridge();
   const [snapshotMap, setSnapshotMap] = useState<Map<string, UnifiedQuotaSnapshot>>(() => new Map());
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
 
   const fetchSeqRef = useRef(0);
+  const accountsFetchSeqRef = useRef(0);
+  const accountsRefreshInFlightRef = useRef(false);
   const trackerRef = useRef<QuotaOverlayTracker>(createQuotaOverlayTracker());
+  const accountsLoadedRef = useRef(accountsLoaded);
+  accountsLoadedRef.current = accountsLoaded;
+  const knownAccountIdsRef = useRef<Set<string>>(new Set());
+  knownAccountIdsRef.current = new Set(accounts.map((a) => a.id));
+  const probedUnknownAccountIdsRef = useRef<Set<string>>(new Set());
 
   const gateways = useMemo(
     () =>
@@ -185,9 +200,55 @@ export function useShellQuotaForecast({
     });
   }, [resourcesLoaded, confirmedGatewayKey, confirmedGatewayIds]);
 
+  const refreshAccounts = useCallback(() => {
+    if (!bridge || !enabled || accountsRefreshInFlightRef.current) return;
+    accountsRefreshInFlightRef.current = true;
+    const reqSeq = ++accountsFetchSeqRef.current;
+    const sinceSeq = trackerRef.current.seq;
+
+    void bridge
+      .invoke<{ accounts?: HarnessAccountSummary[] }>("harnessAccounts.list", {})
+      .then((res) => {
+        if (reqSeq !== accountsFetchSeqRef.current) return;
+        const accList = Array.isArray(res?.accounts) ? res.accounts : null;
+        if (accList === null) return;
+        setAccounts(accList);
+        setAccountsLoaded(true);
+        const accSnaps = accList
+          .map((acc) => acc?.quota)
+          .filter((q): q is UnifiedQuotaSnapshot => Boolean(q && q.scope === "account" && q.scopeId));
+        if (accSnaps.length === 0) return;
+        const tracker = trackerRef.current;
+        setSnapshotMap((prev) => {
+          let next: Map<string, UnifiedQuotaSnapshot> | null = null;
+          for (const snap of mergeQuotaOverlayList(accSnaps, tracker, sinceSeq, "account")) {
+            const key = quotaScopeKey({
+              scope: snap.scope,
+              id: snap.scopeId,
+              ...(snap.bucket ? { bucket: snap.bucket } : {}),
+            });
+            if (!prev.has(key)) {
+              next ??= new Map(prev);
+              next.set(key, snap);
+            }
+          }
+          return next ?? prev;
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (reqSeq === accountsFetchSeqRef.current) {
+          accountsRefreshInFlightRef.current = false;
+        }
+      });
+  }, [bridge, enabled]);
+
   const fetchAll = useCallback(() => {
     if (!bridge || !enabled) return;
     const reqSeq = ++fetchSeqRef.current;
+    const accReqSeq = ++accountsFetchSeqRef.current;
+    accountsRefreshInFlightRef.current = false;
+    probedUnknownAccountIdsRef.current.clear();
     const sinceSeq = trackerRef.current.seq;
 
     void Promise.allSettled([
@@ -211,8 +272,23 @@ export function useShellQuotaForecast({
           ? accRes.value.accounts
           : null;
 
-      if (accList !== null) {
+      if (accList !== null && accReqSeq === accountsFetchSeqRef.current) {
         setAccounts(accList);
+        setAccountsLoaded(true);
+      }
+      if (coreItems !== null && accList !== null) {
+        const fetchedIds = new Set(accList.map((a) => a.id));
+        const hasMissingAccount = coreItems.some(
+          (item) => item.scope === "account" && item.scopeId && !fetchedIds.has(item.scopeId),
+        );
+        if (hasMissingAccount) {
+          for (const item of coreItems) {
+            if (item.scope === "account" && item.scopeId && !fetchedIds.has(item.scopeId)) {
+              probedUnknownAccountIdsRef.current.add(item.scopeId);
+            }
+          }
+          refreshAccounts();
+        }
       }
 
       if (coreItems !== null || gatewayItems !== null || accList !== null) {
@@ -303,6 +379,9 @@ export function useShellQuotaForecast({
       prevRuntimeKeyRef.current = runtimeKey;
       setSnapshotMap(new Map());
       setAccounts([]);
+      setAccountsLoaded(false);
+      accountsRefreshInFlightRef.current = false;
+      probedUnknownAccountIdsRef.current.clear();
       trackerRef.current = createQuotaOverlayTracker();
     }
     if (!enabled) return;
@@ -328,6 +407,14 @@ export function useShellQuotaForecast({
       next.set(key, snap);
       return next;
     });
+    if (
+      scope === "account" &&
+      (!accountsLoadedRef.current || !knownAccountIdsRef.current.has(scopeId)) &&
+      !probedUnknownAccountIdsRef.current.has(scopeId)
+    ) {
+      probedUnknownAccountIdsRef.current.add(scopeId);
+      refreshAccounts();
+    }
   });
 
   useUiEvent<{ gatewayId?: string; snapshot?: GatewayQuotaSnapshot | UnifiedQuotaSnapshot | null }>(
@@ -359,6 +446,11 @@ export function useShellQuotaForecast({
   );
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    if (!enabled) return;
+    fetchAll();
+  });
+
+  useUiEvent("throne.reconnected", () => {
     if (!enabled) return;
     fetchAll();
   });
@@ -398,8 +490,29 @@ export function useShellQuotaForecast({
     [snapshotMap, accounts, harnesses, gateways, resourcesLoaded, lookback, windowPolicy, nowMs],
   );
 
+  const subscriptionSubjects = useMemo(
+    () =>
+      buildSubscriptionExpirySubjects({
+        snapshots: [...snapshotMap.values()],
+        accounts,
+        harnesses,
+        ...(resourcesLoaded ? { gateways } : {}),
+        accountsLoaded,
+        harnessesLoaded: resourcesLoaded,
+        nowMs,
+      }),
+    [snapshotMap, accounts, harnesses, gateways, resourcesLoaded, accountsLoaded, nowMs],
+  );
+
+  const urgentSubscriptionCount = useMemo(
+    () => selectUrgentSubscriptionSubjects(subscriptionSubjects).length,
+    [subscriptionSubjects],
+  );
+
   return {
     items,
+    subscriptionSubjects,
+    urgentSubscriptionCount,
     lookback,
     windowPolicy,
     capsuleVisible,

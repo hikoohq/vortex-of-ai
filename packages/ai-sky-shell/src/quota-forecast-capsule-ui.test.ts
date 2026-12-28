@@ -10,6 +10,7 @@ import {
   CORE_QUOTA_CHANGED_EVENT,
   DEFAULT_UI_PREFERENCES,
   QUOTA_FORECAST_LOOKBACKS,
+  UNOBSERVED_QUOTA_AT,
   type ShellViewsBridge,
   type UiBridge,
   type UiPreferences,
@@ -677,6 +678,61 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
       else g.CSS = prevCss;
       if (prevMutationObserver === undefined) delete g.MutationObserver;
       else g.MutationObserver = prevMutationObserver;
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("U2: cold-start topbar re-syncs accounts on unobserved account quota event and reflects urgent expiry without reload", async () => {
+    const { BookShellApp, SHELL_SLOTS } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("en");
+    const g = globalThis as Record<string, unknown>;
+    const [prevCss, prevMO] = [g.CSS, g.MutationObserver];
+    g.CSS = { escape: (s: string) => s, supports: () => false };
+    g.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    const d = new Date(); d.setDate(d.getDate() + 1);
+    const tomorrow = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const listeners = new Map<string, Set<(p: unknown) => void>>();
+        let accountList: Array<Record<string, unknown>> = [], accCalls = 0;
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+            if (method === "shell.listTools") return [] as unknown as T;
+            if (method === "throne.plugins.inventory") return { officialKeyConfigured: true, platformTarget: "darwin-arm64", plugins: [], trustedPublishers: [] } as unknown as T;
+            if (method === "throne.call" && params?.method === "resources.list") return { resources: [{ kind: "harness", id: "codex-cli", targetId: "codex-cli", label: "Codex" }] } as unknown as T;
+            if (method === "quota.list") return { items: [] } as unknown as T;
+            if (method === "harnessAccounts.list") { accCalls += 1; return { accounts: accountList } as unknown as T; }
+            return {} as T;
+          },
+          onEvent: (t, fn) => { const s = listeners.get(t) ?? new Set(); s.add(fn); listeners.set(t, s); return () => s.delete(fn); },
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale: "en" }),
+          setPreferences: async (p) => ({ ...DEFAULT_UI_PREFERENCES, locale: "en", ...p }),
+          onPreferencesChange: () => () => undefined,
+        };
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(createElement(UiBridgeProvider, { bridge, scrollbars: "native", children: createElement(PaperToastProvider, { children: createElement(BookShellApp, { views: null }) }) }));
+            await flushMicrotasks(); await flushMicrotasks();
+          });
+          assert.equal(accCalls, 1);
+          accountList = [{ id: "team", targetId: "codex-cli", label: "Team", enabled: true, lastAuthState: "logged-in" }];
+          await act(async () => {
+            for (const fn of listeners.get(CORE_QUOTA_CHANGED_EVENT) ?? []) fn({ scope: "account", scopeId: "team", snapshot: { scope: "account", scopeId: "team", state: "unknown", source: "adapter-query", checkedAt: UNOBSERVED_QUOTA_AT, subscriptionOverride: { date: tomorrow, renewalMode: "monthly" } } });
+            await flushMicrotasks(); await flushMicrotasks(); await flushMicrotasks();
+          });
+          assert.equal(accCalls, 2);
+          const alertBtn = dom.quotaSlot.findAll((el) => el.hasAttribute("data-subscription-expiry-alert"))[0];
+          assert.ok(alertBtn);
+          assert.match(alertBtn.textContent, /Due in 1d/);
+        } finally { await act(async () => { root.unmount(); }); }
+      });
+    } finally {
+      if (prevCss === undefined) delete g.CSS; else g.CSS = prevCss;
+      if (prevMO === undefined) delete g.MutationObserver; else g.MutationObserver = prevMO;
       i18n.set(prevLocale);
     }
   });

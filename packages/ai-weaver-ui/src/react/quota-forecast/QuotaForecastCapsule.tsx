@@ -19,6 +19,12 @@ import {
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
 import { PopoverPortal, useAnchoredPopover } from "../popover.js";
+import { SubscriptionExpiryBadge } from "../quota-components/SubscriptionExpiryControl.js";
+import {
+  formatUrgentSubscriptionBadgeText,
+  selectUrgentSubscriptionSubjects,
+  type SubscriptionExpirySubject,
+} from "../quota-subscription-model.js";
 import { ForecastWindowColumnHead, ForecastWindowRows } from "./ForecastWindowTable.js";
 import type { QuotaForecastItem } from "./quota-forecast-model.js";
 
@@ -28,6 +34,8 @@ const HOVER_LEAVE_DELAY_MS = 160;
 
 export interface QuotaForecastCapsuleProps {
   items: readonly QuotaForecastItem[];
+  /** Deduplicated active subscription expiry subjects (including subjects without quota metrics). */
+  subscriptions?: readonly SubscriptionExpirySubject[];
   lookback: QuotaForecastLookback;
   windowPolicy: QuotaForecastWindowPolicy;
   capsuleVisible?: boolean;
@@ -35,6 +43,10 @@ export interface QuotaForecastCapsuleProps {
   disabledItemIds?: readonly string[];
   rotateIntervalMs?: number;
   onUpdatePreferences: (patch: Partial<UiPreferences>) => void | Promise<unknown>;
+  /** Navigates directly to the owning management screen for a subscription subject. */
+  onNavigateSubscription?: (subject: SubscriptionExpirySubject) => void;
+  /** Opens the Usage overview page to inspect all tracked subscriptions. */
+  onOpenUsage?: () => void;
   /** Notifies host shell when hover card or config popover opens/closes (QF-B09 WebContentsView coordination). */
   onOverlayOpenChange?: (open: boolean) => void;
   className?: string;
@@ -82,6 +94,7 @@ function placeAnchoredFixed(
  */
 export function QuotaForecastCapsule({
   items,
+  subscriptions = [],
   lookback = DEFAULT_QUOTA_FORECAST_LOOKBACK,
   windowPolicy = "auto",
   capsuleVisible = true,
@@ -89,25 +102,38 @@ export function QuotaForecastCapsule({
   disabledItemIds = [],
   rotateIntervalMs = DEFAULT_ROTATE_INTERVAL_MS,
   onUpdatePreferences,
+  onNavigateSubscription,
+  onOpenUsage,
   onOverlayOpenChange,
   className = "",
 }: QuotaForecastCapsuleProps) {
   useUiLocale();
   const hoverCardId = useId();
+  const alertHoverCardId = useId();
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
   const hoverListRef = useRef<HTMLDivElement | null>(null);
+  const alertHoverCardRef = useRef<HTMLDivElement | null>(null);
   const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alertEnterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alertLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [hovered, setHovered] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
   const [hoverHasMore, setHoverHasMore] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
+  const [alertHoverOpen, setAlertHoverOpen] = useState(false);
+  const [alertOpen, setAlertOpen] = useState(false);
   const [rotationIndex, setRotationIndex] = useState(0);
 
   const handleCloseConfig = useCallback((restoreFocus: boolean) => {
     setConfigOpen(false);
     if (restoreFocus) buttonRef.current?.focus();
+  }, []);
+
+  const handleCloseAlert = useCallback((restoreFocus: boolean) => {
+    setAlertOpen(false);
+    if (restoreFocus) alertBtnRef.current?.focus();
   }, []);
 
   // BEAR-03: Reuse shared useAnchoredPopover for positioning, ResizeObserver reflow,
@@ -123,6 +149,37 @@ export function QuotaForecastCapsule({
       minWidth: 320,
       maxWidth: 380,
     },
+  );
+
+  const { anchorRef: alertBtnRef, popoverRef: alertPopoverRef } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
+    alertOpen,
+    handleCloseAlert,
+    {
+      align: "end",
+      placement: "bottom",
+      offset: 8,
+      matchWidth: false,
+      minWidth: 300,
+      maxWidth: 360,
+    },
+  );
+
+  const urgentSubscriptions = useMemo(
+    () => selectUrgentSubscriptionSubjects(subscriptions),
+    [subscriptions],
+  );
+  const subBySubjectId = useMemo(() => {
+    const map = new Map<string, SubscriptionExpirySubject>();
+    for (const sub of subscriptions) map.set(sub.id, sub);
+    return map;
+  }, [subscriptions]);
+  const forecastSubjectIds = useMemo(
+    () => new Set(items.map((item) => `${item.scope}:${item.scopeId}`)),
+    [items],
+  );
+  const unobservedSubscriptions = useMemo(
+    () => subscriptions.filter((sub) => !forecastSubjectIds.has(sub.id)),
+    [subscriptions, forecastSubjectIds],
   );
 
   const disabledSet = useMemo(() => new Set(disabledItemIds), [disabledItemIds]);
@@ -147,18 +204,35 @@ export function QuotaForecastCapsule({
       clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = null;
     }
+    if (alertEnterTimerRef.current !== null) {
+      clearTimeout(alertEnterTimerRef.current);
+      alertEnterTimerRef.current = null;
+    }
+    if (alertLeaveTimerRef.current !== null) {
+      clearTimeout(alertLeaveTimerRef.current);
+      alertLeaveTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => clearHoverTimers, [clearHoverTimers]);
 
   useEffect(() => {
-    if (!capsuleVisible || items.length === 0) {
+    if (!capsuleVisible || (items.length === 0 && urgentSubscriptions.length === 0)) {
       clearHoverTimers();
       setHovered(false);
       setHoverOpen(false);
       setConfigOpen(false);
+      setAlertHoverOpen(false);
+      setAlertOpen(false);
     }
-  }, [capsuleVisible, items.length, clearHoverTimers]);
+  }, [capsuleVisible, items.length, urgentSubscriptions.length, clearHoverTimers]);
+
+  useEffect(() => {
+    if (urgentSubscriptions.length === 0) {
+      setAlertHoverOpen(false);
+      setAlertOpen(false);
+    }
+  }, [urgentSubscriptions.length]);
 
   // Clamp index when enabled items list changes.
   useEffect(() => {
@@ -178,7 +252,10 @@ export function QuotaForecastCapsule({
     return () => clearInterval(timer);
   }, [capsuleVisible, isPinned, hovered, configOpen, enabledItems.length, rotateIntervalMs]);
 
-  const overlayOpen = capsuleVisible && items.length > 0 && (hoverOpen || configOpen);
+  const overlayOpen =
+    capsuleVisible &&
+    (items.length > 0 || urgentSubscriptions.length > 0) &&
+    (hoverOpen || configOpen || alertHoverOpen || alertOpen);
   const onOverlayOpenChangeRef = useRef(onOverlayOpenChange);
   onOverlayOpenChangeRef.current = onOverlayOpenChange;
 
@@ -191,22 +268,28 @@ export function QuotaForecastCapsule({
   }, []);
 
   useEffect(() => {
+    if (!alertOpen) return;
+    alertPopoverRef.current?.focus();
+  }, [alertOpen, alertPopoverRef]);
+
+  useEffect(() => {
     if (!configOpen) return;
     configRef.current?.focus();
   }, [configOpen, configRef]);
 
   useEffect(() => {
-    if (!hoverOpen || typeof document === "undefined") return;
+    if ((!hoverOpen && !alertHoverOpen) || typeof document === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         clearHoverTimers();
         setHovered(false);
         setHoverOpen(false);
+        setAlertHoverOpen(false);
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [hoverOpen, clearHoverTimers]);
+  }, [hoverOpen, alertHoverOpen, clearHoverTimers]);
 
   const syncHoverScroll = useCallback(() => {
     const listEl = hoverListRef.current;
@@ -241,7 +324,7 @@ export function QuotaForecastCapsule({
     (event: ReactPointerEvent<HTMLElement>) => {
       if (event.pointerType === "touch") return;
       setHovered(true);
-      if (configOpen) return;
+      if (configOpen || alertOpen) return;
       if (leaveTimerRef.current !== null) {
         clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = null;
@@ -272,9 +355,59 @@ export function QuotaForecastCapsule({
     [],
   );
 
+  useLayoutEffect(() => {
+    if (!alertHoverOpen) return;
+    const sync = () => {
+      placeAnchoredFixed(alertBtnRef.current, alertHoverCardRef.current, 360);
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, [alertHoverOpen, urgentSubscriptions.length, alertBtnRef]);
+
+  const handleAlertPointerEnter = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (event.pointerType === "touch") return;
+      if (alertOpen || configOpen) return;
+      if (alertLeaveTimerRef.current !== null) {
+        clearTimeout(alertLeaveTimerRef.current);
+        alertLeaveTimerRef.current = null;
+      }
+      if (alertHoverOpen || alertEnterTimerRef.current !== null) return;
+      alertEnterTimerRef.current = setTimeout(() => {
+        alertEnterTimerRef.current = null;
+        setAlertHoverOpen(true);
+      }, HOVER_ENTER_DELAY_MS);
+    },
+    [alertOpen, configOpen, alertHoverOpen],
+  );
+
+  const handleAlertPointerLeave = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (event.pointerType === "touch") return;
+    if (alertEnterTimerRef.current !== null) {
+      clearTimeout(alertEnterTimerRef.current);
+      alertEnterTimerRef.current = null;
+    }
+    if (alertLeaveTimerRef.current !== null) return;
+    alertLeaveTimerRef.current = setTimeout(() => {
+      alertLeaveTimerRef.current = null;
+      setAlertHoverOpen(false);
+    }, HOVER_LEAVE_DELAY_MS);
+  }, []);
+
+  const handleToggleAlert = useCallback(() => {
+    clearHoverTimers();
+    setHoverOpen(false);
+    setAlertHoverOpen(false);
+    setConfigOpen(false);
+    setAlertOpen((prev) => !prev);
+  }, [clearHoverTimers]);
+
   const handleToggleConfig = useCallback(() => {
     clearHoverTimers();
     setHoverOpen(false);
+    setAlertHoverOpen(false);
+    setAlertOpen(false);
     setConfigOpen((prev) => !prev);
   }, [clearHoverTimers]);
 
@@ -296,60 +429,223 @@ export function QuotaForecastCapsule({
     [onUpdatePreferences],
   );
 
-  if (!capsuleVisible || items.length === 0) return null;
+  if (!capsuleVisible || (items.length === 0 && urgentSubscriptions.length === 0)) return null;
+
+  const hasUrgentAlert = urgentSubscriptions.length > 0;
+  const worstUrgentStatus = urgentSubscriptions.some((s) => s.expiry.status === "expired")
+    ? "expired"
+    : "expiring";
+  const urgentBadgeText = hasUrgentAlert
+    ? formatUrgentSubscriptionBadgeText(urgentSubscriptions)
+    : "";
 
   const toneClass = activeItem ? `is-${activeItem.tone}` : "is-idle";
   const summaryLine = activeItem
     ? `${activeItem.capsuleName} · ${activeItem.primaryWindow.levelText} · ${activeItem.primaryWindow.forecast.etaText}`
     : tr("shared.quotaForecast.capsuleNoneChecked", "未勾选监控项");
 
+  const capsuleButton = items.length > 0 ? (
+    <button
+      ref={buttonRef}
+      type="button"
+      id="btn-sky-quota-forecast"
+      className={`sp-qf-capsule ${toneClass}${className ? ` ${className}` : ""}`}
+      data-quota-forecast-capsule=""
+      data-lookback={lookback}
+      data-policy={windowPolicy}
+      data-active-item-id={activeItem?.id ?? ""}
+      data-pinned={isPinned ? "true" : "false"}
+      data-paused={hovered || configOpen ? "true" : "false"}
+      aria-haspopup="dialog"
+      aria-expanded={configOpen}
+      aria-describedby={hoverOpen ? hoverCardId : undefined}
+      aria-label={
+        activeItem
+          ? tr("shared.quotaForecast.capsuleAria", "额度耗尽预测：{summary} · 点击配置回看时长与轮播项", {
+              summary: summaryLine,
+            })
+          : tr("shared.quotaForecast.capsuleEmptyAria", "额度耗尽预测：未勾选监控项 · 点击配置")
+      }
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      onClick={handleToggleConfig}
+    >
+      <span className="sp-qf-capsule-track" key={activeItem?.id ?? "empty"}>
+        <span className={`sp-qf-dot ${toneClass}`} aria-hidden="true" />
+        {isPinned ? <span className="sp-qf-capsule-pin" aria-hidden="true" /> : null}
+        {activeItem ? (
+          <>
+            <span className="sp-qf-capsule-name">{activeItem.capsuleName}</span>
+            <span className="sp-qf-capsule-level">{activeItem.primaryWindow.levelText}</span>
+            <span className="sp-qf-capsule-sep" aria-hidden="true">·</span>
+            <span className="sp-qf-capsule-eta">{activeItem.primaryWindow.forecast.etaText}</span>
+          </>
+        ) : (
+          <>
+            <span className="sp-qf-capsule-name">
+              {tr("shared.quotaForecast.capsuleNoneChecked", "未勾选监控项")}
+            </span>
+            <span className="sp-qf-capsule-eta">--</span>
+          </>
+        )}
+      </span>
+    </button>
+  ) : null;
+
+  const urgentAlertButton = hasUrgentAlert ? (
+    <button
+      ref={alertBtnRef}
+      type="button"
+      id="btn-sky-sub-expiry-alert"
+      className={`sp-qf-sub-alert is-${worstUrgentStatus}`}
+      data-subscription-expiry-alert=""
+      data-subscription-alert-status={worstUrgentStatus}
+      data-subscription-alert-count={urgentSubscriptions.length}
+      aria-haspopup="dialog"
+      aria-expanded={alertOpen}
+      aria-describedby={alertHoverOpen ? alertHoverCardId : undefined}
+      aria-label={tr("shared.quotaSub.alertAria", "订阅临期提醒：{summary} · 点击查看并定位主体", {
+        summary: urgentBadgeText,
+      })}
+      onPointerEnter={handleAlertPointerEnter}
+      onPointerLeave={handleAlertPointerLeave}
+      onClick={handleToggleAlert}
+    >
+      <span
+        className={`sp-qf-dot ${worstUrgentStatus === "expired" ? "is-error" : "is-warn"}`}
+        aria-hidden="true"
+      />
+      <span className="sp-qf-sub-alert-text">{urgentBadgeText}</span>
+    </button>
+  ) : null;
+
   return (
     <>
-      <button
-        ref={buttonRef}
-        type="button"
-        id="btn-sky-quota-forecast"
-        className={`sp-qf-capsule ${toneClass}${className ? ` ${className}` : ""}`}
-        data-quota-forecast-capsule=""
-        data-lookback={lookback}
-        data-policy={windowPolicy}
-        data-active-item-id={activeItem?.id ?? ""}
-        data-pinned={isPinned ? "true" : "false"}
-        data-paused={hovered || configOpen ? "true" : "false"}
-        aria-haspopup="dialog"
-        aria-expanded={configOpen}
-        aria-describedby={hoverOpen ? hoverCardId : undefined}
-        aria-label={
-          activeItem
-            ? tr("shared.quotaForecast.capsuleAria", "额度耗尽预测：{summary} · 点击配置回看时长与轮播项", {
-                summary: summaryLine,
-              })
-            : tr("shared.quotaForecast.capsuleEmptyAria", "额度耗尽预测：未勾选监控项 · 点击配置")
-        }
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
-        onClick={handleToggleConfig}
-      >
-        <span className="sp-qf-capsule-track" key={activeItem?.id ?? "empty"}>
-          <span className={`sp-qf-dot ${toneClass}`} aria-hidden="true" />
-          {isPinned ? <span className="sp-qf-capsule-pin" aria-hidden="true" /> : null}
-          {activeItem ? (
-            <>
-              <span className="sp-qf-capsule-name">{activeItem.capsuleName}</span>
-              <span className="sp-qf-capsule-level">{activeItem.primaryWindow.levelText}</span>
-              <span className="sp-qf-capsule-sep" aria-hidden="true">·</span>
-              <span className="sp-qf-capsule-eta">{activeItem.primaryWindow.forecast.etaText}</span>
-            </>
-          ) : (
-            <>
-              <span className="sp-qf-capsule-name">
-                {tr("shared.quotaForecast.capsuleNoneChecked", "未勾选监控项")}
-              </span>
-              <span className="sp-qf-capsule-eta">--</span>
-            </>
-          )}
+      {hasUrgentAlert ? (
+        <span className="sp-qf-slot-group">
+          {urgentAlertButton}
+          {capsuleButton}
         </span>
-      </button>
+      ) : (
+        capsuleButton
+      )}
+
+      {alertHoverOpen && !alertOpen && !configOpen && hasUrgentAlert && (
+        <PopoverPortal>
+          <div
+            ref={alertHoverCardRef}
+            id={alertHoverCardId}
+            className="sp-qf-sub-popover"
+            role="tooltip"
+            data-subscription-alert-hover=""
+            onPointerEnter={handleAlertPointerEnter}
+            onPointerLeave={handleAlertPointerLeave}
+          >
+            <div className="sp-qf-hover-head">
+              <span className="sp-qf-hover-title-group">
+                <span className="sp-qf-hover-title">
+                  {tr("shared.quotaSub.alertTitle", "订阅临期提醒")}
+                </span>
+                <span className="sp-qf-badge is-gold">{urgentSubscriptions.length}</span>
+              </span>
+              <span className="sp-qf-hover-hint">
+                {tr("shared.quotaSub.alertClickHint", "点击定位主体")}
+              </span>
+            </div>
+            <div className="sp-qf-sub-list">
+              {urgentSubscriptions.map((sub) => (
+                <div
+                  key={sub.id}
+                  className={`sp-qf-hover-sub-row`}
+                  data-subscription-alert-hover-item={sub.id}
+                >
+                  <span className="sp-qf-hover-item-name">
+                    <span
+                      className={`sp-qf-dot ${sub.expiry.status === "expired" ? "is-error" : "is-warn"}`}
+                      aria-hidden="true"
+                    />
+                    <span className="sp-qf-hover-item-label">{sub.name}</span>
+                  </span>
+                  <SubscriptionExpiryBadge expiry={sub.expiry} variant="compact" />
+                </div>
+              ))}
+            </div>
+          </div>
+        </PopoverPortal>
+      )}
+
+      {alertOpen && hasUrgentAlert && (
+        <PopoverPortal>
+          <div
+            ref={alertPopoverRef}
+            className="sp-qf-sub-popover"
+            role="dialog"
+            aria-modal="false"
+            aria-label={tr("shared.quotaSub.alertPopoverAria", "临期与已过期订阅列表")}
+            data-subscription-alert-popover=""
+            data-dialog-stack-layer="true"
+            tabIndex={-1}
+          >
+            <div className="sp-qf-config-head">
+              <strong className="sp-qf-config-title">
+                {tr("shared.quotaSub.alertTitle", "订阅临期提醒")}
+              </strong>
+              <span className="sp-qf-badge is-gold">{urgentSubscriptions.length}</span>
+            </div>
+            <div className="sp-qf-sub-list">
+              {urgentSubscriptions.map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  className={`sp-qf-sub-row is-${sub.expiry.status}`}
+                  data-action="qf-sub-locate"
+                  data-subscription-subject-id={sub.id}
+                  onClick={() => {
+                    setAlertOpen(false);
+                    onNavigateSubscription?.(sub);
+                  }}
+                >
+                  <span className="sp-qf-sub-row-main">
+                    <span className="sp-qf-sub-row-title">
+                      <span
+                        className={`sp-qf-dot ${sub.expiry.status === "expired" ? "is-error" : "is-warn"}`}
+                        aria-hidden="true"
+                      />
+                      <span className="sp-qf-sub-row-name">{sub.name}</span>
+                    </span>
+                    <span className="sp-qf-sub-row-meta">
+                      {[sub.scopeLabel, sub.planLabel, sub.expiry.date].filter(Boolean).join(" · ")}
+                    </span>
+                  </span>
+                  <span className="sp-qf-sub-row-end">
+                    <SubscriptionExpiryBadge expiry={sub.expiry} variant="compact" />
+                    {onNavigateSubscription ? (
+                      <span className="sp-qf-sub-locate">
+                        {tr("shared.quotaSub.locateAction", "定位 →")}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ))}
+            </div>
+            {onOpenUsage ? (
+              <div className="sp-qf-sub-foot">
+                <button
+                  type="button"
+                  className="sp-qf-sub-usage-link"
+                  data-action="qf-sub-open-usage"
+                  onClick={() => {
+                    setAlertOpen(false);
+                    onOpenUsage();
+                  }}
+                >
+                  {tr("shared.quotaSub.openUsageLink", "在用量页查看全部 →")}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </PopoverPortal>
+      )}
 
       {hoverOpen && !configOpen && (
         <PopoverPortal>
@@ -393,6 +689,7 @@ export function QuotaForecastCapsule({
               {items.map((item) => {
                 const isCurrent = item.id === activeItem?.id;
                 const isExcluded = disabledSet.has(item.id) && item.id !== pinnedItem?.id;
+                const itemSub = subBySubjectId.get(`${item.scope}:${item.scopeId}`);
                 return (
                   <div
                     key={item.id}
@@ -404,13 +701,45 @@ export function QuotaForecastCapsule({
                         <span className={`sp-qf-dot is-${item.tone}`} aria-hidden="true" />
                         <span className="sp-qf-hover-item-label">{item.name}</span>
                       </span>
-                      <span className="sp-qf-badge">{item.scopeLabel}</span>
+                      <span className="sp-qf-card-tags">
+                        {itemSub ? (
+                          <SubscriptionExpiryBadge expiry={itemSub.expiry} variant="compact" />
+                        ) : null}
+                        <span className="sp-qf-badge">{item.scopeLabel}</span>
+                      </span>
                     </div>
 
                     <ForecastWindowRows windows={item.windows} />
                   </div>
                 );
               })}
+
+              {unobservedSubscriptions.length > 0 ? (
+                <div className="sp-qf-hover-sub-section" data-forecast-hover-subscriptions="">
+                  <span className="sp-qf-hover-sub-title">
+                    {tr("shared.quotaSub.otherTrackedTitle", "其他已跟踪订阅")}
+                  </span>
+                  {unobservedSubscriptions.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="sp-qf-hover-sub-row"
+                      data-forecast-hover-sub-item={sub.id}
+                    >
+                      <span className="sp-qf-hover-item-name">
+                        <span
+                          className={`sp-qf-dot ${sub.expiry.status === "expired" ? "is-error" : sub.expiry.status === "expiring" ? "is-warn" : "is-ok"}`}
+                          aria-hidden="true"
+                        />
+                        <span className="sp-qf-hover-item-label">{sub.name}</span>
+                      </span>
+                      <span className="sp-qf-card-tags">
+                        <SubscriptionExpiryBadge expiry={sub.expiry} variant="compact" />
+                        <span className="sp-qf-badge">{sub.scopeLabel}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
             {hoverHasMore && (
               <div className="sp-qf-hover-scroll-hint" data-forecast-hover-scroll-hint="" aria-hidden="true">

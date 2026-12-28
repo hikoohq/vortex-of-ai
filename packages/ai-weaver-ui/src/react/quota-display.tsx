@@ -92,11 +92,22 @@ function hasMismatchedFingerprint(
   return Boolean(overlayFp && listFp && overlayFp !== listFp);
 }
 
+export function isObservationInvalidatedSnapshot(
+  snapshot: UnifiedQuotaSnapshot | null | undefined,
+): boolean {
+  return Boolean(
+    snapshot &&
+      (snapshot as UnifiedQuotaSnapshot & { observationInvalidated?: boolean })
+        .observationInvalidated === true,
+  );
+}
+
 function isOverlayFresher(
   overlay: Pick<QuotaOverlayEntry, "snapshot" | "accountFingerprint">,
   listSnapshot: UnifiedQuotaSnapshot | null | undefined,
 ): boolean {
   if (overlay.snapshot === null || !listSnapshot) return true;
+  if (isObservationInvalidatedSnapshot(overlay.snapshot)) return true;
   if (hasMismatchedFingerprint(overlay, listSnapshot)) return false;
   const overlayMs = Date.parse(overlay.snapshot.checkedAt);
   const listMs = Date.parse(listSnapshot.checkedAt);
@@ -115,6 +126,7 @@ export function recordQuotaOverlay(
   const existing = tracker.entries.get(key);
   if (
     snapshot !== null &&
+    !isObservationInvalidatedSnapshot(snapshot) &&
     existing?.snapshot &&
     !hasMismatchedFingerprint(existing, snapshot)
   ) {
@@ -424,7 +436,7 @@ export function formatCompactResetSlot(
 export function formatExactTimestamp(checkedAt?: string, locale?: string): string | null {
   if (!checkedAt) return null;
   const ts = Date.parse(checkedAt);
-  if (!Number.isFinite(ts)) return null;
+  if (!Number.isFinite(ts) || ts <= 0) return null;
   const d = new Date(ts);
   try {
     return new Intl.DateTimeFormat(locale || "zh-CN", {
@@ -444,7 +456,7 @@ export function formatExactTimestamp(checkedAt?: string, locale?: string): strin
 export function formatFreshnessAgo(checkedAt?: string, nowMs = Date.now()): string | null {
   if (!checkedAt) return null;
   const ts = Date.parse(checkedAt);
-  if (!Number.isFinite(ts)) return null;
+  if (!Number.isFinite(ts) || ts <= 0) return null;
   const diffMs = Math.max(0, nowMs - ts);
   if (diffMs < 60_000) return tr("shared.quota.freshJustNow", "刚刚更新");
   const mins = Math.floor(diffMs / 60_000);

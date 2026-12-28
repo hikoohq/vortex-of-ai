@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CORE_QUOTA_CHANGED_EVENT,
+  resolveSubscriptionExpiry,
   type AdapterCapabilitySummary,
   type HarnessCapabilities,
   type HarnessInstallGuide,
@@ -47,6 +48,10 @@ import {
   resolveFreshQuota,
   type QuotaRefreshResult,
 } from "./quota-display.js";
+import {
+  formatSubscriptionExpiryLabel,
+  hasSubscriptionMetadataChanged,
+} from "./quota-subscription-model.js";
 import {
   isFreshValidQuotaSnapshot,
   isSnapshotAutoRefreshSkippable,
@@ -702,7 +707,12 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           if (nextQuota && recordQuotaOverlay(quotaOverlayRef.current, "harness", h.id, nextQuota)) {
             setHarnesses((prev) => {
               const cur = prev.find((item) => item.id === h.id);
-              if (!cur || (cur.quota?.checkedAt === nextQuota.checkedAt && cur.quota?.state === nextQuota.state)) {
+              if (
+                !cur ||
+                (cur.quota?.checkedAt === nextQuota.checkedAt &&
+                  cur.quota?.state === nextQuota.state &&
+                  !hasSubscriptionMetadataChanged(cur.quota, nextQuota))
+              ) {
                 return prev;
               }
               return prev.map((item) => (item.id === h.id ? { ...item, quota: nextQuota } : item));
@@ -806,6 +816,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       adapters.find((a) => a.targetId === entry.targetId)?.displayName,
     );
     const linkedCount = entry.nativeSummary ? entry.nativeSummary.skills + entry.nativeSummary.mcps : 0;
+    const subExpiry = resolveSubscriptionExpiry(entry.quota);
     return {
       leading: <AvatarBadge name={entry.name} size="s" tone={st.tone === "ok" ? "gold" : "seal"} />,
       title: entry.name,
@@ -817,6 +828,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           : entry.entryPath,
       tags: [
         entry.usedBy.length ? tr("shared.harness.inUse", "已引用") : tr("shared.harness.unused", "未引用"),
+        ...(subExpiry ? [formatSubscriptionExpiryLabel(subExpiry, { variant: "compact" })] : []),
         ...(entry.shareNativeAssets === false
           ? [tr("shared.harness.nativeSharingOff", "未共享原生资产")]
           : linkedCount > 0

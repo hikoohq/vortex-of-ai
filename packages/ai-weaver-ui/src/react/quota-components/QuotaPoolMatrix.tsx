@@ -453,6 +453,7 @@ export function QuotaPoolMatrix({
                       hoverSummaryTitle={row.title}
                       showHoverCard
                     />
+                    {row.subscriptionSlot}
                   </div>
 
                   {/* Column 4: Enable/Disable Switch */}

@@ -854,6 +854,18 @@ body {
   :root[data-sp-frame="borderless"]:not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 54rem);
   }
+  :root:not([data-sp-frame="borderless"]):not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 55rem);
+  }
+  :root:not([data-sp-frame="borderless"]):not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 59.5rem);
+  }
+  :root[data-sp-frame="borderless"]:not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert) .sp-window-title {
+    max-width: calc(100% - 57rem);
+  }
+  :root[data-sp-frame="borderless"]:not(:lang(en)) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 61.5rem);
+  }
 }
 
 /* English utility buttons are wider; yield the capsule at <=72rem (1152px) so 1060-1100px titles stay readable (UX-P3-1). */
@@ -869,6 +881,18 @@ body {
   }
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 54.5rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 57rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 60rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert) .sp-window-title {
+    max-width: calc(100% - 58.5rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-quota-forecast):has(#btn-sky-sub-expiry-alert):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 62rem);
   }
 }
 
@@ -915,7 +939,8 @@ body {
   :root:not([data-sp-frame="borderless"]) .sky-utility-btn {
     min-height: 24px;
   }
-  :root:not([data-sp-frame="borderless"]) .sp-qf-capsule {
+  :root:not([data-sp-frame="borderless"]) .sp-qf-capsule,
+  :root:not([data-sp-frame="borderless"]) .sp-qf-sub-alert {
     min-height: 24px;
     height: 24px;
   }

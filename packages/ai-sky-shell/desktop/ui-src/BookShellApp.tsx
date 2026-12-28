@@ -41,6 +41,7 @@ import {
   Button,
   NotificationCenterPanel,
   QuotaForecastCapsule,
+  resolveSubscriptionNavigateTarget,
   SurfaceScopeProvider,
   dialogStack,
   formatVortexError,
@@ -53,6 +54,7 @@ import {
   useUiPreferences,
   type ActionMenuItem,
   type HarnessEntry,
+  type SubscriptionExpirySubject,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
   BUILTIN_PAGE_IDS,
@@ -2310,20 +2312,50 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     clearQuotaOverlayBackdrop();
   }, [clearQuotaOverlayBackdrop]);
 
+  const handleNavigateSubscription = useCallback(
+    (subject: SubscriptionExpirySubject) => {
+      const target = resolveSubscriptionNavigateTarget(subject);
+      if (target.pageId === "plugin-hikoo-path-of-ai") {
+        const pathSlot = slotForPageId("plugin-hikoo-path-of-ai");
+        if (pathSlot && !isSlotInstalled(pathSlot, toolsRef.current)) {
+          setSettingsTab("harness");
+          if (target.itemId) {
+            setHarnessFallbackFocus({
+              seq: ++harnessFallbackSeqRef.current,
+              harnessId: target.itemId,
+            });
+          }
+          void bookRef.current?.selectPage("settings", true);
+          return;
+        }
+      }
+      const { pageId, ...focus } = target;
+      handleGotoPage(pageId, focus);
+    },
+    [handleGotoPage],
+  );
+
+  const handleOpenUsagePage = useCallback(() => {
+    handleGotoPage("written-usage", { section: "usage" });
+  }, [handleGotoPage]);
+
   return (
     <>
       {slots?.quotaForecastSlot &&
         quotaForecast.capsuleVisible &&
-        quotaForecast.items.length > 0 &&
+        (quotaForecast.items.length > 0 || quotaForecast.urgentSubscriptionCount > 0) &&
         createPortal(
           <QuotaForecastCapsule
             items={quotaForecast.items}
+            subscriptions={quotaForecast.subscriptionSubjects}
             lookback={quotaForecast.lookback}
             windowPolicy={quotaForecast.windowPolicy}
             capsuleVisible={quotaForecast.capsuleVisible}
             pinnedItemId={quotaForecast.pinnedItemId}
             disabledItemIds={quotaForecast.disabledItemIds}
             onUpdatePreferences={setPreferences}
+            onNavigateSubscription={handleNavigateSubscription}
+            onOpenUsage={handleOpenUsagePage}
             onOverlayOpenChange={setQuotaOverlayOpen}
           />,
           slots.quotaForecastSlot,

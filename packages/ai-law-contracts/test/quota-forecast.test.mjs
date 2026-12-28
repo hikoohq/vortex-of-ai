@@ -4,7 +4,7 @@ import {
   computeQuotaLinearForecast, DEFAULT_QUOTA_FORECAST_LOOKBACK, formatQuotaForecastDuration, formatQuotaLinearBurnRate,
   projectQuotaForBuckets, quotaWindowSeriesKey, QUOTA_BALANCE_SERIES_KEY, QUOTA_FORECAST_LOOKBACK_MS, QUOTA_FORECAST_LOOKBACKS,
   QUOTA_SAMPLE_BUCKET_MS, QUOTA_SAMPLE_MAX_POINTS, QUOTA_SAMPLE_RETENTION_MS, recordQuotaSnapshotSamples,
-  sanitizeQuotaSampleHistory, sanitizeUiPreferences, uiPreferencesEqual,
+  resolveSubscriptionExpiry, sanitizeQuotaSampleHistory, sanitizeUiPreferences, uiPreferencesEqual,
 } from "../dist/index.js";
 
 const minute = 60_000;
@@ -18,6 +18,21 @@ const snapshot = (t, windows, values = {}) => ({
 const periodic = (usedPercent, values = {}) => ({ key: "5h", usedPercent, ...values });
 const points = (values, kind = "percent") => ({ kind, points: values.map(([t, v]) => ({ t, v })) });
 const forecast = (series, values = {}) => computeQuotaLinearForecast({ series, lookback: "1h", nowMs: now, ...values });
+
+test("subscription expiry counts local calendar dates and distinguishes today from yesterday", () => {
+  const at = new Date(2026, 2, 7, 23, 55).getTime();
+  const expiry = offset => resolveSubscriptionExpiry({ subscriptionExpiresAt: new Date(2026, 2, 7 + offset).toISOString() }, at);
+  assert.deepEqual([4, 3, 0, -1].map(n => [expiry(n).daysRemaining, expiry(n).status]),
+    [[4, "normal"], [3, "expiring"], [0, "expiring"], [-1, "expired"]]);
+  assert.equal(resolveSubscriptionExpiry({ subscriptionExpiresAt: "2026-02-30T00:00:00Z" }, at), null);
+});
+
+test("monthly subscription expiry keeps its original anchor through February", () => {
+  const due = (year, month, day) => resolveSubscriptionExpiry({
+    subscriptionExpiresAt: "2020-01-01T00:00:00Z", subscriptionOverride: { date: "2024-01-31", renewalMode: "monthly" },
+  }, new Date(year, month - 1, day).getTime()).date;
+  assert.deepEqual([due(2024, 2, 29), due(2025, 2, 1), due(2025, 3, 1)], ["2024-02-29", "2025-02-28", "2025-03-31"]);
+});
 
 test("linear forecast uses only the measured endpoints in each of the seven lookbacks", () => {
   const series = points([
