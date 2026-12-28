@@ -179,16 +179,13 @@ export function buildNewBindChoiceForRoute(
       modelOpt = route.models.find((m) => m.id === wanted) ?? route.models.find((m) => matchMarketModelScore(m.id, wanted) > 0);
       modelChoice = { mode: "explicit", model: modelOpt?.id ?? wanted };
     } else if (route.models.length > 0) {
-      const matched = [...route.models].map((m) => ({ m, score: matchMarketModelScore(m.id, hint?.model) })).sort((a, b) => b.score - a.score)[0];
-      modelOpt = matched && matched.score > 0 ? matched.m : route.models[0];
+      const top = [...route.models].sort((a, b) => matchMarketModelScore(b.id, hint?.model) - matchMarketModelScore(a.id, hint?.model))[0];
+      modelOpt = matchMarketModelScore(top.id, hint?.model) > 0 ? top : route.models[0];
       modelChoice = { mode: "explicit", model: modelOpt.id };
-    } else {
-      modelChoice = { mode: "engine-default" };
-    }
+    } else modelChoice = { mode: "engine-default" };
   }
   const supported = modelOpt ? modelOpt.supportedEfforts : route.engineEfforts;
-  const requestedEffort = preferredEffort === null ? undefined : (preferredEffort ?? hint?.reasoningEffort);
-  const clamped = clampMarketReasoningEffort(requestedEffort, supported);
+  const clamped = clampMarketReasoningEffort(preferredEffort === null ? undefined : (preferredEffort ?? hint?.reasoningEffort), supported);
   const reasoningEffortChoice = supported !== undefined && supported.length === 0 ? null : (clamped.value ?? (preferredEffort === null ? null : undefined));
   return {
     mode: "new-bind", harnessId: route.harnessId, supply: route.supply,
@@ -202,23 +199,15 @@ export function buildQuickModeBindings(
   mode: "all" | "local-only",
 ): Record<string, MarketTemplateIdentityBindingChoice> {
   const out: Record<string, MarketTemplateIdentityBindingChoice> = {};
-  if (mode === "all") {
-    for (const item of plan.identities) {
-      if (item.effectiveChoice.mode !== "omit") out[item.depMarketId] = item.effectiveChoice;
-      else {
-        const best = item.rankedLocalIdentities.find((r) => r.tier === "same-origin" || r.tier === "same-model-exact");
-        out[item.depMarketId] = best ? { mode: "use-existing", localId: best.localId } : { mode: "pending" };
-      }
-    }
-    return out;
-  }
-  const claimed = new Set(plan.identities.map((i) => i.effectiveChoice.mode === "use-existing" ? i.effectiveChoice.localId : "").filter(Boolean));
+  const isExact = (tier: MarketIdentityMatchTier) => tier === "same-origin" || tier === "same-model-exact";
+  const claimed = mode === "local-only"
+    ? new Set(plan.identities.map((i) => i.effectiveChoice.mode === "use-existing" ? i.effectiveChoice.localId : "").filter(Boolean))
+    : null;
   for (const item of plan.identities) {
-    if (item.effectiveChoice.mode === "use-existing" || item.effectiveChoice.mode === "new-bind") out[item.depMarketId] = item.effectiveChoice;
-    else {
-      const matched = item.rankedLocalIdentities.find((r) => r.tier === "same-origin" || r.tier === "same-model-exact" || (r.tier === "same-model-diff" && !claimed.has(r.localId)));
-      out[item.depMarketId] = matched ? { mode: "use-existing", localId: matched.localId } : { mode: "omit" };
-    }
+    const keep = mode === "all" ? item.effectiveChoice.mode !== "omit" : (item.effectiveChoice.mode === "use-existing" || item.effectiveChoice.mode === "new-bind");
+    if (keep) { out[item.depMarketId] = item.effectiveChoice; continue; }
+    const hit = item.rankedLocalIdentities.find((r) => isExact(r.tier) || (claimed !== null && r.tier === "same-model-diff" && !claimed.has(r.localId)));
+    out[item.depMarketId] = hit ? { mode: "use-existing", localId: hit.localId } : { mode: mode === "all" ? "pending" : "omit" };
   }
   return out;
 }
@@ -245,51 +234,21 @@ export function partitionMarketConfirmations<R extends Pick<MarketPreview["revie
 }
 
 export interface MarketSecretaryIdentityConflictState {
-  readonly packageId: string;
-  readonly field: MarketMergeFieldItem;
-  readonly localId: string;
-  readonly upstreamId: string;
-  readonly choice: MarketMergeChoice | null;
-  readonly resolvedLocalId: string | null;
+  readonly packageId: string; readonly field: MarketMergeFieldItem;
+  readonly localId: string; readonly upstreamId: string;
+  readonly choice: MarketMergeChoice | null; readonly resolvedLocalId: string | null;
 }
 
 export function resolveSecretaryIdentityConflictState(
   preview: Pick<MarketPreview, "target" | "upgrades"> | undefined,
   options: Pick<MarketOptions, "choices"> | undefined,
 ): MarketSecretaryIdentityConflictState | null {
-  if (!preview || preview.target.type !== "secretary_template") return null;
-  const upgrade = preview.upgrades?.find(
-    (item) => item.packageId === preview.target.id && item.type === "secretary_template",
-  );
-  if (!upgrade) return null;
-  const field = upgrade.fields.find((entry) => entry.kind === "conflict" && entry.path === "identity");
-  if (!field) return null;
+  const upgrade = preview?.target.type === "secretary_template"
+    ? preview.upgrades?.find((u) => u.packageId === preview.target.id && u.type === "secretary_template") : undefined;
+  const field = upgrade?.fields.find((f) => f.kind === "conflict" && f.path === "identity");
+  if (!upgrade || !field) return null;
   const localId = typeof field.local === "string" ? field.local.trim() : "";
   const upstreamId = typeof field.upstream === "string" ? field.upstream.trim() : "";
   const choice = options?.choices?.[upgrade.packageId]?.[field.id] ?? field.defaultChoice ?? null;
-  const resolvedLocalId =
-    choice === "keep-local" ? (localId || null) : choice === "use-upstream" ? (upstreamId || null) : null;
-  return {
-    packageId: upgrade.packageId,
-    field,
-    localId,
-    upstreamId,
-    choice,
-    resolvedLocalId,
-  };
-}
-
-export function prunePackageFieldChoice(
-  choices: MarketOptions["choices"],
-  packageId: string,
-  fieldId: string,
-): MarketOptions["choices"] {
-  const pkgChoices = choices?.[packageId];
-  if (!pkgChoices || !Object.hasOwn(pkgChoices, fieldId)) return choices;
-  const nextPkg = { ...pkgChoices };
-  delete nextPkg[fieldId];
-  const next = { ...choices };
-  if (Object.keys(nextPkg).length > 0) next[packageId] = nextPkg;
-  else delete next[packageId];
-  return Object.keys(next).length > 0 ? next : undefined;
+  return { packageId: upgrade.packageId, field, localId, upstreamId, choice, resolvedLocalId: choice === "keep-local" ? (localId || null) : choice === "use-upstream" ? (upstreamId || null) : null };
 }
