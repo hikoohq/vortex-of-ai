@@ -330,6 +330,21 @@ test("ACP prompt stays connected beyond 15 minutes with session updates and perm
   assert.equal(f.peer.isClosed, false);
 });
 
+test("ACP disposes the prompt observer and ignores late activity from a previous turn", async t => {
+  const f = promptSession(t, 20), dispose = t.mock.fn();
+  let lateTouch!: () => void;
+  const first = f.session.send("first", { watchPromptActivity(touch) { lateTouch = touch; return dispose; } });
+  f.finish();
+  await first;
+  assert.equal(dispose.mock.callCount(), 1);
+  const second = f.session.send("second");
+  t.mock.timers.tick(15);
+  lateTouch();
+  t.mock.timers.tick(5);
+  f.finish();
+  await assert.rejects(second, { code: "TIMEOUT" });
+});
+
 test("ACP prompt times out and disconnects after sustained silence in its own session", async t => {
   const f = promptSession(t, 20);
   const failed = assert.rejects(f.session.send("silent"), {

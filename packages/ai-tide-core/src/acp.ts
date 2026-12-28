@@ -140,6 +140,11 @@ export function acpSessionPermissions(
   return { permissionPolicy: "reject", approvePermissionOnce: approveConfiguredMcp };
 }
 
+export interface AcpSendOptions extends HarnessSendOptions {
+  /** Observe native progress that is not mirrored in ACP updates for this prompt. */
+  watchPromptActivity?: (touch: () => void) => (() => void) | void;
+}
+
 export interface AcpStdioSessionOptions {
   label: string;
   targetId: string;
@@ -1222,7 +1227,7 @@ export class AcpStdioSession implements HarnessSession {
     });
   }
 
-  async send(text: string, options: HarnessSendOptions = {}): Promise<HarnessTurnResult> {
+  async send(text: string, options: AcpSendOptions = {}): Promise<HarnessTurnResult> {
     options.signal?.throwIfAborted();
     const userText = text.trim();
     if (!userText) throw invalidArgument("Message text must not be empty.");
@@ -1286,7 +1291,9 @@ export class AcpStdioSession implements HarnessSession {
         this.transcript.push({ id: `acp-${this.nextHistorySeq++}`, role: "assistant", createdAt: new Date().toISOString(), parts });
       }
     };
+    let disposeActivity: (() => void) | void = undefined;
     try {
+      disposeActivity = options.watchPromptActivity?.(turn.prompt.refresh);
       this.emit({ type: "turn-started", messageId });
       const response = asRecord(await turn.prompt.response);
       this.pendingSystemPrompt = undefined;
@@ -1370,6 +1377,7 @@ export class AcpStdioSession implements HarnessSession {
       this.blockingTools.clear();
       this.toolCallNames.clear();
       this.activeTurn = undefined;
+      disposeActivity?.();
     }
   }
 
