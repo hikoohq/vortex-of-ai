@@ -234,7 +234,7 @@ test("terminal app RPC shares discovery, expires it after 30 seconds and retries
   const pty = new PtyManager(undefined, "linux");
   const service = new TerminalService({ pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
-  }, { plan: async () => assert.fail("Unexpected plan"), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
+  }, { plan: async () => assert.fail("Unexpected plan"), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
   root, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
   t.after(() => service.dispose());
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });

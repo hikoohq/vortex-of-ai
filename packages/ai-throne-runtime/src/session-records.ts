@@ -309,6 +309,17 @@ export class SessionRecords {
     });
   }
 
+  touchStandaloneRecord(recordId: string) {
+    return this.writer.run(async () => {
+      const records = await readJsonFile<ExternalSessionRecord[]>(this.file, []);
+      const record = records.find(row => row.id === recordId);
+      if (!record || (record["x-vortex"] as { relayThreadId?: string } | undefined)?.relayThreadId) return false;
+      record.updatedAt = new Date().toISOString();
+      await writeJsonAtomic(this.file, records);
+      return true;
+    });
+  }
+
   restoreCurrent(root: string, memberId: string, attempted: string, previous: string) {
     return this.writer.run(async () => {
       const index = await readSessionIndex(root, memberId);

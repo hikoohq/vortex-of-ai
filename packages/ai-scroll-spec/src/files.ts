@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DETAIL_CODES, alreadyExists, failedPrecondition, invalidArgument, notFound } from "@hikoo-core/ai-law-contracts";
 import { parseMarkdownFrontmatter, SKILL_FRONTMATTER_MAX_ALIASES } from "./frontmatter.js";
 import { checkId, common, directories, parseJson, versioned, type Document, type Kind, type Resource, type ResolvedTool, type Skill } from "./model.js";
-import { readWorkspaceFile, validateWorkspaceFile, workspacePaths, type WorkspaceFile } from "./workspace.js";
+import { readWorkspaceFile, workspaceFileForStorage, workspacePaths, type WorkspaceFile } from "./workspace.js";
 import { inspectWorkspacePath } from "./workspace-path.js";
 import { canonicalSandboxPath } from "./workspace-sandbox.js";
 
@@ -389,7 +389,7 @@ export async function createWorkspace(home: string, input: WorkspaceDocumentInpu
   const registration = { specVersion: "1", name: input.name, rootPath: input.rootPath };
   parseJson("workspace", id, registration);
   const { name, repos, clonedPaths, mountedPaths, sandbox, ownership = "in-place" } = input;
-  const workspace = validateWorkspaceFile({ specVersion: "1", id, name, repos, ownership, clonedPaths, mountedPaths, sandbox });
+  const workspace = workspaceFileForStorage(input.rootPath, { specVersion: "1", id, name, repos, ownership, clonedPaths, mountedPaths, sandbox });
   let rootStat;
   try { rootStat = await stat(input.rootPath); }
   catch (error) {

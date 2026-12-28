@@ -2026,3 +2026,18 @@ test("explicit manual quota refresh persists and emits advancing checkedAt withi
   assert.equal(staleRes.snapshot?.errorKind, "transient");
   await store.dispose();
 });
+
+test("W17-D2-04 only explicit recovery clears spend control across partial quota reports", async t => {
+  const { home, privateRoot } = await setupSessions(t), store = new QuotaStore(home, privateRoot), now = Date.now();
+  t.after(() => store.dispose());
+  const row = { source: "adapter-query", state: "exhausted", paidCreditsAvailable: true, remaining: 10,
+    windows: [{ key: "7d", usedPercent: 100, resetsAt: new Date(now + 600_000).toISOString() }] } as const;
+  const report = (n: number, spendControlReached?: boolean) => store.record("account", "work", {
+    ...row, windows: [...row.windows], checkedAt: new Date(now + n).toISOString(), updatedWindowBucket: null,
+    ...(spendControlReached !== undefined && { spendControlReached }),
+  })!;
+  report(0, true);
+  const partial = report(1), clear = report(2, false);
+  assert.deepEqual([partial.state, partial.paidCreditsFallback, clear.state, clear.paidCreditsFallback],
+    ["exhausted", undefined, "low", true]);
+});

@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, rename, symlink, truncate, unlink, writeFile } from "node:fs/promises";
-import { get, request, type RequestOptions } from "node:http";
+import { get, request, ServerResponse, type RequestOptions } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -417,4 +417,22 @@ test("grants expire, respect the lifetime cap and LRU limit, and close the liste
   await server.dispose();
   await assert.rejects(requestMedia(restarted), { code: "ECONNREFUSED" });
   assert.ok(age.every(({ streamUrl }) => new URL(streamUrl).port === new URL(touched).port));
+});
+
+test("W17-D2-07 a progressing transfer keeps its grant past the original idle deadline", async t => {
+  const f = await setupSessions(t), path = join(f.workspace, name);
+  await writeFile(path, Buffer.alloc(3 * 64 * 1024));
+  const { dev, ino, size } = await lstat(path, { bigint: true });
+  let now = 0;
+  const server = new LocalMediaServer(() => now);
+  t.after(() => server.dispose());
+  const { streamUrl } = await server.issue({ canonicalPath: path, dev, ino, size: Number(size), mimeType: "video/mp4" });
+  const write = ServerResponse.prototype.write;
+  t.mock.method(ServerResponse.prototype, "write", function (this: ServerResponse, ...args: Parameters<typeof write>) {
+    now = 14 * 60_000;
+    return write.apply(this, args);
+  }, { times: 1 });
+  assert.equal((await requestMedia(streamUrl)).status, 200);
+  now = 16 * 60_000;
+  assert.equal((await requestMedia(streamUrl, { headers: { Range: "bytes=0-1" } })).status, 206);
 });

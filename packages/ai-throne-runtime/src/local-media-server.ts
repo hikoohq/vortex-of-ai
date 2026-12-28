@@ -217,7 +217,14 @@ export class LocalMediaServer {
       if (supplied !== undefined) response.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
       response.writeHead(supplied === undefined ? 200 : 206, { "Content-Length": range.end - range.start + 1 });
       if (request.method === "HEAD" || size === 0) { response.end(); return; }
-      await pipeline(file.createReadStream({ ...range, highWaterMark: STREAM_CHUNK_BYTES, autoClose: false }), response);
+      const stream = file.createReadStream({ ...range, highWaterMark: STREAM_CHUNK_BYTES, autoClose: false });
+      // The scheduled expiry scan rechecks this deadline. Never rearm a timer per chunk.
+      stream.on("data", () => {
+        const now = this.now();
+        if (now < grant.expiresAt && this.grants.has(grant.token))
+          grant.expiresAt = Math.min(now + TTL_MS, grant.maxExpiresAt);
+      });
+      await pipeline(stream, response);
     } catch (error) {
       if (response.headersSent) response.destroy();
       else {

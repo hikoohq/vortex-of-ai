@@ -45,6 +45,7 @@ const snapshotSchema = z.object({
   errorKind: z.enum(["transient", "auth", "retired", "parse"]).optional(),
   bucketsGrouped: z.boolean().optional(),
   runtimeErrorBuckets: z.array(z.string().refine(isValidQuotaBucket)).optional(),
+  spendControlReached: z.boolean().optional(),
   paidCreditsAvailable: z.literal(true).optional(),
   paidCreditsFallback: z.boolean().optional(),
   accountFingerprint: z.string().refine(isValidAccountFingerprint).optional(),
@@ -80,14 +81,14 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
   const classified = classifyQuotaState(stateInput);
   const keepState = Boolean(snapshot.errorKind) || state === "unsupported" || state === "exhausted" || canKeepQuotaLowState(stateInput)
     || (state === "ok" && classified === "unknown");
-  if (useSharedBaseline) {
+  if (useSharedBaseline || snapshot.spendControlReached) {
     if (canUsePaidQuotaFallback(stateInput)) snapshot.paidCreditsFallback = true;
     else delete snapshot.paidCreditsFallback;
   }
   const safeMessage = message && Array.from(redactLogText(message).replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim()).slice(0, 160).join("");
   const sampleHistory = restoreTime === undefined ? undefined : sanitizeQuotaSampleHistory(rawHistory, restoreTime);
   return { ...snapshot,
-    state: useSharedBaseline ? snapshot.paidCreditsFallback ? "low" : classified : keepState ? state : classified,
+    state: snapshot.spendControlReached ? "exhausted" : useSharedBaseline ? snapshot.paidCreditsFallback ? "low" : classified : keepState ? state : classified,
     ...(windows?.length && { windows }), ...(safeMessage && { message: safeMessage }),
     ...(sampleHistory && { sampleHistory }),
   };
@@ -190,7 +191,7 @@ function mergeWindowUpdate(
     resetWindows.flatMap(window => window.resetsAt ?? []).sort()[0];
   const resetsAt = shared && scopedLimit ? previous?.resetsAt ?? windowReset
     : runtimeCooldown && !shared ? reportedReset ?? windowReset : windowReset;
-  const state = !shared && scopedError ? "exhausted" : paidCreditsFallback ? "low" : classifyQuotaState(stateInput);
+  const state = merged.spendControlReached || (!shared && scopedError) ? "exhausted" : paidCreditsFallback ? "low" : classifyQuotaState(stateInput);
   const keptMessage = shared && scopedLimit ? previous?.message : message ?? (paidCreditsFallback ? previous?.message : undefined);
   return { ...merged, state, ...(resetsAt && { resetsAt }), ...(keptMessage && { message: keptMessage }),
     ...(paidCreditsFallback !== undefined && { paidCreditsFallback }) };
@@ -383,6 +384,13 @@ export class QuotaStore {
     if (scope === "account" && base?.errorKind === "auth" && base.accountFingerprint === report.accountFingerprint && report.errorKind !== "auth" &&
         (partial || !isSuccessfulQuotaRead(report))) return this.get(scope, scopeId, bucket);
     if (!canReplaceObservation(partial ? base : this.latestObservation(id), report, cooldown, now)) return this.get(scope, scopeId, bucket);
+    if (base?.spendControlReached && base.accountFingerprint === report.accountFingerprint &&
+        (partial || report.checkedAt <= base.checkedAt || report.spendControlReached !== false || !isSuccessfulQuotaRead(report))) {
+      report.spendControlReached = true;
+      report.state = "exhausted";
+      if (report.paidCreditsFallback) delete report.message;
+      delete report.paidCreditsFallback;
+    }
     const replacedHint = report.source !== "runtime-error" && this.subscriptions.delete(id);
     const mergeBase = base && base.accountFingerprint === report.accountFingerprint &&
       !base.errorKind && !base.stale ? base : undefined;

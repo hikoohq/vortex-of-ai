@@ -68,6 +68,7 @@ const isMainHost = (caller?: RpcCallContext) => caller?.callerKind === "host" &&
 export interface TerminalServices extends EmbeddedTerminals {
   chase: Pick<ChaseRuntime, "tuiConnection" | "tuiPlan" | "reserveTui">;
   publish(topic: typeof TERMINAL_TUI_EXITED_EVENT, payload: TerminalTuiExitedEvent, owner: string): void;
+  publish(topic: "opendata.changed", payload: { kind: "session" }, owner?: undefined): void;
   shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
 type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
@@ -81,7 +82,7 @@ export class TerminalService {
   private terminalAppsInFlight?: Promise<TerminalAppsResult>;
   private terminalAppsCache?: { result: TerminalAppsResult; expiresAt: number };
 
-  constructor(private readonly services: TerminalServices, private readonly planner: Pick<SessionPlanner, "plan" | "requireCurrentTuiPermission">,
+  constructor(private readonly services: TerminalServices, private readonly planner: Pick<SessionPlanner, "plan" | "requireCurrentTuiPermission" | "touchStandaloneRecord">,
     private readonly privateRoot: string, private readonly adapterFor: (targetId: string) => HarnessAdapter,
     private readonly canUseWorkbench: (caller: RpcCallContext | undefined) => boolean,
     private readonly discoverApps = discoverTerminalApps) {}
@@ -169,8 +170,8 @@ export class TerminalService {
         const { terminalId, attachId: attachment, bytes, release } = parseWithSchema(ackInput, p, "terminal.ack");
         if (release && terminalId === undefined && !attachment) {
           if (c?.callerKind !== "host" && !this.canUseWorkbench(c)) throw invalidArgument("Expected terminalId.");
-          if (c?.terminalPeer) pty.detachPeer(c.terminalPeer);
-          if (c?.callerKind === "host" && c.windowKind !== "standalone" && !c.terminalPeer?.webContentsId) pty.detach();
+          if (c?.terminalPeer?.webContentsId !== undefined) pty.detachPeer(c.terminalPeer);
+          else if (isMainHost(c)) pty.detach();
           return;
         }
         if (!terminalId) throw invalidArgument("Expected terminalId.");
@@ -258,10 +259,9 @@ export class TerminalService {
     return operation;
   }
 
-  private releaseLease(terminalId: string, lease: TerminalLease, released?: () => void) {
-    const done = lease.done = lease.cleanup().finally(() => {
+  private releaseLease(terminalId: string, lease: TerminalLease, released?: () => void | Promise<void>) {
+    const done = lease.done = lease.cleanup().finally(released).finally(() => {
       if (this.leases.get(terminalId) === lease) this.leases.delete(terminalId);
-      released?.();
     });
     void done.catch(() => {});
   }
@@ -357,7 +357,8 @@ export class TerminalService {
       .then(() => offInvalidated?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
     const complete = ({ terminalId, exitCode, signal }: TerminalExitEvent) => {
       this.releaseLease(terminalId, lease, () => {
-        if (!workbench && caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
+        if (workbench) return this.finishResume(plan);
+        if (caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
           { terminalId, exitCode, signal, meta }, owner);
       });
     };
@@ -385,6 +386,16 @@ export class TerminalService {
       }
       await lease.cleanup().catch(() => {});
       throw error;
+    }
+  }
+
+  private async finishResume(plan: SessionPlan) {
+    if (plan.options.action !== "resume" || !plan.recordId || plan.usageAttribution?.memberId) return;
+    try {
+      if (await this.planner.touchStandaloneRecord(plan.recordId))
+        this.services.publish("opendata.changed", { kind: "session" });
+    } catch (error) {
+      defaultLogger("terminal").warn("Could not update resumed session", { recordId: plan.recordId, message: String(error) });
     }
   }
 
@@ -436,7 +447,7 @@ export class TerminalService {
         check();
         if (nativeSessionId) release = chase.reserveTui(plan.targetId, nativeSessionId);
       });
-      const completion = launched.done.finally(cleanup);
+      const completion = launched.done.finally(cleanup).finally(() => this.finishResume(plan));
       stop = async () => { try { await launched.stop(); } finally { await completion; } };
       this.external.add(stop);
       const forget = () => { this.external.delete(stop!); };

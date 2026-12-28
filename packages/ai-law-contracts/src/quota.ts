@@ -183,6 +183,8 @@ export interface QuotaMetadata {
   cooldownUntil?: string;
   /** Window buckets affected by a scoped runtime limit. */
   runtimeErrorBuckets?: string[];
+  /** Account spend control persists independently of subscription windows. */
+  spendControlReached?: boolean;
   paidCreditsAvailable?: true;
   paidCreditsFallback?: boolean;
   rateLimited?: boolean;
@@ -326,9 +328,9 @@ export function canKeepQuotaLowState({ state, source, remaining, windows }: Pick
   return state === "low" && source !== "runtime-error" && !depleted(remaining) && !windows?.some(window => window.status === "exhausted");
 }
 
-export function canUsePaidQuotaFallback({ source, remaining, windows, paidCreditsAvailable }:
-  Pick<HarnessQuotaUpdate, "source" | "remaining" | "windows" | "paidCreditsAvailable">): boolean {
-  return paidCreditsAvailable === true && source !== "runtime-error" && !depleted(remaining) &&
+export function canUsePaidQuotaFallback({ source, remaining, windows, paidCreditsAvailable, spendControlReached }:
+  Pick<HarnessQuotaUpdate, "source" | "remaining" | "windows" | "paidCreditsAvailable" | "spendControlReached">): boolean {
+  return !spendControlReached && paidCreditsAvailable === true && source !== "runtime-error" && !depleted(remaining) &&
     !windows?.some(window => window.status === "exhausted") &&
     windows?.some(window => isPeriodicQuotaWindow(window, source) && classifyQuotaState({ windows: [window] }) === "exhausted") === true;
 }
@@ -420,7 +422,7 @@ export function projectQuotaSnapshot(snapshot: UnifiedQuotaSnapshot, nowMs: numb
     observedStateWindows?.some(window => classifyQuotaState({ windows: [window] }) === "exhausted");
   const creditsFallback = canUsePaidQuotaFallback({ ...rest, source, remaining: balance, windows: stateWindows });
   const regularState = (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
-  const state = runtimeActive || (!usesSharedBaseline && activeBuckets?.length) ? "exhausted" : regularState;
+  const state = rest.spendControlReached || runtimeActive || (!usesSharedBaseline && activeBuckets?.length) ? "exhausted" : regularState;
   const keepMessage = message && (rest.source !== "runtime-error" || (!expiredReset && state !== "ok" && (!scopedError || runtimeActive)))
     && (!hadFullWindowLow || classified === "exhausted");
   const hasFullSubscriptionWindow = stateWindows?.some(window =>
@@ -492,7 +494,7 @@ function projectQuotaWindows(snapshot: UnifiedQuotaSnapshot, buckets: readonly s
     ...(bucket !== undefined && buckets.includes(bucket) && { bucket }),
     ...(matchingErrors?.length && { runtimeErrorBuckets: matchingErrors }) };
   if (!kept.length) {
-    return { ...common, state: runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState : classifyQuotaState(balance),
+    return { ...common, state: rest.spendControlReached || runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState : classifyQuotaState(balance),
       ...(runtimeCooldown && originalReset && { resetsAt: originalReset }),
       ...(message && (runtimeCooldown || (!fromRuntime && !paidMessage)) && { message }) };
   }
@@ -503,7 +505,7 @@ function projectQuotaWindows(snapshot: UnifiedQuotaSnapshot, buckets: readonly s
     isPeriodicQuotaWindow(window, source, matchingErrors) && classifyQuotaState({ windows: [window] }) === "exhausted");
   const creditsFallback = canUsePaidQuotaFallback({ ...snapshot, source, windows: stateWindows });
   const hadFullWindowLow = hasFullSubscriptionWindow && canKeepQuotaLowState({ ...snapshot, source, windows: stateWindows });
-  const state = runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState
+  const state = rest.spendControlReached || runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState
     : (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
 
   const keepPaidFallback = state === "low" && hasFullSubscriptionWindow && (creditsFallback || hadFullWindowLow);

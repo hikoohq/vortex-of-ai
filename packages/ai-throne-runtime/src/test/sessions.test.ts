@@ -499,6 +499,9 @@ test("history locators cannot cross callers or take an offline member read outsi
   await assert.rejects(f.call("sessions.history", native, outsider), denied);
   await assert.rejects(f.call("sessions.history", { ...locator, recordId, cwd: f.root }, archive), { code: "INVALID_ARGUMENT" });
   const index = (await readSessionIndex(f.workspace, locator.memberId))!, [record] = index.records;
+  assert.equal((record["x-vortex"] as { cwd: string }).cwd, ".");
+  assert.equal((await f.call<SessionsListRecordsResult>("sessions.listRecords", {}, archive)).items
+    .find(item => item.recordId === recordId)?.cwd, f.workspace);
   record["x-vortex"] = { ...record["x-vortex"] as object, cwd: f.root };
   await writeSessionIndex(f.workspace, locator.memberId, index);
   await assert.rejects(f.call("sessions.history", native, archive),

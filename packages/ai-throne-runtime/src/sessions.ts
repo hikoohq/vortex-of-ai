@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
@@ -118,6 +118,8 @@ export class SessionPlanner {
   private readonly records: SessionRecords;
   private readonly active = new Map<string, ActiveRecord>();
   constructor(private readonly services: Services) { this.records = new SessionRecords(services.home, services.privateRoot); }
+
+  touchStandaloneRecord(recordId: string) { return this.records.touchStandaloneRecord(recordId); }
   async activeInWorkspace(params: Record<string, unknown>, caller: RpcCallContext): Promise<WorkspaceActiveSession[]> {
     directCaller(caller); fields(params, ["workspaceId", "includePending"]);
     if (params.includePending !== undefined && typeof params.includePending !== "boolean") throw invalidArgument("Invalid includePending.");
@@ -924,7 +926,8 @@ export class SessionPlanner {
       targetId: destination.harness.targetId, harnessDir, nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId ?? "",
       createdAt: input.record?.createdAt ?? new Date().toISOString(),
       ...(input.title ? { title: input.title } : {}),
-      "x-vortex": { ...saved, cwd: input.cwd, extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
+      "x-vortex": { ...saved, cwd: input.member ? relative(input.member.root, input.cwd) || "." : input.cwd,
+        extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
         ...(permissionMode !== undefined && { permissionMode }),
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),

@@ -1026,7 +1026,12 @@ test("account sessions serialize launches, reject a previous route, and keep off
 });
 
 test("pool members switch at the next turn, preserve the live session on failure and resume by account", async t => {
-  const { home, workspace, privateRoot, adapter, core, call, confirm, chase } = await setupSessions(t);
+  const { home, workspace, privateRoot, adapter, core, call, confirm, chase, runtime } = await setupSessions(t);
+  let switchedRecord: string | undefined;
+  t.after(runtime.onEvent("harness.session.event", payload => {
+    const { event, recordId } = payload as { event: HarnessTurnEvent; recordId?: string };
+    if (event.type === "notice" && event.code === "ACCOUNT_POOL_SWITCHED") switchedRecord = recordId;
+  }));
   // Exercise the session service through the desktop fixture, independent of macOS CLI sandbox setup.
   Object.assign(adapter, { kind: "desktop" });
   const { targetId } = adapter, member = { workspaceId: "project", memberId: "lead" };
@@ -1117,6 +1122,7 @@ test("pool members switch at the next turn, preserve the live session on failure
   assert.equal((await call<Array<{ id: string }>>("harness.listSessions", {}))[0].id, initial.id);
   const index = (await readSessionIndex(workspace, "lead"))!;
   const successor = index.records.find(record => record.id === index.current)!;
+  assert.equal(switchedRecord, successor.id);
   assert.deepEqual((({ route, resolvedAccountId, predecessorRecordId }) => ({ route, resolvedAccountId, predecessorRecordId }))(
     successor["x-vortex"] as Record<string, unknown>), {
     route: { mode: "account-pool" }, resolvedAccountId: "next", predecessorRecordId: initial.recordId,

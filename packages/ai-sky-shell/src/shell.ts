@@ -458,7 +458,7 @@ export async function launchSkyShell(
   let hostDialogOpen = false, hostBlockingModalOpen = false, notificationOpen = false, evaluationOpen = false, marketPublishOpen = false, pageTurnInFlight = false, terminalDockOpen = false, nativeDialogs = 0;
   let quickFeedbackNativeDialogs = 0;
   const workbenchWindows = new Set<number>();
-  const terminalOverlayWindows = new Set<number>();
+  const drawerTerminals = new Map<number, Set<string>>();
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
   const sendMainEvent = (topic: string, payload: unknown) => {
     if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
@@ -641,13 +641,11 @@ export async function launchSkyShell(
   function watchPage(contents: Electron.WebContents, context: SkyInvokeContext) {
     const release = () => {
       preview?.releaseOwner(context.webContentsId);
-      if (terminalOverlayWindows.delete(context.webContentsId)) {
-        void options.throne?.call(
-          "vortex.core",
-          "terminal.ack",
-          { release: true },
-          { callerId: "host", callerKind: "host", windowKind: "host" },
-        ).catch(() => {});
+      const terminals = drawerTerminals.get(context.webContentsId);
+      if (terminals) {
+        drawerTerminals.delete(context.webContentsId);
+        for (const terminalId of terminals)
+          void options.throne?.call("vortex.core", "terminal.ack", { terminalId, release: true }, context).catch(() => {});
       }
       if (workbenchWindows.delete(context.webContentsId)) {
         void options.throne?.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
@@ -773,7 +771,6 @@ export async function launchSkyShell(
           });
           return;
         }
-        if (layer === "terminal-drawer") terminalOverlayWindows.add(view.webContents.id);
         bindKeyboardShortcuts(view.webContents);
         forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
         bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
@@ -1230,6 +1227,13 @@ export async function launchSkyShell(
       } catch (error) {
         logShell("warn", `Could not clear the market receipt for identity ${params.identity}: ${String(error)}`);
       }
+    }
+    if (id === "vortex.core" && typeof params.terminalId === "string" &&
+        overlayViews?.isOverlayWebContents(context.webContentsId) === "terminal-drawer") {
+      const terminals = drawerTerminals.get(context.webContentsId);
+      if (method === "terminal.attach" && !(result as { attachId?: string } | undefined)?.attachId)
+        drawerTerminals.set(context.webContentsId, (terminals ?? new Set<string>()).add(params.terminalId));
+      if (method === "terminal.kill" || (method === "terminal.ack" && params.release === true)) terminals?.delete(params.terminalId);
     }
     if (id === "vortex.core" && (
       method === "terminal.list" && params.scope === "workbench" ||
@@ -1747,6 +1751,7 @@ export async function launchSkyShell(
           params.params && typeof params.params === "object" && !Array.isArray(params.params)
             ? (params.params as Record<string, unknown>)
             : {};
+        if (pluginId === "vortex.core" && targetMethod.startsWith("terminal.")) return delegate(pluginId, targetMethod, inner, invokeContext);
         return options.throne.call(pluginId, targetMethod, inner, invokeContext);
       }
       if (method === "throne.callCapability") {

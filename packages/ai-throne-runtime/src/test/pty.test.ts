@@ -72,7 +72,7 @@ test("Windows PTY and embedded TUI fail before looking at the cwd, helper or lau
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Windows must check PTY capabilities before planning"),
-    requireCurrentTuiPermission: async () => assert.fail("Windows must check PTY capabilities before attaching") }, path,
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Windows must check PTY capabilities before attaching") }, path,
   () => assert.fail("Windows must check PTY capabilities before resolving the adapter"), () => true).methods();
   const host = { callerKind: "host", callerId: "host" } as const;
   await assert.rejects(async () => methods["sessions.openTui"]({ surface: "workbench", harness: "fixture", cwd: missing }, host), error);
@@ -174,7 +174,7 @@ test("Windows PTY ConPTY failure invalidates cached capability and retains the r
   const discover = t.mock.fn(async () => []);
   const service = new TerminalService({ pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
-  }, { plan: async () => assert.fail("Unexpected plan"), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
+  }, { plan: async () => assert.fail("Unexpected plan"), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
   cwd, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
   t.after(() => service.dispose());
   const methods = service.methods(), host = { callerKind: "host", callerId: "host" } as const;
@@ -302,7 +302,7 @@ test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected session plan"),
-    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") }, tmpdir(), () => assert.fail("Unexpected adapter lookup"), () => false).methods();
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") }, tmpdir(), () => assert.fail("Unexpected adapter lookup"), () => false).methods();
   t.after(() => manager.disposeAll());
   manager.onData(e => chunks.push(e));
   manager.onExit((e, callerId) => { assert.equal(callerId, owner); exits.push(e); });
@@ -544,4 +544,19 @@ test("control pipe EOF reaps the terminal child even when it ignores HUP and TER
   control.end();
   assert.deepEqual(await closed, [null, "SIGKILL"]);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("W17-D4-01 a host release without a page cannot evict workbench attachments", async t => {
+  const { manager: pty, cwd } = await windowsPipeManager(t);
+  const { "terminal.ack": ack } = new TerminalService({ pty, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail(), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail() }, cwd, () => assert.fail(), () => true).methods();
+  const { terminalId } = await pty.open({ command: process.execPath, cwd, meta: { workbench: true } });
+  const host = { callerKind: "host", callerId: "host", terminalPeer: { connectionId: "desktop" } } as const;
+  const page = { ...host.terminalPeer, webContentsId: 4 };
+  const { attachId } = pty.attach(terminalId, page);
+  ack({ release: true }, host);
+  assert.ok(pty.ownsAttachment(terminalId, attachId!, page));
+  ack({ release: true }, { ...host, terminalPeer: page });
+  assert.equal(pty.ownsAttachment(terminalId, attachId!, page), false);
 });

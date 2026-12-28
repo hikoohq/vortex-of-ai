@@ -4,6 +4,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   DETAIL_CODES, failedPrecondition, forbidden, isVortexError, notFound, unavailable,
   type WorkspacePortLease, type WorkspaceServiceLogLine, type WorkspaceServiceSnapshot, type WorkspaceServiceSpec,
@@ -158,6 +159,11 @@ function declaredService(workspace: WorkspaceFile, serviceId: string): Workspace
     code: DETAIL_CODES.SERVICE_NOT_FOUND, workspaceId: workspace.id, serviceId,
   });
   return spec;
+}
+
+function launchSettings({ command, cwd = ".", env = {}, port, urlTemplate, healthPath, healthTimeoutMs }: WorkspaceServiceSpec) {
+  const { preferred, envVar = "PORT", protocol = "http" } = port ?? {};
+  return { command, cwd, env, preferred, envVar, protocol, urlTemplate, healthPath, healthTimeoutMs };
 }
 
 function preserveServiceExtensions(service: WorkspaceServiceSpec, previous?: WorkspaceServiceSpec): WorkspaceServiceSpec {
@@ -365,7 +371,9 @@ export class WorkspaceServiceSupervisor {
 
   private snapshot(workspaceId: string, spec: WorkspaceServiceSpec, rootIdentity: string): WorkspaceServiceSnapshot {
     const current = this.runAtRoot({ workspaceId, serviceId: spec.id }, rootIdentity);
-    return { status: "stopped", ...current?.snapshot, spec };
+    const restartRequired = current && running(current) &&
+      !isDeepStrictEqual(launchSettings(current.snapshot.spec), launchSettings(spec));
+    return { status: "stopped", ...current?.snapshot, spec, ...(restartRequired && { restartRequired: true }) };
   }
 
   private snapshots(workspace: WorkspaceFile, rootIdentity: string) {
@@ -401,7 +409,7 @@ export class WorkspaceServiceSupervisor {
 
   private async start(input: z.infer<typeof startInput>, restart = false) {
     const { workspaceId, serviceId, waitReadyMs = START_WAIT_MS } = input;
-    const run = await this.mutate(workspaceId, () => this.serviceQueue.run(serviceKey(input), async () => {
+    const { run, spec } = await this.mutate(workspaceId, () => this.serviceQueue.run(serviceKey(input), async () => {
       if (restart) {
         const { workspace } = await this.readWorkspace(workspaceId);
         declaredService(workspace, serviceId);
@@ -417,14 +425,14 @@ export class WorkspaceServiceSupervisor {
       if (run.observedExit || run.probe.signal.aborted || performance.now() >= run.healthDeadline) await run.settled;
     }
     if (!running(run)) throw this.startFailed(run);
-    return { service: run.snapshot, lease: run.lease };
+    return { service: this.snapshot(workspaceId, spec, run.rootIdentity), lease: run.lease };
   }
 
-  private async startOne(ref: ServiceRef): Promise<ServiceRun> {
+  private async startOne(ref: ServiceRef) {
     const { workspaceId, serviceId } = ref, key = serviceKey(ref);
     const { root, rootIdentity, workspace } = await this.readWorkspace(workspaceId);
     const spec = declaredService(workspace, serviceId), previous = this.runAtRoot(ref, rootIdentity);
-    if (previous && running(previous)) return previous;
+    if (previous && running(previous)) return { run: previous, spec };
     if (this.runs.get(key)?.cleanupPending) {
       await this.stopOne(ref);
       if (!previous) this.runs.delete(key);
@@ -466,7 +474,7 @@ export class WorkspaceServiceSupervisor {
       run.logs.append("system", "Service starting.");
       this.emit(workspaceId, "service-state", serviceId);
       void this.monitorHealth(run).catch(error => this.backgroundError(error));
-      return run;
+      return { run, spec };
     } catch (error) {
       await this.finish(run, { status: "error", lastError: message(error) }).catch(cleanupError => this.backgroundError(cleanupError));
       if (isVortexError(error) && (error.code === "FORBIDDEN" || error.code === "NOT_FOUND")) throw error;

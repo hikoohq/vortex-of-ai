@@ -1434,6 +1434,19 @@ test("desktop pop-outs route through the main shell and preserve its drawer beha
   assert.ok(terminal?.webContents.sent.some(([, topic, payload]) =>
     topic === "shell.terminal.focus" && (payload as { terminalId?: string }).terminalId === "shell-1"));
 
+  assert.ok(terminal);
+  const releases: unknown[] = [];
+  f.throne.call = async (_, method, input) => {
+    if (method === "terminal.ack") releases.push(input);
+    return undefined;
+  };
+  const navigate = () => terminal.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  navigate();
+  assert.deepEqual(releases, []);
+  await f.bridge(terminal).invoke("throne.call", { pluginId: "vortex.core", method: "terminal.attach", params: { terminalId: "shell-1" } });
+  navigate();
+  assert.deepEqual(releases, [{ terminalId: "shell-1", release: true }]);
+
   const path = asBridge(await desktop.openTool(official));
   const publish = { pageId: "market", tab: "publish" };
   assert.equal(await path.invoke("shell.navigate", publish), true);

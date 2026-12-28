@@ -57,6 +57,8 @@ export interface WorkspacePortLease {
 export interface WorkspaceServiceSnapshot {
   spec: WorkspaceServiceSpec;
   status: WorkspaceServiceStatus;
+  /** The live process was started with different settings than the saved spec. */
+  restartRequired?: true;
   pid?: number;
   pgid?: number;
   port?: number;

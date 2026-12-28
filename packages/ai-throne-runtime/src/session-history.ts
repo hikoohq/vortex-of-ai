@@ -274,7 +274,8 @@ export class SessionHistory {
         const predecessorRecordId = savedPredecessor(row) ??
           (previous && (scoped || this.visible(caller, previous)) ? previous.record.id : undefined);
         let cwd = recordCwd(row);
-        if (scoped) cwd = row.workspace && cwd ? resolve(row.workspace.root, cwd) : row.cwd ?? cwd;
+        if (row.workspace && cwd) cwd = resolve(row.workspace.root, cwd);
+        else if (scoped) cwd = row.cwd ?? cwd;
         return {
           sourceKind: row.workspace ? "workspace" : relayThreadId ? "relay" : "standalone", recordId: id, targetId, harnessId, nativeSessionId,
           ...(predecessorRecordId && { predecessorRecordId }),

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { HarnessTuiPrepareOptions, OpenTuiResult, SessionsHistoryResult, SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
 import { configDigest, putSkill, readGroup, readSessionIndex, relayThreadPaths, writeGroup, writeResource, writeSessionIndex } from "@hikoo-core/ai-scroll-spec";
+import { PtyManager } from "../pty-manager.js";
 import { SessionPlanner } from "../sessions.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { skipIfOuterSandboxBlocksPty } from "./daemon-fixture.js";
@@ -158,4 +159,22 @@ test("workspace history discovers and resumes records on their original identity
   await kill(unregistered);
   await writeSessionIndex(f.workspace, "lead", { ...index, records: [...index.records, { ...index.records[0], id: externalRecordId }] });
   await assert.rejects(resume(externalRecordId), mismatch(externalRecordId));
+});
+
+test("W17-D1-07 a completed workbench resume advances the archived standalone record", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const { id, recordId } = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root });
+  await f.call("harness.closeSession", { sessionId: id });
+  const terminalId = "workbench", changes: unknown[] = [];
+  t.after(f.runtime.onEvent("opendata.changed", payload => { changes.push(payload); }));
+  const open = t.mock.method(PtyManager.prototype, "open", async () => ({ terminalId }));
+  await f.core("sessions.openTui", { surface: "workbench", recordId }, library);
+  const exitedAt = new Date().toISOString();
+  open.mock.calls[0].arguments[1]!({ terminalId, exitCode: 0, signal: null, exitedAt });
+  await f.core("terminal.kill", { terminalId }, library);
+  const { items } = await f.call<SessionsListRecordsResult>("sessions.listRecords", {}, echoes);
+  const updated = items.find(item => item.recordId === recordId)?.updatedAt;
+  assert.ok(updated && updated >= exitedAt);
+  assert.deepEqual(changes, [{ kind: "session" }]);
 });
