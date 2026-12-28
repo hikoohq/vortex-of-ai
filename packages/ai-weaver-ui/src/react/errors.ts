@@ -170,6 +170,93 @@ function formatSecretaryMatchLabel(match: "primary" | "fallback" | "both", en: b
   return en ? "Primary" : "主身份";
 }
 
+function formatToolTargetLabel(raw: string, en: boolean): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("skill:")) {
+    const id = trimmed.slice("skill:".length).trim();
+    return en ? `Skill "${id}"` : `Skill「${id}」`;
+  }
+  if (trimmed.startsWith("mcp:")) {
+    const id = trimmed.slice("mcp:".length).trim();
+    return en ? `MCP "${id}"` : `MCP「${id}」`;
+  }
+  return en ? `"${trimmed}"` : `「${trimmed}」`;
+}
+
+function readToolConflictDetails(err: VortexErrorLike): { target: string; sources: string[] } {
+  const target = readDetailLabel(err, "target");
+  const rawSources = err.details?.sources;
+  const sources = Array.isArray(rawSources)
+    ? rawSources
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => item.trim())
+    : typeof rawSources === "string" && rawSources.trim()
+      ? rawSources.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+  return { target, sources };
+}
+
+function readToolInUseDetails(err: VortexErrorLike): {
+  kind: string;
+  id: string;
+  users: Array<{ ref: string; label: string; name: string }>;
+  combinations: Array<{ id: string; name: string }>;
+} {
+  const kind = readDetailLabel(err, "kind");
+  const id = readDetailLabel(err, "id");
+  const users: Array<{ ref: string; label: string; name: string }> = [];
+  if (Array.isArray(err.details?.users)) {
+    for (const raw of err.details.users) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const ref = typeof rec.ref === "string" ? rec.ref.trim() : "";
+      const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : ref;
+      const label = typeof rec.label === "string" ? rec.label.trim() : "";
+      if (name) users.push({ ref, label, name });
+    }
+  }
+  const combinations: Array<{ id: string; name: string }> = [];
+  if (Array.isArray(err.details?.combinations)) {
+    for (const raw of err.details.combinations) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const cid = typeof rec.id === "string" ? rec.id.trim() : "";
+      const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : cid;
+      if (cid || name) combinations.push({ id: cid || name, name: name || cid });
+    }
+  }
+  return { kind, id, users, combinations };
+}
+
+function localizeToolUserLabel(ref: string, fallback: string, en: boolean): string {
+  if (ref.startsWith("identity:")) return en ? "Identity" : "身份";
+  if (ref.startsWith("secretary:")) return en ? "Secretary" : "秘书";
+  if (ref.startsWith("member:")) return en ? "Group seat" : "项目组席位";
+  if (ref.startsWith("template:")) return en ? "Group template" : "项目组模板";
+  if (!en && fallback) return fallback;
+  return en ? "Consumer" : "使用方";
+}
+
+function readGroupIdentitySeats(
+  err: VortexErrorLike,
+): Array<{ workspaceId: string; groupName: string; memberId: string; memberName: string; match: "primary" | "fallback" | "both" }> {
+  const raw = err.details?.seats;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ workspaceId: string; groupName: string; memberId: string; memberName: string; match: "primary" | "fallback" | "both" }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const workspaceId = typeof rec.workspaceId === "string" ? rec.workspaceId.trim() : "";
+    const memberId = typeof rec.memberId === "string" ? rec.memberId.trim() : "";
+    const groupName = typeof rec.groupName === "string" && rec.groupName.trim() ? rec.groupName.trim() : workspaceId;
+    const memberName = typeof rec.memberName === "string" && rec.memberName.trim() ? rec.memberName.trim() : memberId;
+    if (!groupName && !memberName) continue;
+    const match = rec.match === "primary" || rec.match === "fallback" || rec.match === "both" ? rec.match : "primary";
+    out.push({ workspaceId, groupName, memberId, memberName, match });
+  }
+  return out;
+}
+
 function readSecretaryChannelConfirmation(err: VortexErrorLike): {
   secretaryName: string;
   takeoverName: string;
@@ -519,6 +606,42 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     }
     return "无法卸载该身份：仍有秘书正在使用此身份。请先前往「我的秘书」为相关秘书改绑其他身份后再重试。";
   },
+  GROUP_IDENTITY_IN_USE: (err) => {
+    const seats = readGroupIdentitySeats(err);
+    if (seats.length > 0) {
+      const list = seats
+        .map((s) => `「${s.groupName}」· ${s.memberName}（${formatSecretaryMatchLabel(s.match, false)}）`)
+        .join("、");
+      return `无法卸载该身份：项目组席位 ${list} 正在使用此身份。请先前往「项目组」为相关席位改绑其他身份后再重试卸载。`;
+    }
+    return "无法卸载该身份：仍有项目组席位正在使用此身份。请先前往「项目组」改绑相关席位后再重试。";
+  },
+  TOOL_IN_USE: (err) => {
+    const { kind, users, combinations } = readToolInUseDetails(err);
+    const kindName = kind === "skill" ? "Skill" : kind === "mcp" ? "MCP" : "工具";
+    const parts: string[] = [];
+    if (combinations.length > 0) {
+      parts.push(`工具组合 ${combinations.map((c) => `「${c.name}」`).join("、")}`);
+    }
+    if (users.length > 0) {
+      parts.push(
+        `使用方 ${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, false)}「${u.name}」`).join("、")}`,
+      );
+    }
+    return parts.length > 0
+      ? `无法卸载该 ${kindName}：仍被 ${parts.join(" 和 ")} 引用。请先解除相关引用后再重试卸载。`
+      : `无法卸载该 ${kindName}：仍有使用方或工具组合引用它。请先解除引用后再重试。`;
+  },
+  TOOL_CONFLICT: (err) => {
+    const { target, sources } = readToolConflictDetails(err);
+    if (target && sources.length > 0) {
+      return `无法保存：所选工具中 ${sources.join("、")} 共用同一目标标识 ${formatToolTargetLabel(target, false)} 且内容不同。请取消勾选其中一项或调整工具标识后再保存。`;
+    }
+    if (target) {
+      return `无法保存：目标标识 ${formatToolTargetLabel(target, false)} 存在多个内容不同的来源。请取消勾选冲突项或调整工具标识后再保存。`;
+    }
+    return "无法保存：所选工具中存在共用同一目标标识且内容不同的冲突项，请取消勾选其中一项或调整工具标识后再保存。";
+  },
   SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
     const info = readSecretaryChannelConfirmation(err);
     if (info) {
@@ -839,6 +962,43 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       return `Cannot uninstall this identity: still used by ${noun} ${list}. Rebind ${refs.length === 1 ? "this secretary" : "those secretaries"} in My Secretaries first, then retry uninstall.`;
     }
     return "Cannot uninstall this identity because one or more secretaries still reference it. Rebind those secretaries in My Secretaries first, then retry.";
+  },
+  GROUP_IDENTITY_IN_USE: (err) => {
+    const seats = readGroupIdentitySeats(err);
+    if (seats.length > 0) {
+      const list = seats
+        .map((s) => `"${s.groupName}" · ${s.memberName} (${formatSecretaryMatchLabel(s.match, true)})`)
+        .join(", ");
+      const noun = seats.length === 1 ? "group seat" : "group seats";
+      return `Cannot uninstall this identity: still used by ${noun} ${list}. Rebind ${seats.length === 1 ? "this seat" : "those seats"} in Project Groups first, then retry uninstall.`;
+    }
+    return "Cannot uninstall this identity because one or more project group seats still reference it. Rebind those seats in Project Groups first, then retry.";
+  },
+  TOOL_IN_USE: (err) => {
+    const { kind, users, combinations } = readToolInUseDetails(err);
+    const kindName = kind === "skill" ? "Skill" : kind === "mcp" ? "MCP" : "tool";
+    const parts: string[] = [];
+    if (combinations.length > 0) {
+      parts.push(`combination(s) ${combinations.map((c) => `"${c.name}"`).join(", ")}`);
+    }
+    if (users.length > 0) {
+      parts.push(
+        `consumer(s) ${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, true)} "${u.name}"`).join(", ")}`,
+      );
+    }
+    return parts.length > 0
+      ? `Cannot uninstall this ${kindName}: still referenced by ${parts.join(" and ")}. Remove those references first, then retry uninstall.`
+      : `Cannot uninstall this ${kindName} because active consumers or tool combinations still reference it. Remove those references first, then retry.`;
+  },
+  TOOL_CONFLICT: (err) => {
+    const { target, sources } = readToolConflictDetails(err);
+    if (target && sources.length > 0) {
+      return `Cannot save: ${sources.join(", ")} share the same target ${formatToolTargetLabel(target, true)} with different contents. Uncheck one of them or change its target ID, then try again.`;
+    }
+    if (target) {
+      return `Cannot save: multiple tools with different contents share target ${formatToolTargetLabel(target, true)}. Uncheck one of them or change its target ID, then try again.`;
+    }
+    return "Cannot save: selected tools share the same target ID with different contents. Uncheck one of the conflicting tools or change its target ID, then try again.";
   },
   SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
     const info = readSecretaryChannelConfirmation(err);
