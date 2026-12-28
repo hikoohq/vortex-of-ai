@@ -395,7 +395,7 @@ describe("LocalMediaPlayer guards & errors", () => {
     );
   });
 
-  it("formats OPEN_PATH_UNAVAILABLE (AP-1148) and UNSAFE_OPEN_BLOCKED (AP-1159) in both zh-CN and en", () => {
+  it("formats OPEN_PATH_UNAVAILABLE (AP-1148), REVEAL_UNAVAILABLE (AP-1104), UNSAFE_OPEN_BLOCKED (AP-1159), and LOCAL_FILE_PROTECTED (AP-1160) in both zh-CN and en", () => {
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
@@ -407,6 +407,13 @@ describe("LocalMediaPlayer guards & errors", () => {
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "OPEN_PATH_UNAVAILABLE" } }),
         /系统默认应用.*AP-1148/,
       );
+      assert.match(
+        formatVortexError({ code: "NOT_SUPPORTED", details: { code: "REVEAL_UNAVAILABLE" } }),
+        /文件管理器中定位.*AP-1104/,
+      );
+      const protectedZh = formatVortexError({ code: "FORBIDDEN", details: { code: "LOCAL_FILE_PROTECTED" } });
+      assert.match(protectedZh, /安全保护.*受保护目录.*符号链接.*AP-1160/);
+      assert.doesNotMatch(protectedZh, /当前上下文无权执行此操作/);
 
       i18n.set("en");
       assert.match(
@@ -417,6 +424,13 @@ describe("LocalMediaPlayer guards & errors", () => {
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "OPEN_PATH_UNAVAILABLE" } }),
         /system default app is unavailable.*AP-1148/i,
       );
+      assert.match(
+        formatVortexError({ code: "NOT_SUPPORTED", details: { code: "REVEAL_UNAVAILABLE" } }),
+        /revealing files in your file manager is unavailable.*AP-1104/i,
+      );
+      const protectedEn = formatVortexError({ code: "FORBIDDEN", details: { code: "LOCAL_FILE_PROTECTED" } });
+      assert.match(protectedEn, /protected directories.*symbolic links.*AP-1160/i);
+      assert.doesNotMatch(protectedEn, /permission denied in the current context/i);
     } finally {
       i18n.set(prevLocale);
     }

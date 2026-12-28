@@ -601,8 +601,12 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   OPEN_PATH_UNAVAILABLE:
     "当前环境暂不支持调用系统默认应用打开该文件，请在文件管理器中手动查看。",
+  REVEAL_UNAVAILABLE:
+    "当前环境暂不支持在文件管理器中定位该文件。",
   UNSAFE_OPEN_BLOCKED:
     "出于安全保护，禁止直接用系统默认应用打开可执行程序、脚本或无后缀文件，请在文件管理器中查看。",
+  LOCAL_FILE_PROTECTED:
+    "出于安全保护，受保护目录内的文件、敏感文件或符号链接不支持直接播放、打开或在文件管理器中定位。",
 };
 
 const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
@@ -918,8 +922,12 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   OPEN_PATH_UNAVAILABLE:
     "Opening files with the system default app is unavailable in this environment. Reveal the file in your file manager instead.",
+  REVEAL_UNAVAILABLE:
+    "Revealing files in your file manager is unavailable in this environment.",
   UNSAFE_OPEN_BLOCKED:
     "For safety, executables, scripts, and extensionless files cannot be opened directly with the system default app. Reveal the file in your file manager instead.",
+  LOCAL_FILE_PROTECTED:
+    "For security, files in protected directories, sensitive files, and symbolic links cannot be streamed, opened, or revealed in your file manager.",
 };
 
 const ZH_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {
