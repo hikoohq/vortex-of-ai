@@ -161,6 +161,20 @@ test("workspace history discovers and resumes records on their original identity
   await assert.rejects(resume(externalRecordId), mismatch(externalRecordId));
 });
 
+test("W18-D1-07 a member workbench exit identifies the resumed record", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const { id, recordId } = await f.call<{ id: string; recordId: string }>("sessions.openMember", { workspaceId: "project", memberId: "lead" });
+  await f.call("harness.closeSession", { sessionId: id });
+  const terminalId = "member-resume", changes: unknown[] = [];
+  t.after(f.runtime.onEvent("opendata.changed", payload => { changes.push(payload); }));
+  const open = t.mock.method(PtyManager.prototype, "open", async () => ({ terminalId }));
+  await f.core("sessions.openTui", { surface: "workbench", recordId }, library);
+  open.mock.calls[0].arguments[1]!({ terminalId, exitCode: 0, signal: null, exitedAt: new Date().toISOString() });
+  await f.core("terminal.kill", { terminalId }, library);
+  assert.deepEqual(changes, [{ kind: "session", recordId }]);
+});
+
 test("W17-D1-07 a completed workbench resume advances the archived standalone record", async t => {
   const f = await setupSessions(t, undefined, undefined, "fixture-cli");
   await f.confirm();

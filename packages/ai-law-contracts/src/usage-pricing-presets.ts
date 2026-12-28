@@ -96,7 +96,7 @@ export function isLocalUsageFree(
 }
 
 export function resolveReferenceModelPrice(model?: string, upstreamModel?: string): ReferenceModelPricePreset | undefined {
-  for (const candidate of [model, upstreamModel]) {
+  for (const candidate of [upstreamModel, model]) {
     const name = modelKey(candidate)?.split("/").at(-1);
     if (!name) continue;
     const normalized = versionKey(name.replace(/\[1m\]$/i, ""));

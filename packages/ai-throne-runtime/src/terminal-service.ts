@@ -68,7 +68,7 @@ const isMainHost = (caller?: RpcCallContext) => caller?.callerKind === "host" &&
 export interface TerminalServices extends EmbeddedTerminals {
   chase: Pick<ChaseRuntime, "tuiConnection" | "tuiPlan" | "reserveTui">;
   publish(topic: typeof TERMINAL_TUI_EXITED_EVENT, payload: TerminalTuiExitedEvent, owner: string): void;
-  publish(topic: "opendata.changed", payload: { kind: "session" }, owner?: undefined): void;
+  publish(topic: "opendata.changed", payload: { kind: "session"; recordId?: string }, owner?: undefined): void;
   shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
 type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
@@ -390,7 +390,11 @@ export class TerminalService {
   }
 
   private async finishResume(plan: SessionPlan) {
-    if (plan.options.action !== "resume" || !plan.recordId || plan.usageAttribution?.memberId) return;
+    if (plan.options.action !== "resume" || !plan.recordId) return;
+    if (plan.usageAttribution?.memberId) {
+      this.services.publish("opendata.changed", { kind: "session", recordId: plan.recordId });
+      return;
+    }
     try {
       if (await this.planner.touchStandaloneRecord(plan.recordId))
         this.services.publish("opendata.changed", { kind: "session" });
