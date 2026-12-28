@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { WorkspaceInspectTargetsResult } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY } from "./workspace-select.js";
 import {
+  WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
   buildWorkspaceCreateTargetsPayload,
   convergeExpandAggregate,
   convergeKeepChildrenOnly,
@@ -216,5 +218,9 @@ describe("WorkspaceTargetsEditor pure helpers", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("M-04: storage location edit Escape priority exceeds WorkspaceSelect quick-create card priority", () => {
+    assert.ok(WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY > WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY);
   });
 });

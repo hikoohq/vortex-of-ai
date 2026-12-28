@@ -324,7 +324,8 @@ export class PluginInstaller {
   async preinstall(directory: string): Promise<string[]> {
     this.bundledDirs.add(directory);
     const installed: string[] = [];
-    for (const { name, source, signature, error } of await this.bundledReleases(directory)) {
+    for (const { name, source, signature, error } of (await this.bundledReleases(directory))
+      .sort((a, b) => semver.rcompare(a.signature?.version ?? "0.0.0", b.signature?.version ?? "0.0.0"))) {
       try {
         if (error !== undefined) throw error;
         if (!signature || !this.isOfficial(signature.pluginId)) throw forbidden("Bundled releases must have an official signature.");
@@ -340,10 +341,20 @@ export class PluginInstaller {
   }
   /** Release archives in a shipped directory, each with its signature statement or the error reading it. */
   private async bundledReleases(directory: string) {
-    const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
+    let entries = await readdir(directory, { withFileTypes: true }).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     });
+    const manifestPath = join(directory, "manifest.json");
+    try {
+      const manifest = await readJsonFile<{ releases: unknown }>(manifestPath);
+      if (manifest !== undefined) {
+        const names = manifest?.releases;
+        if (!Array.isArray(names) || !names.every(name => typeof name === "string")) throw invalidArgument("Invalid bundled releases.");
+        const shipped = new Set(names);
+        entries = entries.filter(entry => shipped.has(entry.name));
+      }
+    } catch (error) { return [{ name: "manifest.json", source: manifestPath, signature: undefined, error }]; }
     return Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".tar.gz")).map(async ({ name }) => {
       const source = join(directory, name);
       try {
@@ -362,7 +373,6 @@ export class PluginInstaller {
       for (const { source, signature } of await this.bundledReleases(directory).catch(() => [])) {
         if (!signature || !this.isOfficial(signature.pluginId) || !this.matchesTarget(signature.target)) continue;
         const id = signature.pluginId;
-        if (available.has(id)) continue;
         if (id !== MARKET_PLUGIN_ID) {
           if (this.installedRecord(id)) continue;
           if (!onRequestOnly(id)) {
@@ -370,7 +380,8 @@ export class PluginInstaller {
             if (!dismissed.has(id)) continue;
           }
         }
-        available.set(id, { source, signature });
+        const current = available.get(id);
+        if (!current || semver.gt(signature.version, current.signature.version)) available.set(id, { source, signature });
       }
     }
     return [...available.values()];
