@@ -784,6 +784,28 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
           });
           assert.equal(saveCount, 2);
 
+          // Pristine create form with unmet prerequisites hides red error bar and disables primary button;
+          // once edited with remaining issues, shows one compact issue chip (no message duplication) and non-primary button.
+          await renderBar({
+            mode: "create",
+            dirty: false,
+            canSave: true,
+            validationIssues: [{ fieldId: "f-url", label: "Chat 地址", message: "请输入完整地址" }],
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-validation-issues") === "true").length, 0);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!.disabled, true);
+          await renderBar({
+            mode: "create",
+            dirty: true,
+            canSave: true,
+            validationIssues: [{ fieldId: "f-url", label: "Chat 地址", message: "请输入完整地址" }],
+          });
+          const dirtyCreateBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
+          assert.equal(dirtyCreateBtn.className.includes("sp-button--primary"), false);
+          assert.equal(container.findAll((el) => el.getAttribute("data-validation-issue-chip") === "f-url").length, 1);
+          assert.match(container.textContent, /还需完善：Chat 地址（请输入完整地址）/);
+          assert.equal((container.textContent.match(/Chat 地址/g) ?? []).length, 1);
+
           // Default visibility is "dirty-only" (clean edit renders 0 DOM) and explicit confirmBeforeSave=false saves in 1 click
           await renderBar({ mode: "edit", dirty: false, visibility: undefined, confirmBeforeSave: undefined });
           assert.equal(container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);

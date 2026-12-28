@@ -1543,6 +1543,7 @@ export function HarnessCreatePane({
         dirty={isDirty}
         saving={saving}
         validationIssues={createValidationIssues}
+        onValidationBlocked={() => setSubmitted(true)}
         saveLabel={tr("shared.harness.submitRegister", "登记并信任")}
         cancelLabel={tr("shared.action.cancel", "取消")}
         onCancel={onCancel}

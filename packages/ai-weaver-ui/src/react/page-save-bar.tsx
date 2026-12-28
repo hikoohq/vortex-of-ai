@@ -643,6 +643,8 @@ export function PageSaveBar({
   const issues = validationIssues ?? [];
   const hasIssues = issues.length > 0;
   const hasError = hasRenderableContent(errorText);
+  const isPristineCreateBlocked = mode === "create" && !dirty && hasIssues && !hasError;
+  const showIssues = hasIssues && !isPristineCreateBlocked;
   const visible = mode === "create" || visibility === "always" || dirty || saving || hasError || hasIssues;
   const dirtySectionCount = dirty && dirtySections ? dirtySections.length : 0;
   const requireSaveConfirm = mode !== "create" && (confirmBeforeSave ?? preferences.confirmBeforeSave === true);
@@ -770,6 +772,7 @@ export function PageSaveBar({
   const handleAction = useCallback(
     (action: PageSaveArmedAction) => {
       if (saving) return;
+      if (action === "save" && isPristineCreateBlocked) return;
       if (action === "save" && hasIssues) {
         setArmed(null);
         onValidationBlocked?.();
@@ -793,7 +796,7 @@ export function PageSaveBar({
         void onSave();
       }
     },
-    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, onValidationBlocked, requireResetConfirm, requireSaveConfirm, saving],
+    [armed, canSave, dirty, focusValidationIssue, hasIssues, isPristineCreateBlocked, issues, mode, onReset, onSave, onValidationBlocked, requireResetConfirm, requireSaveConfirm, saving],
   );
 
   const handleActionRef = useRef(handleAction);
@@ -834,8 +837,8 @@ export function PageSaveBar({
   const activeSections = dirty && dirtySections && dirtySections.length > 0 ? dirtySections : [];
   const shortcutAttr = enableShortcut ? "Meta+S Control+S" : undefined;
   const shortcutHint = isMacPlatform(bridge?.platform) ? "⌘S" : "Ctrl+S";
-  const canTriggerSave = hasIssues || (canSave && (mode === "create" || dirty));
-  const showShortcutHint = enableShortcut && !saving && canTriggerSave;
+  const canTriggerSave = showIssues || (canSave && (mode === "create" ? !hasIssues : dirty));
+  const showShortcutHint = enableShortcut && !saving && !hasIssues && canTriggerSave;
 
   const renderSections = () => {
     if (activeSections.length === 0) return null;
@@ -919,21 +922,32 @@ export function PageSaveBar({
       );
     })();
 
-    const issueSummary = issues
-      .map((item) =>
-        item.message
-          ? `${item.label}${tr("shared.pageSaveBar.issueDetail", "（{message}）", { message: item.message })}`
-          : item.label,
-      )
-      .join(tr("shared.pageSaveBar.issueSeparator", "；"));
-
     return (
       <div className="sp-page-save-bar-status">
-        {hasIssues ? (
-          <div className="sp-page-save-bar-error" role="alert" data-validation-issues="true">
+        {showIssues ? (
+          <div className="sp-page-save-bar-error sp-page-save-bar-error--issues" role="alert" data-validation-issues="true">
             <span className="sp-page-save-bar-error-dot" aria-hidden="true" />
             <span className="sp-page-save-bar-error-text">
-              {tr("shared.pageSaveBar.needsAttention", "还需完善：{fields}", { fields: issueSummary })}
+              {tr("shared.pageSaveBar.needsAttentionPrefix", "还需完善：")}
+            </span>
+            <span className="sp-page-save-bar-sections">
+              {issues.map((issue) => {
+                const detail = issue.message
+                  ? `${issue.label}${tr("shared.pageSaveBar.issueDetail", "（{message}）", { message: issue.message })}`
+                  : issue.label;
+                return (
+                  <button
+                    key={`${issue.tabId ?? ""}:${issue.fieldId}`}
+                    type="button"
+                    className="sp-page-save-bar-chip sp-page-save-bar-chip--issue is-jumpable"
+                    data-validation-issue-chip={issue.fieldId}
+                    title={detail}
+                    onClick={() => focusValidationIssue(issue)}
+                  >
+                    {detail}
+                  </button>
+                );
+              })}
             </span>
           </div>
         ) : hasError ? (
@@ -944,24 +958,7 @@ export function PageSaveBar({
         ) : (
           <div className="sp-page-save-bar-summary">{summaryRow}</div>
         )}
-        {hasIssues ? (
-          <div className="sp-page-save-bar-sections">
-            {issues.map((issue) => (
-              <button
-                key={`${issue.tabId ?? ""}:${issue.fieldId}`}
-                type="button"
-                className="sp-page-save-bar-chip sp-page-save-bar-chip--issue is-jumpable"
-                data-validation-issue-chip={issue.fieldId}
-                title={issue.message}
-                onClick={() => focusValidationIssue(issue)}
-              >
-                {issue.label}
-              </button>
-            ))}
-          </div>
-        ) : (
-          renderSections()
-        )}
+        {!showIssues && renderSections()}
       </div>
     );
   };
@@ -979,7 +976,7 @@ export function PageSaveBar({
         data-dirty={dirty ? "true" : "false"}
         data-saving={saving ? "true" : "false"}
         data-armed="none"
-        data-has-error={hasError || hasIssues ? "true" : "false"}
+        data-has-error={hasError || showIssues ? "true" : "false"}
       >
         {renderStatus()}
         <div className="sp-page-save-bar-actions">
@@ -995,7 +992,7 @@ export function PageSaveBar({
           )}
           <Button
             size="small"
-            variant="primary"
+            variant={hasIssues ? "default" : "primary"}
             busy={saving}
             disabled={!canTriggerSave}
             data-action="page-save"

@@ -6,6 +6,8 @@ import type {
   UiBridge,
 } from "@hikoo-core/ai-law-contracts";
 import {
+  TAB_BURN_DURATION_MS,
+  TAB_PARTITION_DURATION_MS,
   createDissolveController,
   registerDissolveCanceler,
   type DissolveController,
@@ -134,7 +136,7 @@ export function resolveDissolveTarget(container: HTMLElement | null): DissolveTa
   };
 }
 
-const CAPTURE_WAIT_MS = 600;
+const CAPTURE_WAIT_MS = 200;
 
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => {
@@ -321,6 +323,7 @@ export function useTabDissolve(
             () =>
               Boolean(containerRef.current?.isConnected && containerRef.current.offsetParent !== null) &&
               (!isCommitted || isCommitted()),
+            activeMode === "focusEdge" ? TAB_BURN_DURATION_MS : TAB_PARTITION_DURATION_MS,
           );
         } finally {
           unregister();

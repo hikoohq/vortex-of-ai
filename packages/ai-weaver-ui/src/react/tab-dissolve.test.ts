@@ -6,6 +6,8 @@ import {
   PARTITION_DURATION_MS,
   PARTITION_ROWS,
   PARTITION_STAGES,
+  TAB_BURN_DURATION_MS,
+  TAB_PARTITION_DURATION_MS,
   cancelAllDissolves,
   dissolveHash,
   dissolveNoise,
@@ -21,6 +23,8 @@ describe("dissolve pixel math helpers", () => {
     assert.equal(PARTITION_DURATION_MS, 1250);
     assert.equal(PARTITION_STAGES, 19);
     assert.deepEqual([...BURN_SPARK_TIMES], [310, 575, 795, 975, 1115, 1225, 1310, 1380]);
+    assert.ok(TAB_PARTITION_DURATION_MS > 0 && TAB_PARTITION_DURATION_MS <= 300);
+    assert.ok(TAB_BURN_DURATION_MS > 0 && TAB_BURN_DURATION_MS <= 320);
   });
 
   it("produces deterministic bounded hash and noise samples in [0, 1]", () => {
