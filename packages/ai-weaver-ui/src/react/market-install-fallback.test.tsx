@@ -14,6 +14,8 @@ import {
   buildNewBindChoiceForRoute,
   buildQuickModeBindings,
   partitionMarketConfirmations,
+  prunePackageFieldChoice,
+  resolveSecretaryIdentityConflictState,
   type MarketChange,
   type MarketIdentitySelectionPlan,
   type MarketInstaller,
@@ -159,6 +161,50 @@ describe("4-choice placement & readable label pure helpers", () => {
     assert.equal(changed.unconfirmedDanglingChanges.length, 1);
     const missingId = partitionMarketConfirmations([], [{ ...danglingChange, confirmed: true, confirmationId: undefined }]);
     assert.equal(missingId.unconfirmedDanglingChanges.length, 1);
+  });
+
+  it("W18-D4-02: resolves secretary identity upgrade conflict state and prunes stale choice on binding edits", () => {
+    const preview = {
+      target: { id: "secretary-templates/chief", type: "secretary_template" } as MarketPackage,
+      upgrades: [
+        {
+          packageId: "secretary-templates/chief",
+          type: "secretary_template",
+          name: "主秘书",
+          localId: "chief",
+          targetVersion: "2.0.0",
+          status: "conflicts" as const,
+          fields: [
+            { id: "identity", path: "identity", kind: "conflict" as const, base: "id-a", local: "id-b", upstream: "id-a", defaultChoice: null },
+          ],
+        },
+      ],
+    };
+
+    const pending = resolveSecretaryIdentityConflictState(preview, {});
+    assert.equal(pending?.choice, null);
+    assert.equal(pending?.resolvedLocalId, null);
+
+    const keptLocal = resolveSecretaryIdentityConflictState(preview, {
+      choices: { "secretary-templates/chief": { identity: "keep-local" } },
+    });
+    assert.equal(keptLocal?.choice, "keep-local");
+    assert.equal(keptLocal?.resolvedLocalId, "id-b");
+
+    const adoptedUpstream = resolveSecretaryIdentityConflictState(preview, {
+      choices: { "secretary-templates/chief": { identity: "use-upstream" } },
+    });
+    assert.equal(adoptedUpstream?.choice, "use-upstream");
+    assert.equal(adoptedUpstream?.resolvedLocalId, "id-a");
+
+    assert.equal(
+      prunePackageFieldChoice({ "secretary-templates/chief": { identity: "keep-local" } }, "secretary-templates/chief", "identity"),
+      undefined,
+    );
+    assert.deepEqual(
+      prunePackageFieldChoice({ "secretary-templates/chief": { identity: "keep-local", soul: "use-upstream" } }, "secretary-templates/chief", "identity"),
+      { "secretary-templates/chief": { soul: "use-upstream" } },
+    );
   });
 });
 

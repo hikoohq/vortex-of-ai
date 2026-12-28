@@ -354,3 +354,36 @@ test("formats gateway route/reference, missing capability, and secretary uninsta
   assert.match(enMissingCap, /Identities plugin/i);
   assert.doesNotMatch(enMissingCap, /not found|"identities"/i);
 });
+
+test("formatVortexError localizes W18 TOOL_CONFLICT, TOOL_IN_USE, and GROUP_IDENTITY_IN_USE in ZH and EN", (t) => {
+  const prev = i18n.get();
+  t.after(() => i18n.set(prev));
+  const toolConflict = {
+    code: "INVALID_ARGUMENT",
+    details: { code: "TOOL_CONFLICT", target: "skill:review-guide", sources: ["skill:review-a", "skill:review-b"] },
+  };
+  const toolInUse = failedPrecondition("tool in use", {
+    code: "TOOL_IN_USE",
+    kind: "skill",
+    id: "review-a",
+    users: [{ ref: "member:ws-1:lead", label: "项目组席位", name: "龙女组 · 负责人" }],
+    combinations: [{ id: "combo-dev", name: "研发组合" }],
+    complete: true,
+  });
+  const groupIdentityInUse = failedPrecondition("group identity in use", {
+    code: "GROUP_IDENTITY_IN_USE",
+    identityId: "worker",
+    seats: [{ workspaceId: "ws-1", groupName: "核心研发组", memberId: "lead", memberName: "负责人", match: "primary" }],
+  });
+
+  i18n.set("zh-CN");
+  assert.match(formatVortexError(toolConflict), /review-a.*review-b.*Skill「review-guide」/);
+  assert.match(formatVortexError(toolInUse), /研发组合.*龙女组 · 负责人/);
+  assert.match(formatVortexError(groupIdentityInUse), /核心研发组.*负责人.*主身份/);
+
+  i18n.set("en");
+  assert.match(formatVortexError(toolConflict), /skill:review-a, skill:review-b.*Skill "review-guide"/);
+  assert.match(formatVortexError(toolInUse), /combination\(s\) "研发组合".*Group seat "龙女组 · 负责人"/);
+  assert.doesNotMatch(formatVortexError(toolInUse), /项目组席位/);
+  assert.match(formatVortexError(groupIdentityInUse), /"核心研发组" · 负责人 \(Primary\)/);
+});

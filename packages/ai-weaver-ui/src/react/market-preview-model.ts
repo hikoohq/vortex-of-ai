@@ -243,3 +243,53 @@ export function partitionMarketConfirmations<R extends Pick<MarketPreview["revie
     unconfirmedSecurityReviews: reviews.filter((r) => !r.confirmed && !danglingIds.has(r.confirmationId)),
   };
 }
+
+export interface MarketSecretaryIdentityConflictState {
+  readonly packageId: string;
+  readonly field: MarketMergeFieldItem;
+  readonly localId: string;
+  readonly upstreamId: string;
+  readonly choice: MarketMergeChoice | null;
+  readonly resolvedLocalId: string | null;
+}
+
+export function resolveSecretaryIdentityConflictState(
+  preview: Pick<MarketPreview, "target" | "upgrades"> | undefined,
+  options: Pick<MarketOptions, "choices"> | undefined,
+): MarketSecretaryIdentityConflictState | null {
+  if (!preview || preview.target.type !== "secretary_template") return null;
+  const upgrade = preview.upgrades?.find(
+    (item) => item.packageId === preview.target.id && item.type === "secretary_template",
+  );
+  if (!upgrade) return null;
+  const field = upgrade.fields.find((entry) => entry.kind === "conflict" && entry.path === "identity");
+  if (!field) return null;
+  const localId = typeof field.local === "string" ? field.local.trim() : "";
+  const upstreamId = typeof field.upstream === "string" ? field.upstream.trim() : "";
+  const choice = options?.choices?.[upgrade.packageId]?.[field.id] ?? field.defaultChoice ?? null;
+  const resolvedLocalId =
+    choice === "keep-local" ? (localId || null) : choice === "use-upstream" ? (upstreamId || null) : null;
+  return {
+    packageId: upgrade.packageId,
+    field,
+    localId,
+    upstreamId,
+    choice,
+    resolvedLocalId,
+  };
+}
+
+export function prunePackageFieldChoice(
+  choices: MarketOptions["choices"],
+  packageId: string,
+  fieldId: string,
+): MarketOptions["choices"] {
+  const pkgChoices = choices?.[packageId];
+  if (!pkgChoices || !Object.hasOwn(pkgChoices, fieldId)) return choices;
+  const nextPkg = { ...pkgChoices };
+  delete nextPkg[fieldId];
+  const next = { ...choices };
+  if (Object.keys(nextPkg).length > 0) next[packageId] = nextPkg;
+  else delete next[packageId];
+  return Object.keys(next).length > 0 ? next : undefined;
+}
