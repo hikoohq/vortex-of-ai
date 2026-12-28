@@ -284,8 +284,43 @@ export function SharedCopyIdentityDrawer({
   );
 }
 
+export type RemoveIdentityRefsStatus = "idle" | "loading" | "ok" | "unavailable" | "failed";
+
+export function classifyIdentityReferencesOutcome(
+  res: IdentityReferencesResult | null | undefined,
+): { status: "ok"; items: IdentityReferenceItem[] } | { status: "unavailable" } | { status: "failed" } {
+  if (res?.available === true && Array.isArray(res.items)) {
+    return { status: "ok", items: res.items };
+  }
+  if (res?.available === false) {
+    return { status: "unavailable" };
+  }
+  return { status: "failed" };
+}
+
+export function resolveRemoveIdentityDeleteGate(input: {
+  hasIdentityId: boolean;
+  surface: "embedded" | "standalone";
+  refsStatus: RemoveIdentityRefsStatus;
+  refsMatched: boolean;
+  acknowledgedUnavailable: boolean;
+}): { blocked: boolean; canAcknowledgeUnavailable: boolean } {
+  if (!input.hasIdentityId) return { blocked: false, canAcknowledgeUnavailable: false };
+  if (!input.refsMatched || input.refsStatus === "idle" || input.refsStatus === "loading") {
+    return { blocked: true, canAcknowledgeUnavailable: false };
+  }
+  if (input.refsStatus === "ok") {
+    return { blocked: false, canAcknowledgeUnavailable: false };
+  }
+  if (input.refsStatus === "unavailable" && input.surface === "standalone") {
+    return { blocked: !input.acknowledgedUnavailable, canAcknowledgeUnavailable: true };
+  }
+  return { blocked: true, canAcknowledgeUnavailable: false };
+}
+
 export interface SharedRemoveIdentityDrawerProps {
   target: IdentityWorkbenchItem | null;
+  surface?: "embedded" | "standalone";
   busy: boolean;
   error?: string | null;
   onClose: () => void;
@@ -294,6 +329,7 @@ export interface SharedRemoveIdentityDrawerProps {
 
 export function SharedRemoveIdentityDrawer({
   target,
+  surface = "embedded",
   busy,
   error: _error,
   onClose,
@@ -304,9 +340,10 @@ export function SharedRemoveIdentityDrawer({
   const idPrefix = useId();
   const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
   const [removeBrowsers, setRemoveBrowsers] = useState(false);
+  const [acknowledgedUnavailable, setAcknowledgedUnavailable] = useState(false);
   const [refsRetrySeq, setRefsRetrySeq] = useState(0);
   const [refsState, setRefsState] = useState<{
-    status: "idle" | "loading" | "ok" | "failed";
+    status: RemoveIdentityRefsStatus;
     identityId: string;
     items: IdentityReferenceItem[];
     error: string | null;
@@ -318,6 +355,7 @@ export function SharedRemoveIdentityDrawer({
     if (!target) return;
     setCached(target);
     setRemoveBrowsers(false);
+    setAcknowledgedUnavailable(false);
   }, [target]);
 
   useEffect(() => {
@@ -340,8 +378,11 @@ export function SharedRemoveIdentityDrawer({
       .invoke<IdentityReferencesResult>("shell.identityReferences", { identityId: targetIdentityId })
       .then((res) => {
         if (!alive) return;
-        if (res?.available === true && Array.isArray(res.items)) {
-          setRefsState({ status: "ok", identityId: targetIdentityId, items: res.items, error: null });
+        const outcome = classifyIdentityReferencesOutcome(res);
+        if (outcome.status === "ok") {
+          setRefsState({ status: "ok", identityId: targetIdentityId, items: outcome.items, error: null });
+        } else if (outcome.status === "unavailable") {
+          setRefsState({ status: "unavailable", identityId: targetIdentityId, items: [], error: null });
         } else {
           setRefsState({
             status: "failed",
@@ -365,12 +406,24 @@ export function SharedRemoveIdentityDrawer({
     };
   }, [bridge, targetIdentityId, refsRetrySeq]);
 
+  const handleRetryRefs = () => {
+    setAcknowledgedUnavailable(false);
+    setRefsRetrySeq((n) => n + 1);
+  };
+
   const shown = target ?? cached;
   const refsMatched = refsState.identityId === targetIdentityId;
   const refsLoading = Boolean(targetIdentityId) && (!refsMatched || refsState.status === "loading");
+  const refsUnavailable = Boolean(targetIdentityId) && refsMatched && refsState.status === "unavailable";
   const refsFailed = Boolean(targetIdentityId) && refsMatched && refsState.status === "failed";
-  const refsOk = !targetIdentityId || (refsMatched && refsState.status === "ok");
-  const deleteBlockedByRefs = !refsOk;
+  const deleteGate = resolveRemoveIdentityDeleteGate({
+    hasIdentityId: Boolean(targetIdentityId),
+    surface,
+    refsStatus: refsState.status,
+    refsMatched,
+    acknowledgedUnavailable,
+  });
+  const deleteBlockedByRefs = deleteGate.blocked;
   const references = refsMatched && refsState.status === "ok" ? refsState.items : [];
   const activeRefs = references.filter((item) => !item.archived);
   const secretaries = activeRefs.filter((item) => item.kind === "secretary");
@@ -385,6 +438,7 @@ export function SharedRemoveIdentityDrawer({
       onExited={() => {
         if (!target) {
           setCached(null);
+          setAcknowledgedUnavailable(false);
           setRefsState({ status: "idle", identityId: "", items: [], error: null });
         }
       }}
@@ -424,12 +478,55 @@ export function SharedRemoveIdentityDrawer({
         >
           {refsLoading ? (
             <p className="sp-meta">{tr("shared.identity.removeCheckingRefs", "正在检查秘书与项目组引用…")}</p>
+          ) : refsUnavailable ? (
+            <>
+              <Notice
+                tone={deleteGate.canAcknowledgeUnavailable ? "warn" : "error"}
+                title={tr(
+                  "shared.identity.removeRefsUnavailableTitle",
+                  "未检测到秘书与项目组模块，无法核对引用关系",
+                )}
+                text={
+                  deleteGate.canAcknowledgeUnavailable
+                    ? tr(
+                        "shared.identity.removeRefsUnavailableStandaloneText",
+                        "当前为独立模式且未加载协作模块，无法检查是否有秘书或项目组正在使用此身份。如存在引用，删除后对应绑定将立即失效。",
+                      )
+                    : tr(
+                        "shared.identity.removeRefsUnavailableEmbeddedText",
+                        "引用查询服务当前不可用。为避免误删正在使用的身份，请确认协作模块已就绪后点击重试。",
+                      )
+                }
+                actions={
+                  <Button size="small" variant="quiet" onClick={handleRetryRefs}>
+                    {tr("shared.error.action.retry", "重试")}
+                  </Button>
+                }
+              />
+              {deleteGate.canAcknowledgeUnavailable && (
+                <label className="sp-check" data-acknowledge-unavailable-refs="">
+                  <input
+                    type="checkbox"
+                    name="acknowledgeUnavailableRefs"
+                    checked={acknowledgedUnavailable}
+                    onChange={(event) => setAcknowledgedUnavailable(event.target.checked)}
+                  />
+                  <span>
+                    {tr(
+                      "shared.identity.removeAcknowledgeUnavailableRefs",
+                      "我已知晓当前无法核对引用关系，确认继续删除此身份",
+                    )}
+                  </span>
+                </label>
+              )}
+            </>
           ) : refsFailed ? (
             <Notice
               tone="error"
+              title={tr("shared.identity.removeRefsErrorTitle", "检查身份引用失败，暂不可删除")}
               text={refsState.error ?? formatIdentityError(new Error("Identity references unavailable"))}
               actions={
-                <Button size="small" variant="quiet" onClick={() => setRefsRetrySeq((n) => n + 1)}>
+                <Button size="small" variant="quiet" onClick={handleRetryRefs}>
                   {tr("shared.error.action.retry", "重试")}
                 </Button>
               }
@@ -444,19 +541,22 @@ export function SharedRemoveIdentityDrawer({
               <ul className="sp-idw-remove-refs-list" data-remove-identity-refs="">
                 {secretaries.map((item) => (
                   <li key={`sec:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindSecretary", "秘书")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindSecretary", "秘书")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedSecretary", "未命名秘书"))}
                   </li>
                 ))}
                 {groups.map((item) => (
                   <li key={`grp:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindGroup", "项目组")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindGroup", "项目组")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedGroup", "未命名项目组"))}
                   </li>
                 ))}
                 {templates.map((item) => (
                   <li key={`tpl:${item.targetId}`}>
-                    <strong>{tr("shared.identity.refs.kindTemplate", "项目组模板")}</strong>：
+                    <strong>{tr("shared.identity.refs.kindTemplate", "项目组模板")}</strong>
+                    {tr("shared.identity.refs.labelSep", "：")}
                     {resolveReadableName(item.name, tr("shared.identity.refs.unnamedTemplate", "未命名模板"))}
                   </li>
                 ))}

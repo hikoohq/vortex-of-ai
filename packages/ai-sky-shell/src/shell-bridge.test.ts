@@ -299,6 +299,20 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
 });
 
+test("registered standalone Path reads references without host navigation", async t => {
+  const f = await fixture(t);
+  f.throne.call = async (_, method) => method === "groups.list"
+    ? { secretaries: [{ id: "sec", name: "Writer", identity: "neko" }] } : {};
+  const shell = await launchSkyShell({ entry: { ...entry, mode: "standalone", pluginId: official },
+    electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const bridge = f.bridge(f.asWindow(shell.window));
+  assert.deepEqual(await bridge.invoke("shell.identityReferences", { identityId: "neko" }), {
+    available: true, items: [{ kind: "secretary", targetId: "sec", name: "Writer", match: "primary" }],
+  });
+  await assert.rejects(bridge.invoke("shell.navigate", { pageId: "written-chat" }), { code: "FORBIDDEN" });
+});
+
 test("host quick switch consumes Option digits and respects live preferences and blocking input", async t => {
   const f = await fixture(t);
   await writeFile(join(f.root, "ui-preferences.json"), JSON.stringify({ quickSwitchShortcut: "alt" }));

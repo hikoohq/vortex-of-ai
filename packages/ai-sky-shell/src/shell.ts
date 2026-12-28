@@ -1472,10 +1472,10 @@ export async function launchSkyShell(
     if (invokeContext.pluginId) {
       const expectedPage = pages.get(invokeContext.webContentsId);
       const requestBookmarkRevision = bookmarkRevision;
-      const popOutWithHost = standalone && invokeContext.webContentsId === mainWindow.webContents.id &&
-        Boolean(expectedPage && options.navigateHost);
+      const registeredStandalone = standalone && invokeContext.webContentsId === mainWindow.webContents.id && Boolean(expectedPage);
       const hostRoute = pluginHostRoute(method, invokeContext, {
-        inMainShell: !standalone, popOutWithHost, canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai",
+        inMainShell: !standalone, popOutWithHost: registeredStandalone && Boolean(options.navigateHost),
+        canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai" && (!standalone || registeredStandalone),
       });
       let listedPluginsPromise: Promise<PluginStatus[] | undefined> | undefined;
       const resolveCapabilityProvider = async (

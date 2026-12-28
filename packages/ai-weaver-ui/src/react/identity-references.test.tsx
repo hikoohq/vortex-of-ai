@@ -3,13 +3,17 @@ import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import { i18n } from "../i18n.js";
+import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import {
   buildIdentityReferenceNavigatePayload,
   IdentityReferencesSection,
   type IdentityReferenceItem,
 } from "./identity-workbench/IdentityReferencesSection.js";
+import {
+  classifyIdentityReferencesOutcome,
+  resolveRemoveIdentityDeleteGate,
+} from "./identity-workbench/IdentityWorkbenchDrawers.js";
 
 class FakeNode {
   nodeType: number;
@@ -330,10 +334,93 @@ describe("IdentityReferencesSection", () => {
             { pageId: "written-secretary", section: "secretary", tab: "mine", secretaryId: "sec-secret-raw-id", returnPageId: "plugin-hikoo-path-of-ai" },
             { pageId: "written-groups", section: "groups", workspaceId: "ws-secret-raw-id", returnPageId: "plugin-hikoo-path-of-ai" },
           ]);
+
+          // Standalone surface renders read-only spans without navigation buttons or jump arrows (P1-4).
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <IdentityReferencesSection identityId="neko" surface="standalone" active />
+              </UiBridgeProvider>,
+            );
+            await Promise.resolve();
+          });
+          assert.equal(container.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-ref-target") !== null).length, 0);
+          assert.equal(container.findAll((el) => el.tagName === "SPAN" && el.getAttribute("data-ref-target") !== null).length, 3);
+          assert.equal(container.textContent.includes("↗"), false);
         } finally {
           await act(async () => { root.unmount(); });
         }
       });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("governs standalone informed delete unlock while preserving embedded & real-error blocks", () => {
+    assert.deepEqual(classifyIdentityReferencesOutcome({ available: true, items: [] }), { status: "ok", items: [] });
+    assert.deepEqual(classifyIdentityReferencesOutcome({ available: false, items: [] }), { status: "unavailable" });
+    assert.deepEqual(classifyIdentityReferencesOutcome(undefined), { status: "failed" });
+
+    // Standalone + missing provider: blocked until user explicitly acknowledges, then unlocked.
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "standalone",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: false,
+      }),
+      { blocked: true, canAcknowledgeUnavailable: true },
+    );
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "standalone",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: true,
+      }),
+      { blocked: false, canAcknowledgeUnavailable: true },
+    );
+
+    // Embedded + missing provider: keeps existing main-app protection (no bypass).
+    assert.deepEqual(
+      resolveRemoveIdentityDeleteGate({
+        hasIdentityId: true,
+        surface: "embedded",
+        refsStatus: "unavailable",
+        refsMatched: true,
+        acknowledgedUnavailable: true,
+      }),
+      { blocked: true, canAcknowledgeUnavailable: false },
+    );
+
+    // Real lookup error stays blocked in both standalone and embedded surfaces.
+    for (const surface of ["standalone", "embedded"] as const) {
+      assert.deepEqual(
+        resolveRemoveIdentityDeleteGate({
+          hasIdentityId: true,
+          surface,
+          refsStatus: "failed",
+          refsMatched: true,
+          acknowledgedUnavailable: true,
+        }),
+        { blocked: true, canAcknowledgeUnavailable: false },
+      );
+    }
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("en");
+      assert.equal(tr("shared.identity.refs.labelSep", "："), ": ");
+      assert.equal(
+        tr("shared.identity.removeActiveRefsTitle", "", { count: 1 }),
+        "Referenced by 1 active item — deleting will immediately break this binding",
+      );
+      assert.equal(
+        tr("shared.identity.removeActiveRefsTitle", "", { count: 2 }),
+        "Referenced by 2 active items — deleting will immediately break these bindings",
+      );
     } finally {
       i18n.set(prevLocale);
     }

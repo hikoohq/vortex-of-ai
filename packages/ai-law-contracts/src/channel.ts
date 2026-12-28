@@ -60,6 +60,9 @@ export interface ChannelBinding {
 export interface ChannelStatusBinding {
   externalChatId: string;
   target: ChannelRouteTarget;
+  /** The external conversation, independent of its internal secretary target. */
+  chatType?: "private" | "group" | "unknown";
+  allowGroupPush?: boolean;
 }
 
 export interface ChannelAccountStatus {

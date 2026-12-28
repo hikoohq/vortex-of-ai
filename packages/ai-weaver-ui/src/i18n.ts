@@ -1516,6 +1516,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.refs.matchBoth": { "zh-CN": "主/替补", en: "Primary & Backup" },
   "shared.identity.refs.archived": { "zh-CN": "已归档", en: "Archived" },
   "shared.identity.refs.jumpAria": { "zh-CN": "前往{kind}「{name}」", en: "Open {kind} “{name}”" },
+  "shared.identity.refs.readonlyTitle": { "zh-CN": "{kind}「{name}」", en: "{kind} “{name}”" },
+  "shared.identity.refs.labelSep": { "zh-CN": "：", en: ": " },
   "shared.identity.refs.more": { "zh-CN": "+{count} 更多", en: "+{count} more" },
   "shared.identity.refs.collapse": { "zh-CN": "收起", en: "Show less" },
   "shared.identity.secTagsSub": { "zh-CN": "私人标签仅本机生效，即时保存且绝不随分享外泄。", en: "Private local tags saved immediately and never shared upstream." },
@@ -1563,13 +1565,39 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.removeConfirmTitle": { "zh-CN": "确定删除派生身份「{name}」？", en: "Delete derived identity “{name}”?" },
   "shared.identity.removeConfirmText": { "zh-CN": "不会影响其父级基类引擎与原生配置。", en: "Its parent base engine and native config remain untouched." },
   "shared.identity.removeCheckingRefs": { "zh-CN": "正在检查秘书与项目组引用…", en: "Checking secretary and project group references…" },
+  "shared.identity.removeRefsUnavailableTitle": {
+    "zh-CN": "未检测到秘书与项目组模块，无法核对引用关系",
+    en: "Secretary & group module unavailable — references cannot be checked",
+  },
+  "shared.identity.removeRefsUnavailableStandaloneText": {
+    "zh-CN": "当前为独立模式且未加载协作模块，无法检查是否有秘书或项目组正在使用此身份。如存在引用，删除后对应绑定将立即失效。",
+    en: "Running standalone without the collaboration module, so active secretary or group references cannot be verified. Deleting will immediately break any existing bindings.",
+  },
+  "shared.identity.removeRefsUnavailableEmbeddedText": {
+    "zh-CN": "引用查询服务当前不可用。为避免误删正在使用的身份，请确认协作模块已就绪后点击重试。",
+    en: "Reference lookup is currently unavailable. To prevent breaking active bindings, ensure the collaboration module is ready and retry.",
+  },
+  "shared.identity.removeAcknowledgeUnavailableRefs": {
+    "zh-CN": "我已知晓当前无法核对引用关系，确认继续删除此身份",
+    en: "I understand references cannot be checked and still want to delete this identity",
+  },
+  "shared.identity.removeRefsErrorTitle": {
+    "zh-CN": "检查身份引用失败，暂不可删除",
+    en: "Failed to check identity references — deletion blocked",
+  },
   "shared.identity.removeActiveRefsTitle": {
     "zh-CN": "该身份正被 {count} 处活跃配置引用，删除后绑定将立即失效",
-    en: "Referenced by {count} active item(s) — deleting will immediately break these bindings",
+    en: {
+      one: "Referenced by {count} active item — deleting will immediately break this binding",
+      other: "Referenced by {count} active items — deleting will immediately break these bindings",
+    },
   },
   "shared.identity.removeArchivedRefsNote": {
     "zh-CN": "另有 {count} 处已归档记录引用。",
-    en: "Also referenced by {count} archived item(s).",
+    en: {
+      one: "Also referenced by {count} archived item.",
+      other: "Also referenced by {count} archived items.",
+    },
   },
   "shared.identity.removeBrowsers": { "zh-CN": "同时删除此身份的独立浏览器配置目录（不勾选则保留登录态，同模板重装可复用）", en: "Also delete this identity's isolated browser profile (unchecked keeps web logins for reinstall)" },
   "shared.identity.removeSubmit": { "zh-CN": "确认删除", en: "Delete" },
