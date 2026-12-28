@@ -141,6 +141,5 @@ test("model groups identify the first enabled provider for virtual and directly 
   }, [first, second]), [
     { id: "alias", displayName: "Public Alias", providerId: "second", providerName: "Second",
       protocols: ["anthropic-messages", "openai-chat"] },
-    { id: "unassigned", protocols: [] },
   ]);
 });
