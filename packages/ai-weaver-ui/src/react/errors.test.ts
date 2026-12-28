@@ -360,7 +360,7 @@ test("formatVortexError localizes W18 TOOL_CONFLICT, TOOL_IN_USE, and GROUP_IDEN
   t.after(() => i18n.set(prev));
   const toolConflict = {
     code: "INVALID_ARGUMENT",
-    details: { code: "TOOL_CONFLICT", target: "skill:review-guide", sources: ["skill:review-a", "skill:review-b"] },
+    details: { code: "TOOL_CONFLICT", target: "skill:review-guide", sources: ["skill:review-a", "combination:kit/skill:review-b"] },
   };
   const toolInUse = failedPrecondition("tool in use", {
     code: "TOOL_IN_USE",
@@ -377,12 +377,16 @@ test("formatVortexError localizes W18 TOOL_CONFLICT, TOOL_IN_USE, and GROUP_IDEN
   });
 
   i18n.set("zh-CN");
-  assert.match(formatVortexError(toolConflict), /review-a.*review-b.*Skill「review-guide」/);
+  const zhConflict = formatVortexError(toolConflict);
+  assert.match(zhConflict, /Skill「review-a」、工具组合「kit」 \/ Skill「review-b」共用同一目标标识 Skill「review-guide」且内容不同/);
+  assert.doesNotMatch(zhConflict, /skill:|combination:|」\s+且/);
   assert.match(formatVortexError(toolInUse), /研发组合.*龙女组 · 负责人/);
   assert.match(formatVortexError(groupIdentityInUse), /核心研发组.*负责人.*主身份/);
 
   i18n.set("en");
-  assert.match(formatVortexError(toolConflict), /skill:review-a, skill:review-b.*Skill "review-guide"/);
+  const enConflict = formatVortexError(toolConflict);
+  assert.match(enConflict, /Skill "review-a", Combination "kit" \/ Skill "review-b".*Skill "review-guide"/);
+  assert.doesNotMatch(enConflict, /skill:|combination:/);
   assert.match(formatVortexError(toolInUse), /combination\(s\) "研发组合".*Group seat "龙女组 · 负责人"/);
   assert.doesNotMatch(formatVortexError(toolInUse), /项目组席位/);
   assert.match(formatVortexError(groupIdentityInUse), /"核心研发组" · 负责人 \(Primary\)/);

@@ -172,6 +172,12 @@ function formatSecretaryMatchLabel(match: "primary" | "fallback" | "both", en: b
 
 function formatToolTargetLabel(raw: string, en: boolean): string {
   const trimmed = raw.trim();
+  if (trimmed.includes("/")) {
+    return trimmed
+      .split("/")
+      .map((part) => formatToolTargetLabel(part, en))
+      .join(" / ");
+  }
   if (trimmed.startsWith("skill:")) {
     const id = trimmed.slice("skill:".length).trim();
     return en ? `Skill "${id}"` : `Skill「${id}」`;
@@ -179,6 +185,10 @@ function formatToolTargetLabel(raw: string, en: boolean): string {
   if (trimmed.startsWith("mcp:")) {
     const id = trimmed.slice("mcp:".length).trim();
     return en ? `MCP "${id}"` : `MCP「${id}」`;
+  }
+  if (trimmed.startsWith("combination:")) {
+    const id = trimmed.slice("combination:".length).trim();
+    return en ? `Combination "${id}"` : `工具组合「${id}」`;
   }
   return en ? `"${trimmed}"` : `「${trimmed}」`;
 }
@@ -190,9 +200,7 @@ function readToolConflictDetails(err: VortexErrorLike): { target: string; source
     ? rawSources
         .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
         .map((item) => item.trim())
-    : typeof rawSources === "string" && rawSources.trim()
-      ? rawSources.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean)
-      : [];
+    : [];
   return { target, sources };
 }
 
@@ -612,33 +620,36 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       const list = seats
         .map((s) => `「${s.groupName}」· ${s.memberName}（${formatSecretaryMatchLabel(s.match, false)}）`)
         .join("、");
-      return `无法卸载该身份：项目组席位 ${list} 正在使用此身份。请先前往「项目组」为相关席位改绑其他身份后再重试卸载。`;
+      return `无法卸载该身份：项目组席位${list}正在使用此身份。请先前往「项目组」为相关席位改绑其他身份后再重试卸载。`;
     }
     return "无法卸载该身份：仍有项目组席位正在使用此身份。请先前往「项目组」改绑相关席位后再重试。";
   },
   TOOL_IN_USE: (err) => {
     const { kind, users, combinations } = readToolInUseDetails(err);
-    const kindName = kind === "skill" ? "Skill" : kind === "mcp" ? "MCP" : "工具";
+    const subject = kind === "skill" ? "该 Skill" : kind === "mcp" ? "该 MCP" : "该工具";
     const parts: string[] = [];
     if (combinations.length > 0) {
-      parts.push(`工具组合 ${combinations.map((c) => `「${c.name}」`).join("、")}`);
+      parts.push(`工具组合${combinations.map((c) => `「${c.name}」`).join("、")}`);
     }
     if (users.length > 0) {
       parts.push(
-        `使用方 ${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, false)}「${u.name}」`).join("、")}`,
+        `使用方${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, false)}「${u.name}」`).join("、")}`,
       );
     }
     return parts.length > 0
-      ? `无法卸载该 ${kindName}：仍被 ${parts.join(" 和 ")} 引用。请先解除相关引用后再重试卸载。`
-      : `无法卸载该 ${kindName}：仍有使用方或工具组合引用它。请先解除引用后再重试。`;
+      ? `无法卸载${subject}：仍被${parts.join("和")}引用。请先解除相关引用后再重试卸载。`
+      : `无法卸载${subject}：仍有使用方或工具组合引用它。请先解除引用后再重试。`;
   },
   TOOL_CONFLICT: (err) => {
     const { target, sources } = readToolConflictDetails(err);
-    if (target && sources.length > 0) {
-      return `无法保存：所选工具中 ${sources.join("、")} 共用同一目标标识 ${formatToolTargetLabel(target, false)} 且内容不同。请取消勾选其中一项或调整工具标识后再保存。`;
-    }
     if (target) {
-      return `无法保存：目标标识 ${formatToolTargetLabel(target, false)} 存在多个内容不同的来源。请取消勾选冲突项或调整工具标识后再保存。`;
+      const targetLabel = formatToolTargetLabel(target, false);
+      const targetSep = /^[A-Za-z0-9]/.test(targetLabel) ? " " : "";
+      if (sources.length > 0) {
+        const sourceLabels = sources.map((source) => formatToolTargetLabel(source, false)).join("、");
+        return `无法保存：${sourceLabels}共用同一目标标识${targetSep}${targetLabel}且内容不同。请取消勾选其中一项或调整工具标识后再保存。`;
+      }
+      return `无法保存：目标标识${targetSep}${targetLabel}存在多个内容不同的来源。请取消勾选冲突项或调整工具标识后再保存。`;
     }
     return "无法保存：所选工具中存在共用同一目标标识且内容不同的冲突项，请取消勾选其中一项或调整工具标识后再保存。";
   },
@@ -993,7 +1004,8 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   TOOL_CONFLICT: (err) => {
     const { target, sources } = readToolConflictDetails(err);
     if (target && sources.length > 0) {
-      return `Cannot save: ${sources.join(", ")} share the same target ${formatToolTargetLabel(target, true)} with different contents. Uncheck one of them or change its target ID, then try again.`;
+      const sourceLabels = sources.map((source) => formatToolTargetLabel(source, true)).join(", ");
+      return `Cannot save: ${sourceLabels} share the same target ${formatToolTargetLabel(target, true)} with different contents. Uncheck one of them or change its target ID, then try again.`;
     }
     if (target) {
       return `Cannot save: multiple tools with different contents share target ${formatToolTargetLabel(target, true)}. Uncheck one of them or change its target ID, then try again.`;

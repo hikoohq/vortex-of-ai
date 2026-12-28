@@ -179,8 +179,8 @@ export function buildNewBindChoiceForRoute(
       modelOpt = route.models.find((m) => m.id === wanted) ?? route.models.find((m) => matchMarketModelScore(m.id, wanted) > 0);
       modelChoice = { mode: "explicit", model: modelOpt?.id ?? wanted };
     } else if (route.models.length > 0) {
-      const top = [...route.models].sort((a, b) => matchMarketModelScore(b.id, hint?.model) - matchMarketModelScore(a.id, hint?.model))[0];
-      modelOpt = matchMarketModelScore(top.id, hint?.model) > 0 ? top : route.models[0];
+      const matched = [...route.models].map((m) => ({ m, score: matchMarketModelScore(m.id, hint?.model) })).sort((a, b) => b.score - a.score)[0];
+      modelOpt = matched && matched.score > 0 ? matched.m : route.models[0];
       modelChoice = { mode: "explicit", model: modelOpt.id };
     } else modelChoice = { mode: "engine-default" };
   }
