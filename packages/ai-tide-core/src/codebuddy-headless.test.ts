@@ -152,3 +152,31 @@ test("CodeBuddy headless preserves turnUsage and responseIds across ok, error, m
   const emptyAsst = await runMode("empty-assistant-usage");
   assert.deepEqual([emptyAsst.result.complete, emptyAsst.result.turnUsage?.totalTokens, emptyAsst.result.turnUsage?.responseIds], [true, 25, ["a"]]);
 });
+
+test("CodeBuddy gateway history pages before the oldest message without repeats", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "codebuddy-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const windows = process.platform === "win32";
+  const entryPath = join(dir, windows ? "codebuddy.cmd" : "codebuddy.sh");
+  const result = '{"type":"result","session_id":"thread","result":"done"}';
+  await writeFile(entryPath, windows ? `@echo ${result}\r\n` : `#!/bin/sh\necho '${result}'\n`, { mode: 0o700 });
+  const session = await openCodebuddyHeadlessSession({
+    targetId: "codebuddy", entryPath, profileDir: join(dir, "profile"), configEnvKey: "CODEBUDDY_CONFIG_DIR",
+    sessionOptions: { action: "new", entryPath, cwd: dir },
+    endpoint: { baseUrl: "http://127.0.0.1:1", apiKey: "fixture", defaultModelId: "model" },
+  });
+  try {
+    const ids: string[] = [];
+    for (let i = 1; i <= 21; i++) {
+      const messageId = "m" + i;
+      assert.equal((await session.send("hi", { messageId })).complete, true);
+      ids.push("user-" + messageId, messageId);
+    }
+    const latest = await session.history!({ limit: 40 });
+    const earlier = await session.history!({ limit: 40, beforeId: latest.oldestId });
+    const unknown = await session.history!({ limit: 40, beforeId: "missing" });
+    assert.deepEqual([latest, earlier, unknown].map(page => [page.messages.length, page.oldestId, page.truncated]),
+      [[40, "user-m2", true], [2, "user-m1", false], [0, undefined, false]]);
+    assert.deepEqual([...earlier.messages, ...latest.messages].map(m => m.id), ids);
+  } finally { await session.close(); }
+});

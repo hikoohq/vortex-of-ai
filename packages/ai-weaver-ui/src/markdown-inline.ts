@@ -1,3 +1,5 @@
+import { markdownBlockedRemoteFileTitle } from "./markdown-messages.js";
+
 export interface FileLinkTarget {
   /** URL-decoded native absolute path (without `#hash`, preserving literal `%23` as `#`). */
   path: string;
@@ -115,16 +117,27 @@ export function parseRelativeDocLink(rawUrl: string): string | null {
   return stripped;
 }
 
-function parseFileLinkParts(rawUrl: string): ParsedFileLinkParts | null {
+type FileUrlResolution =
+  | { kind: "local"; parts: ParsedFileLinkParts }
+  | { kind: "remote"; host: string }
+  | { kind: "invalid" };
+
+function resolveFileUrl(rawUrl: string): FileUrlResolution {
   const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !/^file:/i.test(trimmed)) return null;
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !/^file:/i.test(trimmed)) {
+    return { kind: "invalid" };
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return null;
+    return { kind: "invalid" };
   }
-  if (parsed.protocol !== "file:") return null;
+  if (parsed.protocol !== "file:") return { kind: "invalid" };
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "" && host !== "localhost") {
+    return { kind: "remote", host: parsed.hostname };
+  }
   let pathname: string;
   try {
     pathname = decodeURIComponent(parsed.pathname);
@@ -132,22 +145,48 @@ function parseFileLinkParts(rawUrl: string): ParsedFileLinkParts | null {
     pathname = parsed.pathname;
   }
   if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1);
-  if (!pathname || pathname === "/" || CONTROL_CHAR_RE.test(pathname)) return null;
+  if (!pathname || pathname === "/" || CONTROL_CHAR_RE.test(pathname)) {
+    return { kind: "invalid" };
+  }
   const hash = parsed.hash && !CONTROL_CHAR_RE.test(parsed.hash) ? parsed.hash : "";
   const displayPath = `${pathname}${hash}`;
   const segments = pathname.split("/").filter(Boolean);
   const base = segments[segments.length - 1] ?? pathname;
   return {
-    path: pathname,
-    displayPath,
-    label: `${base}${hash}`,
-    ...(hash ? { hash } : {}),
+    kind: "local",
+    parts: {
+      path: pathname,
+      displayPath,
+      label: `${base}${hash}`,
+      ...(hash ? { hash } : {}),
+    },
   };
 }
 
 export function parseFileLink(rawUrl: string): ParsedFileLink | null {
-  const parts = parseFileLinkParts(rawUrl);
-  return parts ? { path: parts.displayPath, label: parts.label } : null;
+  const resolved = resolveFileUrl(rawUrl);
+  return resolved.kind === "local"
+    ? { path: resolved.parts.displayPath, label: resolved.parts.label }
+    : null;
+}
+
+function createBlockedRemoteFileElement(
+  host: string,
+  rawUrl: string,
+  customLabel?: string,
+  plainOptions?: RenderMarkdownOptions,
+  depth = 0,
+): HTMLElement {
+  const blocked = document.createElement("span");
+  blocked.className = "md-blocked-link";
+  blocked.title = markdownBlockedRemoteFileTitle(host);
+  const trimmedLabel = customLabel?.trim() ?? "";
+  if (trimmedLabel && customLabel && plainOptions && !/^file:/i.test(trimmedLabel)) {
+    appendInline(blocked, customLabel, plainOptions, depth + 1);
+  } else {
+    blocked.textContent = trimmedLabel || rawUrl;
+  }
+  return blocked;
 }
 
 export function sanitizeExternalUrl(rawUrl: string): string | null {
@@ -303,10 +342,16 @@ export function appendInline(
       }
       const fileAuto = /^<(file:\/\/[^\s<>]+)>/i.exec(rest);
       if (fileAuto) {
-        const fileTarget = parseFileLinkParts(fileAuto[1]);
-        if (fileTarget) {
+        const fileResult = resolveFileUrl(fileAuto[1]);
+        if (fileResult.kind === "local") {
           flush();
-          parent.appendChild(createFileRefElement(fileTarget, options, plainOptions, depth));
+          parent.appendChild(createFileRefElement(fileResult.parts, options, plainOptions, depth));
+          i += fileAuto[0].length;
+          continue;
+        }
+        if (fileResult.kind === "remote") {
+          flush();
+          parent.appendChild(createBlockedRemoteFileElement(fileResult.host, fileAuto[1]));
           i += fileAuto[0].length;
           continue;
         }
@@ -317,10 +362,16 @@ export function appendInline(
     if ((ch === "f" || ch === "F") && isBareFileBoundaryBefore(text, i)) {
       const rawCandidate = scanBareFileUrl(text, i);
       if (rawCandidate) {
-        const fileTarget = parseFileLinkParts(rawCandidate);
-        if (fileTarget) {
+        const fileResult = resolveFileUrl(rawCandidate);
+        if (fileResult.kind === "local") {
           flush();
-          parent.appendChild(createFileRefElement(fileTarget, options, plainOptions, depth));
+          parent.appendChild(createFileRefElement(fileResult.parts, options, plainOptions, depth));
+          i += rawCandidate.length;
+          continue;
+        }
+        if (fileResult.kind === "remote") {
+          flush();
+          parent.appendChild(createBlockedRemoteFileElement(fileResult.host, rawCandidate));
           i += rawCandidate.length;
           continue;
         }
@@ -368,10 +419,20 @@ export function appendInline(
             parent.appendChild(span);
           }
         } else {
-          const fileTarget = parseFileLinkParts(parsed.url);
-          if (fileTarget) {
+          const fileResult = resolveFileUrl(parsed.url);
+          if (fileResult.kind === "local") {
             parent.appendChild(
-              createFileRefElement(fileTarget, options, plainOptions, depth, parsed.label),
+              createFileRefElement(fileResult.parts, options, plainOptions, depth, parsed.label),
+            );
+          } else if (fileResult.kind === "remote") {
+            parent.appendChild(
+              createBlockedRemoteFileElement(
+                fileResult.host,
+                parsed.url,
+                parsed.label,
+                plainOptions,
+                depth,
+              ),
             );
           } else {
             const safeUrl = sanitizeExternalUrl(parsed.url);
