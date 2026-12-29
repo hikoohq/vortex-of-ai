@@ -10,9 +10,9 @@ import { legacyPermissionIdentity, readCatalog, readGroup, readResource, removeR
   readWorkspaceFile, resolveWorkspaceExtraWritePaths, validateGroup, validateWorkspaceFile, writeGroup, writeResource, writeWorkspaceFile, memberPaths,
   type Group, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
-import { RemoteWorkspaceSync, manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath } from "./remote-workspace-sync.js";
+import { RemoteWorkspaceSync, manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath, rollbackCheckout } from "./remote-workspace-sync.js";
 import type { MemberBinding } from "./member-keys.js";
-import { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
+import { deviceLeaseInput, RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 import { WakeInhibitor } from "./wake-inhibitor.js";
 import type { RemoteTargetsListResult } from "@hikoo-core/ai-law-contracts";
 
@@ -119,7 +119,8 @@ export class RemoteMemberHost {
     const seat = this.resolveSeat(deviceId, workspaceId, memberId, snapshot);
     if (snapshot && (snapshot.mode === "lane-mirror" || seat.lane && seat.lane.id !== snapshot.id))
       throw forbidden("The requested lane is outside this snapshot scope.");
-    if (!snapshot && !this.seats.has(seat.seatKey)) throw notFound("Remote seat context has not been prepared.");
+    if (!snapshot && !this.seats.has(seat.seatKey))
+      throw notFound("Remote seat context has not been prepared.", { code: "REMOTE_SEAT_NOT_PREPARED" });
     if (method === "remote.member.call") return this.callMember(seat, raw);
     if (method === "remote.leases.manage") return this.manageDeviceLease(seat, raw);
     if (method === "remote.workspace.snapshot") {
@@ -150,8 +151,10 @@ export class RemoteMemberHost {
           !workspace.repos.some(repo => repo.id === pin.repoId && join(seat.root, pin.relativePath) === repo.path)))
           throw invalidArgument("Git baseline does not match the prepared remote repositories.");
         if (seat.lane) {
-          const applied = await this.sync.checkoutLane(seat.cache, seat.root, manifest, seat.lane, previous);
-          await writeJsonAtomic(this.manifestPath(seat), applied, { mode: 0o600 });
+          const undo: Array<() => Promise<unknown>> = [];
+          const applied = await this.sync.checkoutLane(seat.cache, seat.root, manifest, seat.lane, previous, false, undo);
+          try { await writeJsonAtomic(this.manifestPath(seat), applied, { mode: 0o600 }); }
+          catch (error) { return rollbackCheckout(undo, error); }
           return applied;
         }
         await this.sync.checkout(seat.cache, seat.root, manifest, previous,
@@ -377,8 +380,7 @@ export class RemoteMemberHost {
   }
 
   private async manageDeviceLease(seat: Seat, input: Record<string, unknown>) {
-    const { action, deviceIds } = parseWithSchema(z.object({ action: z.enum(["list", "acquire", "release"]),
-      deviceIds: z.array(z.string().min(1).max(256)).max(32).optional() }), input);
+    const { action, deviceIds } = deviceLeaseInput(input);
     if (!this.options.targets) throw notSupported("Mounted device probes are unavailable.");
     if (action === "list") return { targets: (await this.options.targets()).targets };
     if (!await this.canWrite(seat)) throw forbidden("A read-only member cannot change device leases.");
@@ -488,11 +490,11 @@ export class RemoteMemberHost {
   private async manageWorktree(seat: Seat, params: Record<string, unknown>) {
     if (params.action !== "list" && !await this.canWrite(seat)) throw forbidden("Read-only seats cannot change worktrees.");
     const { repos } = await this.workspace(seat);
-    return this.sync.manageWorktree(seat.cache, seat.root, seat.memberId, repos, params, await this.manifest(seat));
+    return this.sync.manageWorktree(seat.root, seat.memberId, repos, params, await this.manifest(seat));
   }
 
   private async readImage(seat: Seat, path: string) {
-    const local = resolve(seat.root, path);
+    const local = resolve(seat.root, (await this.member(seat)).cwd ?? ".", path);
     const actual = await realpath(local);
     if ((!isPathWithin(seat.root, actual) && !isPathWithin(await realpath(tmpdir()), actual)) || !(await lstat(local)).isFile())
       throw forbidden("Images must be regular files in the remote workspace or temporary directory.");

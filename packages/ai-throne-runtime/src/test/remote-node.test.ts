@@ -239,6 +239,29 @@ test("an ordinary pairing has no mutual eligibility on its encrypted pair channe
   assert.equal(gateway.listDevices().length, 1);
 });
 
+test("a borrowed run delays the 60s link upgrade until finish", async t => {
+  const f = await fixture(t);
+  const gateway = await f.open(async method => method);
+  t.after(() => gateway.stop());
+  const port = Number(process.env.HIKOO_TEST_GATEWAY_PORT);
+  const listener = await gateway.configUpdate({ enabled: true, listenHost: "127.0.0.1", ...(port && { port }) });
+  await gateway.configUpdate({ privateNet: [`ws://127.0.0.1:${listener.port}${MOBILE_DIRECT_PATH}`] });
+  const client = await RemoteThroneClient.pair((await gateway.createPairing()).code, { identity: generateMobileSigningKey(), cacheRoot: f.root });
+  t.after(() => client.close());
+  const runId = randomUUID();
+  const upgrade = t.mock.fn(async () => {});
+  client["openLink"] = upgrade;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  client["scheduleUpgrade"]();
+  await client.request("remote.env.prepare", { runId });
+  t.mock.timers.tick(60_000);
+  assert.equal(upgrade.mock.callCount(), 0);
+  assert.equal(await client.request("remote.env.artifact", { runId }), "remote.env.artifact");
+  await client.request("remote.env.finish", { runId });
+  t.mock.timers.tick(60_000);
+  assert.equal(upgrade.mock.callCount(), 1);
+});
+
 test("remote gateway retries a pending reverse MCP response after reconnect without invoking the tool twice", async t => {
   const f = await fixture(t);
   const gateway = await f.open(async method => method);

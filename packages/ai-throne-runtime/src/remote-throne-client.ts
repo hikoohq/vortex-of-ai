@@ -17,7 +17,7 @@ import { parseRemotePairingCode, probeRemoteHost, type RemoteConnection } from "
 type EventListener = Parameters<ThroneClient["onEvent"]>[0];
 type StateListener = (state: RuntimeTargetSnapshot) => void;
 type PluginDescription = { manifest: PluginManifest; ui?: { mountKey: string; entryPath: string } };
-type RemoteLink = RemoteConnection & { outstanding: Set<Promise<unknown>> };
+type RemoteLink = RemoteConnection & { outstanding: Set<Promise<unknown>>; envRuns: Set<string> };
 
 export interface RemoteThroneClientOptions {
   identity: KeyObject;
@@ -135,8 +135,16 @@ export class RemoteThroneClient {
         : unavailable("Remote runtime is offline.", { code: "NODE_OFFLINE" }));
     }
     const result = link.peer.call<TResult>(method, params, timeout);
+    const run = typeof params.runId === "string" ? params.runId : undefined;
+    if (run && method === "remote.env.prepare") {
+      link.envRuns.add(run);
+      void result.catch(() => link.envRuns.delete(run));
+    }
     link.outstanding.add(result);
-    const done = () => { link.outstanding.delete(result); };
+    const done = () => {
+      link.outstanding.delete(result);
+      if (run && method === "remote.env.finish") link.envRuns.delete(run);
+    };
     void result.then(done, done);
     return result;
   }
@@ -215,7 +223,7 @@ export class RemoteThroneClient {
     const connection = await probeRemoteHost(this.profile, this.options.identity, this.deviceName, {
       pairing: options.pairing, signal, betterThan: options.upgrade?.tier,
     });
-    const link: RemoteLink = { ...connection, outstanding: new Set() };
+    const link: RemoteLink = { ...connection, outstanding: new Set(), envRuns: new Set() };
     if (this.options.onHostMcp) link.peer.onRequest("remote.hostMcp.invoke", p => this.handleHostMcp(p));
     this.links.add(link);
     const staged: RemoteEvent[] = [];
@@ -249,7 +257,7 @@ export class RemoteThroneClient {
         "remote.events.subscribe", { afterEventSeq: previousCursor, ...(info.duplex && this.options.onHostMcp && { duplex: true }) }, 10_000,
       );
       signal.throwIfAborted();
-      if (link.peer.isClosed || (options.upgrade && this.link !== options.upgrade)) {
+      if (link.peer.isClosed || (options.upgrade && (this.link !== options.upgrade || options.upgrade.envRuns.size))) {
         throw unavailable("Remote route changed during connection.");
       }
       const old = this.link;
@@ -331,6 +339,7 @@ export class RemoteThroneClient {
     if (!current || current.tier === "lan") return;
     this.preferTimer = setTimeout(() => {
       if (this.link !== current) return;
+      if (current.envRuns.size) return this.scheduleUpgrade();
       void this.openLink({ upgrade: current }).catch(() => {
         if (this.link === current) this.scheduleUpgrade();
       });

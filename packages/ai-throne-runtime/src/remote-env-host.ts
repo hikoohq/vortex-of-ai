@@ -1,12 +1,12 @@
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { open, realpath, stat } from "node:fs/promises";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, notFound,
   type DispatchBaselineManifest, type RemoteEnvCommandResult, type RemoteEnvTaskSummary, type RemoteExecutionPhase } from "@hikoo-core/ai-law-contracts";
 import { probeWorkspaceSandbox, seatbeltExecutable, workspaceRelativePath } from "@hikoo-core/ai-scroll-spec";
 import { buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, runProcess, z } from "@hikoo-core/ai-tide-core";
 import type { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
-import type { RemoteNodeCapabilities } from "./remote-node-capabilities.js";
+import { adbExecutable, type RemoteNodeCapabilities } from "./remote-node-capabilities.js";
 import { manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath, RemoteWorkspaceSync } from "./remote-workspace-sync.js";
 import type { WakeInhibitor } from "./wake-inhibitor.js";
 
@@ -31,6 +31,7 @@ type Task = z.infer<typeof taskSchema> & {
   holderKey: string; hubHostId: string; heartbeat?: NodeJS.Timeout;
   done: Promise<void>; release(): void; timer?: NodeJS.Timeout; run?: Promise<RemoteEnvCommandResult>;
   summary?: RemoteEnvTaskSummary; manifest?: DispatchBaselineManifest;
+  priorArtifacts?: (string | undefined)[];
 };
 const mime = new Map([[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"]]);
 const windowsJobPrefix = String.raw`try {
@@ -262,7 +263,14 @@ export class RemoteEnvHost {
       const env = buildIsolatedEnv(process.env, {
         ...Object.fromEntries(hostPaths.map(name => [name, process.env[name]])), TEMP: temp, TMP: temp, TMPDIR: temp,
       });
+      const adb = await adbExecutable();
+      if (adb) {
+        const key = Object.keys(env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
+        env[key] = [dirname(adb), env[key]].filter(Boolean).join(delimiter);
+      }
       const [executable, ...args] = await this.sandboxedCommand(task, cwd);
+      task.priorArtifacts = await Promise.all(task.artifactPaths.map(relative =>
+        this.artifactPath(task, cwd, relative).then(path => stat(path)).then(info => info.mtimeMs + ":" + info.size, () => undefined)));
       const result = await runProcess(executable, args, { cwd, env, signal, timeoutMs: task.timeoutMs,
         maxOutputBytes: task.outputBytes, headAndTail: true, stopTreeOnExit: true });
       if (result.terminationConfirmed === false) throw failedPrecondition("The borrowed process tree could not be confirmed stopped.");
@@ -298,17 +306,26 @@ export class RemoteEnvHost {
     return resolved;
   }
 
+  private artifactPath(task: Task, cwd: string, relative: string) {
+    return this.inside(task.root, remoteRepoRelativePath(task.root, join(cwd, relative)));
+  }
+
   private async artifact(task: Task, index: number) {
     await task.run;
     const relative = task.artifactPaths[index];
     if (!relative) return null;
     const cwd = await this.inside(task.root, task.cwd);
-    const path = await this.inside(task.root, remoteRepoRelativePath(task.root, join(cwd, relative)));
+    const path = await this.artifactPath(task, cwd, relative).catch(error => {
+      if (error.code === "ENOENT") throw notFound("The command did not produce this screenshot.");
+      throw error;
+    });
     const type = mime.get(extname(path).toLowerCase());
     if (!type) throw invalidArgument("Only PNG, JPEG and WebP screenshots can be returned.");
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const info = await file.stat();
+      if (task.priorArtifacts?.[index] === info.mtimeMs + ":" + info.size)
+        throw failedPrecondition("The command did not update this screenshot.");
       const limit = 2 * 1024 * 1024;
       if (!info.isFile() || info.size < 1 || info.size > limit) throw invalidArgument("Screenshot size must be between 1 byte and 2 MiB.");
       const data = Buffer.alloc(info.size);

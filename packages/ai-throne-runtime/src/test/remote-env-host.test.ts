@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -96,6 +96,24 @@ test("an environment command receives installed tool paths and proxies with an i
   assert.equal(result.exitCode, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), [originalHome ?? null, join(profile, "SDK"), proxy,
     join(storageRoot, "remote-workspaces", deviceId.replace("hk_dev_", "hk_host_"), "project", "envs", "build", ".hikoo", "tmp"), null]);
+});
+
+test("a borrowed command can invoke adb installed only under the Android SDK", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Android SDK "));
+  const tools = join(root, "platform-tools");
+  await mkdir(tools);
+  const windows = process.platform === "win32";
+  await writeFile(join(tools, windows ? "adb.cmd" : "adb"), windows ? "@echo fixture-device\r\n" : "#!/bin/sh\necho fixture-device\n", { mode: 0o700 });
+  setTestEnv(t, "ANDROID_HOME", root);
+  setTestEnv(t, "PATH", windows ? join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0") : "/usr/bin:/bin");
+  const wake = new WakeInhibitor();
+  const host = new RemoteEnvHost({ storageRoot: () => root, enabled: () => true, wake, leases: new RemoteDeviceLeaseTable(),
+    capabilities: { targets: async () => { throw Error("No device probe expected"); } }, changed() {} });
+  t.after(async () => { await host.close(); wake.close(); });
+  const coords = { runId: randomUUID(), workspaceId: "project", memberId: "one" };
+  await host.invoke(deviceId, "connection", "prepare", { ...coords, callerScope: "build", repoIds: [], command: "adb devices" });
+  const result = await host.invoke(deviceId, "connection", "run", coords) as RemoteEnvCommandResult;
+  assert.equal(result.stdout.trim(), "fixture-device", result.stderr);
 });
 
 test("force release compares the visible lease and notifies only for changes", t => {

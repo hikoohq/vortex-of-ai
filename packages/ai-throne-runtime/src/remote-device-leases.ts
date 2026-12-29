@@ -1,8 +1,14 @@
 import { busy, failedPrecondition, invalidArgument, type MountedTargetEnvironment, type MountedTargetLeaseInfo,
   type RemoteLeaseForceReleaseInput } from "@hikoo-core/ai-law-contracts";
+import { parseWithSchema, z } from "@hikoo-core/ai-tide-core";
+
+export function deviceLeaseInput(input: Record<string, unknown>) {
+  return parseWithSchema(z.object({ action: z.enum(["list", "acquire", "release"]),
+    deviceIds: z.array(z.string().min(1).max(256)).max(32).optional() }), input);
+}
 
 type LeaseHolder = Omit<MountedTargetLeaseInfo, "acquiredAt" | "expiresAt">;
-type Lease = { holder: LeaseHolder; acquired: number; expires: number; nested?: Lease };
+type Lease = { holder: LeaseHolder; acquired: number; expires: number; nested?: Lease; turn?: AbortSignal };
 const ttl = 60_000;
 
 export class RemoteDeviceLeaseTable {
@@ -13,6 +19,7 @@ export class RemoteDeviceLeaseTable {
 
   private active(id: string, now = Date.now()) {
     const lease = this.leases.get(id);
+    if (lease?.turn && !lease.turn.aborted) lease.expires = now + ttl;
     if (lease && lease.expires <= now) {
       if (lease.nested && lease.nested.expires > now) this.leases.set(id, lease.nested);
       else this.leases.delete(id);
@@ -35,7 +42,7 @@ export class RemoteDeviceLeaseTable {
     });
   }
 
-  acquire(targets: MountedTargetEnvironment[], ids: string[], holder: LeaseHolder) {
+  acquire(targets: MountedTargetEnvironment[], ids: string[], holder: LeaseHolder, turn?: AbortSignal) {
     const now = Date.now();
     const requested = [...new Set(ids)].map(id => {
       const target = targets.find(row => row.id === id);
@@ -62,12 +69,15 @@ export class RemoteDeviceLeaseTable {
         continue;
       }
       const acquired = this.lastAcquired = Math.max(now, this.lastAcquired + 1);
-      const lease = { holder, acquired, expires: now + ttl };
+      const lease = { holder, acquired, expires: now + ttl, turn };
       if (active) active.nested = lease;
       else this.leases.set(target.id, lease);
       changed = true;
     }
-    if (changed) this.changed();
+    if (changed) {
+      turn?.addEventListener("abort", () => this.release(holder.holderKey), { once: true });
+      this.changed();
+    }
     return this.describe(requested.map(row => row.target));
   }
 

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import semver from "semver";
 import {
-  DETAIL_CODES, callerKey,
+  DETAIL_CODES, busy, callerKey,
   CHANNEL_PROVIDER_CAPABILITY,
   EVALUATION_CAPABILITY,
   MARKET_CAPABILITY,
@@ -84,7 +84,7 @@ import { RemoteMemberHost, remoteMemberCallerPrefix, remoteMemberEvent, remoteMe
 import { RemoteWorkspaceSync, remoteRepoRelativePath } from "./remote-workspace-sync.js";
 import { RemoteAssetStore } from "./remote-assets.js";
 import { RuntimeActivityMonitor } from "./runtime-activity.js";
-import { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
+import { deviceLeaseInput, RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 import { RemoteEnvHost } from "./remote-env-host.js";
 import { WakeInhibitor } from "./wake-inhibitor.js";
 
@@ -816,10 +816,11 @@ export async function startThroneDaemon(
       revokeWorkspaceKeys: workspaceId => memberKeys!.revokeWorkspace(workspaceId),
     });
     offRemoteMembers = chase.onSessionEvent((sessionId, event, owner) => remoteMembers?.observe(owner, sessionId, event));
+    const localHostId = async () => mobileIdentityId("host", mobilePublicKey(await vault.getMobileSigningKey()));
     remotePool = await RemoteNodePool.open({
       privateRoot: paths.privateRoot,
       version,
-      localHostId: async () => mobileIdentityId("host", mobilePublicKey(await vault.getMobileSigningKey())),
+      localHostId,
       clientSigningKey: () => vault.ensureMobileClientSigningKey(),
       local: force => remoteCapabilities.read(force),
       changed: (hostId, removed) => runtime.emitEvent(REMOTE_NODES_CHANGED_EVENT, { hostId, ...(removed && { removed }) }),
@@ -843,7 +844,7 @@ export async function startThroneDaemon(
     });
 
     const remoteRequest = (hostId: string) => <T>(method: string, params: Record<string, unknown>) => remotePool!.request<T>(hostId, method, params);
-    async function resolveAuthoritativeSnapshot(root: string, workspace: WorkspaceFile, group: Group, member: GroupMember, destination?: string) {
+    async function resolveAuthoritativeSnapshot(root: string, workspace: WorkspaceFile, group: Group, member: GroupMember) {
       const scope = resolveMemberExecutionScope(group, member);
       if (scope.kind === "root-local")
         return remoteSync.snapshot(root, workspace, root, member.cwd && join(root, member.cwd), member.id);
@@ -878,8 +879,9 @@ export async function startThroneDaemon(
         if ("needsBaseline" in result) throw failedPrecondition("The authoritative lane is not ready.");
         return result;
       });
-      return remoteSync.snapshotOnHub(root, workspace, writer.id, snapshot.repos, source === destination ? undefined
-        : (method, params) => call(method, { ...params, mount }));
+      // Even on the same node, a writer's new objects are private to its lane.
+      return remoteSync.snapshotOnHub(root, workspace, writer.id, snapshot.repos,
+        (method, params) => call(method, { ...params, mount }));
     }
 
     async function invokeRemoteTeam(method: string, p: Record<string, unknown>) {
@@ -925,7 +927,20 @@ export async function startThroneDaemon(
             (readOnly && (method === "remote.env.run" || p.action !== "list")))
           throw forbidden("This seat cannot run remote commands or change device leases.");
         if (method === "remote.leases.manage") {
-          if (!hostId && p.action === "list") return { targets: (await remoteCapabilities.targets()).targets };
+          if (!member.nodeId) {
+            const hubHostId = await localHostId();
+            if (hostId && hostId !== hubHostId) throw forbidden("Seat leases are managed on the member’s execution node.");
+            const { action, deviceIds } = deviceLeaseInput(p);
+            const targets = action === "release" ? [] : (await remoteCapabilities.targets()).targets;
+            if (action === "list") return { targets };
+            const owner = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
+            const turn = typeof p.recordId === "string" && chase.memberTurnSignal(workspaceId, memberId, p.recordId, owner);
+            if (!turn) throw busy("A device lease requires an active member turn.");
+            const holderKey = "seat:" + [hubHostId, workspaceId, memberId].join(":");
+            if (action === "release") return { released: deviceLeases.release(holderKey, deviceIds) };
+            if (!deviceIds?.length) throw invalidArgument("Pick at least one device.");
+            return { targets: deviceLeases.acquire(targets, deviceIds, { holderKey, mode: "seat", hubHostId, workspaceId, memberId }, turn) };
+          }
           if (!hostId || hostId !== member.nodeId) throw forbidden("Seat leases are managed on the member’s execution node.");
           remotePool.requireFeature(hostId, "device-lease-v1");
           return remoteRequest(hostId)(method, { workspaceId, memberId, action: p.action, deviceIds: p.deviceIds });
@@ -949,7 +964,7 @@ export async function startThroneDaemon(
             hubAlias: gateway?.hostAlias, workspaceName: workspace.name, memberName: member.name });
           if (sync) {
             phase("syncing-code");
-            const pins = await resolveAuthoritativeSnapshot(root, workspace, group, member, hostId);
+            const pins = await resolveAuthoritativeSnapshot(root, workspace, group, member);
             await remoteSync.sync(root, workspace, memberId, randomUUID(), envCall, pins);
           }
           const current = await workspaceMember(paths.home, workspaceId, memberId);
@@ -961,15 +976,20 @@ export async function startThroneDaemon(
           const result = await call<RemoteEnvCommandResult>("remote.env.run", { ...coords, timeoutMs: p.timeoutMs });
           phase("collecting-output");
           const artifacts: unknown[] = [];
+          const artifactErrors: { path: string; message: string }[] = [];
           if (!result.interrupted && Array.isArray(p.artifactPaths)) {
             for (const index of p.artifactPaths.keys()) {
-              const artifact = await call("remote.env.artifact", { ...coords, index });
-              if (artifact) artifacts.push(artifact);
+              try {
+                const artifact = await call("remote.env.artifact", { ...coords, index });
+                if (artifact) artifacts.push(artifact);
+              } catch (error) {
+                artifactErrors.push({ path: p.artifactPaths[index], message: error instanceof Error ? error.message : String(error) });
+              }
             }
           }
           const returnedRefs = sync && p.collectChanges === true && !result.interrupted
             ? await remoteSync.collect(root, workspace, memberId, envCall, mount, "env") : undefined;
-          return { ...result, artifacts, returnedRefs };
+          return { ...result, artifacts, returnedRefs, ...(artifactErrors.length && { artifactErrors }) };
         } finally {
           envRequests.delete(runId);
           await call("remote.env.finish", coords).catch(() => {});
@@ -986,7 +1006,7 @@ export async function startThroneDaemon(
         mount = { id: scope.laneId, branch: scope.branch, mode: scope.kind };
       }
       const mirrorSources = method === "remote.workspace.sync" && scope.kind === "lane-mirror"
-        ? await resolveAuthoritativeSnapshot(root, workspace, group, member, hostId) : undefined;
+        ? await resolveAuthoritativeSnapshot(root, workspace, group, member) : undefined;
       return remoteSyncQueue.run(workspaceId + ":" + hostId + ":" + (mount?.id ?? memberId), async () => {
         if (method === "remote.workspace.prepareContext") {
           const context = object(p.context, "context");

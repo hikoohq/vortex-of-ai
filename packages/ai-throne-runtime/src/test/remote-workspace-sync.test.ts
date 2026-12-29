@@ -5,11 +5,12 @@ import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile } from 
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import type { DispatchBaselineManifest } from "@hikoo-core/ai-law-contracts";
-import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import type { DispatchBaselineManifest, RemoteLaneMount } from "@hikoo-core/ai-law-contracts";
+import { probeWorkspaceSandbox, seatbeltExecutable, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { prepareWorkspaceSandbox } from "../harness-workspace-sandbox.js";
 import { RemoteMemberHost } from "../remote-member-host.js";
 import { RemoteWorkspaceSync, remoteRepoRelativePath } from "../remote-workspace-sync.js";
-import { temporaryDirectory } from "./daemon-fixture.js";
+import { setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
 const run = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd })).stdout.trim();
@@ -210,22 +211,91 @@ async function workerFixture(t: TestContext, runTurn: () => Promise<unknown> = a
   const sync = new RemoteWorkspaceSync();
   const call = (memberId: string) => async <T>(method: string, params: Record<string, unknown>) =>
     await host.invoke(device, method, { workspaceId: workspace.id, memberId, ...params }) as T;
-  async function seat(memberId: string, binding: Record<string, unknown> = { harness: "test-cli" }) {
+  async function seat(memberId: string, binding: Record<string, unknown> = { harness: "test-cli" }, lane?: RemoteLaneMount) {
     const invoke = call(memberId);
-    await invoke("remote.workspace.prepareContext", { leaseId: randomUUID(), workspaceName: workspace.name,
+    await invoke("remote.workspace.prepareContext", { leaseId: randomUUID(), workspaceName: workspace.name, lane,
       member: { id: memberId, name: memberId, role: "", ...binding },
       repos: repos.map(({ id }) => ({ id, relativePath: id })), rules: "" });
     return {
-      root: join(base, "seats", memberId),
+      root: lane ? join(base, "lanes", lane.id) : join(base, "seats", memberId),
       invoke,
       sync: (dispatchId: string) => sync.sync(hub, workspace, memberId, dispatchId, invoke),
-      collect: () => sync.collect(hub, workspace, memberId, invoke),
+      collect: () => sync.collect(hub, workspace, memberId, invoke, lane),
       worktree: <T>(params: Record<string, unknown>) =>
         invoke<T>("remote.member.call", { method: "worktree.manage", params }),
     };
   }
   return { home, repos, commit, seat, cache: join(base, "cache", "repos") };
 }
+
+const writer = { id: "build", branch: "lane/build", mode: "lane-writer" } as const;
+
+test("a writable lane keeps Git locks and objects in its sandbox and takes over an old worktree", async t => {
+  const { home, repos, seat, cache } = await workerFixture(t);
+  setTestEnv(t, "HOME", home);
+  const old = await (await seat("old")).sync("base");
+  const qa = await seat("qa", undefined, writer);
+  const app = join(qa.root, "repo-app");
+  await git(join(cache, "repo-app"), "worktree", "add", "-b", writer.branch, app, old.repos[0].dispatchBaseOid);
+  await writeFile(join(app, "code.txt"), "keep edits\n");
+  await qa.sync("one");
+  assert.equal(await readFile(join(app, "code.txt"), "utf8"), "keep edits\n");
+  const sandbox = await prepareWorkspaceSandbox(qa.root, { repos: repos.map(({ id }) => ({ id, path: join(qa.root, id) })) },
+    "qa", undefined, undefined, home, join(home, "private"), "cli", false, false, undefined, { ephemeralTemp: true });
+  t.after(() => sandbox.release?.());
+  const probe = await probeWorkspaceSandbox();
+  const gitDir = await git(app, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  assert.ok(gitDir.startsWith(qa.root), gitDir);
+  if (sandbox.fileBoundary) {
+    assert.ok(sandbox.fileBoundary.writeRoots.includes(qa.root));
+    assert.ok(!sandbox.fileBoundary.writeRoots.includes(cache));
+  }
+  const command = "git add code.txt && git -c user.name=Fixture -c user.email=qa@example.org commit -m proof";
+  if (probe.supported && probe.platform === "darwin") await run(seatbeltExecutable,
+    ["-p", "(version 1)(allow default)" + sandbox.rules, "/bin/sh", "-c", command], { cwd: app });
+  else if (probe.supported && "bwrap" in probe && probe.bwrap) await run(probe.bwrap,
+    ["--ro-bind", "/", "/", "--bind", qa.root, qa.root, "--dev", "/dev", "--", "/bin/sh", "-c", command], { cwd: app });
+  else {
+    t.diagnostic("OS sandbox unavailable. Checking the actual Git directory and host commit.");
+    await git(app, "add", "code.txt");
+    await git(app, "-c", "user.name=Fixture", "-c", "user.email=qa@example.org", "commit", "-m", "proof");
+  }
+  assert.equal((await qa.collect())[0].workerResultOid, await git(app, "rev-parse", "HEAD"));
+});
+
+test("a clean writer follows a withdrawn dirty dispatch without returning it as work", async t => {
+  const { repos, seat } = await workerFixture(t);
+  const qa = await seat("qa", undefined, writer);
+  for (const { path } of repos) await writeFile(join(path, "code.txt"), "temporary\n");
+  const first = await qa.sync("dirty");
+  for (const { path } of repos) await writeFile(join(path, "code.txt"), "base\n");
+  const lib = join(qa.root, "repo-lib");
+  await writeFile(join(lib, "code.txt"), "staged\n");
+  await git(lib, "add", "code.txt");
+  await writeFile(join(lib, "code.txt"), "temporary\n");
+  await qa.sync("withdrawn");
+  assert.equal(await git(join(qa.root, "repo-app"), "rev-parse", "HEAD"), first.repos[0].hubHeadOid);
+  assert.equal(await git(lib, "show", ":code.txt"), "staged");
+  assert.ok(!(await qa.collect()).some(row => row.repoId === "repo-app"));
+});
+
+test("a later ignored-file conflict rolls back the first writer repo and its hub ref", async t => {
+  const { repos, commit, seat } = await workerFixture(t);
+  const qa = await seat("qa", undefined, writer);
+  await appendFile(join(repos[1].path, ".gitignore"), "proof.txt\n");
+  await commit(repos[1].path, "ignore proof");
+  const initial = await qa.sync("initial");
+  const app = join(qa.root, "repo-app"), proof = join(qa.root, "repo-lib", "proof.txt");
+  await writeFile(proof, "keep");
+  await commit(repos[0].path, "advance");
+  await writeFile(join(repos[1].path, "proof.txt"), "now tracked");
+  await git(repos[1].path, "add", "-f", "proof.txt");
+  await commit(repos[1].path, "conflict");
+  await assert.rejects(qa.sync("failed"), /would be overwritten/i);
+  for (const ref of ["HEAD", "refs/remotes/hub/work"]) assert.equal(await git(app, "rev-parse", ref), initial.repos[0].dispatchBaseOid);
+  assert.equal(await readFile(proof, "utf8"), "keep");
+  assert.deepEqual(await qa.collect(), []);
+});
 
 test("collecting a running seat rejects the sync even if the turn ends before checkout", async t => {
   let startTurn!: () => void;

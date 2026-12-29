@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { promisify } from "node:util";
@@ -101,11 +101,26 @@ async function exists(repo: string, object: string) {
   return git(repo, ["cat-file", "-e", object + "^{commit}"]).then(() => true, () => false);
 }
 
-async function checkoutBranch(path: string, branch: string) {
+type Undo = () => Promise<unknown>;
+
+export async function rollbackCheckout(rollback: Undo[], error: unknown): Promise<never> {
+  const failures: unknown[] = [];
+  for (const undo of rollback.reverse()) await undo().catch(failure => failures.push(failure));
+  if (failures.length) throw new AggregateError([error, ...failures], "Remote dispatch failed and could not be fully restored.");
+  throw error;
+}
+
+async function checkoutBranch(path: string, branch: string, rollback?: Undo[]) {
   const ref = "refs/heads/" + branch;
-  if (await git(path, ["symbolic-ref", "-q", "HEAD"]).catch(() => "") === ref) return;
-  const target = await exists(path, ref) ? [branch] : ["-b", branch, "HEAD"];
-  await git(path, ["checkout", "--no-overwrite-ignore", ...target]);
+  const original = await git(path, ["symbolic-ref", "-q", "HEAD"]).catch(() => "");
+  if (original === ref) return;
+  const create = !await exists(path, ref);
+  const prior = rollback && (original ? [original.slice("refs/heads/".length)] : ["--detach", await git(path, ["rev-parse", "HEAD"])]);
+  await git(path, ["checkout", "--no-overwrite-ignore", ...(create ? ["-b", branch, "HEAD"] : [branch])]);
+  if (prior) rollback?.push(async () => {
+    await git(path, ["checkout", "--no-overwrite-ignore", ...prior]);
+    if (create) await git(path, ["update-ref", "-d", ref]);
+  });
 }
 
 async function requireSavedIndex(path: string, head: string, acknowledged?: string) {
@@ -188,6 +203,33 @@ async function writeChunk(path: string, raw: unknown, size: number) {
 
 async function checkBundle(path: string, info: Bundle) {
   if ((await stat(path)).size !== info.size || await hashFile(path) !== info.sha256) throw invalidArgument("Git bundle checksum mismatch.");
+}
+
+// Older writers linked directly to the shared bare repository. Move only this lane's
+// worktree metadata, publishing each pointer after its HEAD and index are in place.
+async function adoptWriter(root: string, shared: string, repo: string, path: string) {
+  const refs = await git(shared, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads",
+    "refs/remotes/hub", "refs/hikoo/returned", "refs/hikoo/mounted"]);
+  for (const row of refs.split("\n").filter(Boolean)) {
+    const [ref, value] = row.split(" ");
+    await git(repo, ["update-ref", ref, value]);
+  }
+  const entries = await git(shared, ["worktree", "list", "--porcelain", "-z"]);
+  const mounts = entries.split("\0").filter(row => row.startsWith("worktree ")).map(row => row.slice(9))
+    .filter(dir => isPathWithin(join(root, "worktrees"), dir));
+  const worktrees = await ownedRemoteDirectory(repo, join(repo, "worktrees"));
+  for (const dir of [...mounts, path]) {
+    const old = await realpath(await git(dir, ["rev-parse", "--absolute-git-dir"]));
+    if (!isPathWithin(join(shared, "worktrees"), old)) {
+      if (dir !== path && isPathWithin(worktrees, old)) continue;
+      throw forbidden("Unexpected lane worktree metadata.");
+    }
+    const target = await mkdtemp(join(worktrees, "lane-"));
+    await cp(old, target, { recursive: true });
+    const pointer = join(dir, ".git." + randomUUID());
+    await writeFile(pointer, "gitdir: " + target + "\n", { flag: "wx", mode: 0o600 });
+    await rename(pointer, join(dir, ".git"));
+  }
 }
 
 export class RemoteWorkspaceSync {
@@ -303,7 +345,7 @@ export class RemoteWorkspaceSync {
     return rows;
   }
 
-  async snapshotOnHub(root: string, workspace: WorkspaceFile, memberId: string, pins: RepoBaselinePin[], call?: Call) {
+  async snapshotOnHub(root: string, workspace: WorkspaceFile, memberId: string, pins: RepoBaselinePin[], call: Call) {
     const parsed = pins.map(pin => pinSchema.parse(pin));
     const sources = workspace.repos.map(repo => {
       const relativePath = remoteRepoRelativePath(root, repo.path);
@@ -311,10 +353,8 @@ export class RemoteWorkspaceSync {
       if (!pin) throw failedPrecondition("The authoritative snapshot did not include " + repo.id + ".");
       return { dir: resolve(root, relativePath), pin };
     });
-    if (call) {
-      const known = await Promise.all(sources.map(({ dir, pin }) => exists(dir, pin.dispatchBaseOid)));
-      await this.collect(root, workspace, memberId, call, undefined, "snapshot", sources.filter((_row, index) => !known[index]).map(({ pin }) => pin));
-    }
+    const known = await Promise.all(sources.map(({ dir, pin }) => exists(dir, pin.dispatchBaseOid)));
+    await this.collect(root, workspace, memberId, call, undefined, "snapshot", sources.filter((_row, index) => !known[index]).map(({ pin }) => pin));
     return sources;
   }
 
@@ -369,9 +409,11 @@ export class RemoteWorkspaceSync {
   }
 
   async checkoutLane(cache: string, root: string, manifest: DispatchBaselineManifest, mount: RemoteLaneMount,
-    previous?: DispatchBaselineManifest, cleanEnvironment = false): Promise<DispatchBaselineManifest> {
+    previous?: DispatchBaselineManifest, cleanEnvironment = false, rollback: Undo[] = []): Promise<DispatchBaselineManifest> {
+    const privateCache = mount.mode !== "lane-mirror" && await ownedRemoteDirectory(root, join(root, ".hikoo"));
     const plans = await Promise.all(manifest.repos.map(async pin => {
-      const repo = await this.cacheRepo(cache, pin.repoId);
+      const shared = await this.cacheRepo(cache, pin.repoId);
+      const repo = privateCache ? await this.cacheRepo(privateCache, pin.repoId, shared) : shared;
       const path = join(root, remoteRepoRelativePath(root, pin.relativePath));
       if (!await exists(repo, pin.dispatchBaseOid)) throw failedPrecondition("The lane baseline has not been transferred.");
       if (dirname(path) !== root) await ownedRemoteDirectory(root, dirname(path));
@@ -379,63 +421,88 @@ export class RemoteWorkspaceSync {
       if (directory && !directory.isDirectory()) throw forbidden("Lane checkout is not a directory.");
       const gitEntry = directory && await lstat(join(path, ".git")).catch(error => { if (error.code !== "ENOENT") throw error; });
       if (!gitEntry && directory && (await readdir(path)).length) throw failedPrecondition("The lane checkout directory is not empty.");
-      if (gitEntry && await realpath(await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])) !== await realpath(repo))
-        throw failedPrecondition("The existing lane checkout uses another Git repository.");
+      if (gitEntry) {
+        const common = await realpath(await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+        if (privateCache && common === await realpath(shared)) await adoptWriter(root, shared, repo, path);
+        else if (common !== await realpath(repo)) throw failedPrecondition("The existing lane checkout uses another Git repository.");
+      }
       await git(repo, ["check-ref-format", "refs/heads/" + mount.branch]);
       await git(repo, ["check-ref-format", "refs/remotes/hub/" + pin.branch]);
       return { repo, path, pin, ready: Boolean(gitEntry) };
     }));
     const repos: RepoBaselinePin[] = [];
-    for (const { repo, path, pin, ready } of plans) {
-      const deliveredHubOid = pin.dispatchBaseOid;
-      if (mount.mode === "lane-mirror") {
-        if (ready) {
-          if (cleanEnvironment) {
-            await git(path, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."]);
-            await git(path, ["clean", "-fd", "--", ...exclusions]);
+    try {
+      for (const { repo, path, pin, ready } of plans) {
+        const deliveredHubOid = pin.dispatchBaseOid;
+        if (mount.mode === "lane-mirror") {
+          if (ready) {
+            if (cleanEnvironment) {
+              await git(path, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."]);
+              await git(path, ["clean", "-fd", "--", ...exclusions]);
+            }
+            const old = await git(path, ["rev-parse", "HEAD"]);
+            await git(path, ["checkout", "--detach", "--no-overwrite-ignore", deliveredHubOid]);
+            rollback.push(() => git(path, ["checkout", "--detach", "--no-overwrite-ignore", old]));
+          } else {
+            await git(repo, ["worktree", "add", "--detach", "--", path, deliveredHubOid]);
+            rollback.push(() => git(repo, ["worktree", "remove", "--", path]));
           }
-          await git(path, ["checkout", "--detach", "--no-overwrite-ignore", deliveredHubOid]);
-        }
-        else await git(repo, ["worktree", "add", "--detach", "--", path, deliveredHubOid]);
-        repos.push(pin);
-        continue;
-      }
-      const hubRef = "refs/remotes/hub/" + pin.branch;
-      await git(repo, ["update-ref", hubRef, deliveredHubOid]);
-      const branch = "refs/heads/" + mount.branch;
-      if (!ready) {
-        if (await exists(repo, branch)) await git(repo, ["worktree", "add", "--", path, mount.branch]);
-        else {
-          await git(repo, ["worktree", "add", "-b", mount.branch, "--", path, deliveredHubOid]);
-          repos.push({ ...pin, deliveredHubOid, integratedHubOid: deliveredHubOid, hubDiverged: false });
+          repos.push(pin);
           continue;
         }
-      } else await checkoutBranch(path, mount.branch);
-      const head = await git(path, ["rev-parse", "HEAD"]);
-      let integratedHubOid: string | undefined = deliveredHubOid;
-      let hubDiverged = !await ancestor(repo, deliveredHubOid, head);
-      if (hubDiverged) {
-        const tree = await currentTree(path, head);
-        const clean = tree === await git(path, ["rev-parse", head + "^{tree}"]);
-        const previousReturn = previous && (await git(repo, ["rev-parse", "--verify",
-          returnRef(previous.memberId, previous.dispatchId)]).catch(() => undefined));
-        const saved = previousReturn && await ancestor(repo, previousReturn, deliveredHubOid) ? previousReturn : undefined;
-        const acknowledged = saved && tree === await git(repo, ["rev-parse", saved + "^{tree}"]);
-        if (await ancestor(repo, head, deliveredHubOid) && (clean || acknowledged)) {
-          await requireSavedIndex(path, head, saved);
-          if (clean) await git(path, ["checkout", "-B", mount.branch, "--no-overwrite-ignore", deliveredHubOid]);
-          else if (previousReturn) await this.advanceAcknowledged(path, branch, head, previousReturn, deliveredHubOid);
-          hubDiverged = false;
-        } else {
-          integratedHubOid = await git(repo, ["merge-base", deliveredHubOid, head]).catch(error => {
-            if (error.code !== 1) throw error;
-            return undefined;
+        const hubRef = "refs/remotes/hub/" + pin.branch;
+        const oldHub = await git(repo, ["rev-parse", "--verify", hubRef]).catch(() => undefined);
+        await git(repo, ["update-ref", hubRef, deliveredHubOid]);
+        rollback.push(() => git(repo, ["update-ref", ...(oldHub ? [hubRef, oldHub] : ["-d", hubRef]), deliveredHubOid]));
+        const branch = "refs/heads/" + mount.branch;
+        if (!ready) {
+          const create = !await exists(repo, branch);
+          await git(repo, ["worktree", "add", ...(create ? ["-b", mount.branch] : []), "--", path, create ? deliveredHubOid : mount.branch]);
+          rollback.push(async () => {
+            await git(repo, ["worktree", "remove", "--", path]);
+            if (create) await git(repo, ["update-ref", "-d", branch, deliveredHubOid]);
           });
+          if (create) {
+            repos.push({ ...pin, deliveredHubOid, integratedHubOid: deliveredHubOid, hubDiverged: false });
+            continue;
+          }
+        } else await checkoutBranch(path, mount.branch, rollback);
+        const head = await git(path, ["rev-parse", "HEAD"]);
+        let integratedHubOid: string | undefined = deliveredHubOid;
+        let hubDiverged = !await ancestor(repo, deliveredHubOid, head);
+        const old = previous?.repos.find(row => row.repoId === pin.repoId);
+        const priorSnapshot = old?.isDirtySnapshot && old.dispatchBaseOid === head && old.integratedHubOid === head && head !== deliveredHubOid;
+        if (hubDiverged || priorSnapshot) {
+          const tree = await currentTree(path, head);
+          const clean = tree === await git(path, ["rev-parse", head + "^{tree}"]);
+          const previousReturn = previous && (await git(repo, ["rev-parse", "--verify",
+            returnRef(previous.memberId, previous.dispatchId)]).catch(() => undefined));
+          const saved = previousReturn && await ancestor(repo, previousReturn, deliveredHubOid) ? previousReturn : undefined;
+          const acknowledged = saved && tree === await git(repo, ["rev-parse", saved + "^{tree}"]);
+          const replace = priorSnapshot && clean && !await git(path, ["diff", "--cached", "--name-only", "-z", head, "--"]);
+          if (replace || (hubDiverged && await ancestor(repo, head, deliveredHubOid) && (clean || acknowledged))) {
+            await requireSavedIndex(path, head, saved);
+            const index = await gitIndex(path);
+            const bytes = await readFile(index);
+            if (clean) await git(path, ["checkout", "-B", mount.branch, "--no-overwrite-ignore", deliveredHubOid]);
+            else if (previousReturn) await this.advanceAcknowledged(path, branch, head, previousReturn, deliveredHubOid);
+            rollback.push(async () => {
+              await git(path, ["read-tree", "--reset", "-u", tree]);
+              await git(path, ["update-ref", branch, head, deliveredHubOid]);
+              await writeFile(index, bytes);
+            });
+            hubDiverged = false;
+          } else {
+            integratedHubOid = await git(repo, ["merge-base", deliveredHubOid, head]).catch(error => {
+              if (error.code !== 1) throw error;
+              return undefined;
+            });
+          }
         }
+        repos.push({ ...pin, deliveredHubOid, integratedHubOid, hubDiverged });
       }
-      repos.push({ ...pin, deliveredHubOid, integratedHubOid, hubDiverged });
-    }
-    return { ...manifest, repos };
+      return { ...manifest, repos };
+    } catch (error) { return rollbackCheckout(rollback, error); }
   }
 
   private async advanceAcknowledged(path: string, branch: string, head: string, prior: string, next: string) {
@@ -513,14 +580,11 @@ export class RemoteWorkspaceSync {
       }
       await persist();
     } catch (error) {
-      const failures: unknown[] = [];
-      for (const undo of rollback.reverse()) await undo().catch(failure => failures.push(failure));
-      if (failures.length) throw new AggregateError([error, ...failures], "Remote dispatch failed and could not be fully restored.");
-      throw error;
+      return rollbackCheckout(rollback, error);
     }
   }
 
-  private cacheRepo(cache: string, repoId: string) {
+  private cacheRepo(cache: string, repoId: string, shared?: string) {
     const folder = join(cache, "repos", repoId);
     return this.writes.run(folder, async () => {
       await ownedRemoteDirectory(cache, folder);
@@ -529,6 +593,8 @@ export class RemoteWorkspaceSync {
         this.configured.delete(folder);
       }
       if (!this.configured.has(folder)) {
+        if (shared) await writeFile(join(folder, "objects", "info", "alternates"), join(shared, "objects") + "\n",
+          { flag: "wx" }).catch(error => { if (error.code !== "EEXIST") throw error; });
         await git(folder, ["config", "--local", "core.autocrlf", "false"]);
         await git(folder, ["config", "--local", "core.longpaths", "true"]);
         this.configured.add(folder);
@@ -555,13 +621,14 @@ export class RemoteWorkspaceSync {
       const includeMounted = raw.includeMounted === true;
       if (!manifest || !pin) return includeMounted ? [] : null;
       const snapshotPin = method === "snapshot" ? parseWithSchema(pinSchema, raw.snapshotPin) : undefined;
+      const checkout = join(root, remoteRepoRelativePath(root, pin.relativePath));
       if (snapshotPin && (snapshotPin.repoId !== pin.repoId || snapshotPin.relativePath !== pin.relativePath ||
-          !await exists(repo, snapshotPin.dispatchBaseOid))) throw invalidArgument("Unknown authoritative snapshot.");
-      const plan = [{ dir: join(root, remoteRepoRelativePath(root, pin.relativePath)), pin, canonical: true }];
+          !await exists(checkout, snapshotPin.dispatchBaseOid))) throw invalidArgument("Unknown authoritative snapshot.");
+      const plan = [{ dir: checkout, pin, canonical: true }];
       const mounted = mountedPath(root, memberId, repoId);
       if (method !== "snapshot" && includeMounted && await lstat(join(mounted, ".git")).then(() => true, () => false)) {
         const branch = await git(mounted, ["branch", "--show-current"]);
-        const dispatchBaseOid = await git(repo, ["rev-parse", "--verify", mountedRef(memberId)])
+        const dispatchBaseOid = await git(mounted, ["rev-parse", "--verify", mountedRef(memberId)])
           .catch(() => git(mounted, ["merge-base", "HEAD", pin.dispatchBaseOid]));
         plan.push({ dir: mounted, pin: { ...pin, branch: branch || pin.branch, dispatchBaseOid }, canonical: false });
       }
@@ -616,7 +683,8 @@ export class RemoteWorkspaceSync {
       finally { await file.close(); }
       if (method === "ack" && staged.returned) {
         if (staged.returned.canonical && staged.returned.dispatchId === manifest?.dispatchId)
-          await git(repo, ["update-ref", returnRef(manifest.memberId, staged.returned.dispatchId), staged.returned.result]);
+          await git(join(root, remoteRepoRelativePath(root, staged.pin.relativePath)),
+            ["update-ref", returnRef(manifest.memberId, staged.returned.dispatchId), staged.returned.result]);
         return true;
       }
       if (method === "write") {
@@ -633,7 +701,7 @@ export class RemoteWorkspaceSync {
     });
   }
 
-  async manageWorktree(cache: string, root: string, memberId: string, repos: WorkspaceFile["repos"],
+  async manageWorktree(root: string, memberId: string, repos: WorkspaceFile["repos"],
     raw: Record<string, unknown>, manifest?: DispatchBaselineManifest) {
     const action = parseWithSchema(z.enum(["list", "create", "remove"]), raw.action);
     if (raw.memberId !== undefined && raw.memberId !== memberId) throw forbidden("Remote worktrees are scoped to your seat.");
@@ -648,8 +716,8 @@ export class RemoteWorkspaceSync {
     }
     const { repoId, branch, from } = parseWithSchema(z.object({ repoId: workspaceId,
       branch: z.string().min(1).optional(), from: z.string().min(1).optional() }), raw);
-    if (!repos.some(repo => repo.id === repoId)) throw invalidArgument("Unknown remote worktree repository.");
-    const repo = await this.cacheRepo(cache, repoId), path = pathFor(repoId);
+    const repo = repos.find(row => row.id === repoId)?.path, path = pathFor(repoId);
+    if (!repo) throw invalidArgument("Unknown remote worktree repository.");
     await ownedRemoteDirectory(root, dirname(path));
     if (action === "remove") {
       await git(repo, ["worktree", "remove", "--", path]);

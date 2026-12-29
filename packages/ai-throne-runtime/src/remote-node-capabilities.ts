@@ -17,18 +17,21 @@ const runProbe = (exe: string, args: string[], encoding: BufferEncoding = "utf8"
   execute(exe, args, { encoding, timeout: 3000, killSignal: "SIGKILL", shell: false, windowsHide: true, maxBuffer: 512 * 1024 })
     .then(({ stdout }) => stdout, () => "");
 
-async function androidTargets(): Promise<MountedTargetEnvironment[]> {
+function androidTool(name: "adb" | "emulator") {
   const home = homedir();
   const defaultSdk = process.platform === "darwin" ? join(home, "Library", "Android", "sdk")
     : process.platform === "win32" ? join(process.env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "Android", "Sdk")
     : join(home, "Android", "Sdk");
   const sdkRoots = [process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT, defaultSdk].filter((path): path is string => Boolean(path));
-  const [adb, emulator] = await Promise.all([
-    findPathExecutables(["adb"], { extraDirs: sdkRoots.map(path => join(path, "platform-tools")) }),
-    findPathExecutables(["emulator"], { extraDirs: sdkRoots.map(path => join(path, "emulator")) }),
-  ]);
+  return findPathExecutables([name], { extraDirs: sdkRoots.map(path => join(path, name === "adb" ? "platform-tools" : name)) });
+}
+
+export async function adbExecutable() { return (await androidTool("adb"))[0]; }
+
+async function androidTargets(): Promise<MountedTargetEnvironment[]> {
+  const [adb, emulator] = await Promise.all([adbExecutable(), androidTool("emulator")]);
   const [devices, avds] = await Promise.all([
-    adb[0] ? runProbe(adb[0], ["devices", "-l"]) : "",
+    adb ? runProbe(adb, ["devices", "-l"]) : "",
     emulator[0] ? runProbe(emulator[0], ["-list-avds"]) : "",
   ]);
   return [
@@ -142,7 +145,7 @@ export class RemoteNodeCapabilities {
   private async staticCapabilities() {
     await ensureMacLoginShellPath();
     const [{ harnesses }, { identities }, available] = await Promise.all([this.harnesses(), this.identities(),
-      Promise.all(tools.map(async tool => (await findPathExecutables([tool])).length > 0))]);
+      Promise.all(tools.map(async tool => tool === "adb" ? Boolean(await adbExecutable()) : (await findPathExecutables([tool])).length > 0))]);
     return {
       toolTags: tools.flatMap((tool, index) => available[index]
         ? [tool === "xcodebuild" ? "xcode" : tool === "xcrun" ? "simctl" : tool] : []),

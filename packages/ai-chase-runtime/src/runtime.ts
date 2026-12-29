@@ -152,6 +152,7 @@ function turnFailedEvent(messageId: string, error: string, meta?: {
 
 interface SendingTurn {
   messageId: string;
+  lifetime?: AbortController;
   startedAtMs: number;
   usageRecording?: Promise<boolean>;
   usageSettled?: boolean;
@@ -327,6 +328,13 @@ export class ChaseRuntime {
     return settled.flatMap(res => res.status === "fulfilled" ? res.value : []);
   }
   sessionQuotaScope(id: string) { return this.sessions.get(id)?.quotaScope; }
+  memberTurnSignal(workspaceId: string, memberId: string, recordId: string, owner: string): AbortSignal | undefined {
+    for (const { sending, usageAttribution: seat, owner: sessionOwner } of this.sessions.values()) {
+      if (owner === sessionOwner && seat?.recordId === recordId && seat.workspaceId === workspaceId && seat.memberId === memberId &&
+          sending?.dispatched && !sending.finished && !sending.cancelled)
+        return (sending.lifetime ??= new AbortController()).signal;
+    }
+  }
   sessionRecordId(id: string, owner?: string) {
     const entry = this.sessions.get(id);
     return entry && (owner === undefined || entry.owner === owner) ? entry.recordId : undefined;
@@ -622,6 +630,7 @@ export class ChaseRuntime {
         if (entry?.session !== s) return;
         if (event.type === "session-closed") {
           const activeTurn = entry.sending;
+          activeTurn?.lifetime?.abort();
           activeTurn?.desktopStall?.clear();
           entry.closedEvent = event;
           if (entry.closing) return;
@@ -1029,6 +1038,7 @@ export class ChaseRuntime {
       if (!refused) this.settleTurnUsage(entry, turn);
       throw error;
     } finally {
+      turn.lifetime?.abort();
       if (turn.usageRecording) await turn.usageRecording;
       if (entry.binding && entry.bindNative) await entry.binding.done.catch(() => undefined);
       if (entry.sending === turn) entry.sending = undefined;
