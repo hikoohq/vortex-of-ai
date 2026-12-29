@@ -178,9 +178,7 @@ export function formatHotUpdatePhaseCopy(item: PluginHotUpdateItemStatus): strin
 export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null): PluginHotUpdateChromeModel | null {
   if (!state) return null;
   const items = Array.isArray(state.items) ? state.items : [];
-  const applying = items.filter(
-    (item) => item.phase === "applying" && (item as { silentAutoApply?: boolean }).silentAutoApply !== true,
-  );
+  const applying = items.filter((item) => item.phase === "applying" && item.silentAutoApply !== true);
   if (applying.length > 0) {
     return { phase: "applying", count: applying.length, summary: summarizeHotUpdateItems(applying) };
   }

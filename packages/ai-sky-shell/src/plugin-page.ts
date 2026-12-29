@@ -19,6 +19,7 @@ export interface SkyThrone {
   stagePluginHotUpdate?: ThroneClient["stagePluginHotUpdate"];
   discardStagedPluginHotUpdate?: ThroneClient["discardStagedPluginHotUpdate"];
   checkPluginSwitchAdmission?: ThroneClient["checkPluginSwitchAdmission"];
+  updatePluginHotUpdateUiActivity?: ThroneClient["updatePluginHotUpdateUiActivity"];
   commitPluginHotUpdate?: ThroneClient["commitPluginHotUpdate"];
   applyWithdrawnPluginRollback?: ThroneClient["applyWithdrawnPluginRollback"];
   reportPluginUiHealth?: ThroneClient["reportPluginUiHealth"];

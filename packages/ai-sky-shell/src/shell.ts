@@ -493,6 +493,8 @@ export async function launchSkyShell(
   let standaloneModalOpen = false;
   let standaloneBlockingModalOpen = false;
   let standalonePendingReload: PluginPage | undefined;
+  let standaloneReloadSeq = 0;
+  let standalonePendingHealth: { pluginId: string; mountKey: string; viewId: string } | undefined;
   let marketMutationRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
   const sendMainEvent = (topic: string, payload: unknown) => {
@@ -581,15 +583,13 @@ export async function launchSkyShell(
       const healthState = event.reason === "mounting" || event.reason === "loaded" || event.reason === "cancelled"
         ? event.reason
         : "failed";
-      const report = {
+      void options.throne.reportPluginUiHealth({
         pluginId: event.pluginId,
         mountKey: event.mountKey,
         healthy: event.healthy,
-        reason: event.reason,
         state: healthState,
         viewId: event.id,
-      };
-      void (options.throne.reportPluginUiHealth as (payload: typeof report) => Promise<unknown>)(report).catch(() => {});
+      }).catch(() => {});
     },
     onActiveModalChange: () => {
       preview?.refresh();
@@ -754,6 +754,18 @@ export async function launchSkyShell(
     }, 120);
     marketMutationRefreshTimer.unref?.();
   };
+  const flushStandalonePendingHealthCancelled = () => {
+    const pending = standalonePendingHealth;
+    if (!pending) return;
+    standalonePendingHealth = undefined;
+    void options.throne?.reportPluginUiHealth?.({
+      pluginId: pending.pluginId,
+      mountKey: pending.mountKey,
+      healthy: true,
+      state: "cancelled",
+      viewId: pending.viewId,
+    }).catch(() => {});
+  };
   const reloadStandaloneToPage = (nextPage: PluginPage) => {
     if (!standalone || !pluginId || mainWindow.isDestroyed()) return;
     const nextUrl = new URL(nextPage.url);
@@ -763,26 +775,39 @@ export async function launchSkyShell(
       return;
     }
     standalonePendingReload = undefined;
+    flushStandalonePendingHealthCancelled();
+    const seq = ++standaloneReloadSeq;
     currentDocumentUrl = nextUrl;
     updateWindowIpcDocumentUrl(ipcMain, mainWindow.webContents.id, currentDocumentUrl);
     pages.set(mainWindow.webContents.id, { version: nextPage.version, mountKey: nextPage.mountKey, documentId: randomUUID() });
     const standaloneViewId = `standalone-${mainWindow.webContents.id}`;
-    const reportHealth = (healthy: boolean, state: "mounting" | "loaded" | "failed") => {
-      if (!options.throne?.reportPluginUiHealth) return;
-      const payload = {
+    const reportHealth = (healthy: boolean, state: "mounting" | "loaded" | "failed" | "cancelled") => {
+      void options.throne?.reportPluginUiHealth?.({
         pluginId: nextPage.id,
         mountKey: nextPage.mountKey,
         healthy,
-        reason: state === "loaded" ? "loaded" : state === "mounting" ? "mounting" : "load-failed",
         state,
         viewId: standaloneViewId,
-      };
-      void (options.throne.reportPluginUiHealth as (arg: typeof payload) => Promise<unknown>)(payload).catch(() => {});
+      }).catch(() => {});
     };
+    standalonePendingHealth = { pluginId: nextPage.id, mountKey: nextPage.mountKey, viewId: standaloneViewId };
     reportHealth(true, "mounting");
     void mainWindow.loadURL(nextUrl.href).then(
-      () => { if (!mainWindow.isDestroyed()) reportHealth(true, "loaded"); },
-      () => { if (!mainWindow.isDestroyed()) reportHealth(false, "failed"); },
+      () => {
+        if (seq !== standaloneReloadSeq) return;
+        standalonePendingHealth = undefined;
+        if (mainWindow.isDestroyed()) reportHealth(true, "cancelled");
+        else reportHealth(true, "loaded");
+      },
+      (error: unknown) => {
+        if (seq !== standaloneReloadSeq) return;
+        standalonePendingHealth = undefined;
+        const err = error as { code?: unknown; errno?: unknown; message?: unknown } | undefined;
+        const aborted = err?.code === "ERR_ABORTED" || err?.errno === -3 ||
+          (typeof err?.message === "string" && /ERR_ABORTED|\(-3\)/.test(err.message));
+        if (mainWindow.isDestroyed() || aborted) reportHealth(true, "cancelled");
+        else reportHealth(false, "failed");
+      },
     );
   };
   if (!standalone) {
@@ -826,6 +851,7 @@ export async function launchSkyShell(
       options.throne.stagePluginHotUpdate &&
       options.throne.discardStagedPluginHotUpdate &&
       options.throne.checkPluginSwitchAdmission &&
+      options.throne.updatePluginHotUpdateUiActivity &&
       options.throne.commitPluginHotUpdate &&
       options.throne.applyWithdrawnPluginRollback &&
       options.throne.getPluginHotUpdateDaemonState
@@ -836,6 +862,7 @@ export async function launchSkyShell(
         | "stagePluginHotUpdate"
         | "discardStagedPluginHotUpdate"
         | "checkPluginSwitchAdmission"
+        | "updatePluginHotUpdateUiActivity"
         | "commitPluginHotUpdate"
         | "applyWithdrawnPluginRollback"
         | "getPluginHotUpdateDaemonState"
@@ -2309,6 +2336,8 @@ export async function launchSkyShell(
       marketMutationRefreshTimer = undefined;
     }
     if (standalone && pluginId) {
+      standaloneReloadSeq += 1;
+      flushStandalonePendingHealthCancelled();
       options.reportStandaloneUiActivity?.(mainWindow.webContents.id, null);
     }
     unsubscribeExtraActivity?.();
