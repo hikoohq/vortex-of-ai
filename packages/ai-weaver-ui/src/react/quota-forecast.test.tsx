@@ -16,6 +16,7 @@ import {
   type UiPreferences,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
+import { FakeElement, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, QUOTA_FORECAST_MESSAGES } from "../index.js";
 import {
   createQuotaOverlayTracker,
@@ -491,245 +492,121 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
   });
 
   it("supports hover pause + full multi-period hover card and click config popover interactions with zero forbidden copy", async () => {
-    class SimpleNode {
-      nodeType: number;
-      nodeName: string;
-      ownerDocument: SimpleDoc | null;
-      parentNode: SimpleNode | null = null;
-      childNodes: SimpleNode[] = [];
-      private _text = "";
-      constructor(t: number, n: string, d: SimpleDoc | null, text = "") {
-        this.nodeType = t;
-        this.nodeName = n;
-        this.ownerDocument = d;
-        this._text = text;
-      }
-      get firstChild(): SimpleNode | null { return this.childNodes[0] ?? null; }
-      get lastChild(): SimpleNode | null { return this.childNodes.at(-1) ?? null; }
-      get nextSibling(): SimpleNode | null {
-        if (!this.parentNode) return null;
-        const i = this.parentNode.childNodes.indexOf(this);
-        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-      }
-      get nodeValue(): string { return this._text; }
-      set nodeValue(v: string) { this._text = String(v ?? ""); }
-      get textContent(): string {
-        return this.nodeType === 3 || this.nodeType === 8 ? this._text : this.childNodes.map((c) => c.textContent).join("");
-      }
-      set textContent(v: string) {
-        if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(v ?? ""); return; }
-        this.childNodes = v ? [new SimpleNode(3, "#text", this.ownerDocument, String(v))] : [];
-        if (this.childNodes[0]) this.childNodes[0].parentNode = this;
-      }
-      appendChild(c: SimpleNode): SimpleNode {
-        if (c.parentNode) c.parentNode.removeChild(c);
-        c.parentNode = this;
-        this.childNodes.push(c);
-        return c;
-      }
-      insertBefore(c: SimpleNode, ref: SimpleNode | null): SimpleNode {
-        if (c.parentNode) c.parentNode.removeChild(c);
-        c.parentNode = this;
-        const idx = ref ? this.childNodes.indexOf(ref) : -1;
-        if (idx < 0) this.childNodes.push(c);
-        else this.childNodes.splice(idx, 0, c);
-        return c;
-      }
-      removeChild(c: SimpleNode): SimpleNode {
-        const i = this.childNodes.indexOf(c);
-        if (i >= 0) this.childNodes.splice(i, 1);
-        c.parentNode = null;
-        return c;
-      }
-      contains(other: SimpleNode | null): boolean {
-        let cur = other;
-        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
-        return false;
-      }
-    }
-    class SimpleEl extends SimpleNode {
-      tagName: string;
-      attributes = new Map<string, string>();
-      listeners = new Map<string, Set<(e: unknown) => void>>();
-      style: Record<string, string> = {};
-      dataset: Record<string, string> = {};
-      checked = false;
-      constructor(tag: string, doc: SimpleDoc) { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
-      get className(): string { return this.attributes.get("class") ?? ""; }
-      set className(v: string) { this.attributes.set("class", v); }
-      get id(): string { return this.attributes.get("id") ?? ""; }
-      set id(v: string) { this.attributes.set("id", v); }
-      setAttribute(k: string, v: string): void { this.attributes.set(k, String(v)); }
-      removeAttribute(k: string): void { this.attributes.delete(k); }
-      getAttribute(k: string): string | null { return this.attributes.get(k) ?? null; }
-      hasAttribute(k: string): boolean { return this.attributes.has(k); }
-      focus(): void {}
-      get clientWidth(): number { return 1280; }
-      get clientHeight(): number { return 800; }
-      closest(): SimpleEl | null { return null; }
-      querySelectorAll(): SimpleEl[] { return []; }
-      querySelector(): SimpleEl | null { return null; }
-      getBoundingClientRect() { return { left: 700, top: 12, right: 920, bottom: 40, width: 220, height: 28 }; }
-      addEventListener(t: string, fn: (e: unknown) => void): void {
-        const s = this.listeners.get(t) ?? new Set();
-        s.add(fn);
-        this.listeners.set(t, s);
-      }
-      removeEventListener(t: string, fn: (e: unknown) => void): void { this.listeners.get(t)?.delete(fn); }
-      dispatchEvent(ev: Record<string, unknown>): boolean {
-        const type = String(ev.type ?? "");
-        const payload = { bubbles: true, cancelable: true, defaultPrevented: false, preventDefault() {}, stopPropagation() {}, ...ev, target: ev.target ?? this, currentTarget: this };
-        for (const fn of this.listeners.get(type) ?? []) fn(payload);
-        if (payload.bubbles && this.parentNode instanceof SimpleEl) this.parentNode.dispatchEvent(payload);
-        return !payload.defaultPrevented;
-      }
-      findAll(pred: (el: SimpleEl) => boolean, out: SimpleEl[] = []): SimpleEl[] {
-        if (pred(this)) out.push(this);
-        for (const c of this.childNodes) if (c instanceof SimpleEl) c.findAll(pred, out);
-        return out;
-      }
-    }
-    class SimpleDoc extends SimpleNode {
-      documentElement: SimpleEl;
-      body: SimpleEl;
-      activeElement: SimpleEl | null = null;
-      defaultView: unknown = null;
-      constructor() {
-        super(9, "#document", null);
-        this.documentElement = new SimpleEl("html", this);
-        this.body = new SimpleEl("body", this);
-        this.documentElement.appendChild(this.body);
-        this.appendChild(this.documentElement);
-      }
-      createElement(tag: string) { return new SimpleEl(tag, this); }
-      createElementNS(_ns: string, tag: string) { return new SimpleEl(tag, this); }
-      createTextNode(text: string) { return new SimpleNode(3, "#text", this, text); }
-      createComment(text: string) { return new SimpleNode(8, "#comment", this, text); }
-      addEventListener() {}
-      removeEventListener() {}
-      querySelectorAll() { return []; }
-    }
-
-    const doc = new SimpleDoc();
-    const container = doc.createElement("div");
-    doc.body.appendChild(container);
-    class SimpleIFrame extends SimpleEl {}
-    const win = {
-      document: doc,
-      innerWidth: 1280,
-      innerHeight: 800,
-      HTMLIFrameElement: SimpleIFrame,
-      getComputedStyle: () => ({ overflowX: "visible", overflowY: "visible" }),
-      addEventListener() {},
-      removeEventListener() {},
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
-    };
-    doc.defaultView = win;
-
-    const prevGlobals = {
-      document: globalThis.document,
-      window: globalThis.window,
-      Element: globalThis.Element,
-      HTMLElement: globalThis.HTMLElement,
-      HTMLIFrameElement: globalThis.HTMLIFrameElement,
-      Node: globalThis.Node,
-      IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
-    };
-    Object.assign(globalThis, {
-      document: doc,
-      window: win,
-      Element: SimpleEl,
-      HTMLElement: SimpleEl,
-      HTMLIFrameElement: SimpleIFrame,
-      Node: SimpleNode,
-      IS_REACT_ACT_ENVIRONMENT: true,
-    });
-
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
-    const items = buildQuotaForecastItems({
-      snapshots: [
-        makeLinearSnapshot(),
-        {
-          scope: "gateway",
-          scopeId: "gw-caelus",
-          state: "ok",
-          source: "adapter-query",
-          checkedAt: new Date(NOW).toISOString(),
-          windows: [{ key: "7d", windowMinutes: 10_080, usedPercent: 1, resetsAt: new Date(NOW + 6 * 24 * HOUR).toISOString() }],
-          sampleHistory: {
-            "7d": { kind: "percent", points: [{ t: NOW - HOUR, v: 0.7 }, { t: NOW, v: 1 }] },
-          },
-        },
-      ],
-      harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
-      gateways: [{ id: "gw-caelus", name: "OpenCode Go (caelusecho)", entryKind: "provider" }],
-      lookback: "2h",
-      windowPolicy: "auto",
-      nowMs: NOW,
-    });
-
-    const patches: Partial<UiPreferences>[] = [];
-    const root = createRoot(container as unknown as Element);
     try {
-      await act(async () => {
-        root.render(
-          createElement(QuotaForecastCapsule, {
-            items,
-            lookback: "2h",
-            windowPolicy: "auto",
-            capsuleVisible: true,
-            onUpdatePreferences: (patch) => { patches.push(patch); },
-          }),
-        );
+      await withFakeDom(async ({ doc, window: win, container }) => {
+        const patchEl = (el: FakeElement): FakeElement => {
+          el.clientHeight = 800;
+          el.getBoundingClientRect = () => ({ left: 700, top: 12, right: 920, bottom: 40, width: 220, height: 28 });
+          el.dispatchEvent = <E extends { type: string }>(ev: E): boolean => {
+            const payload = {
+              bubbles: true,
+              cancelable: true,
+              defaultPrevented: false,
+              preventDefault() { this.defaultPrevented = true; },
+              stopPropagation() {},
+              ...ev,
+              target: (ev as Record<string, unknown>).target ?? el,
+              currentTarget: el,
+            };
+            for (const fn of el.listeners.get(payload.type) ?? []) fn(payload);
+            if (payload.bubbles && el.parentNode instanceof FakeElement) el.parentNode.dispatchEvent(payload);
+            return !payload.defaultPrevented;
+          };
+          return el;
+        };
+        const origCreate = doc.createElement.bind(doc);
+        const origCreateNS = doc.createElementNS.bind(doc);
+        doc.createElement = (tag: string) => patchEl(origCreate(tag));
+        doc.createElementNS = (ns: string, tag: string) => patchEl(origCreateNS(ns, tag));
+        patchEl(doc.documentElement);
+        patchEl(doc.body);
+        patchEl(container);
+        win.getComputedStyle = () => ({ overflowX: "visible", overflowY: "visible" });
+
+        const items = buildQuotaForecastItems({
+          snapshots: [
+            makeLinearSnapshot(),
+            {
+              scope: "gateway",
+              scopeId: "gw-caelus",
+              state: "ok",
+              source: "adapter-query",
+              checkedAt: new Date(NOW).toISOString(),
+              windows: [{ key: "7d", windowMinutes: 10_080, usedPercent: 1, resetsAt: new Date(NOW + 6 * 24 * HOUR).toISOString() }],
+              sampleHistory: {
+                "7d": { kind: "percent", points: [{ t: NOW - HOUR, v: 0.7 }, { t: NOW, v: 1 }] },
+              },
+            },
+          ],
+          harnesses: [{ id: "codex-native", targetId: "codex", label: "Codex" }],
+          gateways: [{ id: "gw-caelus", name: "OpenCode Go (caelusecho)", entryKind: "provider" }],
+          lookback: "2h",
+          windowPolicy: "auto",
+          nowMs: NOW,
+        });
+
+        const patches: Partial<UiPreferences>[] = [];
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(QuotaForecastCapsule, {
+                items,
+                lookback: "2h",
+                windowPolicy: "auto",
+                capsuleVisible: true,
+                onUpdatePreferences: (patch) => { patches.push(patch); },
+              }),
+            );
+          });
+
+          const btn = doc.body.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0]!;
+          assert.ok(btn);
+
+          // Hover pauses carousel & opens hover card with all items and multi-period breakdown
+          await act(async () => {
+            btn.dispatchEvent({ type: "pointerover", pointerType: "mouse" } as { type: string });
+            await new Promise((r) => setTimeout(r, 120));
+          });
+          assert.equal(btn.getAttribute("data-paused"), "true");
+          const hoverCard = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover"))[0];
+          assert.ok(hoverCard, "hovering capsule must open Portal hover card");
+          assert.match(hoverCard.textContent, /Codex/);
+          assert.match(hoverCard.textContent, /OpenCode Go \(caelusecho\)/);
+          assert.match(hoverCard.textContent, /8\.2D/);
+          assert.match(hoverCard.textContent, /14D/);
+          assert.doesNotMatch(hoverCard.textContent, FORBIDDEN_COPY_RE, "hover card must contain 0 forbidden words");
+
+          // Click opens config popover and closes hover card
+          await act(async () => {
+            btn.dispatchEvent({ type: "click" });
+          });
+          assert.equal(doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover")).length, 0);
+          const config = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-config"))[0];
+          assert.ok(config, "clicking capsule must open config popover");
+          assert.doesNotMatch(config.textContent, FORBIDDEN_COPY_RE, "config popover must contain 0 forbidden words");
+
+          // Pinning an item emits quotaForecastPinnedItemId; auto-rotate clears it with ""
+          const pinBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-pin-item")[0]!;
+          await act(async () => { pinBtn.dispatchEvent({ type: "click" }); });
+          assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, items[0]!.id);
+
+          const autoBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-auto-rotate")[0]!;
+          await act(async () => { autoBtn.dispatchEvent({ type: "click" }); });
+          assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, "");
+
+          // Policy button emits quotaForecastWindowPolicy
+          const policy5h = config.findAll((el) => el.getAttribute("data-policy-option") === "5h")[0]!;
+          await act(async () => { policy5h.dispatchEvent({ type: "click" }); });
+          assert.equal(patches.at(-1)?.quotaForecastWindowPolicy, "5h");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
       });
-
-      const btn = doc.body.findAll((el) => el.getAttribute("id") === "btn-sky-quota-forecast")[0]!;
-      assert.ok(btn);
-
-      // Hover pauses carousel & opens hover card with all items and multi-period breakdown
-      await act(async () => {
-        btn.dispatchEvent({ type: "pointerover", pointerType: "mouse" });
-        await new Promise((r) => setTimeout(r, 120));
-      });
-      assert.equal(btn.getAttribute("data-paused"), "true");
-      const hoverCard = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover"))[0];
-      assert.ok(hoverCard, "hovering capsule must open Portal hover card");
-      assert.match(hoverCard.textContent, /Codex/);
-      assert.match(hoverCard.textContent, /OpenCode Go \(caelusecho\)/);
-      assert.match(hoverCard.textContent, /8\.2D/);
-      assert.match(hoverCard.textContent, /14D/);
-      assert.doesNotMatch(hoverCard.textContent, FORBIDDEN_COPY_RE, "hover card must contain 0 forbidden words");
-
-      // Click opens config popover and closes hover card
-      await act(async () => {
-        btn.dispatchEvent({ type: "click" });
-      });
-      assert.equal(doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-hover")).length, 0);
-      const config = doc.body.findAll((el) => el.hasAttribute("data-quota-forecast-config"))[0];
-      assert.ok(config, "clicking capsule must open config popover");
-      assert.doesNotMatch(config.textContent, FORBIDDEN_COPY_RE, "config popover must contain 0 forbidden words");
-
-      // Pinning an item emits quotaForecastPinnedItemId; auto-rotate clears it with ""
-      const pinBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-pin-item")[0]!;
-      await act(async () => { pinBtn.dispatchEvent({ type: "click" }); });
-      assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, items[0]!.id);
-
-      const autoBtn = config.findAll((el) => el.getAttribute("data-action") === "qf-auto-rotate")[0]!;
-      await act(async () => { autoBtn.dispatchEvent({ type: "click" }); });
-      assert.equal(patches.at(-1)?.quotaForecastPinnedItemId, "");
-
-      // Policy button emits quotaForecastWindowPolicy
-      const policy5h = config.findAll((el) => el.getAttribute("data-policy-option") === "5h")[0]!;
-      await act(async () => { policy5h.dispatchEvent({ type: "click" }); });
-      assert.equal(patches.at(-1)?.quotaForecastWindowPolicy, "5h");
     } finally {
-      await act(async () => { root.unmount(); });
       i18n.set(prevLocale);
-      Object.assign(globalThis, prevGlobals);
     }
   });
 

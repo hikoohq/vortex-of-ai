@@ -15,7 +15,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
-import { FakeElement, flushMicrotasks, withFakeDom } from "./test/feedback-ui-fixture.js";
+import { FakeElement, flushMicrotasks, getReactProps as sharedGetReactProps, withFakeDom } from "./test/feedback-ui-fixture.js";
 
 type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
 
@@ -87,13 +87,10 @@ function loadModule(): Promise<LoadedGuideModule> {
   })());
 }
 
-function getReactProps(el: FakeElement): Record<string, unknown> {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? (((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {}) : {};
-}
+const getReactProps = (el: FakeElement): Record<string, unknown> => sharedGetReactProps(el) ?? {};
 
 function clickReactElement(el: FakeElement): void {
-  const onClick = getReactProps(el).onClick as ((ev?: unknown) => void) | undefined;
+  const onClick = getReactProps(el)?.onClick as ((ev?: unknown) => void) | undefined;
   assert.ok(onClick, `Expected React onClick handler on ${el.tagName} (${el.className})`);
   onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
 }
@@ -105,29 +102,12 @@ function installMinimalShellDom(
   assert.ok(document);
   const g = globalThis as Record<string, unknown>;
   const prevCss = g.CSS;
-  const prevMutationObserver = g.MutationObserver;
-  const win = g.window as Record<string, unknown>;
-  const prevLocalStorage = win.localStorage;
-  const storage = new Map<string, string>();
-  win.localStorage = {
-    getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-    setItem: (k: string, v: string) => { storage.set(k, String(v)); },
-    removeItem: (k: string) => { storage.delete(k); },
-  };
   g.CSS = { escape: (val: string) => val, supports: () => false };
-  g.MutationObserver = class FakeMutationObserver {
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  };
 
   const patchEl = (el: FakeElement) => {
     const anyEl = el as unknown as Record<string, unknown>;
     if (typeof anyEl.append !== "function") {
       anyEl.append = (...nodes: FakeElement[]) => { for (const n of nodes) el.appendChild(n); };
-    }
-    if (typeof anyEl.remove !== "function") {
-      anyEl.remove = () => { if (el.parentNode) el.parentNode.removeChild(el); };
     }
   };
   const origCreate = document.createElement.bind(document);
@@ -233,8 +213,6 @@ function installMinimalShellDom(
   return {
     cleanup: () => {
       g.CSS = prevCss;
-      g.MutationObserver = prevMutationObserver;
-      win.localStorage = prevLocalStorage;
     },
   };
 }

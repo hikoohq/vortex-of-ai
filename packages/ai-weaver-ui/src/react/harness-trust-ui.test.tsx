@@ -4,6 +4,12 @@ import { act, useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import {
+  FakeElement,
+  getReactProps as reactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
@@ -34,186 +40,15 @@ const DEFAULT_PREFS: UiPreferences = {
   sound: false,
 };
 
-class MiniNode {
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-  constructor(
-    public nodeType: number,
-    public nodeName: string,
-    public ownerDocument: MiniDocument | null,
-    private _text = "",
-  ) {}
-  get firstChild() { return this.childNodes[0] ?? null; }
-  get nodeValue() { return this._text; }
-  set nodeValue(v: string) { this._text = String(v ?? ""); }
-  get textContent(): string {
-    return this.nodeType === 3 || this.nodeType === 8 ? this._text : this.childNodes.map((c) => c.textContent).join("");
-  }
-  set textContent(v: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(v ?? ""); return; }
-    for (const c of this.childNodes) c.parentNode = null;
-    this.childNodes = [];
-    if (v) this.appendChild(new MiniNode(3, "#text", this.ownerDocument, String(v)));
-  }
-  appendChild<T extends MiniNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
-    if (!before) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(before);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends MiniNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class MiniElement extends MiniNode {
-  tagName: string;
-  attributes = new Map<string, string>();
-  style: Record<string, unknown> = {
-    setProperty: (k: string, v: string) => { this.style[k] = v; },
-    removeProperty: (k: string) => { delete this.style[k]; },
-  };
-  value = "";
-  checked = false;
-  disabled = false;
-  dataset: Record<string, string> = {};
-
-  constructor(tag: string, doc: MiniDocument, public namespaceURI = "http://www.w3.org/1999/xhtml") {
-    super(1, tag.toUpperCase(), doc);
-    this.tagName = tag.toUpperCase();
-  }
-  get className() { return this.attributes.get("class") ?? ""; }
-  set className(v: string) { this.attributes.set("class", v); }
-  get id() { return this.attributes.get("id") ?? ""; }
-  set id(v: string) { this.attributes.set("id", v); }
-  setAttribute(name: string, val: string) {
-    this.attributes.set(name, String(val));
-    if (name === "value") this.value = String(val);
-    if (name === "disabled") this.disabled = true;
-  }
-  removeAttribute(name: string) {
-    this.attributes.delete(name);
-    if (name === "disabled") this.disabled = false;
-  }
-  getAttribute(name: string) { return this.attributes.get(name) ?? null; }
-  addEventListener() {}
-  removeEventListener() {}
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return { top: 0, left: 0, bottom: 32, right: 240, width: 240, height: 32 }; }
-  focus() {}
-  contains(node: MiniNode | null): boolean {
-    let cur = node;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  findAll(pred: (el: MiniElement) => boolean): MiniElement[] {
-    const out: MiniElement[] = [];
-    const walk = (n: MiniNode) => {
-      if (n instanceof MiniElement && pred(n)) out.push(n);
-      for (const c of n.childNodes) walk(c);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class MiniDocument extends MiniNode {
-  documentElement: MiniElement;
-  body: MiniElement;
-  defaultView: Record<string, unknown> | null = null;
-  constructor() {
-    super(9, "#document", null);
-    this.ownerDocument = this;
-    this.documentElement = new MiniElement("html", this);
-    this.body = new MiniElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createElement(tag: string) { return new MiniElement(tag, this); }
-  createElementNS(ns: string, tag: string) { return new MiniElement(tag, this, ns); }
-  createTextNode(text: string) { return new MiniNode(3, "#text", this, String(text)); }
-  createComment(text: string) { return new MiniNode(8, "#comment", this, String(text)); }
-  addEventListener() {}
-  removeEventListener() {}
-}
-
-function reactProps(el: MiniElement): Record<string, unknown> | undefined {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : undefined;
-}
-
-async function withFakeDom<T>(fn: (env: { document: MiniDocument; container: MiniElement }) => Promise<T>): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window",
-    "document",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "HTMLIFrameElement",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-    "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) if (key in g) saved.set(key, g[key]);
-
-  class MiniIFrame extends MiniElement {}
-  const document = new MiniDocument();
-  const raf = (cb: () => void) => { cb(); return 1; };
-  const caf = () => {};
-  const fakeWindow = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    Node: MiniNode,
-    Element: MiniElement,
-    HTMLElement: MiniElement,
-    HTMLIFrameElement: MiniIFrame,
-    requestAnimationFrame: raf,
-    cancelAnimationFrame: caf,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  };
-  document.defaultView = fakeWindow;
-  Object.assign(g, {
-    window: fakeWindow,
-    document,
-    Node: MiniNode,
-    Element: MiniElement,
-    HTMLElement: MiniElement,
-    HTMLIFrameElement: MiniIFrame,
-    requestAnimationFrame: raf,
-    cancelAnimationFrame: caf,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  });
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
+  return withSharedFakeDom(async ({ document, window, container }) => {
+    const raf = (cb: (time: number) => void) => { cb(Date.now()); return 1 as unknown as ReturnType<typeof setTimeout>; };
+    window.requestAnimationFrame = raf;
+    window.cancelAnimationFrame = () => {};
+    (globalThis as Record<string, unknown>).requestAnimationFrame = raf;
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
     return await fn({ document, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
+  });
 }
 
 function createMockBridge(handler: (method: string, params?: Record<string, unknown>) => Promise<unknown>) {

@@ -10,6 +10,7 @@ import {
   type InlineToolSkillDetail,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
+import { getReactProps as rProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
@@ -491,175 +492,21 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     const prevLocale = i18n.get();
     t.after(() => i18n.set(prevLocale));
 
-    class MiniNode {
-      parentNode: MiniNode | null = null;
-      childNodes: MiniNode[] = [];
-      constructor(public nodeType: number, public nodeName: string, public ownerDocument: MiniDocument | null, private _t = "") {}
-      get firstChild() { return this.childNodes[0] ?? null; }
-      get nodeValue() { return this._t; }
-      set nodeValue(v: string) { this._t = String(v ?? ""); }
-      get textContent(): string {
-        return this.nodeType === 3 || this.nodeType === 8 ? this._t : this.childNodes.map((c) => c.textContent).join("");
-      }
-      set textContent(v: string) {
-        if (this.nodeType === 3 || this.nodeType === 8) { this._t = String(v ?? ""); return; }
-        for (const c of this.childNodes) c.parentNode = null;
-        this.childNodes = [];
-        if (v) this.appendChild(new MiniNode(3, "#text", this.ownerDocument, String(v)));
-      }
-      appendChild<T extends MiniNode>(c: T): T { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.childNodes.push(c); return c; }
-      insertBefore<T extends MiniNode>(c: T, b: MiniNode | null): T {
-        if (!b) return this.appendChild(c);
-        if (c.parentNode) c.parentNode.removeChild(c);
-        const i = this.childNodes.indexOf(b);
-        c.parentNode = this;
-        if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c);
-        return c;
-      }
-      removeChild<T extends MiniNode>(c: T): T { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; return c; }
-      contains(node: MiniNode | null): boolean {
-        let cur = node;
-        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
-        return false;
-      }
-    }
-    class MiniElement extends MiniNode {
-      tagName: string;
-      attrs = new Map<string, string>();
-      dataset: Record<string, string> = {};
-      style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
-      value = "";
-      type = "";
-      disabled = false;
-      tabIndex = 0;
-      constructor(tag: string, doc: MiniDocument, public namespaceURI = "http://www.w3.org/1999/xhtml") {
-        super(1, tag.toUpperCase(), doc);
-        this.tagName = tag.toUpperCase();
-      }
-      get className() { return this.attrs.get("class") ?? ""; }
-      set className(v: string) { this.attrs.set("class", v); }
-      get classList() {
-        const self = this;
-        const list = () => self.className.split(/\s+/).filter(Boolean);
-        return {
-          contains: (c: string) => list().includes(c),
-          add: (...cs: string[]) => {
-            const set = new Set(list());
-            for (const c of cs) set.add(c);
-            self.className = [...set].join(" ");
-          },
-          remove: (...cs: string[]) => {
-            const set = new Set(list());
-            for (const c of cs) set.delete(c);
-            self.className = [...set].join(" ");
-          },
-        };
-      }
-      get id() { return this.attrs.get("id") ?? ""; }
-      set id(v: string) { this.attrs.set("id", v); }
-      get children() { return this.childNodes.filter((n): n is MiniElement => n instanceof MiniElement); }
-      get isConnected() {
-        let cur: MiniNode | null = this;
-        while (cur) { if (cur === this.ownerDocument) return true; cur = cur.parentNode; }
-        return false;
-      }
-      setAttribute(k: string, v: string) {
-        this.attrs.set(k, String(v));
-        if (k === "value") this.value = String(v);
-        if (k === "type") this.type = String(v);
-        if (k === "disabled") this.disabled = true;
-      }
-      removeAttribute(k: string) {
-        this.attrs.delete(k);
-        if (k === "type") this.type = "";
-        if (k === "disabled") this.disabled = false;
-      }
-      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-      hasAttribute(k: string) { return this.attrs.has(k); }
-      addEventListener() {}
-      removeEventListener() {}
-      querySelector() { return null; }
-      querySelectorAll() { return []; }
-      closest() { return null; }
-      getBoundingClientRect() { return { top: 0, left: 0, bottom: 32, right: 240, width: 240, height: 32 }; }
-      focus() {}
-      findAll(p: (el: MiniElement) => boolean): MiniElement[] {
-        const out: MiniElement[] = [];
-        const walk = (n: MiniNode) => { if (n instanceof MiniElement && p(n)) out.push(n); for (const c of n.childNodes) walk(c); };
-        walk(this);
-        return out;
-      }
-    }
-    class MiniDocument extends MiniNode {
-      documentElement: MiniElement;
-      body: MiniElement;
-      activeElement: MiniElement | null = null;
-      defaultView: Record<string, unknown> | null = null;
-      constructor() {
-        super(9, "#document", null);
-        this.ownerDocument = this;
-        this.documentElement = new MiniElement("html", this);
-        this.body = new MiniElement("body", this);
-        this.documentElement.appendChild(this.body);
-        this.appendChild(this.documentElement);
-      }
-      createElement(tag: string) { return new MiniElement(tag, this); }
-      createElementNS(ns: string, tag: string) { return new MiniElement(tag, this, ns); }
-      createTextNode(text: string) { return new MiniNode(3, "#text", this, text); }
-      createComment(text: string) { return new MiniNode(8, "#comment", this, text); }
-      getElementById(id: string) { return this.body.findAll((el) => el.id === id)[0] ?? null; }
-      querySelector() { return null; }
-      querySelectorAll() { return []; }
-      addEventListener() {}
-      removeEventListener() {}
-    }
+    await withFakeDom(async ({ doc, window: win }) => {
+      const syncRaf = (cb: (time: number) => void) => { cb(Date.now()); return 1 as unknown as ReturnType<typeof setTimeout>; };
+      win.requestAnimationFrame = syncRaf;
+      win.cancelAnimationFrame = () => {};
+      (globalThis as Record<string, unknown>).requestAnimationFrame = syncRaf;
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+      win.getComputedStyle = () => ({ maxWidth: "", getPropertyValue: () => "" });
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+          await new Promise<void>((r) => setTimeout(r, 0));
+        });
+      };
 
-    const g = globalThis as Record<string, unknown>;
-    const domKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
-    const saved = new Map<string, unknown>();
-    for (const k of domKeys) if (k in g) saved.set(k, g[k]);
-
-    const doc = new MiniDocument();
-    const win = {
-      document: doc,
-      Node: MiniNode,
-      Element: MiniElement,
-      HTMLElement: MiniElement,
-      HTMLIFrameElement: MiniElement,
-      SVGElement: MiniElement,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
-      cancelAnimationFrame: () => {},
-      getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
-      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis),
-    };
-    doc.defaultView = win;
-    Object.assign(g, {
-      window: win,
-      document: doc,
-      Node: MiniNode,
-      Element: MiniElement,
-      HTMLElement: MiniElement,
-      HTMLIFrameElement: MiniElement,
-      SVGElement: MiniElement,
-      IS_REACT_ACT_ENVIRONMENT: true,
-    });
-    const rProps = (el: MiniElement) => {
-      const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-      return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
-    };
-    const flush = async () => {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-        await new Promise<void>((r) => setTimeout(r, 0));
-      });
-    };
-
-    try {
       for (const locale of ["zh-CN", "en"] as const) {
         i18n.set(locale);
         let saveCalls = 0;
@@ -768,12 +615,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
           if (host.parentNode) host.parentNode.removeChild(host);
         }
       }
-    } finally {
-      for (const k of domKeys) {
-        if (saved.has(k)) g[k] = saved.get(k);
-        else delete g[k];
-      }
-    }
+    });
   });
 
   it("handles prototype-named MCP secret keys safely without crashing or polluting Object.prototype (P1 #5)", () => {
