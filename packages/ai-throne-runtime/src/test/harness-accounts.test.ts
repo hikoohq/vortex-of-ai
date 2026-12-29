@@ -19,6 +19,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { harnessPath, putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { packRelease, sandbox, setTestEnv } from "./daemon-fixture.js";
+import { PtyManager } from "../pty-manager.js";
 import { QuotaStore } from "../quota-store.js";
 import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
@@ -31,6 +32,36 @@ const document = { specVersion: "1", harness: "local", accountId };
 const poolDocument = { specVersion: "1", harness: "local", accountPool: true };
 const poolMember = { workspaceId: "project", memberId: "lead" };
 type OpenedPoolSession = { id: string; recordId: string; nativeSessionId: string | null };
+
+test("terminal re-login survives background refresh and requires a new OpenCode login", async t => {
+  const f = await setupSessions(t, undefined, undefined, "opencode-cli");
+  await f.confirm();
+  let exit!: (event: { exitCode: number; signal?: number }) => void;
+  t.mock.method(PtyManager.prototype, "open", async (_: unknown, done: typeof exit) => {
+    exit = done;
+    return { terminalId: "login" };
+  });
+  const kill = t.mock.method(PtyManager.prototype, "kill", async () => {});
+  let status: HarnessLoginStatus = { state: "logged-in", accountFingerprint: "a".repeat(16) };
+  Object.assign(f.adapter, { authStart: async () => ({ kind: "terminal", flowId: "login" }), loginStatus: async () => status });
+  await f.core(method("create"), { id: accountId, targetId: f.adapter.targetId, label: "Work" });
+  const refresh = () => f.core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  await refresh();
+  const start = () => f.core(method("auth.start"), account);
+  const finish = () => new Promise<HarnessAccountsChangedEvent>(resolve => {
+    const off = f.runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => { off(); resolve(event as HarnessAccountsChangedEvent); });
+    exit({ exitCode: 0 });
+  });
+  await start();
+  assert.equal((await refresh()).pendingFlow?.flowId, "login");
+  assert.equal(kill.mock.callCount(), 0);
+  assert.equal((await finish()).reason, "LOGIN_FAILED");
+  await start();
+  status = { state: "unknown" };
+  assert.equal((await refresh()).state, "logged-in");
+  status = { state: "logged-in", accountFingerprint: "b".repeat(16) };
+  assert.equal((await finish()).state, "logged-in");
+});
 
 async function setupPool(t: TestContext, member = false) {
   const f = await setupSessions(t);
