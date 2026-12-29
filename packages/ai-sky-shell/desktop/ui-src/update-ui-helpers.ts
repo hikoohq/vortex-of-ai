@@ -31,7 +31,6 @@ export type {
 
 export interface DesktopUpdateCheckError {
   error?: string;
-  checkedAt?: string;
   downloadPageUrl?: string;
 }
 
@@ -312,7 +311,7 @@ export function formatUpdateFailureReason(
         { status: httpMatch[1]! },
       );
     }
-    if (/metadata|channel|version|digest|HTTPS/i.test(msg)) {
+    if (/metadata|channel|version|digest/i.test(msg)) {
       return tr(
         "sky.update.errCheckMetadata",
         "检查桌面端更新失败：发布信息无效或与当前渠道不匹配，请稍后重试或前往下载页。",

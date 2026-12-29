@@ -251,18 +251,17 @@ export function mergeWorkbenchSessionList(
   dismissedIds: ReadonlySet<string>,
   options: { authoritative?: boolean } = {},
 ): WorkbenchTerminalSession[] {
-  const prevById = options.authoritative
-    ? null
-    : new Map(prev.map((item) => [item.terminalId, item]));
+  const prevById = new Map(prev.map((item) => [item.terminalId, item]));
   const byId = new Map<string, WorkbenchTerminalSession>();
   for (const session of fetched) {
     if (!isWorkbenchTerminalSession(session) || dismissedIds.has(session.terminalId)) continue;
-    const local = prevById?.get(session.terminalId);
+    const local = prevById.get(session.terminalId);
     const preservedNativeId =
       !session.meta?.nativeSessionId &&
+      session.status === "running" &&
       local?.status === "running" &&
       local.meta?.nativeSessionId &&
-      local.meta.recordId === session.meta?.recordId
+      Boolean(session.meta?.recordId && local.meta.recordId === session.meta.recordId)
         ? local.meta.nativeSessionId
         : undefined;
     byId.set(

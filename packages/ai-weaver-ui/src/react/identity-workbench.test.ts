@@ -771,9 +771,16 @@ describe("CliWorkbench pure session state", () => {
       activity: "idle",
     });
     assert.equal(afterIdle[0]?.meta?.nativeSessionId, "codex-native-1");
-    // Slow in-flight terminal.list missing nativeSessionId does not regress already-bound running session.
+    // Slow in-flight terminal.list (both normal and authoritative reconnect) preserves bound nativeSessionId for same recordId.
     const afterSlowList = mergeWorkbenchSessionList(afterIdle, [codexUnbound], new Set());
     assert.equal(afterSlowList[0]?.meta?.nativeSessionId, "codex-native-1");
+    const afterAuthList = mergeWorkbenchSessionList(afterIdle, [codexUnbound], new Set(), { authoritative: true });
+    assert.equal(afterAuthList[0]?.meta?.nativeSessionId, "codex-native-1");
+    const differentRecord = { ...codexUnbound, meta: { ...codexUnbound.meta, recordId: "rec-other" } };
+    assert.equal(
+      mergeWorkbenchSessionList(afterIdle, [differentRecord], new Set(), { authoritative: true })[0]?.meta?.nativeSessionId,
+      undefined,
+    );
   });
 
   it("tracks anchored overlay count without pushing modals (P0-5) and resolves EN strings (P2-2/P2-3)", () => {
