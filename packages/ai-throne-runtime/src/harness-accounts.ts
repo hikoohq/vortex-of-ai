@@ -256,9 +256,8 @@ export class HarnessAccountManager {
       const dir = account.isNative ? undefined : await existingAccountDir(this.options.privateRoot, account);
       if (!account.isNative && !dir) throw accountLoginRequired(account);
       const status = await readLoginStatus({ adapter, installation }, dir, model);
-      if (status.state === "unknown") throw accountLoginRequired(account);
       const updated = await this.recordLoginStatus(accountId, status);
-      if (status.state !== "logged-in") throw accountLoginRequired(account);
+      if (status.state === "logged-out") throw accountLoginRequired(account);
       return { ...updated, accountFingerprint: status.accountFingerprint };
     });
   }
@@ -276,7 +275,7 @@ export class HarnessAccountManager {
         const status = await readLoginStatus({ adapter, installation }, undefined, model).catch(() => undefined);
         if (status?.state === "logged-in") return this.recordLoginStatus(nativeId, status);
       });
-      decision = await this.resolvePool(targetId, { model });
+      if (recovered) decision = await this.resolvePool(targetId, { model });
     }
     const rejected = new Map<string, HarnessAccountPoolCandidate["reason"]>();
     for (const tier of ["free-window", "paid-credits"] as const) {

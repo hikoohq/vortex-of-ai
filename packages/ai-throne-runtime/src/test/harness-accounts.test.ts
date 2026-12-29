@@ -74,10 +74,14 @@ test("workbench migration resumes its original pool account after a priority cha
   await live.bindNative!("original-thread");
   await f.core(method("setPrimary"), { accountId: "next" });
   const resume = () => planner.plan({ recordId: live.recordId }, host, "workbenchResume", live.release);
+  f.adapter.login = "unknown";
   const move = await resume();
   assert.deepEqual([move.recordId, move.options.action, move.options.nativeSessionId, move.options.environment?.configDir],
     [live.recordId, "resume", "original-thread", live.options.environment?.configDir]);
   await move.release!();
+  f.adapter.login = "logged-out";
+  await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
+  f.adapter.login = "logged-in";
   await f.core(method("update"), { accountId: "first", enabled: false });
   await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
   assert.equal(planner["active"].get(live.recordId!)?.release, live.release);
