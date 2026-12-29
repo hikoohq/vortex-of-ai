@@ -294,7 +294,7 @@ export class RemoteEnvHost {
       const adb = await adbExecutable();
       if (adb) {
         // A server first started inside the PowerShell job would be killed on job close.
-        if (process.platform === "win32" && (deviceIds.some(id => id.startsWith("adb:")) || /\badb\b/i.test(command)))
+        if (process.platform === "win32" && (deviceIds.some(id => id.startsWith("adb:")) || /(?<![\w-])adb(?:\.exe)?(?![\w-])/i.test(command)))
           await warmAdbServer(adb);
         const key = Object.keys(env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
         env[key] = [dirname(adb), env[key]].filter(Boolean).join(delimiter);

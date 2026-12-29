@@ -128,12 +128,14 @@ test("concurrent forced probes share a cold SDK adb start and allow a later retr
   await writeFile(probe, `
     const fs = require("node:fs"), starts = __dirname + "/starts";
     if (process.argv[2] === "start-server") setTimeout(() => fs.appendFileSync(starts, "s"), fs.existsSync(starts) ? 0 : 3200);
-    else setTimeout(() => console.log("fixture device model:Phone"), fs.existsSync(starts) ? 0 : 3200);
+    else if (process.argv.length === 4 && process.argv[2] === "devices" && process.argv[3] === "-l")
+      setTimeout(() => console.log("fixture device model:Phone"), fs.existsSync(starts) ? 0 : 3200);
   `);
   const caps = new RemoteNodeCapabilities(async () => ({ harnesses: [], adapters: [], issues: [] }),
     async () => ({ identities: [], issues: [] }), () => []);
   for (const result of await Promise.all([caps.targets(true), caps.targets(true)]))
     assert.ok(result.targets.some(target => target.id === adb.id && target.state === "online"));
+  assert.equal(await readFile(join(root, "starts"), "utf8"), "s");
   await caps.targets(true);
   assert.equal(await readFile(join(root, "starts"), "utf8"), "ss");
 });
