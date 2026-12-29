@@ -166,28 +166,30 @@ export class WorkspaceLocations {
     return mediaTarget(path, info, header);
   }
 
-  private async desktopFileAction<K extends "opened" | "revealed">(method: string, params: Record<string, unknown>, key: K) {
+  private async desktopFileAction<K extends "opened" | "revealed">(method: string, params: Record<string, unknown>, key: K, chooseApp: unknown = false) {
+    if (typeof chooseApp !== "boolean") throw invalidArgument("Expected a chooseApp boolean.");
     const shell = this.desktop.shellPeers?.()[0];
     const suppressOpen = isExternalOpenDisabled();
-    if (!shell && suppressOpen) return { [key]: true } as Record<K, true>;
-    const result = await shell?.call<Record<K, true>>(method, { ...params, ...(suppressOpen && { suppressOpen }) }, 10_000);
-    if (result?.[key] === true) return result;
+    if (!shell && suppressOpen && !chooseApp) return { [key]: true } as Record<K, true>;
+    const result = await shell?.call<Record<K, boolean> & { canceled?: boolean }>(method,
+      { ...params, ...(chooseApp && { chooseApp }), ...(suppressOpen && { suppressOpen }) }, chooseApp ? 120_000 : 10_000);
+    if (result?.[key] === true || (chooseApp && result?.[key] === false && result.canceled === true)) return result;
     throw key === "opened"
       ? notSupported("Opening files in the desktop is unavailable.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE })
       : notSupported("Revealing files in the desktop is unavailable.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
   }
 
-  async openWorkspace(params: Record<string, unknown>) {
+  async openWorkspace({ chooseApp, ...params }: Record<string, unknown>) {
     const { path, root, relativePath, identity, info, header } = await this.workspaceFile(params, 16);
     assertSafeSystemOpen(path, header);
     return this.desktopFileAction("shell.openWorkspaceFile",
-      { path, root, relativePath, identity, dev: String(info.dev), ino: String(info.ino) }, "opened");
+      { path, root, relativePath, identity, dev: String(info.dev), ino: String(info.ino) }, "opened", chooseApp);
   }
 
-  async openLocal(params: Record<string, unknown>) {
+  async openLocal({ chooseApp, ...params }: Record<string, unknown>) {
     const { path, info, header } = await this.localFile(params, 16);
     assertSafeSystemOpen(path, header);
-    return this.desktopFileAction("shell.openLocalFile", { path, dev: String(info.dev), ino: String(info.ino) }, "opened");
+    return this.desktopFileAction("shell.openLocalFile", { path, dev: String(info.dev), ino: String(info.ino) }, "opened", chooseApp);
   }
 
   async revealLocal(params: Record<string, unknown>) {

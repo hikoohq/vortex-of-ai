@@ -811,6 +811,19 @@ test("file actions in Electron recheck the daemon's identity before invoking the
   assert.deepEqual(await invoke("revealLocalFile", { ...local, suppressOpen: true }), { revealed: true });
   assert.equal(open.mock.callCount(), 3);
   assert.equal(reveal.mock.callCount(), 1);
+  const choose = { ...local, chooseApp: true, suppressOpen: true };
+  if (process.platform === "darwin") {
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: false, canceled: true });
+    let rewrite = false;
+    t.mock.method(f.electron.dialog, "showOpenDialog", async () => {
+      if (rewrite) await writeFile(path, "#!/bin/sh\n");
+      return { canceled: false, filePaths: ["/Applications/Preview.app"] };
+    });
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: true });
+    rewrite = true;
+    await assert.rejects(async () => invoke("openWorkspaceFile", { ...workspace, ...choose }),
+      { code: "FORBIDDEN", details: { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED } });
+  } else await assert.rejects(async () => invoke("openLocalFile", choose), { code: "NOT_SUPPORTED" });
   await t.test("rejects executable content rewritten in place before desktop dispatch", async () => {
     const cases = [
       Buffer.from("#!/bin/sh\n"),

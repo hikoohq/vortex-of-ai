@@ -300,7 +300,22 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         throw notSupported("Could not open the workspace directory.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
       return { revealed: true };
     });
-    const openPath = async (path: string, { dev, ino, suppressOpen }: Record<string, unknown>) => {
+    const openPath = async (params: Record<string, unknown>, workspace: boolean) => {
+      const { dev, ino, suppressOpen } = params;
+      let appPath: string | undefined;
+      if (params.chooseApp === true) {
+        const unavailable = () => notSupported("Application selection is unavailable.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+        if (process.platform !== "darwin") throw unavailable();
+        const choice = await dialog.showOpenDialog({
+          defaultPath: "/Applications", properties: ["openFile"], filters: [{ name: "Applications", extensions: ["app"] }],
+        }).catch(() => { throw unavailable(); });
+        if (choice.canceled) return { opened: false, canceled: true };
+        appPath = choice.filePaths[0];
+        if (!appPath?.toLowerCase().endsWith(".app")) throw unavailable();
+      }
+      const target = workspace ? await desktopWorkspaceTarget(params, false) : undefined;
+      if (target && !target.info.isFile()) throw forbidden("Only regular workspace files are supported.");
+      const path = target?.path ?? await desktopLocalFileTarget(params);
       const file = await openFile(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
         .catch(() => { throw forbidden("The local file changed before the desktop action."); });
       try {
@@ -317,21 +332,18 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         if (isUnsafeSystemOpenTarget(path, header.subarray(0, length)))
           throw forbidden("Opening an executable file or script is blocked.", { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
         if (suppressOpen !== true) {
-          const error = await electron.shell.openPath(path).catch(() => "openPath failed");
-          if (error) throw notSupported("Could not open the file with its default application.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+          const error = appPath
+            ? await execFileAsync("/usr/bin/open", ["-a", appPath, path]).then(() => "", () => "open failed")
+            : await electron.shell.openPath(path).catch(() => "openPath failed");
+          if (error) throw notSupported("Could not open the file.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
         }
         return { opened: true };
       } finally {
         await file.close();
       }
     };
-    const offOpenWorkspaceFile = throne.onRequest?.("shell.openWorkspaceFile", async params => {
-      const target = await desktopWorkspaceTarget(params, false);
-      if (!target.info.isFile()) throw forbidden("Only regular workspace files are supported.");
-      return openPath(target.path, params);
-    });
-    const offOpenLocalFile = throne.onRequest?.("shell.openLocalFile", async params =>
-      openPath(await desktopLocalFileTarget(params), params));
+    const offOpenWorkspaceFile = throne.onRequest?.("shell.openWorkspaceFile", params => openPath(params, true));
+    const offOpenLocalFile = throne.onRequest?.("shell.openLocalFile", params => openPath(params, false));
     const offRevealLocalFile = throne.onRequest?.("shell.revealLocalFile", async params => {
       const path = await desktopLocalFileTarget(params);
       if (params.suppressOpen !== true) {
