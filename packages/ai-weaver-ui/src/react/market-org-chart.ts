@@ -231,24 +231,10 @@ function buildSummary(top: MarketOrgTop, members: readonly MarketOrgMember[], en
   const leadCount = top.leadId ? 1 : 0;
   const staffCount = top.staffIds.length;
   const squadCount = Math.max(0, members.length - standbyCount - leadCount - staffCount);
-  if (en) {
-    return [
-      leadCount && "1 Lead",
-      staffCount && `${staffCount} Advisor${staffCount > 1 ? "s" : ""}`,
-      squadCount && `${squadCount} Member${squadCount > 1 ? "s" : ""}`,
-      standbyCount && `${standbyCount} Standby`,
-    ]
-      .filter(Boolean)
-      .join(" + ") || "No members";
-  }
-  return [
-    leadCount && "1 统筹",
-    staffCount && `${staffCount} 旁挂`,
-    squadCount && `${squadCount} 成员`,
-    standbyCount && `${standbyCount} 待命`,
-  ]
-    .filter(Boolean)
-    .join(" + ") || "暂无成员";
+  const parts = en
+    ? [leadCount && "1 Lead", staffCount && `${staffCount} Advisor${staffCount > 1 ? "s" : ""}`, squadCount && `${squadCount} Member${squadCount > 1 ? "s" : ""}`, standbyCount && `${standbyCount} Standby`]
+    : [leadCount && "1 统筹", staffCount && `${staffCount} 旁挂`, squadCount && `${squadCount} 成员`, standbyCount && `${standbyCount} 待命`];
+  return parts.filter(Boolean).join(" + ") || (en ? "No members" : "暂无成员");
 }
 
 function reconcileExplicitChart(
@@ -277,15 +263,9 @@ function reconcileExplicitChart(
   for (const sq of doc.squads) {
     const memberIds: string[] = [];
     const standbyIds: string[] = [];
-    for (const id of sq.memberIds) {
+    for (const id of [...sq.memberIds, ...(sq.standbyIds ?? [])]) {
       if (!claim(id)) continue;
-      if (isActive(byId.get(id))) memberIds.push(id);
-      else standbyIds.push(id);
-    }
-    for (const id of sq.standbyIds ?? []) {
-      if (!claim(id)) continue;
-      if (!isActive(byId.get(id))) standbyIds.push(id);
-      else memberIds.push(id);
+      (isActive(byId.get(id)) ? memberIds : standbyIds).push(id);
     }
     if (memberIds.length || standbyIds.length) {
       squads.push({
