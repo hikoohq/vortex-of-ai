@@ -543,7 +543,7 @@ export function UpdateCenterPopover({
                       <div className="sky-uc-market-item-info">
                         <div className="sky-uc-market-item-head">
                           <span className="sky-uc-type-badge">{formatMarketAdoptedTypeLabel(item.type)}</span>
-                          <span className="sky-hot-update-item-name">{item.name || item.localId}</span>
+                          <span className="sky-hot-update-item-name">{item.name || formatMarketAdoptedTypeLabel(item.type)}</span>
                           {item.modified && (
                             <span className="sky-uc-modified-badge" data-badge="modified-locally">
                               {tr("sky.updateCenter.modifiedBadge", "本地已修改")}
