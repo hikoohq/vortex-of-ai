@@ -166,7 +166,6 @@ interface ShellUpdateEventPayload {
   installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
   error?: string;
-  checkedAt?: string;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -949,18 +948,17 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             .catch(() => undefined);
         }
       } else if (next.status === "checking" || next.status === "error") {
-        const checkFailure: DesktopUpdateCheckError = {
+        const buildCheckFailure = (): DesktopUpdateCheckError => ({
           ...(typeof next.error === "string" && next.error.trim() ? { error: next.error.trim() } : {}),
-          ...(typeof next.checkedAt === "string" && next.checkedAt.trim() ? { checkedAt: next.checkedAt.trim() } : {}),
           ...(typeof next.downloadPageUrl === "string" && next.downloadPageUrl.trim()
             ? { downloadPageUrl: next.downloadPageUrl.trim() }
             : {}),
-        };
+        });
         const version = normalizeUpdateVersion(next.latest?.version);
         if (!version) {
           if (next.status === "error") {
             clearUpdateUi();
-            setDesktopCheckError(checkFailure);
+            setDesktopCheckError(buildCheckFailure());
           } else if (channelChanged) {
             clearUpdateUi();
             setDesktopCheckError(null);
@@ -978,7 +976,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         if (!isSameVersion && !isHigherThanCurrent && !isRequiredByMin) {
           if (next.status === "error") {
             clearUpdateUi();
-            setDesktopCheckError(checkFailure);
+            setDesktopCheckError(buildCheckFailure());
           }
           return;
         }
@@ -1150,10 +1148,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       const result = await bridge.invoke<UpdateCenterMarketBatchResult>("shell.update.marketUpdateAll", {});
       if (result) setMarketBatchSummary(result);
     } catch (error) {
-      if (!updateStateRef.current) {
-        const rawMessage = error instanceof Error ? error.message : String(error);
-        setDesktopCheckError({ ...(rawMessage.trim() ? { error: rawMessage.trim() } : {}) });
-      }
       toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setMarketBatchBusy(false);

@@ -302,6 +302,7 @@ async function mountUpdateShell(
     initialUpdateStatus?: Record<string, unknown>;
     onCheck?: () => Promise<unknown> | unknown;
     onDownload?: () => Promise<unknown> | unknown;
+    onMarketUpdateAll?: () => Promise<unknown> | unknown;
     tools?: Array<Record<string, unknown>>;
     views?: unknown;
   },
@@ -345,6 +346,7 @@ async function mountUpdateShell(
       if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
       if (method === "shell.update.check") return (await options?.onCheck?.()) as T;
       if (method === "shell.update.download") return (await options?.onDownload?.()) as T;
+      if (method === "shell.update.marketUpdateAll") return (await options?.onMarketUpdateAll?.()) as T;
       if (method === "shell.update.installAndRestart") return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
       return {} as T;
     },
@@ -1584,6 +1586,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     try {
       assert.match(mod.formatUpdateFailureReason("check", "Release service returned HTTP 503."), /HTTP 503/);
       assert.match(mod.formatUpdateFailureReason("check", "fetch failed: ECONNREFUSED"), /网络/);
+      assert.match(mod.formatUpdateFailureReason("check", "HTTPS proxy connection failed"), /网络/);
       assert.match(mod.formatUpdateFailureReason("check", "Release metadata is missing"), /发布信息/);
 
       await withFakeDom(async ({ document, container }) => {
@@ -1596,9 +1599,9 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             status: "error",
             latest: undefined,
             error: "Release service returned HTTP 503.",
-            checkedAt: "2026-12-29T19:00:00.000Z",
           }),
           onCheck: () => nextCheckResponse,
+          onMarketUpdateAll: () => Promise.reject(new Error("market batch failed")),
         });
         try {
           // Expose Tier-3 market pill so user opens Update Center while desktop check failed
@@ -1637,6 +1640,15 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           });
           assert.equal(invoked.some((c) => c.method === "shell.update.check"), true);
           assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+
+          // Market batch failure must not pollute desktopCheckError into desktop error card
+          const batchBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-batch")[0]!;
+          await act(async () => {
+            clickReactElement(batchBtn);
+            await flushMicrotasks(4);
+          });
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error").length, 0);
         } finally {
           await unmount();
         }
