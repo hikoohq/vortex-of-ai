@@ -927,6 +927,24 @@ describe("shared usage UI perspective rendering", () => {
       // Boundary 2: truly known zero (e.g. subscription / failed / empty) still renders $0.00
       assert.equal(fmtBudgetUsd(0, 0, true), "$0.00");
       assert.equal(fmtProjectedBudgetUsd(0, 0, true), "$0.00");
+
+      // Singular vs plural unpriced KPI copy in EN and ZH
+      const renderCostKpi = (requests: number, unpricedRequests: number) =>
+        renderToStaticMarkup(
+          createElement(UsageKpiGrid, {
+            perspective: "gateway",
+            totals: makeRow({ requests, unpricedRequests, estimatedCostUsd: null, priceSource: "unpriced" }),
+            rows: [],
+          }),
+        );
+      i18n.set("en");
+      assert.match(renderCostKpi(1, 1), /1 unpriced request</);
+      assert.match(renderCostKpi(3, 1), /1 unpriced request</);
+      assert.match(renderCostKpi(2, 2), /2 unpriced requests</);
+      i18n.set("zh-CN");
+      assert.match(renderCostKpi(1, 1), /1 次请求未匹配参考单价/);
+      assert.match(renderCostKpi(3, 1), /另有 1 次请求未匹配参考单价/);
+      assert.match(renderCostKpi(2, 2), /2 次请求均未匹配参考单价/);
     } finally {
       i18n.set(prevLocale);
     }

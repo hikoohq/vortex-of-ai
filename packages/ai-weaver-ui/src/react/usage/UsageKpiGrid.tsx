@@ -160,9 +160,13 @@ export function UsageKpiGrid({
     if (totals.estimatedCostUsd === null && totals.unpricedRequests > 0) {
       const n = fmtCount(totals.unpricedRequests);
       if (totals.requests > 0 && totals.unpricedRequests >= totals.requests) {
-        return tr("shared.usage.kpi.allUnpriced", "{n} 次请求均未匹配参考单价", { n });
+        return totals.unpricedRequests === 1
+          ? tr("shared.usage.kpi.allUnpricedOne", "1 次请求未匹配参考单价")
+          : tr("shared.usage.kpi.allUnpriced", "{n} 次请求均未匹配参考单价", { n });
       }
-      return tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未匹配参考单价", { n });
+      return totals.unpricedRequests === 1
+        ? tr("shared.usage.kpi.moreUnpricedOne", "另有 1 次请求未匹配参考单价")
+        : tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未匹配参考单价", { n });
     }
     if (perspective === "account-pool") {
       return tr("shared.usage.kpi.subBill", "按 API 参考价折算，不代表实际扣款");
