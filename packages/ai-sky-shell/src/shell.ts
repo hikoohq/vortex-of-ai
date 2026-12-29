@@ -15,12 +15,14 @@ import {
   FEEDBACK_PREFILL_EVENT,
   forbidden,
   MARKET_CAPABILITY,
+  MARKET_CATALOG_REFRESHED_EVENT,
   MARKET_PLUGIN_ID,
   NOTIFICATIONS_CHANGED_EVENT,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
   PLUGIN_HOT_UPDATE_CHANGED_EVENT,
   PREVIEW_CHANGED_EVENT,
+  UPDATE_CENTER_MARKET_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   invalidArgument,
   isEvaluationFeatureEnabled,
@@ -34,6 +36,7 @@ import {
   resolveQuickSwitchModifier,
   SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_BOOKMARK_PAGE_IDS,
+  unavailable,
   type MarketPage,
   type OfficialPrivilege,
   type PluginHotUpdateBlockReason,
@@ -104,6 +107,7 @@ import {
   PluginHotUpdatePoller,
   PluginHotUpdateService,
 } from "./plugin-hot-update-service.js";
+import { UpdateCenterMarketService } from "./update-center-market.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
 import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
@@ -696,6 +700,12 @@ export async function launchSkyShell(
     getShellLogPath: options.getShellLogPath, flushShellLog: flushProcessLog,
   });
   let updateService: DesktopUpdateService | undefined;
+  const updateCenterMarket = !standalone && options.throne
+    ? new UpdateCenterMarketService({
+        throne: options.throne,
+        onChange: (snapshot) => sendMainEvent(UPDATE_CENTER_MARKET_CHANGED_EVENT, snapshot),
+      })
+    : undefined;
   const smokeUpdatesEnabled = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1";
   const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
     const reasons = new Set<PluginHotUpdateBlockReason>();
@@ -1073,8 +1083,16 @@ export async function launchSkyShell(
         mountedMarketPublishPluginId = undefined;
         overlayViews?.disposeLayer("market-publish-drawer");
       }
+      if (updateCenterMarket?.getSnapshot().checkedAt) {
+        void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+      }
     } else if (options.throne && (topic === "throne.reconnected" || topic === "throne.registry.changed")) {
       invalidatePluginPages(options.throne);
+      if (topic === "throne.reconnected" && updateCenterMarket?.getSnapshot().checkedAt) {
+        void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+      }
+    } else if (topic === MARKET_CATALOG_REFRESHED_EVENT && !standalone) {
+      void updateCenterMarket?.refresh({ refreshCatalog: false }).catch(() => undefined);
     }
     const platformAccountEvent = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
     if ((topic === "harness.session.event" || platformAccountEvent) && !ownerCallerId) return;
@@ -1592,12 +1610,44 @@ export async function launchSkyShell(
       }
     }
     if (method.startsWith("shell.update.")) {
-      if (!updateService || !isMainHost) throw forbidden("Update checks require the main host window.");
+      if (!isMainHost) throw forbidden("Update checks require the main host window.");
+      if (method === "shell.update.marketStatus") {
+        if (!updateCenterMarket) return { items: [] };
+        const snap = updateCenterMarket.getSnapshot();
+        return snap.checkedAt ? snap : updateCenterMarket.refresh({ refreshCatalog: false });
+      }
+      if (method === "shell.update.marketUpdateOne") {
+        if (!updateCenterMarket) throw unavailable("Market update service is unavailable.");
+        const type = typeof params.type === "string" ? params.type.trim() : "";
+        const localId = typeof params.localId === "string" ? params.localId.trim() : "";
+        const marketId = typeof params.marketId === "string" ? params.marketId.trim() : "";
+        const version = typeof params.version === "string" ? params.version.trim() : "";
+        const commit = typeof params.commit === "string" ? params.commit.trim() : "";
+        if (!type || !localId || !marketId || !version || !commit) {
+          throw invalidArgument("Missing required market extension update parameters.");
+        }
+        return updateCenterMarket.updateOne({ type, localId, marketId, version, commit });
+      }
+      if (method === "shell.update.marketUpdateAll") {
+        if (!updateCenterMarket) throw unavailable("Market update service is unavailable.");
+        return updateCenterMarket.updateAllSafe();
+      }
+      if (!updateService) throw forbidden("Update checks require the main host window.");
       switch (method) {
         case "shell.update.status": return updateService.getState();
         case "shell.update.check": {
           const channel = params.channel === "beta" ? "beta" : params.channel === "stable" ? "stable" : undefined;
-          return updateService.checkForUpdates(channel ? { channel: channel as UpdateChannel } : undefined);
+          const desktopPromise = updateService.checkForUpdates(channel ? { channel: channel as UpdateChannel } : undefined);
+          const hotPromise = pluginHotUpdateService
+            ? pluginHotUpdateService
+                .checkForUpdates({ ...(channel ? { channel: channel as PluginHotUpdateChannel } : {}), forceNoCache: true })
+                .catch(() => undefined)
+            : Promise.resolve(undefined);
+          const marketPromise = updateCenterMarket
+            ? updateCenterMarket.refresh({ refreshCatalog: true }).catch(() => undefined)
+            : Promise.resolve(undefined);
+          const [desktopState] = await Promise.all([desktopPromise, hotPromise, marketPromise]);
+          return desktopState;
         }
         case "shell.update.download": return updateService.downloadVerifiedUpdate();
         case "shell.update.open": return updateService.openDownloadedUpdate();

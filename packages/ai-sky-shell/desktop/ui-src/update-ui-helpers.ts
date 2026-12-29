@@ -5,6 +5,11 @@ import type {
   PluginHotUpdateRollbackNotice,
   PluginHotUpdateRollbackReason,
   PluginHotUpdateState,
+  UpdateCenterMarketBatchResult,
+  UpdateCenterMarketItem,
+  UpdateCenterMarketManualReason,
+  UpdateCenterMarketSingleResult,
+  UpdateCenterMarketSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
@@ -17,60 +22,17 @@ export type {
   PluginHotUpdateRollbackNotice,
   PluginHotUpdateRollbackReason,
   PluginHotUpdateState,
+  UpdateCenterMarketBatchResult,
+  UpdateCenterMarketItem,
+  UpdateCenterMarketManualReason,
+  UpdateCenterMarketSingleResult,
+  UpdateCenterMarketSnapshot,
 };
 
 export interface PluginHotUpdateChromeModel {
   phase: "ready" | "queued" | "applying" | "rollback";
   count: number;
   summary: string;
-}
-
-// Local bridge shapes matching the Update Center contract; re-exported from @hikoo-core/ai-law-contracts after backend merge.
-export type UpdateCenterMarketManualReason =
-  | "modified"
-  | "needs-rebind"
-  | "requires-confirmation"
-  | "not-ready"
-  | "preview-failed";
-
-export interface UpdateCenterMarketItem {
-  type: string;
-  localId: string;
-  marketId: string;
-  name: string;
-  currentVersion: string;
-  targetVersion: string;
-  targetCommit: string;
-  modified: boolean;
-  batchEligible: boolean;
-  needsRebind?: boolean;
-  previewId?: string;
-  requiresManualReason?: UpdateCenterMarketManualReason;
-}
-
-export interface UpdateCenterMarketSnapshot {
-  items: UpdateCenterMarketItem[];
-  catalogUnavailable?: boolean;
-  checkedAt?: string;
-}
-
-export interface UpdateCenterMarketSingleResult {
-  ok: boolean;
-  requiresManual?: boolean;
-  reason?: UpdateCenterMarketManualReason;
-  localId: string;
-  marketId: string;
-  type: string;
-  version?: string;
-  errorCode?: string;
-  message?: string;
-}
-
-export interface UpdateCenterMarketBatchResult {
-  updated: Array<{ localId: string; marketId: string; version: string }>;
-  skippedModified: Array<{ localId: string; marketId: string }>;
-  skippedManual: Array<{ localId: string; marketId: string; reason: UpdateCenterMarketManualReason }>;
-  failed: Array<{ localId: string; marketId: string; errorCode?: string; message?: string }>;
 }
 
 export function normalizeUpdateCenterMarketSnapshot(raw: unknown): UpdateCenterMarketSnapshot | null {
