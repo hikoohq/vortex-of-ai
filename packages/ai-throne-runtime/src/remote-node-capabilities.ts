@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, release, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { promisify } from "node:util";
 import { REMOTE_SUPPORTED_FEATURES, type IdentitiesListResult, type MountedTargetEnvironment, type NodeCapabilitiesProfile,
   type RemoteGatewayConfig, type RemoteTargetsListResult } from "@hikoo-core/ai-law-contracts";
 import { probeWorkspaceSandbox } from "@hikoo-core/ai-scroll-spec";
-import { ensureMacLoginShellPath, findPathExecutables } from "@hikoo-core/ai-tide-core";
+import { ensureMacLoginShellPath, findPathExecutables, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
 import type { Harnesses } from "./harnesses.js";
 import type { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 
@@ -28,10 +29,33 @@ function androidTool(name: "adb" | "emulator") {
 
 export async function adbExecutable() { return (await androidTool("adb"))[0]; }
 
+const adbTimeoutMs = 8_000; // Includes enumeration within the 10s remote capabilities RPC.
+const startingAdb = new Map<string, Promise<boolean>>();
+
+export function warmAdbServer(adb: string) {
+  const pending = startingAdb.get(adb);
+  if (pending) return pending;
+  // The server may outlive this client. Give it no probe pipes to keep open.
+  const start = spawnOwned(adb, ["start-server"], { stdio: "ignore", timeout: adbTimeoutMs, killSignal: "SIGKILL" })
+    .then(child => once(child, "exit")).then(([code]) => code === 0, () => false)
+    .finally(() => startingAdb.delete(adb));
+  startingAdb.set(adb, start);
+  return start;
+}
+
+async function adbDevices(adb: string) {
+  const deadline = Date.now() + adbTimeoutMs;
+  if (!await warmAdbServer(adb)) return "";
+  const timeoutMs = deadline - Date.now();
+  if (timeoutMs <= 0) return "";
+  const result = await runProcess(adb, ["devices", "-l"], { timeoutMs });
+  return result.code === 0 && !result.timedOut && !result.stdoutTruncated ? result.stdout : "";
+}
+
 async function androidTargets(): Promise<MountedTargetEnvironment[]> {
   const [adb, emulator] = await Promise.all([adbExecutable(), androidTool("emulator")]);
   const [devices, avds] = await Promise.all([
-    adb ? runProbe(adb, ["devices", "-l"]) : "",
+    adb ? adbDevices(adb) : "",
     emulator[0] ? runProbe(emulator[0], ["-list-avds"]) : "",
   ]);
   return [

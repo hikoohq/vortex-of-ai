@@ -1,14 +1,15 @@
 import * as assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { type RemoteEnvCommandResult, type MountedTargetEnvironment } from "@hikoo-core/ai-law-contracts";
 import { runProcess } from "@hikoo-core/ai-tide-core";
 import { RemoteDeviceLeaseTable } from "../remote-device-leases.js";
-import { RemoteEnvHost, windowsBorrowCommand } from "../remote-env-host.js";
+import { collectRemoteArtifact, RemoteEnvHost, windowsBorrowCommand } from "../remote-env-host.js";
 import { RemoteMemberHost } from "../remote-member-host.js";
+import { RemoteNodeCapabilities } from "../remote-node-capabilities.js";
 import { WakeInhibitor } from "../wake-inhibitor.js";
 import { setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
@@ -114,6 +115,62 @@ test("a borrowed command can invoke adb installed only under the Android SDK", a
   await host.invoke(deviceId, "connection", "prepare", { ...coords, callerScope: "build", repoIds: [], command: "adb devices" });
   const result = await host.invoke(deviceId, "connection", "run", coords) as RemoteEnvCommandResult;
   assert.equal(result.stdout.trim(), "fixture-device", result.stderr);
+});
+
+test("concurrent forced probes share a cold SDK adb start and allow a later retry", async t => {
+  const root = await temporaryDirectory(t, "Cold SDK "), tools = join(root, "platform-tools");
+  await mkdir(tools);
+  setTestEnv(t, "ANDROID_HOME", root);
+  setTestEnv(t, "PATH", tools);
+  const windows = process.platform === "win32", probe = join(root, "probe.cjs");
+  const command = `"${process.execPath}" "${probe}"`;
+  await writeFile(join(tools, windows ? "adb.cmd" : "adb"), windows ? `@${command} %*\r\n` : `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
+  await writeFile(probe, `
+    const fs = require("node:fs"), starts = __dirname + "/starts";
+    if (process.argv[2] === "start-server") setTimeout(() => fs.appendFileSync(starts, "s"), fs.existsSync(starts) ? 0 : 3200);
+    else setTimeout(() => console.log("fixture device model:Phone"), fs.existsSync(starts) ? 0 : 3200);
+  `);
+  const caps = new RemoteNodeCapabilities(async () => ({ harnesses: [], adapters: [], issues: [] }),
+    async () => ({ identities: [], issues: [] }), () => []);
+  for (const result of await Promise.all([caps.targets(true), caps.targets(true)]))
+    assert.ok(result.targets.some(target => target.id === adb.id && target.state === "online"));
+  await caps.targets(true);
+  assert.equal(await readFile(join(root, "starts"), "utf8"), "ss");
+});
+
+async function screenshots(t: TestContext, storageRoot: string, artifactPaths: string[], script: string) {
+  const wake = new WakeInhibitor();
+  const host = new RemoteEnvHost({ storageRoot: () => storageRoot, enabled: () => true, wake, leases: new RemoteDeviceLeaseTable(),
+    capabilities: { targets: async () => { throw Error("No device probe expected"); } }, changed() {} });
+  t.after(async () => { await host.close(); wake.close(); });
+  const coords = { runId: randomUUID(), workspaceId: "project", memberId: "one" };
+  await host.invoke(deviceId, "connection", "prepare", { ...coords, callerScope: "build", repoIds: [], artifactPaths, command: node(script) });
+  const result = await host.invoke(deviceId, "connection", "run", coords) as RemoteEnvCommandResult;
+  assert.equal(result.exitCode, 0, result.stderr);
+  return (index: number, offset?: number) => host.invoke(deviceId, "connection", "artifact", { ...coords, index, offset });
+}
+
+test("artifact paths tolerate a symlinked storage root and still reject escapes", async t => {
+  const root = await temporaryDirectory(t, "Storage "), alias = join(root, "alias");
+  await mkdir(join(root, "data"));
+  await symlink(join(root, "data"), alias, "junction");
+  const read = await screenshots(t, alias, ["ok.png"], 'require("node:fs").writeFileSync("ok.png","ok")');
+  assert.deepEqual(await read(0), { name: "ok.png", mimeType: "image/png", dataBase64: "b2s=" });
+  await assert.rejects(screenshots(t, alias, ["../outside.png"], "process.exit(0)"), { code: "INVALID_ARGUMENT" });
+});
+
+test("large native screenshots are collected in bounded chunks", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Screenshots "));
+  const read = await screenshots(t, root, ["shot.png", "huge.webp"],
+    'const fs=require("node:fs");fs.writeFileSync("shot.png",Buffer.alloc(2574157,"abc"));fs.writeFileSync("huge.webp",Buffer.alloc(8388609))');
+  const image = await collectRemoteArtifact(async offset => {
+    const part = await read(0, offset);
+    assert.ok(Buffer.byteLength(JSON.stringify(part)) < 512 * 1024);
+    return part;
+  });
+  assert.deepEqual(image, { name: "shot.png", mimeType: "image/png", dataBase64: Buffer.alloc(2_574_157, "abc").toString("base64") });
+  await assert.rejects(read(0), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(read(1, 0), { code: "INVALID_ARGUMENT" });
 });
 
 test("force release compares the visible lease and notifies only for changes", t => {

@@ -85,7 +85,7 @@ import { RemoteWorkspaceSync, remoteRepoRelativePath } from "./remote-workspace-
 import { RemoteAssetStore } from "./remote-assets.js";
 import { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { deviceLeaseInput, RemoteDeviceLeaseTable } from "./remote-device-leases.js";
-import { RemoteEnvHost } from "./remote-env-host.js";
+import { collectRemoteArtifact, RemoteEnvHost } from "./remote-env-host.js";
 import { WakeInhibitor } from "./wake-inhibitor.js";
 
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
@@ -980,7 +980,7 @@ export async function startThroneDaemon(
           if (!result.interrupted && Array.isArray(p.artifactPaths)) {
             for (const index of p.artifactPaths.keys()) {
               try {
-                const artifact = await call("remote.env.artifact", { ...coords, index });
+                const artifact = await collectRemoteArtifact(offset => call("remote.env.artifact", { ...coords, index, offset }));
                 if (artifact) artifacts.push(artifact);
               } catch (error) {
                 artifactErrors.push({ path: p.artifactPaths[index], message: error instanceof Error ? error.message : String(error) });

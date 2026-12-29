@@ -1,12 +1,12 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
-import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, notFound,
+import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, notFound, REMOTE_ASSET_CHUNK_BYTES, REMOTE_ENV_ARTIFACT_MAX_BYTES,
   type DispatchBaselineManifest, type RemoteEnvCommandResult, type RemoteEnvTaskSummary, type RemoteExecutionPhase } from "@hikoo-core/ai-law-contracts";
 import { probeWorkspaceSandbox, seatbeltExecutable, workspaceRelativePath } from "@hikoo-core/ai-scroll-spec";
 import { buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, runProcess, z } from "@hikoo-core/ai-tide-core";
 import type { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
-import { adbExecutable, type RemoteNodeCapabilities } from "./remote-node-capabilities.js";
+import { adbExecutable, warmAdbServer, type RemoteNodeCapabilities } from "./remote-node-capabilities.js";
 import { manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath, RemoteWorkspaceSync } from "./remote-workspace-sync.js";
 import type { WakeInhibitor } from "./wake-inhibitor.js";
 
@@ -32,8 +32,34 @@ type Task = z.infer<typeof taskSchema> & {
   done: Promise<void>; release(): void; timer?: NodeJS.Timeout; run?: Promise<RemoteEnvCommandResult>;
   summary?: RemoteEnvTaskSummary; manifest?: DispatchBaselineManifest;
   priorArtifacts?: (string | undefined)[];
+  artifactVersions?: string[];
 };
 const mime = new Map([[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"]]);
+const inlineLimit = 2 * 1024 * 1024;
+const chunkBytes = REMOTE_ASSET_CHUNK_BYTES;
+const artifactOffset = z.number().int().nonnegative().lt(REMOTE_ENV_ARTIFACT_MAX_BYTES).multipleOf(chunkBytes);
+const screenshot = z.strictObject({ dataBase64: z.string().min(1).max(4 * Math.ceil(inlineLimit / 3)),
+  mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]), name: z.string() });
+const screenshotChunk = screenshot.extend({ offset: artifactOffset, totalBytes: z.number().int().positive().max(REMOTE_ENV_ARTIFACT_MAX_BYTES) });
+const artifactVersion = (s: Stats) => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+
+export async function collectRemoteArtifact(read: (offset: number) => Promise<unknown>) {
+  const first = parseWithSchema(z.union([screenshotChunk, screenshot]).nullable(), await read(0));
+  // Older hosts ignore offset and return the entire small screenshot.
+  if (!first || !("offset" in first)) return first;
+  const { totalBytes, mimeType, name } = first;
+  const parts: Buffer[] = [];
+  for (let offset = 0; offset < totalBytes; offset += chunkBytes) {
+    const part = offset === 0 ? first : parseWithSchema(screenshotChunk, await read(offset));
+    const bytes = Buffer.from(part.dataBase64, "base64");
+    if (part.offset !== offset || part.totalBytes !== totalBytes || part.mimeType !== mimeType || part.name !== name ||
+        bytes.length !== Math.min(chunkBytes, totalBytes - offset) || bytes.toString("base64") !== part.dataBase64)
+      throw failedPrecondition("Invalid remote screenshot chunk.");
+    parts.push(bytes);
+  }
+  return { dataBase64: Buffer.concat(parts).toString("base64"), mimeType, name };
+}
+
 const windowsJobPrefix = String.raw`try {
   Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
@@ -222,7 +248,8 @@ export class RemoteEnvHost {
   private async taskOperation(task: Task, method: string, raw: Record<string, unknown>) {
     task.controller.signal.throwIfAborted();
     if (method === "run") return task.run ??= this.run(task);
-    if (method === "artifact" && task.run) return this.artifact(task, parseWithSchema(z.number().int().min(0).max(3), raw.index));
+    if (method === "artifact" && task.run) return this.artifact(task, parseWithSchema(z.number().int().min(0).max(3), raw.index),
+      parseWithSchema(artifactOffset.optional(), raw.offset));
     if (method === "applyBaseline" && !task.run) {
       const manifest = parseWithSchema(manifestSchema, Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "runId")));
       if (manifest.repos.length !== task.repoIds.length || manifest.repos.some(pin => !task.repoIds.includes(pin.repoId)))
@@ -248,7 +275,8 @@ export class RemoteEnvHost {
     const phase = (phase: RemoteExecutionPhase) => this.options.phase?.(task.deviceId, { workspaceId, memberId, runId, phase });
     let releaseWake: (() => void) | undefined;
     try {
-      const cwd = await this.inside(task.root, task.cwd);
+      const root = await realpath(task.root);
+      const cwd = await this.inside(root, task.cwd);
       const temp = await ownedRemoteDirectory(task.root, join(task.root, ".hikoo", "tmp"));
       if (deviceIds.length) phase("waiting-device-lease");
       const devices = await this.acquireDevices(task);
@@ -265,12 +293,15 @@ export class RemoteEnvHost {
       });
       const adb = await adbExecutable();
       if (adb) {
+        // A server first started inside the PowerShell job would be killed on job close.
+        if (process.platform === "win32" && (deviceIds.some(id => id.startsWith("adb:")) || /\badb\b/i.test(command)))
+          await warmAdbServer(adb);
         const key = Object.keys(env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
         env[key] = [dirname(adb), env[key]].filter(Boolean).join(delimiter);
       }
       const [executable, ...args] = await this.sandboxedCommand(task, cwd);
       task.priorArtifacts = await Promise.all(task.artifactPaths.map(relative =>
-        this.artifactPath(task, cwd, relative).then(path => stat(path)).then(info => info.mtimeMs + ":" + info.size, () => undefined)));
+        this.artifactPath(root, cwd, relative).then(path => stat(path)).then(info => info.mtimeMs + ":" + info.size, () => undefined)));
       const result = await runProcess(executable, args, { cwd, env, signal, timeoutMs: task.timeoutMs,
         maxOutputBytes: task.outputBytes, headAndTail: true, stopTreeOnExit: true });
       if (result.terminationConfirmed === false) throw failedPrecondition("The borrowed process tree could not be confirmed stopped.");
@@ -306,16 +337,17 @@ export class RemoteEnvHost {
     return resolved;
   }
 
-  private artifactPath(task: Task, cwd: string, relative: string) {
-    return this.inside(task.root, remoteRepoRelativePath(task.root, join(cwd, relative)));
+  private artifactPath(root: string, cwd: string, relative: string) {
+    return this.inside(root, remoteRepoRelativePath(root, join(cwd, relative)));
   }
 
-  private async artifact(task: Task, index: number) {
+  private async artifact(task: Task, index: number, offset?: number) {
     await task.run;
     const relative = task.artifactPaths[index];
     if (!relative) return null;
-    const cwd = await this.inside(task.root, task.cwd);
-    const path = await this.artifactPath(task, cwd, relative).catch(error => {
+    const root = await realpath(task.root);
+    const cwd = await this.inside(root, task.cwd);
+    const path = await this.artifactPath(root, cwd, relative).catch(error => {
       if (error.code === "ENOENT") throw notFound("The command did not produce this screenshot.");
       throw error;
     });
@@ -326,12 +358,20 @@ export class RemoteEnvHost {
       const info = await file.stat();
       if (task.priorArtifacts?.[index] === info.mtimeMs + ":" + info.size)
         throw failedPrecondition("The command did not update this screenshot.");
-      const limit = 2 * 1024 * 1024;
-      if (!info.isFile() || info.size < 1 || info.size > limit) throw invalidArgument("Screenshot size must be between 1 byte and 2 MiB.");
-      const data = Buffer.alloc(info.size);
-      const { bytesRead } = await file.read(data, 0, data.length, 0);
-      if (bytesRead !== data.length) throw failedPrecondition("The screenshot changed while being read.");
-      return { dataBase64: data.toString("base64"), mimeType: type, name: basename(path) };
+      const limit = offset === undefined ? inlineLimit : REMOTE_ENV_ARTIFACT_MAX_BYTES;
+      if (!info.isFile() || info.size < 1 || info.size > limit)
+        throw invalidArgument(`Screenshot size must be between 1 byte and ${limit / 1024 ** 2} MiB.`);
+      const start = offset ?? 0;
+      if (start >= info.size) throw invalidArgument("Screenshot offset is out of range.");
+      const version = artifactVersion(info);
+      if (start && task.artifactVersions?.[index] !== version) throw failedPrecondition("The screenshot changed while being read.");
+      const data = Buffer.alloc(offset === undefined ? info.size : Math.min(chunkBytes, info.size - start));
+      const { bytesRead } = await file.read(data, 0, data.length, start);
+      if (bytesRead !== data.length || artifactVersion(await file.stat()) !== version)
+        throw failedPrecondition("The screenshot changed while being read.");
+      if (offset === 0) (task.artifactVersions ??= [])[index] = version;
+      return { dataBase64: data.toString("base64"), mimeType: type, name: basename(path),
+        ...(offset !== undefined && { offset, totalBytes: info.size }) };
     } finally { await file.close(); }
   }
 }

@@ -6,6 +6,7 @@ export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_PEER_INFLIGHT_RPCS = 64;
 export const REMOTE_ASSET_CHUNK_BYTES = 256 * 1024;
+export const REMOTE_ENV_ARTIFACT_MAX_BYTES = 8 * 1024 * 1024;
 
 // These identifiers are shared with clients using the original wire protocol.
 export const MOBILE_PAIRING_TTL_MS = 180_000;
