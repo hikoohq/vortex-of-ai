@@ -166,7 +166,7 @@ function requestedMarketPage(method: string, { types, id, type }: Record<string,
     if (!Array.isArray(types) || types.length !== 1) return;
     return MARKET_BOOKMARKS.find(entry => entry.type === types[0])?.page;
   }
-  if (method === "market.uninstall") {
+  if (method === "market.uninstall" || method === "market.adopted.list") {
     if (type === "channel" || type === "harness_adapter") return;
     return MARKET_BOOKMARKS.find(entry => entry.type === type)?.page;
   }
@@ -1117,7 +1117,8 @@ export async function launchSkyShell(
   }
 
   function marketPageForPlugin(ctx: SkyInvokeContext, method: string, params: Record<string, unknown>): MarketPage | undefined {
-    const page = method === "market.adopted.list" ? ADOPTED_MARKET_PAGES.get(activeBookmark) : requestedMarketPage(method, params);
+    const page = method === "market.adopted.list" && params.type === undefined
+      ? ADOPTED_MARKET_PAGES.get(activeBookmark) : requestedMarketPage(method, params);
     if (page && canUseMarketPage(ctx, page)) return page;
   }
 
@@ -1198,15 +1199,25 @@ export async function launchSkyShell(
     }
   }
 
-  async function uninstallMarketPlugin(params: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
-    const { pluginId, expectedType } = params;
+  async function manageMarketPlugin(method: string, params: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
+    const { pluginId, expectedType, enabled } = params;
     if (!isValidPluginId(pluginId) || (expectedType !== "channel" && expectedType !== "harness_adapter")) {
       throw invalidArgument("Expected a plugin ID and a channel or harness adapter type.");
     }
     const inventory = await readMarketPluginInventory(expectedType, canUsePage);
     const target = inventory.find(plugin => plugin.id === pluginId);
-    if (!target || target.source === "available") throw notFound("Plugin is not installed.");
+    const install = method === "market.plugin.installBundled";
+    if (!target || (target.source === "available") !== install) throw notFound(install ? "No bundled plugin available." : "Plugin is not installed.");
     if (!matchesMarketPluginType(target, expectedType)) throw forbidden("Plugin type does not match this market bookmark.");
+    if (install) {
+      await managePlugin("throne.plugins.installBundled", { id: pluginId });
+      return { id: pluginId, installed: true };
+    }
+    if (method === "market.plugin.setEnabled") {
+      if (typeof enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
+      await managePlugin("throne.plugins.setEnabled", { id: pluginId, enabled });
+      return { id: pluginId, enabled };
+    }
     await uninstallAndForgetPlugin(pluginId);
     return { id: pluginId, removed: true, dataPreserved: true };
   }
@@ -1320,7 +1331,8 @@ export async function launchSkyShell(
     }
     const isHarnessHost = isMainHost && builtinHarness;
     const marketPluginRoute = method === "market.plugin.inventory" ? listMarketPlugins
-      : method === "market.plugin.uninstall" ? uninstallMarketPlugin : undefined;
+      : method === "market.plugin.uninstall" || method === "market.plugin.installBundled" || method === "market.plugin.setEnabled"
+        ? manageMarketPlugin.bind(null, method) : undefined;
     if (method.startsWith("preview.")) {
       if (!preview) throw forbidden("Preview requires the main Hikoo window.");
       const { pluginId, windowKind, webContentsId } = invokeContext;
@@ -1582,7 +1594,9 @@ export async function launchSkyShell(
             throw forbidden("The active bookmark changed during market delegation.");
           const market = marketPageForPlugin(invokeContext, method, params);
           if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
-          return options.throne.call(marketProviderId, method, params, {
+          const payload = { ...params };
+          if (method === "market.adopted.list") delete payload.type;
+          return options.throne.call(marketProviderId, method, payload, {
             ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
           });
         }
