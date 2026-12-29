@@ -1766,7 +1766,11 @@ body {
   display: grid;
   gap: 3px;
   min-width: 0;
-  flex: 1 1 14rem;
+  flex: 1 1 9rem;
+}
+.sky-hot-update-item > button {
+  flex: none;
+  white-space: nowrap;
 }
 .sky-hot-update-item-head {
   display: flex;
@@ -1809,6 +1813,13 @@ body {
   display: grid;
   gap: 8px;
 }
+.sky-uc-card .sky-hot-update-rollbacks .sp-notice {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.sky-uc-card .sky-hot-update-rollbacks .sp-notice-actions {
+  margin-left: auto;
+}
 .sky-hot-update-rollbacks-title {
   margin: 0;
   color: var(--sp-ink-2);
@@ -1831,7 +1842,7 @@ body {
   inset: 0;
   border: 0;
   padding: 0;
-  background: color-mix(in srgb, var(--sp-ink) 18%, transparent);
+  background: color-mix(in srgb, var(--sp-ink) 22%, transparent);
   cursor: default;
 }
 .sky-uc-panel {
@@ -1844,8 +1855,12 @@ body {
   border-radius: var(--sp-radius-l, 10px);
   background: var(--sp-paper-raised);
   color: var(--sp-ink);
-  box-shadow: var(--sp-shadow-modal, var(--sp-shadow-popover));
+  box-shadow: var(--sp-shadow-modal, var(--sp-shadow-pop, var(--sp-shadow-popover)));
   overflow: hidden;
+  outline: none;
+}
+.sky-uc-panel:focus,
+.sky-uc-panel:focus-visible {
   outline: none;
 }
 .sky-uc-header {

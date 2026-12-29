@@ -61,7 +61,14 @@ export interface EmbeddedPluginUiHealthEvent {
   pluginId: string;
   mountKey?: string;
   healthy: boolean;
-  reason: "loaded" | "load-failed" | "render-process-gone" | "unresponsive" | "mount-timeout";
+  reason: "mounting" | "loaded" | "cancelled" | "load-failed" | "render-process-gone" | "unresponsive" | "mount-timeout";
+}
+
+function isAbortedLoadError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; errno?: unknown; message?: unknown };
+  return err.code === "ERR_ABORTED" || err.errno === -3 ||
+    (typeof err.message === "string" && /ERR_ABORTED|\(-3\)/.test(err.message));
 }
 
 function extractMountKey(url: URL): string | undefined {
@@ -74,6 +81,8 @@ function extractMountKey(url: URL): string | undefined {
 interface ManagedView {
   id: string;
   pluginId?: string;
+  mountKey?: string;
+  pendingHealth?: boolean;
   url: URL;
   ready: Promise<void>;
   loaded: boolean;
@@ -241,6 +250,7 @@ export class EmbeddedViewManager {
       await view.webContents.loadURL(parsed.href);
       if (this.views.get(id) !== managed) return;
       managed.loaded = true;
+      managed.pendingHealth = false;
       reportPluginHealth(true, "loaded");
       const pending = this.pendingEvents.get(id);
       this.pendingEvents.delete(id);
@@ -254,6 +264,8 @@ export class EmbeddedViewManager {
     const managed: ManagedView = {
       id,
       pluginId,
+      mountKey,
+      pendingHealth: Boolean(pluginId && mountKey),
       url: parsed,
       ready: settleWithin(loading, this.mountTimeoutMs, () =>
         unavailable("插件页面加载超时，请重试。", { viewId: id, timeoutMs: this.mountTimeoutMs })),
@@ -268,6 +280,7 @@ export class EmbeddedViewManager {
       bounds,
     };
     this.views.set(id, managed);
+    if (managed.pendingHealth) reportPluginHealth(true, "mounting");
     this.syncReclaimTimer();
     this.onActiveModalChange?.();
     const report = (event: EmbeddedViewEvent) => {
@@ -275,10 +288,12 @@ export class EmbeddedViewManager {
     };
     view.webContents.on("did-fail-load", (_event, errorCode, _desc, _url, isMainFrame) => {
       if (this.views.get(id) !== managed || !isMainFrame || errorCode === -3) return;
+      managed.pendingHealth = false;
       reportPluginHealth(false, "load-failed");
     });
     view.webContents.on("render-process-gone", (_event, details) => {
       if (this.views.get(id) !== managed) return;
+      managed.pendingHealth = false;
       if (details.reason !== "clean-exit") reportPluginHealth(false, "render-process-gone");
       this.dispose(id);
       this.onViewEvent?.(id, { state: "gone", reason: details.reason, exitCode: details.exitCode });
@@ -303,9 +318,20 @@ export class EmbeddedViewManager {
     try {
       await managed.ready;
     } catch (error) {
+      const stillCurrent = this.views.get(id) === managed && !managed.view.webContents.isDestroyed();
       const timedOut = isVortexError(error) && error.details?.timeoutMs !== undefined;
-      reportPluginHealth(false, timedOut ? "mount-timeout" : "load-failed");
-      if (this.views.get(id) === managed) this.dispose(id);
+      if (stillCurrent) {
+        if (!timedOut && isAbortedLoadError(error)) {
+          if (managed.pendingHealth) {
+            managed.pendingHealth = false;
+            reportPluginHealth(true, "cancelled");
+          }
+        } else {
+          managed.pendingHealth = false;
+          reportPluginHealth(false, timedOut ? "mount-timeout" : "load-failed");
+        }
+        this.dispose(id);
+      }
       throw error;
     }
     return { id, url: parsed.href };
@@ -571,6 +597,16 @@ export class EmbeddedViewManager {
     const managed = this.views.get(id);
     if (!managed) return;
     this.views.delete(id);
+    if (managed.pendingHealth && managed.pluginId) {
+      managed.pendingHealth = false;
+      this.onPluginUiHealth?.({
+        id,
+        pluginId: managed.pluginId,
+        ...(managed.mountKey ? { mountKey: managed.mountKey } : {}),
+        healthy: true,
+        reason: "cancelled",
+      });
+    }
     try {
       this.hostWindow.contentView.removeChildView(managed.view);
     } catch {

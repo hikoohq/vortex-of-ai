@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { EventEmitter } from "node:events";
 import { build } from "esbuild";
-import type { Protocol } from "electron";
+import type { BrowserWindow, Protocol, WebContentsView } from "electron";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
+import { createEmbeddedViewsController } from "./embedded-views-controller.js";
 import { registerStaticProtocol } from "./protocol.js";
+import { EmbeddedViewManager, type EmbeddedPluginUiHealthEvent } from "./views.js";
 
 interface HotUpdateHelpersModule {
   derivePluginHotUpdateChrome: (state: unknown) => { phase: string; count: number; summary: string } | null;
@@ -139,6 +142,14 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
     };
     assert.equal(mod.derivePluginHotUpdateChrome(base), null);
 
+    const silentApplying = {
+      ...base,
+      items: [
+        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2", target: "any", phase: "applying", silentAutoApply: true },
+      ],
+    };
+    assert.equal(mod.derivePluginHotUpdateChrome(silentApplying), null);
+
     const readyState = {
       ...base,
       items: [
@@ -158,7 +169,16 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
         { pluginId: "hikoo.as-ai-has-written", targetVersion: "0.1.12-beta.1", target: "any", phase: "queued-apply", blockedReasons: ["active-turn", "dirty-view"] },
       ],
     };
-    assert.equal(deriveChromePhase(mod, queuedState), "queued");
+    assert.equal(mod.derivePluginHotUpdateChrome(queuedState)?.phase, "queued");
+
+    const userApplying = {
+      ...queuedState,
+      items: [
+        ...queuedState.items,
+        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2", target: "any", phase: "applying", userRequestedApply: true },
+      ],
+    };
+    assert.equal(mod.derivePluginHotUpdateChrome(userApplying)?.phase, "applying");
     assert.equal(
       mod.pluginHotUpdateSignature([
         { pluginId: "hikoo.hand-of-ai", targetVersion: "0.1.12-rc.1" },
@@ -195,7 +215,10 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
         reason: "watchdog-exit",
         at: "2026-12-29T12:00:00.000Z",
       });
-      assert.equal(enWatchdog, '"Gateway" failed its startup health check and was automatically rolled back to v0.1.11.');
+      assert.equal(
+        enWatchdog,
+        '"Gateway" failed its startup health check and was automatically rolled back to v0.1.11. Your current work is unaffected.',
+      );
       assert.match(mod.formatHotUpdateBlockReasons(["gateway-busy"]), /active gateway request or lease/);
     } finally {
       i18n.set(prev);
@@ -203,6 +226,123 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
   });
 });
 
-function deriveChromePhase(mod: HotUpdateHelpersModule, state: unknown): string | undefined {
-  return mod.derivePluginHotUpdateChrome(state)?.phase;
-}
+describe("EmbeddedViewManager & EmbeddedViewsController hot-update lifecycle guards", () => {
+  it("reports mounting/cancelled without false load-failed on active dispose, and reports real main-frame failure once", async () => {
+    const healthEvents: EmbeddedPluginUiHealthEvent[] = [];
+    const childViews: WebContentsView[] = [];
+    const hostWindow = {
+      isDestroyed: () => false,
+      isFocused: () => true,
+      on: () => hostWindow,
+      off: () => hostWindow,
+      webContents: { isDestroyed: () => false, on: () => {}, off: () => {} },
+      contentView: {
+        get children() { return childViews; },
+        addChildView(view: WebContentsView) { childViews.push(view); },
+        removeChildView(view: WebContentsView) {
+          const i = childViews.indexOf(view);
+          if (i >= 0) childViews.splice(i, 1);
+        },
+      },
+    } as unknown as BrowserWindow;
+
+    let rejectPendingLoad!: (err: Error) => void;
+    let mode: "abort" | "fail" = "abort";
+    const manager = new EmbeddedViewManager({
+      window: hostWindow,
+      preloadPath: "/fake/preload.cjs",
+      onPluginUiHealth: (event) => healthEvents.push(event),
+      createView: () => {
+        const wc = Object.assign(new EventEmitter(), {
+          id: Math.floor(Math.random() * 10000),
+          destroyed: false,
+          isDestroyed() { return this.destroyed; },
+          close() { this.destroyed = true; },
+          setWindowOpenHandler: () => {},
+          getURL: () => "",
+          send: () => {},
+          focus: () => {},
+          loadURL: () => new Promise<void>((_res, rej) => {
+            if (mode === "abort") rejectPendingLoad = rej;
+            else rej(new Error("ERR_FAILED (-2)"));
+          }),
+        });
+        return {
+          webContents: wc,
+          setBounds: () => {},
+          setVisible: () => {},
+          setBackgroundColor: () => {},
+        } as unknown as WebContentsView;
+      },
+    });
+
+    const mountAbort = manager.mount({
+      id: "plugin-hikoo-gate-of-ai",
+      url: "vortex://hikoo.gate-of-ai/0.1.12-rc.1+aaaa/index.html",
+      pluginId: "hikoo.gate-of-ai",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    manager.dispose("plugin-hikoo-gate-of-ai");
+    rejectPendingLoad(Object.assign(new Error("ERR_ABORTED (-3)"), { code: "ERR_ABORTED", errno: -3 }));
+    await assert.rejects(mountAbort);
+    assert.deepEqual(healthEvents.map((e) => `${e.healthy}:${e.reason}`), ["true:mounting", "true:cancelled"]);
+
+    healthEvents.length = 0;
+    mode = "fail";
+    await assert.rejects(manager.mount({
+      id: "plugin-hikoo-gate-of-ai",
+      url: "vortex://hikoo.gate-of-ai/0.1.12-rc.2+bbbb/index.html",
+      pluginId: "hikoo.gate-of-ai",
+    }));
+    assert.deepEqual(healthEvents.map((e) => `${e.healthy}:${e.reason}`), ["true:mounting", "false:load-failed"]);
+    manager.disposeAll();
+  });
+
+  it("suspends reloadStaleView show while shell overlay is open and clears hung state after rollback remount", async () => {
+    const calls: string[] = [];
+    let overlayOpen = true;
+    const activePageRef = { current: "plugin-hikoo-gate-of-ai" };
+    const pendingFocusRef = { current: null };
+    const toolsV1 = [{ id: "hikoo.gate-of-ai", embeddedUrl: "vortex://hikoo.gate-of-ai/0.1.12-rc.2+bad/index.html" }];
+    const toolsV2 = [{ id: "hikoo.gate-of-ai", embeddedUrl: "vortex://hikoo.gate-of-ai/0.1.12-rc.1+good/index.html" }];
+    const controller = createEmbeddedViewsController({
+      views: {
+        mount: async ({ id }) => { calls.push(`mount:${id}`); return { id, url: "" }; },
+        setBounds: async () => {},
+        show: async (id) => { calls.push(`show:${id}`); },
+        hide: async (id) => { calls.push(`hide:${id}`); },
+        dispose: async (id) => { calls.push(`dispose:${id}`); },
+        capture: async () => null,
+      },
+      bridge: null,
+      activePageRef,
+      pendingFocusRef,
+      toolsRef: { current: toolsV2 },
+      resolveSlot: (pageId) => ({ pageId, kind: "plugin" }),
+      resolveTool: (tools) => tools[0],
+      viewIdForPage: (pageId) => pageId,
+      computeBounds: () => ({ x: 0, y: 0, width: 800, height: 600 }),
+      canShowView: () => !overlayOpen,
+      onStateChange: () => {},
+      formatViewError: (k) => k,
+    });
+
+    // Mount initial view while overlay is closed, then mark it unresponsive (hung)
+    overlayOpen = false;
+    await controller.syncActive("plugin-hikoo-gate-of-ai", toolsV1);
+    controller.handleViewStateEvent({ id: "plugin-hikoo-gate-of-ai", state: "unresponsive" });
+    assert.equal(controller.getVisibleViewId(), null);
+
+    // Open overlay, then trigger rollback reloadStaleView: must dispose & remount hidden (ZERO show while overlay open!)
+    calls.length = 0;
+    overlayOpen = true;
+    await controller.reloadStaleView("plugin-hikoo-gate-of-ai", toolsV2);
+    assert.deepEqual(calls, ["dispose:plugin-hikoo-gate-of-ai", "mount:plugin-hikoo-gate-of-ai"]);
+
+    // Close overlay and restore active view: hung flag must be cleared so healthy rollback view shows cleanly
+    overlayOpen = false;
+    await controller.syncActive("plugin-hikoo-gate-of-ai", toolsV2);
+    assert.equal(controller.getVisibleViewId(), "plugin-hikoo-gate-of-ai");
+    assert.equal(calls.includes("show:plugin-hikoo-gate-of-ai"), true);
+  });
+});

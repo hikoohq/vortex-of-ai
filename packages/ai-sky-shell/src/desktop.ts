@@ -3,7 +3,7 @@ import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
 import { access, lstat, open as openFile, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, forbidden, invalidArgument, isUnsafeSystemOpenTarget, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, forbidden, invalidArgument, isUnsafeSystemOpenTarget, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable, type PluginHotUpdateBlockReason } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -30,7 +30,7 @@ import { logShell, watchAppProcesses } from "./watchdog.js";
 const execFileAsync = promisify(execFile);
 export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "desktopRoutesSecretaryReplies" | "installAndRestart" | "quitForInstaller"> {
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "desktopRoutesSecretaryReplies" | "installAndRestart" | "quitForInstaller" | "getExtraPluginUiActivity" | "onExtraPluginUiActivityChange" | "reportStandaloneUiActivity"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -433,6 +433,46 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
 
   if (initialDeepLink) void handleDeepLink(initialDeepLink);
 
+  const standaloneActivity = new Map<number, {
+    pluginId: string;
+    keepAlive: boolean;
+    modalOpen: boolean;
+    blockingModalOpen: boolean;
+  }>();
+  const standaloneActivityListeners = new Set<(pluginId?: string) => void>();
+  const getStandalonePluginUiActivity = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
+    const reasons = new Set<PluginHotUpdateBlockReason>();
+    for (const entry of standaloneActivity.values()) {
+      if (entry.pluginId !== targetPluginId) continue;
+      if (entry.keepAlive) reasons.add("dirty-view");
+      if (entry.modalOpen || entry.blockingModalOpen) reasons.add("modal-open");
+    }
+    return { idle: reasons.size === 0, reasons: [...reasons] };
+  };
+  const reportStandaloneUiActivity = (
+    webContentsId: number,
+    state: { pluginId: string; keepAlive: boolean; modalOpen: boolean; blockingModalOpen: boolean } | null,
+  ) => {
+    const prev = standaloneActivity.get(webContentsId);
+    if (!state) {
+      if (!prev) return;
+      standaloneActivity.delete(webContentsId);
+      for (const listener of standaloneActivityListeners) listener(prev.pluginId);
+      return;
+    }
+    if (
+      prev &&
+      prev.pluginId === state.pluginId &&
+      prev.keepAlive === state.keepAlive &&
+      prev.modalOpen === state.modalOpen &&
+      prev.blockingModalOpen === state.blockingModalOpen
+    ) {
+      return;
+    }
+    standaloneActivity.set(webContentsId, state);
+    for (const listener of standaloneActivityListeners) listener(state.pluginId);
+  };
+
   async function create(id: string): Promise<SkyShellInstance> {
     const throne = await throneReady;
     let entry = options.entry;
@@ -455,6 +495,15 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       openTool: async (key) => { await open(toolId(key)); },
       closeTool: (key) => close(toolId(key)),
       emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
+      ...(id === "app" ? {
+        getExtraPluginUiActivity: getStandalonePluginUiActivity,
+        onExtraPluginUiActivityChange: (listener: (pluginId?: string) => void) => {
+          standaloneActivityListeners.add(listener);
+          return () => { standaloneActivityListeners.delete(listener); };
+        },
+      } : id !== "harness" ? {
+        reportStandaloneUiActivity,
+      } : {}),
       ...(!options.defaultTool && id !== "app" && {
         navigateHost: async (payload, evaluationOverlay) => (await open("app")).dispatchNavigate(payload, evaluationOverlay),
         focusHostTerminal: async (terminalId) => { (await open("app")).dispatchFocusTerminal(terminalId); },

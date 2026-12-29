@@ -57,7 +57,7 @@ import {
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import {
-  formatHotUpdateBlockReasons,
+  formatHotUpdatePhaseCopy,
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
@@ -1077,6 +1077,7 @@ function SystemUpdatesSettingsTab({
   }, [bridge, toast]);
 
   const [updateInfo, setUpdateInfo] = useState<DesktopUpdateStatus | null>(null);
+  const updateEventSeqRef = useRef(0);
   const [pluginHotUpdate, setPluginHotUpdate] = useState<PluginHotUpdateState | null>(null);
   const [pluginHotUpdateApplying, setPluginHotUpdateApplying] = useState<string | "all" | null>(null);
   const setUpdateActionError = useCallback(
@@ -1088,6 +1089,7 @@ function SystemUpdatesSettingsTab({
 
   useUiEvent("shell.update.changed", (payload) => {
     if (payload && typeof payload === "object") {
+      updateEventSeqRef.current += 1;
       setUpdateInfo(payload as DesktopUpdateStatus);
     }
   });
@@ -1099,19 +1101,6 @@ function SystemUpdatesSettingsTab({
   useEffect(() => {
     if (!bridge) return;
     let alive = true;
-    void bridge
-      .invoke<DesktopUpdateStatus>("shell.update.status", {})
-      .then((res) => {
-        if (alive && res) setUpdateInfo(res);
-      })
-      .catch(() => {});
-    void bridge
-      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {})
-      .then((res) => {
-        const normalized = normalizePluginHotUpdateState(res);
-        if (alive && normalized) setPluginHotUpdate(normalized);
-      })
-      .catch(() => {});
     void bridge
       .invoke<AutostartState>("shell.autostart.get", {})
       .then((res) => {
@@ -1129,10 +1118,11 @@ function SystemUpdatesSettingsTab({
     if (!active || !bridge) return;
     let alive = true;
     void loadBackgroundServices();
+    const seqBefore = updateEventSeqRef.current;
     void bridge
       .invoke<DesktopUpdateStatus>("shell.update.status", {})
       .then((res) => {
-        if (alive && res) setUpdateInfo(res);
+        if (alive && res && updateEventSeqRef.current === seqBefore) setUpdateInfo(res);
       })
       .catch(() => {});
     void bridge
@@ -1226,15 +1216,15 @@ function SystemUpdatesSettingsTab({
     async (channel?: "stable" | "beta") => {
       if (!bridge) return;
       setUpdateActionError("");
+      const seqBefore = updateEventSeqRef.current;
       try {
         const res = await bridge.invoke<DesktopUpdateStatus>(
           "shell.update.check",
           channel ? { channel } : {},
         );
-        setUpdateInfo(res);
-        const hot = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {}).catch(() => null);
-        const normalizedHot = normalizePluginHotUpdateState(hot);
-        if (normalizedHot) setPluginHotUpdate(normalizedHot);
+        if (res && updateEventSeqRef.current === seqBefore) {
+          setUpdateInfo(res);
+        }
       } catch (err) {
         setUpdateActionError(formatVortexError(err));
       }
@@ -1858,7 +1848,7 @@ function SystemUpdatesSettingsTab({
                   "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
                 )}
               </p>
-              {pluginHotUpdate && pluginHotUpdate.items.some((item) => item.phase === "ready") && (
+              {pluginHotUpdate && pluginHotUpdate.items.filter((item) => item.phase === "ready").length > 1 && (
                 <div className="sky-update-toolbar">
                   <Button
                     size="small"
@@ -1902,25 +1892,7 @@ function SystemUpdatesSettingsTab({
                     const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
                     const curVer = item.currentVersion?.replace(/^v/i, "");
                     const nextVer = item.targetVersion.replace(/^v/i, "");
-                    const blockText = formatHotUpdateBlockReasons(item.blockedReasons);
-                    const phaseCopy =
-                      item.phase === "downloading"
-                        ? tr("sky.hotUpdate.phaseDownloading", "正在静默下载并校验…")
-                        : item.phase === "staged"
-                          ? tr("sky.hotUpdate.phaseStaged", "已验签暂存，等待准入检查")
-                          : item.phase === "ready"
-                            ? tr("sky.hotUpdate.phaseReady", "已校验就绪 · 可免重启应用")
-                            : item.phase === "queued-apply"
-                              ? blockText
-                                ? tr("sky.hotUpdate.phaseQueued", "已排队 · 等待空闲自动生效（{reasons}）", { reasons: blockText })
-                                : tr("sky.hotUpdate.phaseQueuedGeneric", "已排队 · 待当前任务或草稿完成后自动生效")
-                              : item.phase === "applying"
-                                ? tr("sky.hotUpdate.phaseApplying", "正在免重启切换版本…")
-                                : item.phase === "observing"
-                                  ? tr("sky.hotUpdate.phaseObserving", "新版本健康自检观察中（异常将自动回退）")
-                                  : item.phase === "quarantined"
-                                    ? tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。")
-                                    : tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
+                    const phaseCopy = formatHotUpdatePhaseCopy(item);
                     const itemClass = [
                       "sky-hot-update-item",
                       item.phase === "ready" ? "is-ready" : "",
@@ -1972,7 +1944,7 @@ function SystemUpdatesSettingsTab({
                         <Button
                           size="small"
                           variant="quiet"
-                          data-action="plugin-hot-update-dismiss-rollback"
+                          data-action="hot-update-dismiss-rollback"
                           onClick={() => void handleDismissPluginRollback(notice.id)}
                         >
                           {tr("sky.hotUpdate.bannerDismissBtn", "知道了")}

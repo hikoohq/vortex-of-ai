@@ -66,7 +66,7 @@ import {
   type MarketExecutableType,
   type PluginInventoryItem,
 } from "@hikoo-core/ai-throne-runtime";
-import { bindWindowIpc, guardNavigation, sameDocument, type WindowHandlers } from "./ipc.js";
+import { bindWindowIpc, guardNavigation, sameDocument, updateWindowIpcDocumentUrl, type WindowHandlers } from "./ipc.js";
 import type { DesktopAutostart } from "./autostart.js";
 import { capturePageWithTimeout, createCaptureEncoder, sharedCaptureGate } from "./capture-image.js";
 import { bindContextMenu } from "./context-menu.js";
@@ -114,6 +114,12 @@ import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const MARKET_MUTATION_METHODS = new Set([
+  "market.install",
+  "market.uninstall",
+  "market.adopted.forget",
+  "market.adopted.forgetPlugin",
+]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
 export { SECRETARY_REPLY_COMPLETED_EVENT };
@@ -260,6 +266,13 @@ export interface LaunchSkyShellOptions {
   electron?: typeof Electron;
   /** Optional runtime window icon (used on Windows/Linux so running windows show the open-book icon). */
   windowIcon?: string | Electron.NativeImage;
+  /** Desktop-level hook aggregating UI activity from standalone plugin windows into main host admission. */
+  getExtraPluginUiActivity?: (pluginId: string) => { idle: boolean; reasons: PluginHotUpdateBlockReason[] };
+  onExtraPluginUiActivityChange?: (listener: (pluginId?: string) => void) => () => void;
+  reportStandaloneUiActivity?: (
+    webContentsId: number,
+    state: { pluginId: string; keepAlive: boolean; modalOpen: boolean; blockingModalOpen: boolean } | null,
+  ) => void;
 }
 
 export interface SkyShellInstance {
@@ -475,9 +488,15 @@ export async function launchSkyShell(
   let quickFeedbackNativeDialogs = 0;
   const workbenchWindows = new Set<number>();
   const drawerTerminals = new Map<number, Set<string>>();
+  let currentDocumentUrl = documentUrl;
+  let standaloneKeepAlive = false;
+  let standaloneModalOpen = false;
+  let standaloneBlockingModalOpen = false;
+  let standalonePendingReload: PluginPage | undefined;
+  let marketMutationRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
   const sendMainEvent = (topic: string, payload: unknown) => {
-    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+    if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.EVENT, topic, payload);
     }
   };
@@ -559,12 +578,18 @@ export async function launchSkyShell(
     },
     onPluginUiHealth(event) {
       if (!event.mountKey || !options.throne?.reportPluginUiHealth) return;
-      void options.throne.reportPluginUiHealth({
+      const healthState = event.reason === "mounting" || event.reason === "loaded" || event.reason === "cancelled"
+        ? event.reason
+        : "failed";
+      const report = {
         pluginId: event.pluginId,
         mountKey: event.mountKey,
         healthy: event.healthy,
         reason: event.reason,
-      }).catch(() => {});
+        state: healthState,
+        viewId: event.id,
+      };
+      void (options.throne.reportPluginUiHealth as (payload: typeof report) => Promise<unknown>)(report).catch(() => {});
     },
     onActiveModalChange: () => {
       preview?.refresh();
@@ -715,7 +740,50 @@ export async function launchSkyShell(
     if (evaluationOpen && mountedEvaluationPluginId === targetPluginId) reasons.add("modal-open");
     if (marketPublishOpen && mountedMarketPublishPluginId === targetPluginId) reasons.add("modal-open");
     for (const reason of views.getPluginUiActivity(targetPluginId).reasons) reasons.add(reason);
+    for (const reason of options.getExtraPluginUiActivity?.(targetPluginId).reasons ?? []) reasons.add(reason);
     return { idle: reasons.size === 0, reasons: [...reasons] };
+  };
+  const scheduleMarketUpdateRefresh = () => {
+    if (standalone || !updateCenterMarket) return;
+    const snap = updateCenterMarket.getSnapshot();
+    if (snap.checkedAt === undefined && !snap.catalogUnavailable) return;
+    if (marketMutationRefreshTimer) clearTimeout(marketMutationRefreshTimer);
+    marketMutationRefreshTimer = setTimeout(() => {
+      marketMutationRefreshTimer = undefined;
+      void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+    }, 120);
+    marketMutationRefreshTimer.unref?.();
+  };
+  const reloadStandaloneToPage = (nextPage: PluginPage) => {
+    if (!standalone || !pluginId || mainWindow.isDestroyed()) return;
+    const nextUrl = new URL(nextPage.url);
+    if (sameDocument(currentDocumentUrl, nextUrl.href)) return;
+    if (standaloneKeepAlive || standaloneBlockingModalOpen) {
+      standalonePendingReload = nextPage;
+      return;
+    }
+    standalonePendingReload = undefined;
+    currentDocumentUrl = nextUrl;
+    updateWindowIpcDocumentUrl(ipcMain, mainWindow.webContents.id, currentDocumentUrl);
+    pages.set(mainWindow.webContents.id, { version: nextPage.version, mountKey: nextPage.mountKey, documentId: randomUUID() });
+    const standaloneViewId = `standalone-${mainWindow.webContents.id}`;
+    const reportHealth = (healthy: boolean, state: "mounting" | "loaded" | "failed") => {
+      if (!options.throne?.reportPluginUiHealth) return;
+      const payload = {
+        pluginId: nextPage.id,
+        mountKey: nextPage.mountKey,
+        healthy,
+        reason: state === "loaded" ? "loaded" : state === "mounting" ? "mounting" : "load-failed",
+        state,
+        viewId: standaloneViewId,
+      };
+      void (options.throne.reportPluginUiHealth as (arg: typeof payload) => Promise<unknown>)(payload).catch(() => {});
+    };
+    reportHealth(true, "mounting");
+    void mainWindow.loadURL(nextUrl.href).then(
+      () => { if (!mainWindow.isDestroyed()) reportHealth(true, "loaded"); },
+      () => { if (!mainWindow.isDestroyed()) reportHealth(false, "failed"); },
+    );
   };
   if (!standalone) {
     const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
@@ -1060,7 +1128,9 @@ export async function launchSkyShell(
       return;
     }
     if (options.throne && topic === "throne.plugin.updated") {
-      const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
+      const info = payload as { pluginId?: unknown; hotUpdate?: unknown; rolledBack?: unknown } | undefined;
+      const id = info?.pluginId;
+      const isHotOrRollback = info?.hotUpdate === true || info?.rolledBack === true;
       invalidatePluginPages(options.throne, isValidPluginId(id) ? id : undefined);
       if (isValidPluginId(id)) {
         const throneRef = options.throne;
@@ -1069,7 +1139,12 @@ export async function launchSkyShell(
             if (nextPage) {
               staticProtocol.mountVersion(nextPage.id, nextPage.mountKey, nextPage.root);
               const keep = new Set<string>([...views.getMountedPluginMountKeys(id), nextPage.mountKey]);
+              const currentStandalonePage = standalone && pluginId === id ? pages.get(mainWindow.webContents.id)?.mountKey : undefined;
+              if (currentStandalonePage) keep.add(currentStandalonePage);
               staticProtocol.pruneVersions(id, keep);
+              if (standalone && pluginId === id && isHotOrRollback) {
+                reloadStandaloneToPage(nextPage);
+              }
             } else {
               staticProtocol.pruneVersions(id, views.getMountedPluginMountKeys(id));
             }
@@ -1584,14 +1659,6 @@ export async function launchSkyShell(
       switch (method) {
         case "shell.pluginHotUpdate.status":
           return pluginHotUpdateService?.getState() ?? null;
-        case "shell.pluginHotUpdate.check": {
-          if (!pluginHotUpdateService) return null;
-          const channel = params.channel === "beta" ? "beta" : params.channel === "stable" ? "stable" : undefined;
-          return pluginHotUpdateService.checkForUpdates({
-            ...(channel ? { channel: channel as PluginHotUpdateChannel } : {}),
-            forceNoCache: params.forceNoCache === true,
-          });
-        }
         case "shell.pluginHotUpdate.apply": {
           if (!pluginHotUpdateService) return null;
           const targetId = typeof params.pluginId === "string" && isValidPluginId(params.pluginId) ? params.pluginId : undefined;
@@ -1605,6 +1672,7 @@ export async function launchSkyShell(
           return pluginHotUpdateService.dismissRollbackNotice(params.noticeId.trim());
         }
         case "shell.pluginHotUpdate.thinShellInfo":
+          if (!smokeUpdatesEnabled) throw forbidden("Thin-shell info is unavailable.");
           return (await options.throne?.getThinShellInfo?.()) ?? { enabled: false };
         default:
           throw notFound("Unknown plugin hot-update method.");
@@ -1615,7 +1683,7 @@ export async function launchSkyShell(
       if (method === "shell.update.marketStatus") {
         if (!updateCenterMarket) return { items: [] };
         const snap = updateCenterMarket.getSnapshot();
-        return snap.checkedAt ? snap : updateCenterMarket.refresh({ refreshCatalog: false });
+        return snap.checkedAt || snap.catalogUnavailable ? snap : updateCenterMarket.refresh({ refreshCatalog: false });
       }
       if (method === "shell.update.marketUpdateOne") {
         if (!updateCenterMarket) throw unavailable("Market update service is unavailable.");
@@ -1647,8 +1715,8 @@ export async function launchSkyShell(
           const marketPromise = updateCenterMarket
             ? updateCenterMarket.refresh({ refreshCatalog: true }).catch(() => undefined)
             : Promise.resolve(undefined);
-          const [desktopState] = await Promise.all([desktopPromise, hotPromise, marketPromise]);
-          return desktopState;
+          await Promise.all([desktopPromise, hotPromise, marketPromise]);
+          return updateService.getState();
         }
         case "shell.update.download": return updateService.downloadVerifiedUpdate();
         case "shell.update.open": return updateService.openDownloadedUpdate();
@@ -1988,7 +2056,13 @@ export async function launchSkyShell(
             : {};
         try {
           const invokeContext = resolveSenderContext(event.sender);
-          const result = await routeInvoke(method.trim(), safeParams, invokeContext);
+          const trimmedMethod = method.trim();
+          const result = await routeInvoke(trimmedMethod, safeParams, invokeContext);
+          const innerMethod = (trimmedMethod === "throne.call" || trimmedMethod === "throne.callCapability") &&
+            typeof safeParams.method === "string" ? safeParams.method.trim() : trimmedMethod;
+          if (MARKET_MUTATION_METHODS.has(innerMethod)) {
+            scheduleMarketUpdateRefresh();
+          }
           return { ok: true, result };
         } catch (error) {
           return { ok: false, error: toEnvelopeError(error) };
@@ -1997,12 +2071,30 @@ export async function launchSkyShell(
     ],
     [SKY_IPC.PREFS_GET, () => preferences.get()],
     [SKY_IPC.VIEW_KEEP_ALIVE, (event: Electron.IpcMainInvokeEvent, keepAlive: unknown, reason: unknown, modalOpen: unknown, blockingModalOpen?: unknown) => {
+      const nextKeepAlive = Boolean(keepAlive);
+      const nextModalOpen = Boolean(modalOpen);
+      const nextBlockingModalOpen = typeof blockingModalOpen === "boolean" ? blockingModalOpen : nextModalOpen;
+      if (standalone && pluginId && event.sender.id === mainWindow.webContents.id) {
+        standaloneKeepAlive = nextKeepAlive;
+        standaloneModalOpen = nextModalOpen;
+        standaloneBlockingModalOpen = nextBlockingModalOpen;
+        options.reportStandaloneUiActivity?.(event.sender.id, {
+          pluginId,
+          keepAlive: standaloneKeepAlive,
+          modalOpen: standaloneModalOpen,
+          blockingModalOpen: standaloneBlockingModalOpen,
+        });
+        if (!standaloneKeepAlive && !standaloneBlockingModalOpen && standalonePendingReload) {
+          reloadStandaloneToPage(standalonePendingReload);
+        }
+        return;
+      }
       views.setKeepAliveForWebContents(
         event.sender.id,
-        Boolean(keepAlive),
+        nextKeepAlive,
         typeof reason === "string" ? reason : undefined,
-        Boolean(modalOpen),
-        typeof blockingModalOpen === "boolean" ? blockingModalOpen : Boolean(modalOpen),
+        nextModalOpen,
+        nextBlockingModalOpen,
       );
     }],
     [
@@ -2170,7 +2262,7 @@ export async function launchSkyShell(
     ...ipcHandlers,
     [SKY_IPC.FEEDBACK_CAPTURE_AND_OPEN, (_event: Electron.IpcMainInvokeEvent, originOverride?: unknown) => captureAndOpenFeedback(originOverride)],
   ]);
-  guardNavigation(mainWindow.webContents, documentUrl);
+  guardNavigation(mainWindow.webContents, () => currentDocumentUrl);
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
   const updatePoller =
@@ -2203,12 +2295,23 @@ export async function launchSkyShell(
     updatePoller?.start();
     pluginHotUpdatePoller?.start();
   });
+  const unsubscribeExtraActivity = !standalone
+    ? options.onExtraPluginUiActivityChange?.(() => pluginHotUpdateService?.notifyShellActivityChanged())
+    : undefined;
   const unsubscribeEvents = options.throne?.onEvent?.((topic, payload, owner, terminalWebContentsId) => {
     if (topic !== SECRETARY_REPLY_COMPLETED_EVENT || !options.desktopRoutesSecretaryReplies)
       emitEvent(topic, payload, owner, terminalWebContentsId);
   });
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
   const cleanup = () => {
+    if (marketMutationRefreshTimer) {
+      clearTimeout(marketMutationRefreshTimer);
+      marketMutationRefreshTimer = undefined;
+    }
+    if (standalone && pluginId) {
+      options.reportStandaloneUiActivity?.(mainWindow.webContents.id, null);
+    }
+    unsubscribeExtraActivity?.();
     updatePoller?.dispose();
     pluginHotUpdatePoller?.dispose();
     pluginHotUpdateService?.dispose();

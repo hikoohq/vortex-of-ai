@@ -41,6 +41,8 @@ export interface EmbeddedViewsControllerDeps {
   computeBounds(pageId: string): EmbeddedViewBounds | null;
   getSnapshotContext?(): PageSnapshotContext | null;
   getViewportSize?(): { width: number; height: number } | null;
+  /** Optional host gate returning false while a shell overlay suspends embedded views. */
+  canShowView?(): boolean;
   /** Maximum total dataUrl byte budget for the in-memory page snapshot LRU cache (default 64 MiB). */
   maxSnapshotCacheBytes?: number;
   onStateChange(patch: EmbeddedViewsStatePatch): void;
@@ -229,6 +231,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     return true;
   }
   function forgetView(id: string): void {
+    hung.delete(id);
     mountingViews.delete(id);
     mountedViews.delete(id);
     shownViews.delete(id);
@@ -320,7 +323,8 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     const mounted = mountedViews.get(viewId);
     if (!mounted) return;
 
-    const isCurrentTarget = () => showNow && !pageTurnInFlight && activePageRef.current === pageId &&
+    const isCurrentTarget = () => showNow && !pageTurnInFlight && (deps.canShowView?.() !== false) &&
+      activePageRef.current === pageId &&
       viewIdForPage(pageId) === viewId &&
       !hung.has(viewId) && mountedViews.get(viewId) === mounted;
     if (!isCurrentTarget()) {
@@ -337,7 +341,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     shownViews.add(viewId);
     await views.show(viewId);
     if (!isCurrentTarget()) {
-      if (pageTurnInFlight || viewIdForPage(activePageRef.current) !== viewId) await hideView(viewId);
+      if (pageTurnInFlight || deps.canShowView?.() === false || viewIdForPage(activePageRef.current) !== viewId) await hideView(viewId);
       return;
     }
     visibleViewId = viewId;
@@ -374,7 +378,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     const id = viewIdForPage(pageId), tool = resolveTool(tools, pageId);
     if (!tool?.embeddedUrl) return disposeView(id);
     try {
-      await ensureView(pageId, tool, activePageRef.current === pageId, true);
+      await ensureView(pageId, tool, activePageRef.current === pageId && deps.canShowView?.() !== false, true);
       setError(id);
     } catch (error) {
       setError(id, error instanceof Error ? error.message : String(error));

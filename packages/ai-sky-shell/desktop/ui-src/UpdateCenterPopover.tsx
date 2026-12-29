@@ -4,7 +4,7 @@ import { Button, Notice, isSafeHttpsUrl, useUiLocale } from "@hikoo-core/ai-weav
 import { computeUpdateDownloadPercent } from "./skyChrome.js";
 import {
   countSafeBatchMarketItems,
-  formatHotUpdateBlockReasons,
+  formatHotUpdatePhaseCopy,
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatMarketAdoptedTypeLabel,
@@ -12,32 +12,14 @@ import {
   parseReleaseNotesBlocks,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
-  type PluginHotUpdateItemStatus,
   type PluginHotUpdateState,
+  type ShellUpdateState,
   type UpdateCenterMarketBatchResult,
   type UpdateCenterMarketItem,
   type UpdateCenterMarketSnapshot,
 } from "./update-ui-helpers.js";
 
-export interface UpdateCenterDesktopState {
-  status: "update-available" | "update-required";
-  channel?: string;
-  version?: string;
-  sha256?: string;
-  notesMd?: string;
-  minSupportedVersion?: string;
-  downloadPageUrl?: string;
-  githubReleaseUrl?: string;
-  downloadState: "idle" | "downloading" | "verified" | "error";
-  downloadedBytes: number;
-  totalBytes: number;
-  downloadError?: string;
-  installState: "idle" | "installing" | "error";
-  installError?: string;
-  canAutoInstall?: boolean;
-  installFormat?: string;
-  manualChannelUpgradeOnly?: boolean;
-}
+export type UpdateCenterDesktopState = ShellUpdateState;
 
 export interface UpdateCenterPopoverProps {
   containerRef: RefObject<HTMLDivElement | null>;
@@ -88,8 +70,10 @@ export function UpdateCenterPopover({
   const marketItems = marketUpdates?.items ?? [];
   const hotItems = pluginHotUpdate?.items ?? [];
   const hotRollbacks = pluginHotUpdate?.recentRollbacks ?? [];
-  const hasReadyHot = hotItems.some((item) => item.phase === "ready");
+  const readyHotCount = hotItems.filter((item) => item.phase === "ready").length;
   const hotApplying = pluginHotUpdate?.status === "applying";
+  const hotChecking = checking || pluginHotUpdate?.status === "checking";
+  const hotError = Boolean(pluginHotUpdate && (pluginHotUpdate.status === "error" || pluginHotUpdate.errorCode));
 
   const renderDesktopBlock = () => {
     if (!desktopUpdate) {
@@ -315,22 +299,6 @@ export function UpdateCenterPopover({
     );
   };
 
-  const renderHotPluginPhase = (item: PluginHotUpdateItemStatus) => {
-    const blockText = formatHotUpdateBlockReasons(item.blockedReasons);
-    if (item.phase === "downloading") return tr("sky.hotUpdate.phaseDownloading", "正在静默下载并校验…");
-    if (item.phase === "staged") return tr("sky.hotUpdate.phaseStaged", "已验签暂存，等待准入检查");
-    if (item.phase === "ready") return tr("sky.hotUpdate.phaseReady", "已校验就绪 · 可免重启应用");
-    if (item.phase === "queued-apply") {
-      return blockText
-        ? tr("sky.hotUpdate.phaseQueued", "已排队 · 等待空闲自动生效（{reasons}）", { reasons: blockText })
-        : tr("sky.hotUpdate.phaseQueuedGeneric", "已排队 · 待当前任务或草稿完成后自动生效");
-    }
-    if (item.phase === "applying") return tr("sky.hotUpdate.phaseApplying", "正在免重启切换版本…");
-    if (item.phase === "observing") return tr("sky.hotUpdate.phaseObserving", "新版本健康自检观察中（异常将自动回退）");
-    if (item.phase === "quarantined") return tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。");
-    return tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
-  };
-
   const renderBatchSummary = () => {
     if (!marketBatchSummary) return null;
     const updated = marketBatchSummary.updated.length;
@@ -426,7 +394,7 @@ export function UpdateCenterPopover({
             <div className="sky-uc-card" data-update-center-hot-plugins="true">
               <div className="sky-uc-card-head">
                 <span className="sky-uc-card-title">{tr("sky.updateCenter.hotPluginsHeading", "官方插件热更新")}</span>
-                {hasReadyHot && (
+                {readyHotCount > 1 && (
                   <Button
                     size="small"
                     variant="primary"
@@ -441,9 +409,20 @@ export function UpdateCenterPopover({
               </div>
 
               {hotItems.length === 0 && hotRollbacks.length === 0 ? (
-                <p className="sky-uc-muted">
-                  {tr("sky.updateCenter.hotPluginsIdle", "官方插件已保持最新；新版本将在空闲时自动静默应用。")}
-                </p>
+                hotError ? (
+                  <Notice
+                    tone="warn"
+                    text={tr("sky.updateCenter.hotPluginsUnavailable", "暂无法确认官方插件更新，请稍后点击「检查更新」重试。")}
+                  />
+                ) : (
+                  <p className="sky-uc-muted">
+                    {hotChecking
+                      ? tr("sky.updateCenter.hotPluginsChecking", "正在检查官方插件热更新…")
+                      : !pluginHotUpdate
+                        ? tr("sky.updateCenter.hotPluginsUnavailable", "暂无法确认官方插件更新，请稍后点击「检查更新」重试。")
+                        : tr("sky.updateCenter.hotPluginsIdle", "官方插件已保持最新；新版本将在空闲时自动静默应用。")}
+                  </p>
+                )
               ) : null}
 
               {hotItems.length > 0 && (
@@ -452,10 +431,18 @@ export function UpdateCenterPopover({
                     const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
                     const curVer = item.currentVersion?.replace(/^v/i, "");
                     const nextVer = item.targetVersion.replace(/^v/i, "");
+                    const itemClass = [
+                      "sky-hot-update-item",
+                      item.phase === "ready" ? "is-ready" : "",
+                      item.phase === "queued-apply" || item.phase === "applying" ? "is-queued" : "",
+                      item.phase === "quarantined" ? "is-quarantined" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
                     return (
                       <li
                         key={`${item.pluginId}@${item.targetVersion}`}
-                        className={`sky-hot-update-item${item.phase === "ready" ? " is-ready" : item.phase === "queued-apply" || item.phase === "applying" ? " is-queued" : ""}`}
+                        className={itemClass}
                         data-plugin-id={item.pluginId}
                         data-phase={item.phase}
                       >
@@ -466,7 +453,7 @@ export function UpdateCenterPopover({
                               {curVer ? `v${curVer} → v${nextVer}` : `v${nextVer}`}
                             </span>
                           </div>
-                          <p className="sky-hot-update-item-phase">{renderHotPluginPhase(item)}</p>
+                          <p className="sky-hot-update-item-phase">{formatHotUpdatePhaseCopy(item)}</p>
                         </div>
                         {item.phase === "ready" && (
                           <Button

@@ -29,6 +29,26 @@ export type {
   UpdateCenterMarketSnapshot,
 };
 
+export interface ShellUpdateState {
+  status: "update-available" | "update-required";
+  channel?: string;
+  version?: string;
+  sha256?: string;
+  notesMd?: string;
+  minSupportedVersion?: string;
+  downloadPageUrl?: string;
+  githubReleaseUrl?: string;
+  downloadState: "idle" | "downloading" | "verified" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadError?: string;
+  installState: "idle" | "installing" | "error";
+  installError?: string;
+  canAutoInstall?: boolean;
+  installFormat?: string;
+  manualChannelUpgradeOnly?: boolean;
+}
+
 export interface PluginHotUpdateChromeModel {
   phase: "ready" | "queued" | "applying" | "rollback";
   count: number;
@@ -137,10 +157,30 @@ export function normalizePluginHotUpdateState(raw: unknown): PluginHotUpdateStat
   return candidate as PluginHotUpdateState;
 }
 
+export function formatHotUpdatePhaseCopy(item: PluginHotUpdateItemStatus): string {
+  const blockText = formatHotUpdateBlockReasons(item.blockedReasons);
+  if (item.phase === "downloading") return tr("sky.hotUpdate.phaseDownloading", "正在静默下载并校验…");
+  if (item.phase === "staged") return tr("sky.hotUpdate.phaseStaged", "已验签暂存，等待准入检查");
+  if (item.phase === "ready") return tr("sky.hotUpdate.phaseReady", "已校验就绪 · 可免重启应用");
+  if (item.phase === "queued-apply") {
+    return blockText
+      ? tr("sky.hotUpdate.phaseQueued", "已排队 · 等待空闲自动生效（{reasons}）", { reasons: blockText })
+      : tr("sky.hotUpdate.phaseQueuedGeneric", "已排队 · 待当前任务或草稿完成后自动生效");
+  }
+  if (item.phase === "applying") return tr("sky.hotUpdate.phaseApplying", "正在免重启切换版本…");
+  if (item.phase === "observing") return tr("sky.hotUpdate.phaseObserving", "新版本健康自检观察中（异常将自动回退）");
+  if (item.phase === "quarantined") {
+    return tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。");
+  }
+  return tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
+}
+
 export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null): PluginHotUpdateChromeModel | null {
   if (!state) return null;
   const items = Array.isArray(state.items) ? state.items : [];
-  const applying = items.filter((item) => item.phase === "applying");
+  const applying = items.filter(
+    (item) => item.phase === "applying" && (item as { silentAutoApply?: boolean }).silentAutoApply !== true,
+  );
   if (applying.length > 0) {
     return { phase: "applying", count: applying.length, summary: summarizeHotUpdateItems(applying) };
   }

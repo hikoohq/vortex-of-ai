@@ -34,7 +34,6 @@ export interface StaticProtocolOptions {
 export interface StaticProtocolRegistry {
   readonly scheme: string;
   mount(host: string, rootDir: string): string;
-  remount(host: string, rootDir: string, etag?: string): string;
   mountVersion(host: string, version: string, rootDir: string): string;
   pruneVersions(host: string, keepVersions: Iterable<string>): number;
   useSession(protocol: Protocol): void;
@@ -137,14 +136,6 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
       const key = host.trim().toLowerCase();
       if (!isValidPluginId(key)) throw invalidArgument("Invalid static host.");
       return mount(key, dir);
-    },
-    remount(host, dir, etag) {
-      const key = host.trim().toLowerCase();
-      if (!isValidPluginId(key)) throw invalidArgument("Invalid static host.");
-      const result = mount(key, dir, true);
-      if (etag) etags.set(key, etag);
-      else etags.delete(key);
-      return result;
     },
     mountVersion(host, version, dir) {
       const normalizedHost = host.trim().toLowerCase();

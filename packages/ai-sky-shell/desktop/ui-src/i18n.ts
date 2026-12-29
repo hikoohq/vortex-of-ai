@@ -844,15 +844,11 @@ export const SKY_MESSAGES: MessageBundle = {
   },
   "sky.hotUpdate.rollbackWatchdog": {
     "zh-CN": "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",
-    en: "\"{pluginTitle}\" failed its startup health check and was automatically rolled back to v{rollbackVersion}.",
+    en: "\"{pluginTitle}\" failed its startup health check and was automatically rolled back to v{rollbackVersion}. Your current work is unaffected.",
   },
   "sky.hotUpdate.rollbackWithdrawn": {
     "zh-CN": "官方已撤回「{pluginTitle}」v{failedVersion}，已自动安全回退至 v{rollbackVersion}，当前工作不受影响。",
-    en: "Official release \"{pluginTitle}\" v{failedVersion} was withdrawn and safely rolled back to v{rollbackVersion}.",
-  },
-  "sky.hotUpdate.appliedToast": {
-    "zh-CN": "「{pluginTitle}」已热更新至 v{version}。",
-    en: "\"{pluginTitle}\" hot-updated to v{version}.",
+    en: "Official release \"{pluginTitle}\" v{failedVersion} was withdrawn and safely rolled back to v{rollbackVersion}. Your current work is unaffected.",
   },
   "sky.hotUpdate.settingsTitle": {
     "zh-CN": "官方插件热更新",
@@ -861,14 +857,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.hotUpdate.settingsDesc": {
     "zh-CN": "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
     en: "Official plugins download and verify signatures in the background and update without restarting. Updates wait automatically while a task or unsaved draft is active.",
-  },
-  "sky.hotUpdate.checkBtn": {
-    "zh-CN": "检查插件更新",
-    en: "Check Plugin Updates",
-  },
-  "sky.hotUpdate.checkingBtn": {
-    "zh-CN": "检查中…",
-    en: "Checking…",
   },
   "sky.hotUpdate.applyAllBtn": {
     "zh-CN": "应用全部就绪更新",
@@ -1010,6 +998,14 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.updateCenter.hotPluginsIdle": {
     "zh-CN": "官方插件已保持最新；新版本将在空闲时自动静默应用。",
     en: "Official plugins are up to date; new releases apply silently when idle.",
+  },
+  "sky.updateCenter.hotPluginsChecking": {
+    "zh-CN": "正在检查官方插件热更新…",
+    en: "Checking official plugin hot updates…",
+  },
+  "sky.updateCenter.hotPluginsUnavailable": {
+    "zh-CN": "暂无法确认官方插件更新，请稍后点击「检查更新」重试。",
+    en: "Unable to verify official plugin updates right now. Click \"Check for Updates\" to retry.",
   },
   "sky.updateCenter.marketSectionTitle": {
     "zh-CN": "市场已装扩展",

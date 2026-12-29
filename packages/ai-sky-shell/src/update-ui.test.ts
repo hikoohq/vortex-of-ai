@@ -262,6 +262,38 @@ function makeUpdatePayload(patch: Record<string, unknown> = {}) {
   };
 }
 
+async function clickUpdateCenterAction(
+  document: NonNullable<FakeElement["ownerDocument"]>,
+  dom: { updatePill: FakeElement; triggerDomClick(el: FakeElement): void },
+  action: string,
+  closeAfter = true,
+): Promise<void> {
+  let panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+  if (!panel) {
+    await act(async () => {
+      dom.triggerDomClick(dom.updatePill);
+      await flushMicrotasks();
+    });
+    panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+  }
+  assert.ok(panel, `expected Update Center popover for action ${action}`);
+  const btn = panel.findAll((el) => el.getAttribute("data-action") === action)[0];
+  assert.ok(btn, `expected Update Center button [data-action="${action}"]`);
+  await act(async () => {
+    clickReactElement(btn);
+    await flushMicrotasks();
+  });
+  if (closeAfter) {
+    const closeBtn = document.body.findAll((el) => el.getAttribute("data-action") === "update-center-close")[0];
+    if (closeBtn) {
+      await act(async () => {
+        clickReactElement(closeBtn);
+        await flushMicrotasks();
+      });
+    }
+  }
+}
+
 async function mountUpdateShell(
   document: FakeElement["ownerDocument"],
   container: FakeElement,
@@ -269,6 +301,8 @@ async function mountUpdateShell(
   options?: {
     initialUpdateStatus?: Record<string, unknown>;
     onDownload?: () => Promise<unknown> | unknown;
+    tools?: Array<Record<string, unknown>>;
+    views?: unknown;
   },
 ) {
   const dom = installShellDomWithUpdateControls(
@@ -286,7 +320,7 @@ async function mountUpdateShell(
     invoke: async <T,>(method: string, params?: unknown) => {
       invoked.push({ method, params });
       if (method === "shell.update.status") return initialUpdateStatus as T;
-      if (method === "shell.listTools") return [] as T;
+      if (method === "shell.listTools") return (options?.tools ?? []) as T;
       if (method === "throne.plugins.inventory") return { plugins: [] } as T;
       if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
       if (method === "gateways.list") return { gateways: [] } as T;
@@ -352,7 +386,7 @@ async function mountUpdateShell(
           bridge,
           scrollbars: "native",
           children: createElement(PaperToastProvider, {
-            children: createElement(mod.BookShellApp, { views: null }),
+            children: createElement(mod.BookShellApp, { views: (options?.views ?? null) as never }),
           }),
         }),
       );
@@ -811,11 +845,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(readyBanner.getAttribute("role"), "alert");
             assert.equal(readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart").length, 1);
 
-            await act(async () => {
-              const restartBannerBtn = readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0]!;
-              clickReactElement(restartBannerBtn);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-install-restart");
             assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
 
             // Sub-scenario C: optimistic "downloading" resets to retryable "立即更新" if status="error" with downloadState="idle"
@@ -839,9 +869,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               totalBytes: 1000,
               installState: "idle",
             });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             await act(async () => {
-              const dlBtn = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
-              clickReactElement(dlBtn);
               await flushMicrotasks(4);
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
@@ -925,11 +954,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               });
               await flushMicrotasks();
             });
-            await act(async () => {
-              const dlBtnG = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
-              clickReactElement(dlBtnG);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
             // Newer release v0.2.1 arrives while v0.2.0 download is aborted
             await act(async () => {
@@ -982,11 +1007,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             nextDownloadPromise = new Promise((_resolve, reject) => { rejectOldSha = reject; });
-            await act(async () => {
-              const dlBtnI1 = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
-              clickReactElement(dlBtnI1);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
 
             // Same version v0.2.1 with new SHA arrives -> start new download reaching 100% -> old A rejects
@@ -1004,9 +1025,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             nextDownloadPromise = new Promise((resolve) => { resolveNewSha = resolve; });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             await act(async () => {
-              const dlBtnI2 = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
-              clickReactElement(dlBtnI2);
               emit("shell.update.changed", {
                 status: "update-available",
                 channel: "beta",
@@ -1078,7 +1098,31 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ document, container }) => {
-        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod);
+        const mountedUrls: string[] = [];
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          tools: [
+            {
+              id: "hikoo.market",
+              name: "Market",
+              version: "0.1.15",
+              title: "插件与市场",
+              embeddedUrl: "vortex://hikoo.market/0.1.15+aaaa/index.html",
+              modes: ["embedded"],
+              capabilities: ["market"],
+            },
+          ],
+          views: {
+            mount: async ({ id, url }: { id: string; url: string }) => {
+              mountedUrls.push(url);
+              return { id, url };
+            },
+            setBounds: async () => {},
+            show: async () => {},
+            hide: async () => {},
+            dispose: async () => {},
+            capture: async () => null,
+          },
+        });
         try {
           // Tier 3: only Market extensions have updates -> subtle count pill, zero banner
           await act(async () => {
@@ -1118,6 +1162,59 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           assert.equal(dom.updateLabelShort.textContent, "更新 2");
           assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0, "Tier 3 market updates must not render top banner");
 
+          // Silent auto-applying official plugin must NOT override Tier 3 subtle pill
+          await act(async () => {
+            emit("shell.pluginHotUpdate.changed", {
+              channel: "stable",
+              status: "applying",
+              revision: 2,
+              items: [
+                { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.1", target: "any", phase: "applying", silentAutoApply: true },
+              ],
+              recentRollbacks: [],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+
+          // Busy Tier 2 official hot-update preempts Tier 3 subtle pill -> Tier 1 Desktop preempts Tier 2
+          await act(async () => {
+            emit("shell.pluginHotUpdate.changed", {
+              channel: "stable",
+              status: "ready",
+              revision: 3,
+              items: [
+                { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2", target: "any", phase: "ready", blockedReasons: ["dirty-view"] },
+              ],
+              recentRollbacks: [],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "medium");
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "plugin-hot-update");
+
+          await act(async () => {
+            emit("shell.update.changed", {
+              status: "update-available",
+              latest: { version: "0.2.0", sha256: "a".repeat(64) },
+              downloadState: "idle",
+              downloadedBytes: 0,
+              totalBytes: 1000,
+              installState: "idle",
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "strong");
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "desktop");
+
+          // Clear Desktop & Hot-Update -> returns cleanly to Tier 3 subtle pill
+          await act(async () => {
+            emit("shell.update.changed", { status: "up-to-date", latest: undefined });
+            emit("shell.pluginHotUpdate.changed", { channel: "stable", status: "idle", revision: 3, items: [], recentRollbacks: [] });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+
           // Open Update Center popover: verify both columns, modified badge, and safe batch count = 1
           await act(async () => {
             dom.triggerDomClick(dom.updatePill);
@@ -1150,6 +1247,19 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           assert.equal(dom.updateLabelShort.textContent, "2 upd");
           assert.doesNotMatch(dom.updateLabelFull.textContent, /[\u4e00-\u9fff]/);
           assert.match(panel.textContent, /Modified locally/);
+
+          // Clicking Review in Market closes Update Center and navigates to installed tab with exact adopted key
+          const reviewBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-review")[0];
+          assert.ok(reviewBtn, "expected Review in Market CTA for modified item");
+          await act(async () => {
+            clickReactElement(reviewBtn);
+            await flushMicrotasks(6);
+          });
+          assert.equal(document.body.findAll((el) => el.getAttribute("data-update-center") === "true").length, 0);
+          const marketUrl = mountedUrls.find((u) => u.includes("vortex://hikoo.market/"));
+          assert.ok(marketUrl, "expected Market embedded view mount");
+          assert.match(marketUrl, /tab=installed/);
+          assert.match(marketUrl, /itemId=adopted%3Agroup_template%2Fcustom-team/);
         } finally {
           await unmount();
         }
