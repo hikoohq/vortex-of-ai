@@ -199,6 +199,7 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("PLUGIN_HOT_UPDATE_CHECK_FAILED", "PL-1220", "UNAVAILABLE", true),
   entry("PLUGIN_HOT_UPDATE_DOWNLOAD_FAILED", "PL-1230", "UNAVAILABLE", true),
   entry("PLUGIN_HOT_UPDATE_APPLY_FAILED", "PL-1240", "FAILED_PRECONDITION", true),
+  entry("PLUGIN_HOT_UPDATE_GATEWAY_PORT_NOT_RETAINED", "PL-1250", "FAILED_PRECONDITION"),
 ];
 
 const registryKey = Symbol.for("vortex-of-ai.error-registry");

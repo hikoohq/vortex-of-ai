@@ -24,10 +24,12 @@ export const PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS = 20 * 60_000;
 const maxManifestBytes = 1024 * 1024;
 const maxArchiveBytes = 256 * 1024 * 1024;
 const revalidateTimeoutMs = 3_000;
+const localAdmissionRetryMs = 1_000;
 
 type HotUpdateThrone = Pick<ThroneClient,
   "syncPluginHotUpdateManifest" | "stagePluginHotUpdate" | "discardStagedPluginHotUpdate" |
-  "checkPluginSwitchAdmission" | "commitPluginHotUpdate" | "applyWithdrawnPluginRollback" | "getPluginHotUpdateDaemonState">;
+  "checkPluginSwitchAdmission" | "updatePluginHotUpdateUiActivity" | "commitPluginHotUpdate" |
+  "applyWithdrawnPluginRollback" | "getPluginHotUpdateDaemonState">;
 
 export interface PluginHotUpdateServiceOptions {
   throne: HotUpdateThrone;
@@ -51,9 +53,11 @@ type Plan = {
   controller: AbortController;
   status: PluginHotUpdateItemStatus;
   staged?: boolean;
+  wasBlocked?: boolean;
 };
+type PendingSwitch = { plan: Plan; observation?: "cleared" | "failed" };
 type InstalledPlugin = PluginHotUpdateDaemonState["plugins"][number];
-type PlanRequest = Omit<Plan, "controller" | "staged"> & { staged?: boolean };
+type PlanRequest = Omit<Plan, "controller" | "wasBlocked">;
 
 const identity = ({ version, target, sha256 }: ReleaseIdentity) => ({ version, target, sha256 });
 const sameIdentity = (a?: ReleaseIdentity, b?: ReleaseIdentity) =>
@@ -63,6 +67,9 @@ const compareEntries = (a: OfficialPluginHotUpdateEntry, b: OfficialPluginHotUpd
   compareStrictSemver(b.version, a.version) || Number(a.target === "any") - Number(b.target === "any");
 const withinDeadline = (limit: number | undefined, maximum: number) =>
   limit && Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.min(limit, maximum)) : maximum;
+const locallyBlocked = ({ status }: Plan) => (status.phase === "ready" || status.phase === "queued-apply") &&
+  !!status.blockedReasons?.length &&
+  status.blockedReasons.every(reason => reason === "in-flight-rpc" || reason === "gateway-busy");
 
 function releaseUrl(raw: string, allowLoopbackHttp: boolean) {
   const url = new URL(raw);
@@ -115,6 +122,8 @@ export class PluginHotUpdateService {
   private checks = 0;
   private applying?: Promise<void>;
   private applyAgain = false;
+  private pendingSwitch?: PendingSwitch;
+  private localAdmissionRetry?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: PluginHotUpdateServiceOptions) {
     this.origin = releaseUrl(options.origin ?? DEFAULT_PLATFORM_ORIGIN, options.allowLoopbackHttp === true).origin;
@@ -171,7 +180,7 @@ export class PluginHotUpdateService {
   async requestApply(pluginId?: string): Promise<PluginHotUpdateState> {
     for (const plan of this.plans.values()) {
       if (pluginId !== undefined && pluginId !== plan.status.pluginId) continue;
-      plan.status.userRequestedApply = true;
+      plan.status = { ...plan.status, userRequestedApply: true, silentAutoApply: undefined };
       if (plan.staged && plan.status.blockedReasons?.length) plan.status.phase = "queued-apply";
     }
     this.changed();
@@ -179,22 +188,37 @@ export class PluginHotUpdateService {
     return this.getState();
   }
 
-  notifyShellActivityChanged(): void { void this.evaluatePlans(); }
+  notifyShellActivityChanged(): void {
+    if (this.lifetime.signal.aborted) return;
+    if (this.pendingSwitch) {
+      const request = this.switchRequest(this.pendingSwitch.plan.status.pluginId);
+      if (!request.uiIdle) void this.throne.updatePluginHotUpdateUiActivity(request).catch(() => {});
+    }
+    void this.evaluatePlans();
+  }
 
   handleDaemonEvent(topic: string, raw: unknown): void {
     if (!raw || typeof raw !== "object") return;
-    const payload = raw as { pluginId?: string; version?: string };
+    const payload = raw as { pluginId?: string; version?: string; failed?: boolean };
+    const pending = this.pendingSwitch;
+    const pendingForward = pending && !pending.plan.rollback && pending.plan.status.pluginId === payload.pluginId ? pending : undefined;
     if (topic === THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT && payload.pluginId) {
       const notice = raw as PluginHotUpdateRollbackNotice;
       this.rollbacks = [notice, ...this.rollbacks.filter(row => row.id !== notice.id)].slice(0, 10);
       this.observing.delete(payload.pluginId);
-      if (this.lastApplied?.pluginId === payload.pluginId && this.lastApplied.version === notice.failedVersion)
-        this.lastApplied = undefined;
+      if (pendingForward && pendingForward.plan.status.targetVersion === notice.failedVersion) pendingForward.observation = "failed";
+      this.clearApplied(payload.pluginId);
       this.changed();
-    } else if (topic === THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT && payload.pluginId &&
-      this.observing.get(payload.pluginId)?.targetVersion === payload.version) {
-      this.observing.delete(payload.pluginId);
-      this.changed();
+    } else if (topic === THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT && payload.pluginId && payload.version) {
+      const forward = pendingForward?.plan.status.targetVersion === payload.version ? pendingForward : undefined;
+      if (forward && forward.observation !== "failed") forward.observation = payload.failed ? "failed" : "cleared";
+      if (payload.failed) this.clearApplied(payload.pluginId);
+      const item = this.observing.get(payload.pluginId);
+      if (item?.targetVersion === payload.version) {
+        this.observing.delete(payload.pluginId);
+        if (!payload.failed && !forward) this.recordApplied(item, payload.version);
+      }
+      if (payload.failed || item?.targetVersion === payload.version) this.changed();
     }
     if (topic === THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT || topic === "throne.plugin.updated" ||
       topic === "harness.session.event" || topic === "terminal.state" || topic === "terminal.exit")
@@ -210,6 +234,7 @@ export class PluginHotUpdateService {
   dispose(): void {
     this.lifetime.abort();
     this.channelLifetime.abort();
+    clearTimeout(this.localAdmissionRetry);
     for (const plan of this.plans.values()) this.remove(plan);
   }
 
@@ -293,15 +318,27 @@ export class PluginHotUpdateService {
     signal.throwIfAborted();
     const installed = new Map(daemon.plugins.map(plugin => [plugin.pluginId, plugin]));
     for (const notice of daemon.recentRollbacks) {
-      if (!this.rollbacks.some(row => row.id === notice.id)) this.rollbacks.push(notice);
+      if (this.rollbacks.some(row => row.id === notice.id)) continue;
+      this.rollbacks.push(notice);
+      if (this.lastApplied?.pluginId === notice.pluginId && this.lastApplied.at <= notice.at) this.clearApplied(notice.pluginId);
     }
     this.rollbacks = this.rollbacks.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 10);
-    this.observing.clear();
+    for (const id of this.observing.keys()) {
+      if (!installed.get(id)?.observing) this.observing.delete(id);
+    }
     for (const plugin of daemon.plugins) {
       if (!plugin.observing) continue;
+      const previous = this.observing.get(plugin.pluginId);
+      const pending = this.pendingSwitch?.plan;
+      const sameObservation = previous?.observingDeadlineMs === plugin.observing.deadlineMs &&
+        previous.targetVersion === plugin.observing.candidate.version && previous.target === plugin.observing.candidate.target;
+      const silentAutoApply = sameObservation ? previous.silentAutoApply
+        : pending?.entry?.pluginId === plugin.pluginId && sameIdentity(pending.entry, plugin.observing.candidate)
+          ? pending.status.silentAutoApply : undefined;
       this.observing.set(plugin.pluginId, { pluginId: plugin.pluginId, title: plugin.title,
         currentVersion: plugin.active?.version, targetVersion: plugin.observing.candidate.version,
-        target: plugin.observing.candidate.target, observingDeadlineMs: plugin.observing.deadlineMs, phase: "observing" });
+        target: plugin.observing.candidate.target, observingDeadlineMs: plugin.observing.deadlineMs, phase: "observing",
+        silentAutoApply });
     }
     const entries = new Map<string, OfficialPluginHotUpdateEntry[]>();
     for (const entry of manifest.entries) {
@@ -345,15 +382,21 @@ export class PluginHotUpdateService {
         status: this.forwardStatus(entry, plugin, phase) });
     }
     for (const plan of this.plans.values()) {
-      const replacement = next.get(plan.status.pluginId);
+      const id = plan.status.pluginId;
+      const replacement = next.get(id);
+      if (!replacement && plan.status.phase === "applying" &&
+        sameIdentity(plan.entry, installed.get(id)?.observing?.candidate)) continue;
       if (replacement?.key !== plan.key || plan.status.phase === "error") this.remove(plan);
     }
+    let added = false;
     for (const [id, request] of next) {
       if (this.plans.has(id)) continue;
       const plan = { ...request, controller: new AbortController() };
       this.plans.set(id, plan);
+      added = true;
       if (plan.status.phase === "downloading") this.download(plan);
     }
+    if (added) void this.evaluatePlans();
   }
 
   private forwardStatus(entry: OfficialPluginHotUpdateEntry, plugin: InstalledPlugin | undefined, phase: PluginHotUpdateItemStatus["phase"]) {
@@ -427,15 +470,34 @@ export class PluginHotUpdateService {
     if (bytes !== entry.sizeBytes || hash.digest("hex") !== entry.sha256) throw digestMismatch();
   }
 
-  private evaluatePlans(): Promise<void> {
+  private evaluatePlans(localOnly = false): Promise<void> {
     if (this.lifetime.signal.aborted) return Promise.resolve();
-    this.applyAgain = true;
+    if (!localOnly) this.applyAgain = true;
     return this.applying ??= Promise.resolve().then(async () => {
-      while (this.applyAgain && !this.lifetime.signal.aborted) {
-        this.applyAgain = false;
-        for (const plan of [...this.plans.values()]) await this.tryApply(plan);
+      try {
+        do {
+          const plans = [...this.plans.values()];
+          const eligible = this.applyAgain ? plans : plans.filter(locallyBlocked);
+          this.applyAgain = false;
+          for (const plan of eligible) await this.tryApply(plan);
+        } while (this.applyAgain && !this.lifetime.signal.aborted);
+      } finally {
+        this.applying = undefined;
+        this.scheduleLocalAdmissionRetry();
       }
-    }).finally(() => { this.applying = undefined; });
+    });
+  }
+
+  private scheduleLocalAdmissionRetry() {
+    if (this.lifetime.signal.aborted || ![...this.plans.values()].some(locallyBlocked)) {
+      clearTimeout(this.localAdmissionRetry);
+      this.localAdmissionRetry = undefined;
+      return;
+    }
+    this.localAdmissionRetry ??= setTimeout(() => {
+      this.localAdmissionRetry = undefined;
+      void this.evaluatePlans(true);
+    }, localAdmissionRetryMs).unref();
   }
 
   private switchRequest(pluginId: string) {
@@ -443,42 +505,53 @@ export class PluginHotUpdateService {
     return { pluginId, uiIdle: ui.idle, uiBlockReasons: ui.reasons };
   }
 
+  private recordApplied(item: PluginHotUpdateItemStatus, version: string) {
+    this.lastApplied = { pluginId: item.pluginId, pluginTitle: item.title, version, at: new Date().toISOString() };
+  }
+
+  private clearApplied(pluginId: string) {
+    if (this.lastApplied?.pluginId === pluginId) this.lastApplied = undefined;
+  }
+
   private async tryApply(plan: Plan) {
     const signal = plan.controller.signal;
     if (signal.aborted || !["ready", "staged", "queued-apply"].includes(plan.status.phase)) return;
     const id = plan.status.pluginId;
     const blocked = (reasons: PluginHotUpdateBlockReason[]) => {
-      plan.status.phase = plan.status.userRequestedApply || plan.rollback ? "queued-apply" : "ready";
-      plan.status.blockedReasons = reasons;
+      plan.wasBlocked = true;
+      plan.status = { ...plan.status, phase: plan.status.userRequestedApply || plan.rollback ? "queued-apply" : "ready",
+        blockedReasons: reasons, silentAutoApply: undefined };
       this.changed();
     };
     try {
-      let request = this.switchRequest(id);
-      const admission = await this.throne.checkPluginSwitchAdmission(request);
+      const admission = await this.throne.checkPluginSwitchAdmission(this.switchRequest(id));
       if (signal.aborted) return;
       if (!admission.idle) { blocked(admission.reasons); return; }
       if (plan.staged) {
-        await this.refresh(this.channel, true, signal);
+        await this.refresh(this.channel, true, this.channelLifetime.signal);
         if (signal.aborted) return;
-        request = this.switchRequest(id);
-        if (!request.uiIdle) { blocked(request.uiBlockReasons); return; }
       }
+      const request = this.switchRequest(id);
+      if (!request.uiIdle) { blocked(request.uiBlockReasons); return; }
 
-      plan.status.phase = "applying";
-      plan.status.blockedReasons = undefined;
-      this.changed();
-      const result = plan.rollback
-        ? await this.throne.applyWithdrawnPluginRollback({ ...request, ...identity(plan.rollback.active),
+      plan.status = { ...plan.status, phase: "applying", blockedReasons: undefined,
+        silentAutoApply: !plan.wasBlocked && !plan.status.userRequestedApply && !plan.rollback ? true : undefined };
+      const pending: PendingSwitch = this.pendingSwitch = { plan };
+      const switching = plan.rollback
+        ? this.throne.applyWithdrawnPluginRollback({ ...request, ...identity(plan.rollback.active),
           rollbackToVersion: plan.rollback.rule.rollbackToVersion })
-        : await this.throne.commitPluginHotUpdate({ ...request, ...identity(plan.entry!) });
+        : this.throne.commitPluginHotUpdate({ ...request, ...identity(plan.entry!) });
+      this.changed();
+      const result = await switching;
       if (signal.aborted) return;
       if (result.blockedReasons.length) { blocked(result.blockedReasons); return; }
       if (result.applied) {
         this.remove(plan, false);
-        if (!plan.rollback && result.version) {
-          if (result.observingDeadlineMs !== undefined) this.observing.set(id,
+        if (plan.rollback) this.clearApplied(id);
+        else if (result.version && pending.observation !== "failed") {
+          if (result.observingDeadlineMs !== undefined && pending.observation !== "cleared") this.observing.set(id,
             { ...plan.status, phase: "observing", observingDeadlineMs: result.observingDeadlineMs });
-          this.lastApplied = { pluginId: id, pluginTitle: plan.status.title, version: result.version, at: new Date().toISOString() };
+          else this.recordApplied(plan.status, result.version);
         }
         this.changed();
       } else if (plan.rollback && plan.entry && !plan.staged) {
@@ -486,7 +559,7 @@ export class PluginHotUpdateService {
         this.changed();
         this.download(plan);
       } else {
-        plan.status.phase = "ready";
+        plan.status = { ...plan.status, phase: "ready", silentAutoApply: undefined };
         this.changed();
       }
     } catch (error) {
@@ -501,14 +574,16 @@ export class PluginHotUpdateService {
       } else {
         this.planError(plan, error, "PLUGIN_HOT_UPDATE_APPLY_FAILED");
       }
+    } finally {
+      this.pendingSwitch = undefined;
     }
   }
 
   private planError(plan: Plan, error: unknown, fallback: string) {
     if (plan.controller.signal.aborted) return;
     const code = pluginError(error, fallback);
-    plan.status.errorCode = code;
-    plan.status.phase = code === "PLUGIN_HOT_UPDATE_QUARANTINED" ? "quarantined" : "error";
+    plan.status = { ...plan.status, errorCode: code, silentAutoApply: undefined,
+      phase: code === "PLUGIN_HOT_UPDATE_QUARANTINED" ? "quarantined" : "error" };
     this.changed();
   }
 }

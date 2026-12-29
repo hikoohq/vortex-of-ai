@@ -39,6 +39,7 @@ import {
   type PluginStatus,
   type PluginUiHealthReport,
   type UiPreferences,
+  type VortexError,
 } from "@hikoo-core/ai-law-contracts";
 import { communityMaterialSchema, communitySpkiSha256, isPathWithin, readJsonFile, resolvePluginUiFiles, SerialQueue, writeJsonAtomic,
   type CommunityMaterial, type SignedCommunityRevocations } from "@hikoo-core/ai-tide-core";
@@ -49,7 +50,7 @@ import {
   type InstalledRelease, type PluginSignatureStatus, type PluginVerifyParams, type PluginVerifyResult as BaseVerifyResult,
   type ReleaseSignature,
 } from "./installer-verify.js";
-import { PluginSwitchBlocked, type PluginReplacementOptions, type ThroneRuntime } from "./runtime.js";
+import { GATEWAY_PORT_NOT_RETAINED, PluginSwitchBlocked, type PluginReplacementOptions, type ThroneRuntime } from "./runtime.js";
 import { downloadHttps, type DownloadProxy } from "./public-download.js";
 import { TelegramReplacement, telegramPluginId } from "./telegram-replacement.js";
 import type { SecretVault } from "./vault.js";
@@ -105,17 +106,26 @@ interface RecordOfPlugin {
   quarantinedReleases?: ReleaseIdentity[];
   staged?: { entry: OfficialPluginHotUpdateEntry; owned: boolean };
   previousHealthy?: ReleaseIdentity;
-  observing?: {
-    candidate: ReleaseIdentity;
-    previousHealthy?: ReleaseIdentity;
-    startedAtMs: number;
-    deadlineMs: number;
-    instanceId: string;
-    mountKey?: string;
-    failureReason?: PluginHotUpdateRollbackReason;
-  };
+  observing?: PluginObservation;
   lastRollback?: PluginHotUpdateRollbackNotice;
 }
+
+type PluginObservation = {
+  candidate: ReleaseIdentity;
+  previousHealthy?: ReleaseIdentity;
+  startedAtMs: number;
+  deadlineMs: number;
+  instanceId?: string;
+  mountKey?: string;
+  failureReason?: PluginHotUpdateRollbackReason;
+  cleanShutdownRemainingMs?: number;
+};
+type PluginWatchdog = {
+  observation: PluginObservation;
+  mountingViews: Map<string, number>;
+  timer?: ReturnType<typeof setTimeout>;
+  failurePending?: boolean;
+};
 
 export type ReleaseIdentity = Pick<InstalledRelease, "version" | "target" | "sha256">;
 export type PluginSwitchRequest = { pluginId: string; uiIdle: boolean; uiBlockReasons?: PluginHotUpdateBlockReason[] };
@@ -153,6 +163,7 @@ type PluginHotUpdateOptions = {
   packagedMac?: boolean;
   checkActivity?: (id: string) => PluginHotUpdateBlockReason[];
   observationMs?: number;
+  uiMountTimeoutMs?: number;
 };
 
 export type MarketExecutableType = "channel" | "harness_adapter";
@@ -168,6 +179,10 @@ const installedCommunity = (row?: InstalledRelease): row is CommunityInstalled =
 const releaseIdentity = ({ version, target, sha256 }: InstalledRelease) => ({ version, target, sha256 });
 const sameIdentity = (a?: ReleaseIdentity, b?: ReleaseIdentity) => !!a && !!b &&
   a.version === b.version && a.target === b.target && a.sha256 === b.sha256;
+const isStageOnly = (record: RecordOfPlugin | undefined, release: ReleaseIdentity) =>
+  record?.staged?.owned === true && sameIdentity(record.staged.entry, release);
+const installedVersions = (record?: RecordOfPlugin) =>
+  (Array.isArray(record?.versions) ? record.versions : []).filter(row => !isStageOnly(record, row));
 const matchesPartialIdentity = (row: ReleaseIdentity, filter: Partial<ReleaseIdentity>) =>
   (filter.version === undefined || row.version === filter.version) &&
   (filter.target === undefined || row.target === filter.target) && (filter.sha256 === undefined || row.sha256 === filter.sha256);
@@ -175,9 +190,15 @@ const sameSlot = (a: ReleaseIdentity, b: ReleaseIdentity) => a.version === b.ver
 const uiArchiveIdentity = (id: string, row?: InstalledRelease) => isHotUpdatableOfficialPluginId(id) ? row?.sha256 : undefined;
 const stalePlan = () => failedPrecondition("The plugin release is no longer the recommended update.",
   { code: "PLUGIN_HOT_UPDATE_PLAN_STALE" });
+const isStalePlan = (error: unknown) => isVortexError(error) && error.details?.code === "PLUGIN_HOT_UPDATE_PLAN_STALE";
+const gatewayRestoreFailure = (error: unknown): VortexError | undefined => error instanceof AggregateError
+  ? error.errors.slice(1).find((failure): failure is VortexError =>
+    isVortexError(failure) && failure.details?.code === GATEWAY_PORT_NOT_RETAINED)
+  : undefined;
 const revoked = (reason?: string) => forbidden(reason || "This community plugin release was revoked.", { code: "PLUGIN_REVOKED" });
 
 const releaseMetadata = ".hikoo-release.json";
+const watchdogAdmissionRetryMs = 1_000;
 
 async function unpack(file: string, root: string) {
   let problem: Error | undefined;
@@ -254,7 +275,8 @@ export class PluginInstaller {
   private readonly communityQueue = new SerialQueue();
   private readonly revocations: CommunityRevocationStore;
   private readonly hotUpdates: PluginHotUpdateStore;
-  private readonly observers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly observers = new Map<string, PluginWatchdog>();
+  private readonly switchRequests = new Map<string, Set<PluginSwitchRequest>>();
   private readonly stopWatching: Array<() => void> = [];
   private hotUpdatesClosed = false;
   constructor(
@@ -374,12 +396,16 @@ export class PluginInstaller {
       let adapter = isValidPluginId(id) && id.startsWith("vortex.adapter.");
       try {
         let active = this.installedActive(id);
+        let recoveredManifest: PluginManifest | undefined;
         if (!active && r.staged) continue;
         adapter ||= Boolean(active?.community?.release?.target_id);
         const official = isHotUpdatableOfficialPluginId(id);
         if (active && official && (sameIdentity(r.observing?.candidate, active) ||
-          this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(active) }, true)))
-          active = await this.recoverHotUpdateOnLoad(id, active, r);
+          this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(active) }, true))) {
+          const recovered = await this.recoverHotUpdateOnLoad(id, active, r);
+          active = recovered?.release;
+          recoveredManifest = recovered?.manifest;
+        }
         if (
           !active ||
           !isValidPluginId(id) ||
@@ -388,7 +414,7 @@ export class PluginInstaller {
         )
           throw failedPrecondition("Invalid active plugin record.");
         const dir = this.directory(id, active);
-        const m = await this.manifest(dir, id, active);
+        const m = recoveredManifest ?? await this.manifest(dir, id, active);
         adapter ||= m.kind === "harness-adapter";
         if (communityId(id)) {
           if (!installedCommunity(active)) throw forbidden("Community release is missing its approved origin.");
@@ -397,6 +423,8 @@ export class PluginInstaller {
         }
         this.throne.registerManifest(m, dir, installedCommunity(active) ? this.communityRuntime(active) : undefined,
           uiArchiveIdentity(id, active));
+        const observing = this.installedRecord(id)?.observing;
+        if (observing && sameIdentity(observing.candidate, active)) this.watchObservation(id, observing);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.loadErrors.set(id, message);
@@ -475,16 +503,42 @@ export class PluginInstaller {
     return [...available.values()];
   }
 
-  private activity({ pluginId, uiIdle, uiBlockReasons }: PluginSwitchRequest) {
+  private activity(request: PluginSwitchRequest) {
     return () => [
-      ...(this.hotUpdateOptions.checkActivity?.(pluginId) ?? []),
-      ...(!uiIdle ? uiBlockReasons?.length ? uiBlockReasons : ["dirty-view" as const] : []),
+      ...(this.hotUpdatesClosed ? ["switching" as const] : []),
+      ...(this.hotUpdateOptions.checkActivity?.(request.pluginId) ?? []),
+      ...(!request.uiIdle ? request.uiBlockReasons?.length ? request.uiBlockReasons : ["dirty-view" as const] : []),
     ];
   }
 
   checkPluginSwitchAdmission(params: PluginSwitchRequest) {
     this.requireHotUpdateId(params.pluginId);
     return this.throne.checkPluginSwitchAdmission(params.pluginId, this.activity(params));
+  }
+
+  updatePluginHotUpdateUiActivity(params: PluginSwitchRequest) {
+    this.requireHotUpdateId(params.pluginId);
+    if (params.uiIdle) return;
+    for (const request of this.switchRequests.get(params.pluginId) ?? []) {
+      request.uiIdle = false;
+      request.uiBlockReasons = params.uiBlockReasons;
+    }
+  }
+
+  private async withSwitchActivity(params: PluginSwitchRequest,
+    work: (checkActivity: () => PluginHotUpdateBlockReason[]) => Promise<PluginSwitchResult>) {
+    const id = params.pluginId;
+    this.requireHotUpdateId(id);
+    const request = { ...params };
+    const pending = this.switchRequests.get(id) ?? new Set<PluginSwitchRequest>();
+    this.switchRequests.set(id, pending);
+    pending.add(request);
+    try {
+      return await this.queue(id).run(() => work(this.activity(request)));
+    } finally {
+      pending.delete(request);
+      if (!pending.size) this.switchRequests.delete(id);
+    }
   }
 
   async syncPluginHotUpdateManifest(channel: PluginHotUpdateChannel, manifest: unknown) {
@@ -517,7 +571,7 @@ export class PluginInstaller {
         return {
           pluginId, title: this.throne.getPluginManifest(pluginId)?.name, enabled: record.enabled !== false,
           active: active && releaseIdentity(active),
-          versions: record.versions.filter(row => this.isSelectableRelease(pluginId, row)).map(releaseIdentity),
+          versions: installedVersions(record).filter(row => this.isSelectableRelease(pluginId, row)).map(releaseIdentity),
           staged: record.staged && releaseIdentity(record.staged.entry),
           observing: record.observing && { candidate: record.observing.candidate, deadlineMs: record.observing.deadlineMs },
           quarantinedReleases: record.quarantinedReleases ?? [],
@@ -643,7 +697,8 @@ export class PluginInstaller {
           if (retainedStage && !sameIdentity(retainedStage.entry, entry)) await this.discardHotStage(id, retainedStage.entry);
           await this.publishHotUpdateFiles(id, release, stage, temp, () => this.writePluginRecord(id, current => ({
             ...current, versions: this.addVersion(current.versions, release),
-            staged: { entry, owned: !prior || !sameIdentity(prior, entry) || retainedStage?.owned === true },
+            staged: { entry, owned: !sameIdentity(prior, entry) ||
+              retainedStage?.owned === true && sameIdentity(retainedStage.entry, entry) },
           })));
           return release;
         });
@@ -674,8 +729,7 @@ export class PluginInstaller {
 
   commitPluginHotUpdate(params: PluginCommitRequest): Promise<PluginSwitchResult> {
     const id = params.pluginId;
-    this.requireHotUpdateId(id);
-    return this.queue(id).run(async () => {
+    return this.withSwitchActivity(params, async checkActivity => {
       const record = this.installedRecord(id);
       const entry = record?.staged?.entry;
       const release = record?.versions.find(row => sameIdentity(row, params));
@@ -692,7 +746,7 @@ export class PluginInstaller {
         ? releaseIdentity(current) : record?.previousHealthy;
       try {
         await this.activate(manifest, release, true, {
-          replacement: { checkActivity: this.activity(params) },
+          replacement: { checkActivity, hotUpdate: true },
           beforeCommit: () => this.requireRecommendation(entry),
           updateRecord: (next, instanceId) => {
             const startedAtMs = Date.now();
@@ -707,24 +761,32 @@ export class PluginInstaller {
       } catch (error) {
         const published = this.installedRecord(id)?.observing;
         if (!sameIdentity(published?.candidate, release)) {
-          if (error instanceof PluginSwitchBlocked) return { applied: false, blockedReasons: error.reasons };
-          if (isVortexError(error) && error.details?.code === "PLUGIN_HOT_UPDATE_PLAN_STALE" ||
-            error instanceof AggregateError && error.errors.some(item =>
-              isVortexError(item) && item.details?.code === "PLUGIN_HOT_UPDATE_PLAN_STALE")) throw stalePlan();
+          const failedRestore = gatewayRestoreFailure(error);
+          const cause = error instanceof AggregateError ? error.errors[0] : error;
+          if (isStalePlan(cause)) throw failedRestore ?? stalePlan();
+          const reasons = cause instanceof PluginSwitchBlocked ? cause.reasons : checkActivity();
+          if (reasons.length) {
+            if (error instanceof AggregateError) throw failedRestore ?? error;
+            return { applied: false, blockedReasons: reasons };
+          }
           await this.writePluginRecord(id, row => this.quarantine(row, release));
+          await this.discardHotStage(id, release).catch(error =>
+            defaultLogger("installer").warn("Could not discard a quarantined hot update.", { id, error }));
           defaultLogger("installer").warn("Plugin hot-update handshake failed.", { id, version: release.version, error });
+          if (failedRestore) throw failedRestore;
           throw failedPrecondition("The candidate failed its startup handshake.", { code: "PLUGIN_HOT_UPDATE_QUARANTINED" });
         }
         defaultLogger("installer").warn("A post-commit plugin handoff failed.", { id, version: release.version, error });
       }
-      this.scheduleWatchdog(id);
+      const observing = this.installedRecord(id)?.observing;
+      if (observing) this.watchObservation(id, observing);
       await this.pruneOldVersions(id);
       return { applied: true, blockedReasons: [], version: release.version,
-        observingDeadlineMs: this.installedRecord(id)?.observing?.deadlineMs };
+        observingDeadlineMs: observing?.deadlineMs };
     });
   }
 
-  private async findHealthyRollback(id: string, active: InstalledRelease, suggested?: string) {
+  private async findHealthyRollback(id: string, active: InstalledRelease, suggested?: string, allowStaged = false) {
     const record = this.installedRecord(id);
     const lower = (record?.versions ?? []).filter(row => !sameIdentity(row, active) && semver.valid(row.version) &&
       semver.lt(row.version, active.version) && this.isSelectableRelease(id, row)).sort((a, b) =>
@@ -732,8 +794,7 @@ export class PluginInstaller {
         Number(sameIdentity(b, record?.previousHealthy)) - Number(sameIdentity(a, record?.previousHealthy)) ||
         semver.rcompare(a.version, b.version) || Number(b.target === platformTarget) - Number(a.target === platformTarget));
     for (const row of lower) {
-      const staged = sameIdentity(record?.staged?.entry, row);
-      if ((staged && (row.version !== suggested || !this.isRecommended(record!.staged!.entry))) ||
+      if ((isStageOnly(record, row) && (!allowStaged || row.version !== suggested || !this.isRecommended(record!.staged!.entry))) ||
         record?.dismissedReleases?.some(dismissed => sameIdentity(dismissed, row)) ||
         this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(row) })) continue;
       const dir = this.directory(id, row);
@@ -745,28 +806,28 @@ export class PluginInstaller {
 
   applyWithdrawnPluginRollback(params: PluginWithdrawnRollbackRequest): Promise<PluginSwitchResult> {
     const id = params.pluginId;
-    this.requireHotUpdateId(id);
-    return this.queue(id).run(async () => {
+    return this.withSwitchActivity(params, async checkActivity => {
       const active = this.installedActive(id);
       const match = active && this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(active) }, true);
       if (!active || !match || !matchesPartialIdentity(active, params)) return { applied: false, blockedReasons: [] };
-      const fallback = await this.findHealthyRollback(id, active, match.rollbackToVersion);
+      const fallback = await this.findHealthyRollback(id, active, match.rollbackToVersion, true);
       if (!fallback) return { applied: false, blockedReasons: [] };
       try {
         await this.restoreHealthyRelease(id, active, fallback, "withdrawn-rollback", {
-          checkActivity: this.activity(params),
+          checkActivity,
           beforeCommit: () => {
             const rule = this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(active) }, true);
-            const staged = this.installedRecord(id)?.staged?.entry;
-            if (!rule || this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(fallback.release) }) ||
-              sameIdentity(staged, fallback.release) &&
-                (staged!.version !== rule.rollbackToVersion || !this.isRecommended(staged!))) throw stalePlan();
+            if (!rule) throw stalePlan();
+            this.requireRollbackTarget(id, fallback.release);
+            const record = this.installedRecord(id);
+            if (isStageOnly(record, fallback.release) &&
+              (fallback.release.version !== rule.rollbackToVersion || !this.isRecommended(record!.staged!.entry))) throw stalePlan();
           },
         });
         return { applied: true, blockedReasons: [], version: fallback.release.version };
       } catch (error) {
         if (error instanceof PluginSwitchBlocked) return { applied: false, blockedReasons: error.reasons };
-        throw error;
+        throw gatewayRestoreFailure(error) ?? error;
       }
     });
   }
@@ -774,8 +835,11 @@ export class PluginInstaller {
   private quarantine(record: RecordOfPlugin, release: ReleaseIdentity): RecordOfPlugin {
     const identity = releaseIdentity(release);
     const quarantinedReleases = (record.quarantinedReleases ?? []).filter(row => !sameIdentity(row, identity));
-    return { ...record, quarantinedReleases: [...quarantinedReleases, identity],
-      staged: sameIdentity(record.staged?.entry, identity) ? undefined : record.staged };
+    return { ...record, quarantinedReleases: [...quarantinedReleases, identity] };
+  }
+
+  private requireRollbackTarget(id: string, release: InstalledRelease) {
+    if (this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(release) })) throw stalePlan();
   }
 
   private rollbackNotice(id: string, active: InstalledRelease, fallback: { release: InstalledRelease; manifest: PluginManifest },
@@ -789,7 +853,8 @@ export class PluginInstaller {
     options: { checkActivity?: () => PluginHotUpdateBlockReason[]; beforeCommit?: () => void } = {}) {
     const notice = this.rollbackNotice(id, active, fallback, reason);
     await this.activate(fallback.manifest, fallback.release, this.installedRecord(id)?.enabled !== false, {
-      replacement: { rolledBack: true, checkActivity: options.checkActivity },
+      replacement: { rolledBack: true, checkActivity: options.checkActivity,
+        restartPreviousOnFailure: reason === "withdrawn-rollback" },
       beforeCommit: options.beforeCommit,
       updateRecord: record => this.quarantine({ ...record, previousHealthy: undefined, lastRollback: notice }, active),
     });
@@ -800,73 +865,189 @@ export class PluginInstaller {
 
   private async recoverHotUpdateOnLoad(id: string, active: InstalledRelease, record: RecordOfPlugin) {
     const withdrawn = this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(active) }, true);
-    const interrupted = sameIdentity(record.observing?.candidate, active);
-    const fallback = await this.findHealthyRollback(id, active, withdrawn?.rollbackToVersion);
+    const observed = sameIdentity(record.observing?.candidate, active) ? record.observing : undefined;
+    const remaining = observed?.cleanShutdownRemainingMs;
+    const clean = observed && !observed.failureReason && typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0;
+    if (clean && !withdrawn && this.isSelectableRelease(id, active)) {
+      const manifest = await this.installableManifest(this.directory(id, active), id, active).catch(() => undefined);
+      if (manifest) {
+        const now = Date.now();
+        await this.writePluginRecord(id, row => ({ ...row, observing: { ...observed, instanceId: undefined,
+          startedAtMs: now, deadlineMs: now + remaining, cleanShutdownRemainingMs: undefined } }));
+        return { release: active, manifest };
+      }
+    }
+    const fallback = await this.findHealthyRollback(id, active, withdrawn?.rollbackToVersion ?? observed?.previousHealthy?.version);
     if (!fallback) {
-      if (interrupted) await this.writePluginRecord(id, row => this.quarantine({ ...row, observing: undefined }, active));
+      if (observed) await this.writePluginRecord(id, row => this.quarantine({
+        ...row, observing: undefined, previousHealthy: undefined, activeVersion: "", activeTarget: "",
+      }, active));
       return;
     }
-    const reason = withdrawn ? "withdrawn-rollback" : "watchdog-restart-recovery";
+    const reason = withdrawn && (!observed || clean) ? "withdrawn-rollback" : "watchdog-restart-recovery";
     await this.writer.run(() => this.recordRelease(id, fallback.release, true, undefined, next =>
       this.quarantine({ ...next, previousHealthy: undefined, lastRollback: this.rollbackNotice(id, active, fallback, reason) }, active)));
-    return fallback.release;
+    return fallback;
   }
 
   reportPluginUiHealth(report: PluginUiHealthReport) {
-    if (!isHotUpdatableOfficialPluginId(report.pluginId)) return Promise.resolve(false);
-    if (report.healthy) return Promise.resolve(this.installedRecord(report.pluginId)?.observing?.mountKey === report.mountKey);
-    return this.handleWatchdogFailure(report.pluginId, "watchdog-ui-unhealthy", { mountKey: report.mountKey });
+    const { pluginId: id, mountKey, state, viewId } = report;
+    if (!isHotUpdatableOfficialPluginId(id)) return Promise.resolve(false);
+    if (!report.healthy || state === "failed") return this.handleWatchdogFailure(id, "watchdog-ui-unhealthy", { mountKey, viewId });
+    const reportedAt = Date.now();
+    return this.queue(id).run(async () => {
+      const watchdog = this.currentWatchdog(id);
+      if (this.hotUpdatesClosed || !watchdog || watchdog.observation.failureReason ||
+        watchdog.observation.mountKey !== mountKey) return false;
+      const deadline = watchdog.observation.deadlineMs;
+      const pending = viewId ? watchdog.mountingViews.get(viewId) : undefined;
+      if (reportedAt > deadline && (state === "mounting" || pending === undefined)) return false;
+      if (state === "mounting" && viewId && pending === undefined) {
+        watchdog.mountingViews.set(viewId, reportedAt + (this.hotUpdateOptions.uiMountTimeoutMs ?? 20_000));
+        this.scheduleWatchdog(id, watchdog);
+      } else if (viewId && pending !== undefined && (state === "loaded" || state === "cancelled")) {
+        if (reportedAt > pending) return this.rollbackUnhealthyObservation(id, watchdog.observation, "watchdog-ui-unhealthy");
+        watchdog.mountingViews.delete(viewId);
+        this.scheduleWatchdog(id, watchdog);
+      }
+      return true;
+    });
   }
 
   private handleWatchdogFailure(id: string, reason: PluginHotUpdateRollbackReason,
-    source: { mountKey: string } | { instanceId: string }): Promise<boolean> {
+    source: { mountKey: string; viewId?: string } | { instanceId: string }): Promise<boolean> {
     const observedAt = Date.now();
+    const currentInstance = "instanceId" in source && this.throne.getPluginInstanceId(id) === source.instanceId;
+    const matches = ({ observation, mountingViews }: PluginWatchdog) => {
+      if (observation.failureReason) return false;
+      if ("mountKey" in source) return observation.mountKey === source.mountKey &&
+        (observedAt <= observation.deadlineMs || (source.viewId ? mountingViews.has(source.viewId) : mountingViews.size > 0));
+      return (observation.instanceId === undefined ? currentInstance : observation.instanceId === source.instanceId) &&
+        (observedAt <= observation.deadlineMs || mountingViews.size > 0);
+    };
+    const watchdog = this.currentWatchdog(id);
+    if (watchdog && matches(watchdog)) watchdog.failurePending = true;
     const replay = this.queue(id).run(async () => {
-      const record = this.installedRecord(id);
-      const observed = record?.observing;
-      const active = this.installedActive(id);
-      if (this.hotUpdatesClosed || !observed || !active || !sameIdentity(active, observed.candidate) ||
-        observedAt > observed.deadlineMs && !observed.failureReason || ("mountKey" in source ? observed.mountKey !== source.mountKey :
-          observed.instanceId !== source.instanceId)) return false;
-      await this.writePluginRecord(id, row => ({ ...row, observing: { ...observed, failureReason: reason } }));
-      this.clearWatchdog(id);
-      const fallback = await this.findHealthyRollback(id, active, observed.previousHealthy?.version);
-      if (fallback) {
-        await this.restoreHealthyRelease(id, active, fallback, reason);
-      } else {
-        await this.writePluginRecord(id, row => this.quarantine({
-          ...row, observing: undefined, activeVersion: "", activeTarget: "", previousHealthy: undefined,
-        }, active));
-        await this.deactivate(id);
-        this.clearWatchdog(id);
-        this.loadErrors.set(id, "The plugin failed its startup health check and has no compatible recovery release.");
-        this.throne.emitEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, { pluginId: id, version: active.version });
-      }
-      return true;
+      const current = this.currentWatchdog(id);
+      if (this.hotUpdatesClosed || !current || !matches(current)) return false;
+      return this.rollbackUnhealthyObservation(id, current.observation, reason);
     });
     // Runtime events have no awaiting caller. Preserve the observation record if recovery itself fails.
     void replay.catch(error => defaultLogger("installer").error("Could not roll back an unhealthy plugin.", { id, error }));
     return replay;
   }
 
+  private async rollbackUnhealthyObservation(id: string, observed: PluginObservation, reason: PluginHotUpdateRollbackReason) {
+    const active = this.installedActive(id);
+    if (!active || !sameIdentity(active, observed.candidate)) return false;
+    const failed = observed.failureReason ? observed : { ...observed, failureReason: reason };
+    if (failed !== observed) await this.writePluginRecord(id, row => this.quarantine({ ...row, observing: failed }, active));
+    this.clearWatchdog(id);
+    for (;;) {
+      const fallback = await this.findHealthyRollback(id, active, observed.previousHealthy?.version);
+      if (!fallback) break;
+      try {
+        await this.restoreHealthyRelease(id, active, fallback, reason, {
+          beforeCommit: () => this.requireRollbackTarget(id, fallback.release),
+        });
+        return true;
+      } catch (error) {
+        if (isStalePlan(error)) continue;
+        if (error instanceof PluginSwitchBlocked) {
+          this.watchObservation(id, failed);
+          return true;
+        }
+        await this.disableFailedObservation(id, active,
+          error instanceof Error ? error.message : "The previous plugin release could not be restored.");
+        throw error;
+      }
+    }
+    await this.disableFailedObservation(id, active, "The plugin failed its startup health check and has no compatible recovery release.");
+    return true;
+  }
+
+  private async disableFailedObservation(id: string, active: InstalledRelease, message: string) {
+    await this.writePluginRecord(id, row => ({
+      ...row, observing: undefined, activeVersion: "", activeTarget: "", previousHealthy: undefined,
+    }));
+    this.loadErrors.set(id, message);
+    try { await this.deactivate(id); }
+    finally {
+      this.throne.emitEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, {
+        pluginId: id, version: active.version, failed: true,
+      });
+    }
+  }
+
+  private currentWatchdog(id: string) {
+    const watchdog = this.observers.get(id);
+    return watchdog?.observation === this.installedRecord(id)?.observing ? watchdog : undefined;
+  }
+
   private clearWatchdog(id: string) {
-    clearTimeout(this.observers.get(id));
+    clearTimeout(this.observers.get(id)?.timer);
     this.observers.delete(id);
   }
 
-  private scheduleWatchdog(id: string) {
+  private watchObservation(id: string, observation: PluginObservation) {
     this.clearWatchdog(id);
-    const observed = this.installedRecord(id)?.observing;
-    if (this.hotUpdatesClosed || !observed) return;
+    if (this.hotUpdatesClosed) return;
+    const watchdog: PluginWatchdog = { observation, mountingViews: new Map() };
+    this.observers.set(id, watchdog);
+    this.scheduleWatchdog(id, watchdog);
+  }
+
+  private scheduleWatchdog(id: string, watchdog: PluginWatchdog) {
+    const { observation, mountingViews } = watchdog;
+    clearTimeout(watchdog.timer);
+    const now = Date.now();
+    let due = observation.failureReason ? now + watchdogAdmissionRetryMs
+      : mountingViews.size && now >= observation.deadlineMs ? Infinity : observation.deadlineMs;
+    for (const deadline of mountingViews.values()) due = Math.min(due, deadline);
     const timer = setTimeout(() => {
       void this.queue(id).run(async () => {
-        if (this.observers.get(id) === timer) this.observers.delete(id);
-        if (this.hotUpdatesClosed || this.installedRecord(id)?.observing !== observed || observed.failureReason) return;
-        await this.writePluginRecord(id, row => ({ ...row, observing: undefined }));
-        this.throne.emitEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, { pluginId: id, version: observed.candidate.version });
-      }).catch(error => defaultLogger("installer").error("Could not clear a plugin observation.", { id, error }));
-    }, Math.max(0, observed.deadlineMs - Date.now())).unref();
-    this.observers.set(id, timer);
+        if (this.hotUpdatesClosed || this.observers.get(id) !== watchdog || watchdog.timer !== timer) return;
+        if (this.currentWatchdog(id) !== watchdog) { this.clearWatchdog(id); return; }
+        const now = Date.now();
+        if (observation.failureReason) {
+          await this.rollbackUnhealthyObservation(id, observation, observation.failureReason);
+        } else if ([...mountingViews.values()].some(deadline => now >= deadline)) {
+          await this.rollbackUnhealthyObservation(id, observation, "watchdog-ui-unhealthy");
+        } else if (now >= observation.deadlineMs && !mountingViews.size) {
+          await this.writePluginRecord(id, row => ({ ...row, observing: undefined }));
+          this.clearWatchdog(id);
+          this.throne.emitEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT,
+            { pluginId: id, version: observation.candidate.version });
+        } else {
+          this.scheduleWatchdog(id, watchdog);
+        }
+      }).catch(error => defaultLogger("installer").error("Could not finish a plugin observation.", { id, error }));
+    }, Math.max(0, due - now)).unref();
+    watchdog.timer = timer;
+  }
+
+  prepareHotUpdateShutdown() {
+    this.hotUpdatesClosed = true;
+    const stoppingAt = Date.now();
+    const observations = [...this.observers].filter(([id, watchdog]) =>
+      this.currentWatchdog(id) === watchdog && this.throne.getPluginStatus(id)?.state !== "error");
+    for (const [, watchdog] of this.observers) clearTimeout(watchdog.timer);
+    return async (clean: boolean) => {
+      this.disposeHotUpdates();
+      if (!clean || !observations.length) return;
+      await this.writer.run(async () => {
+        const next = { ...this.state };
+        let changed = false;
+        for (const [id, { observation, failurePending }] of observations) {
+          const record = this.installedRecord(id);
+          if (record?.observing !== observation || observation.failureReason || failurePending) continue;
+          next[id] = { ...record, observing: { ...observation,
+            cleanShutdownRemainingMs: Math.max(0, observation.deadlineMs - stoppingAt) } };
+          changed = true;
+        }
+        if (changed) await this.writeRegistry(next);
+      });
+    };
   }
 
   disposeHotUpdates() {
@@ -884,7 +1065,7 @@ export class PluginInstaller {
   }
 
   private async marketRollback(active: string) {
-    const versions = this.installedRecord(MARKET_PLUGIN_ID)?.versions ?? [];
+    const versions = installedVersions(this.installedRecord(MARKET_PLUGIN_ID));
     const older = versions.filter(v => semver.valid(v.version) && semver.lt(v.version, active));
     for (const v of older.sort((a, b) => semver.rcompare(a.version, b.version))) {
       if (await this.usableMarketRelease(v)) return v;
@@ -970,7 +1151,9 @@ export class PluginInstaller {
         .catch(() => undefined);
       locale = typeof prefs?.locale === "string" ? prefs.locale : undefined;
     }
-    const ids = new Set(Object.keys(this.state));
+    const ids = new Set(Object.entries(this.state)
+      .filter(([, record]) => !record?.staged?.owned || installedVersions(record).length > 0)
+      .map(([id]) => id));
     for (const { id } of this.throne.listPlugins()) {
       if (this.throne.getPluginBaseDir(id) !== undefined) ids.add(id);
     }
@@ -983,7 +1166,7 @@ export class PluginInstaller {
       const status = this.throne.getPluginStatus(id);
       const loadError = this.loadErrors.get(id);
       const pem = this.publisherKey(id);
-      const versions = (Array.isArray(record?.versions) ? record.versions : [])
+      const versions = installedVersions(record)
         .filter((v) => semver.valid(v?.version) && typeof v.target === "string")
         .sort((a, b) => semver.rcompare(a.version, b.version) || a.target.localeCompare(b.target))
         .map((row) => ({
@@ -1413,6 +1596,8 @@ export class PluginInstaller {
           await this.publishHotUpdateFiles(id, release, stage, temp, async () => {
             await this.writePluginRecord(id, record => ({
               ...record, versions: this.addVersion(record.versions, release), previousHealthy: releaseIdentity(release),
+              staged: record.staged && sameIdentity(record.staged.entry, release)
+                ? { ...record.staged, owned: false } : record.staged,
             }));
           });
           return;
@@ -1514,7 +1699,7 @@ export class PluginInstaller {
     if (!record || record.versions.length <= 1) return;
     const active = record.versions.find(row => row.version === record.activeVersion && row.target === record.activeTarget);
     if (!active) return;
-    const candidates = record.versions
+    const candidates = installedVersions(record)
       .filter(row => row.target === active.target && row.version !== active.version && semver.valid(row.version) &&
         this.isSelectableRelease(id, row))
       .sort((a, b) => semver.rcompare(a.version, b.version));
@@ -1601,11 +1786,19 @@ export class PluginInstaller {
     m: PluginManifest, v: InstalledRelease, enabled = true,
     { bundled, runtimeTarget, onCommitted, selection, beforeCommit, updateRecord, replacement }: ActivationOptions = {},
   ) {
-    if (bundled || !enabled) {
-      await this.writer.run(async () => {
-        await this.recordRelease(m.id, v, enabled, selection, updateRecord);
+    const publish = (instanceId?: string) => {
+      const record = () => this.writer.run(async () => {
+        if (beforeCommit && this.hotUpdatesClosed) throw new PluginSwitchBlocked(["switching"]);
+        beforeCommit?.();
+        const reasons = replacement?.checkActivity?.();
+        if (reasons?.length) throw new PluginSwitchBlocked(reasons);
+        await this.recordRelease(m.id, v, enabled, selection, next => updateRecord?.(next, instanceId) ?? next);
         onCommitted?.();
       });
+      return beforeCommit ? this.hotUpdates.withCurrent(record) : record();
+    };
+    if (bundled || !enabled) {
+      await publish();
       if (enabled) {
         await this.throne.unregister(m.id);
         this.throne.registerManifest(m, this.directory(m.id, v), installedCommunity(v) ? this.communityRuntime(v) : undefined,
@@ -1622,13 +1815,8 @@ export class PluginInstaller {
         this.directory(m.id, v),
         async (instance, instanceId) => {
           const activate = await this.prepare?.(m, instance, runtimeTarget);
-          const publish = () => this.writer.run(async () => {
-            beforeCommit?.();
-            await this.recordRelease(m.id, v, true, selection, record => updateRecord?.(record, instanceId) ?? record);
-            onCommitted?.();
-            return activate;
-          });
-          return beforeCommit ? this.hotUpdates.withCurrent(publish) : publish();
+          await publish(instanceId);
+          return activate;
         },
         telegram?.handoff(v),
         installedCommunity(v) ? this.communityRuntime(v) : undefined,
@@ -1640,9 +1828,7 @@ export class PluginInstaller {
     if (!isValidPluginId(id)) throw invalidArgument("Invalid plugin ID.");
     return this.runRelease(id, async () => {
       if (expectedActive && !isDeepStrictEqual(this.activeRelease(id), expectedActive)) return null;
-      const v =
-        Object.hasOwn(this.state, id) &&
-        this.state[id].versions.find((r) => r.version === version && r.target === target);
+      const v = installedVersions(this.installedRecord(id)).find(r => r.version === version && r.target === target);
       if (!v) throw notFound("Release was never installed.");
       if (!this.isSelectableRelease(id, v)) throw failedPrecondition("The selected plugin release is unavailable on this desktop.");
       if (id === MARKET_PLUGIN_ID && !await this.usableMarketRelease(v))
@@ -1678,7 +1864,7 @@ export class PluginInstaller {
       const record = this.mutableRecord(id);
       if (enabled === (record.enabled !== false)) return { id, enabled };
       if (enabled) {
-        const active = record.versions.find(v => v.version === record.activeVersion && v.target === record.activeTarget);
+        const active = installedVersions(record).find(v => v.version === record.activeVersion && v.target === record.activeTarget);
         if (!active || !semver.valid(active.version) || !this.isSelectableRelease(id, active))
           throw failedPrecondition("Invalid active plugin record.");
         await this.activate(await this.manifest(this.directory(id, active), id, active), active);

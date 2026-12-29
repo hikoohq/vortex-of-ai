@@ -92,13 +92,14 @@ interface RegisteredPlugin {
   active?: ActiveInstance;
   instanceId?: string;
   error?: string;
+  gatewayPort?: number;
 }
 
 const adapterEvent = (topic: string) =>
   topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
 export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
 const gatewayPluginId = "hikoo.gate-of-ai";
-const statefulPrivileges = new Set<OfficialPrivilege>(["gateway", "groups", "sessions-archive", "identity-auth"]);
+const statefulPrivileges = new Set<OfficialPrivilege>(["gateway", "groups", "sessions-archive", "identity-auth", "market"]);
 const exclusivePlugin = (manifest: PluginManifest) =>
   manifest.capabilities?.some(capability => capability.name === CHANNEL_PROVIDER_CAPABILITY) ||
   (isHotUpdatableOfficialPluginId(manifest.id) && (manifest.id === WRITTEN_PLUGIN_ID ||
@@ -106,6 +107,8 @@ const exclusivePlugin = (manifest: PluginManifest) =>
 
 type GatewayStatus = { running?: boolean; configuredPort?: number; actualPort?: number; portFallback?: boolean;
   inFlight?: number; activeLeases?: number };
+
+export const GATEWAY_PORT_NOT_RETAINED = "PLUGIN_HOT_UPDATE_GATEWAY_PORT_NOT_RETAINED";
 
 export class PluginSwitchBlocked extends Error {
   constructor(readonly reasons: PluginHotUpdateBlockReason[]) {
@@ -115,7 +118,9 @@ export class PluginSwitchBlocked extends Error {
 
 export interface PluginReplacementOptions {
   checkActivity?: () => PluginHotUpdateBlockReason[];
+  hotUpdate?: boolean;
   rolledBack?: boolean;
+  restartPreviousOnFailure?: boolean;
   releaseSha256?: string;
 }
 export { SECRETARY_REPLY_COMPLETED_EVENT };
@@ -249,7 +254,7 @@ export class ThroneRuntime {
     try { return await pending; } finally { if (entry.starting === pending) entry.starting = undefined; }
   }
 
-  private async startEntry(entry: RegisteredPlugin): Promise<PluginStatus> {
+  private async startEntry(entry: RegisteredPlugin, requiredGatewayPort?: number): Promise<PluginStatus> {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     const pluginId = entry.manifest.id;
     if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
@@ -279,6 +284,19 @@ export class ThroneRuntime {
       };
 
       const active = await this.activateEntry(entry, context);
+      if (pluginId === gatewayPluginId) {
+        const gateway = await this.gatewayStatus(active.instance);
+        if (requiredGatewayPort !== undefined && (!gateway?.running || gateway.configuredPort !== requiredGatewayPort ||
+            gateway.actualPort !== requiredGatewayPort || gateway.portFallback !== false)) {
+          this.notifyInstanceExit(active);
+          await Promise.resolve().then(() => active.instance.dispose?.()).catch(error => context.logger.error(String(error)));
+          throw failedPrecondition("The gateway could not retain its configured port.", {
+            code: GATEWAY_PORT_NOT_RETAINED, configuredPort: requiredGatewayPort, actualPort: gateway?.actualPort,
+          });
+        }
+        if (active.exited) throw unavailable("The gateway exited during activation.");
+        entry.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+      }
       entry.active = active;
       entry.instance = active.instance;
       entry.state = "running";
@@ -438,6 +456,7 @@ export class ThroneRuntime {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     entry.users++;
     this.clearIdle(entry);
+    const runtime = this;
     const releaseUse = () => {
       if (--entry.users !== 0) return;
       if (!entry.hostCalls) entry.draining?.();
@@ -486,7 +505,11 @@ export class ThroneRuntime {
           if (!instance.methods || !Object.hasOwn(instance.methods, method)) throw notSupported("Unavailable plugin method " + method, details);
           // A session can emit its close event before the last RPC response arrives.
           entry.users++;
-          try { return await instance.methods[method](params, context) as T; } finally { releaseUse(); }
+          try {
+            const result = await instance.methods[method](params, context) as T;
+            if (plugin === gatewayPluginId && entry.active === active) runtime.recordGatewayPort(entry, method, result);
+            return result;
+          } finally { releaseUse(); }
         },
       };
     } catch (error) { release(); throw error; }
@@ -562,6 +585,7 @@ export class ThroneRuntime {
       lifecycle: new SerialQueue(), users: 0, hostCalls: 0, state: "registered" };
     const gatewayHandoff = manifest.id === gatewayPluginId && (
       !!options.checkActivity || options.rolledBack === true || !!old?.instance?.methods?.["gateway.status"]);
+    const checkActivity = options.checkActivity ?? (gatewayHandoff && options.rolledBack ? () => [] : undefined);
     const exclusive = old && (gatewayHandoff || exclusivePlugin(old.manifest) || exclusivePlugin(manifest)) ? old : undefined;
     this.rejectSwitch(manifest.id);
     const guarded = exclusive || handoff || options.checkActivity || options.rolledBack;
@@ -571,23 +595,30 @@ export class ThroneRuntime {
     let staged = false;
     let finishPublish: void | (() => void);
     try {
+      // When the observed worker has exited, there is no instance left to sample.
+      let gatewayPort = gatewayHandoff && options.rolledBack ? old?.gatewayPort : undefined;
       try {
         const check = (gatewayBusy = false) => {
-          if (!options.checkActivity) return;
-          const reasons = this.switchReasons(old, options.checkActivity, gatewayBusy);
+          if (!checkActivity) return;
+          const reasons = this.switchReasons(old, checkActivity, gatewayBusy);
           if (reasons.length) throw new PluginSwitchBlocked(reasons);
         };
         check();
-        let gateway: GatewayStatus | undefined;
         if (gatewayHandoff && old?.instance) {
-          gateway = await this.gatewayStatus(old.instance);
+          const gateway = await this.gatewayStatus(old.instance);
           check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
           if (!gateway) throw unavailable("Gateway status is unavailable during plugin replacement.");
+          gatewayPort = old.gatewayPort = gateway.running ? gateway.configuredPort : undefined;
         }
         if (exclusive) {
           await exclusive.lifecycle.run(async () => {
-            if (options.checkActivity) check();
+            if (checkActivity) check();
             else await this.drainExclusive(exclusive);
+            if (gatewayHandoff && checkActivity && exclusive.instance) {
+              const gateway = await this.gatewayStatus(exclusive.instance);
+              check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
+              gatewayPort = exclusive.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+            }
             restartOld = Boolean(exclusive.active);
             if (restartOld) await this.stopEntry(exclusive);
           });
@@ -596,13 +627,7 @@ export class ThroneRuntime {
           staged = true;
           await handoff.stage();
         }
-        await this.startEntry(candidate);
-        if (gateway?.running) {
-          const next = await this.gatewayStatus(candidate.instance);
-          if (!next?.running || next.portFallback !== false || next.actualPort !== gateway.configuredPort ||
-              next.configuredPort !== gateway.configuredPort)
-            throw failedPrecondition("The replacement gateway did not retain the configured port.");
-        }
+        await this.startEntry(candidate, gatewayPort);
         if (!candidate.instance) throw unavailable("The candidate exited during plugin replacement.");
         if (handoff) await handoff.ready(candidate.instance!);
         if (!candidate.instance) throw unavailable("The candidate exited during plugin replacement.");
@@ -611,8 +636,8 @@ export class ThroneRuntime {
         const failures: unknown[] = [];
         if (candidate.active) await this.stopEntry(candidate).catch(failure => failures.push(failure));
         if (staged) await handoff?.restore().catch(failure => failures.push(failure));
-        if (exclusive && restartOld)
-          await exclusive.lifecycle.run(() => this.startEntry(exclusive)).catch(failure => failures.push(failure));
+        if (exclusive && restartOld && options.restartPreviousOnFailure !== false)
+          await exclusive.lifecycle.run(() => this.startEntry(exclusive, gatewayPort)).catch(failure => failures.push(failure));
         if (failures.length) throw new AggregateError([error, ...failures], "Failed to replace the plugin and restore its previous version.");
         throw error;
       }
@@ -633,7 +658,7 @@ export class ThroneRuntime {
         if (old.users || old.hostCalls) old.draining = retire; else retire();
       }
       this.emitEvent("throne.plugin.updated", { pluginId: manifest.id, version: manifest.version,
-        ...(options.rolledBack && { rolledBack: true }) });
+        ...(options.rolledBack ? { rolledBack: true } : options.hotUpdate ? { hotUpdate: true } : {}) });
       if (handoff) await handoff.committed(candidate.instance!);
     } finally {
       if (guarded) {
@@ -679,6 +704,16 @@ export class ThroneRuntime {
       return;
     } finally {
       deadline.abort();
+    }
+  }
+
+  private recordGatewayPort(entry: RegisteredPlugin, method: string, result: unknown) {
+    if (method === "gateway.status" || method === "gateway.port.set") {
+      const status = result as GatewayStatus | undefined;
+      if (typeof status?.running === "boolean") entry.gatewayPort = status.running ? status.configuredPort : undefined;
+    } else if (method === "gateway.network.routing.save") {
+      const port = (result as { listenPort?: number } | undefined)?.listenPort;
+      if (typeof port === "number") entry.gatewayPort = port;
     }
   }
 
@@ -741,6 +776,10 @@ export class ThroneRuntime {
 
   getPluginManifest(pluginId: string): PluginManifest | undefined {
     return this.plugins.get(pluginId)?.manifest;
+  }
+
+  getPluginInstanceId(pluginId: string): string | undefined {
+    return this.plugins.get(pluginId)?.instanceId;
   }
 
   getPluginStatus(pluginId: string): PluginStatus | undefined {

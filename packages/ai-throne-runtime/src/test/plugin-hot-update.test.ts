@@ -1,17 +1,21 @@
 import * as assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
-import { mkdir, mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { create } from "tar";
 import {
-  THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
+  MARKET_PLUGIN_ID, THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
   canonicalHotUpdateJson, releaseStatement, type OfficialPluginHotUpdateEntry, type OfficialPluginHotUpdateManifest,
   type OfficialPluginWithdrawnEntry, type PluginManifest, type PluginHotUpdateRollbackNotice,
 } from "@hikoo-core/ai-law-contracts";
 import type { ThroneClient } from "../client.js";
+import { resolvePluginUiFiles } from "@hikoo-core/ai-tide-core";
 import { PluginInstaller } from "../installer.js";
 import { platformTarget } from "../installer-verify.js";
 import { servicePaths } from "../local-security.js";
@@ -24,6 +28,12 @@ const newKeys = () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   return { officialKey: publicKey.export({ type: "spki", format: "pem" }).toString(), privateKey };
 };
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 function manifest(key: KeyObject, revision: number, entries: OfficialPluginHotUpdateEntry[] = [],
   withdrawn: OfficialPluginWithdrawnEntry[] = [], channel: "stable" | "beta" = "stable"): OfficialPluginHotUpdateManifest {
@@ -75,6 +85,31 @@ async function setup(t: TestContext, version = "1.5.0", thinShellPort?: number) 
   };
   const client = await start();
   return { ...dirs, ...keys, start, client };
+}
+
+async function setupInstaller(t: TestContext, options: ConstructorParameters<typeof PluginInstaller>[8] = {},
+  prepare?: ConstructorParameters<typeof PluginInstaller>[3]) {
+  const root = await mkdtemp(join(tmpdir(), "hot-update-"));
+  const home = join(root, "home"), privateRoot = join(root, "private");
+  const keys = newKeys();
+  const runtime = new ThroneRuntime({ rootDir: home });
+  const installer = new PluginInstaller(runtime, privateRoot, keys.officialKey, prepare,
+    undefined, undefined, undefined, undefined, { allowLoopbackHttp: true, ...options });
+  const close = async () => { installer.disposeHotUpdates(); await runtime.stopAll(); };
+  t.after(async () => {
+    try { await close(); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await installer.load();
+  return {
+    root, home, privateRoot, ...keys, runtime, installer, close,
+    install: (release: Awaited<ReturnType<typeof pack>>) => installer.install(release.source, release.signature),
+    async stage(revision: number, release: Awaited<ReturnType<typeof pack>>) {
+      await installer.syncPluginHotUpdateManifest("stable", manifest(keys.privateKey, revision, [release.entry]));
+      return installer.stagePluginHotUpdate(release.entry, release.source);
+    },
+    commit: (release: Awaited<ReturnType<typeof pack>>) => installer.commitPluginHotUpdate({ ...release.signature, uiIdle: true }),
+  };
 }
 
 const detail = (code: string) => (error: unknown) => (error as { details?: { code?: string } })?.details?.code === code;
@@ -180,6 +215,92 @@ test("withdrawal without an entry rolls back through admission and stops a previ
   await assert.rejects(stat(join(f.home, "plugins", id, "2.0.0-rc.1", "any")), { code: "ENOENT" });
 });
 
+test("ordinary plugin inventory and rollback exclude candidate-only releases until activation", async t => {
+  const f = await setup(t);
+  const id = "hikoo.inventory-history";
+  const history = await pack(f.root, f.privateKey, id, "1.0.0");
+  const current = await pack(f.root, f.privateKey, id, "2.0.0-rc.2");
+  const candidate = await pack(f.root, f.privateKey, id, "2.0.0-rc.1");
+  const first = await pack(f.root, f.privateKey, "hikoo.inventory-fresh", "2.0.0-rc.1");
+  await f.client.installPlugin(history);
+  await f.client.installPlugin(current);
+  await sync(f.client, manifest(f.privateKey, 1, [first.entry, candidate.entry], [{
+    pluginId: id, version: current.entry.version, action: "rollback", rollbackToVersion: candidate.entry.version,
+    reason: "Fixture withdrawal", withdrawnAt: instant,
+  }]));
+  await f.client.stagePluginHotUpdate(candidate);
+  await f.client.stagePluginHotUpdate(first);
+  assert.equal((await f.client.listPlugins()).find(row => row.id === id)?.version, current.entry.version);
+  assert.equal((await f.client.listPlugins()).some(row => row.id === first.entry.pluginId), false);
+  const inventory = await f.client.getPluginInventory();
+  assert.equal(inventory.plugins.some(row => row.id === first.entry.pluginId), false);
+  assert.deepEqual(inventory.plugins.find(row => row.id === id)?.versions.map(row => row.version),
+    [current.entry.version, history.entry.version]);
+  await assert.rejects(f.client.rollbackPlugin({ id, version: candidate.entry.version, target: "any" }), { code: "NOT_FOUND" });
+  assert.equal(await f.client.call(id, "marker", {}), current.entry.version);
+  assert.deepEqual(await f.client.applyWithdrawnPluginRollback({ pluginId: id, version: current.entry.version, uiIdle: true }),
+    { applied: true, blockedReasons: [], version: candidate.entry.version });
+  assert.equal((await f.client.getPluginInventory()).plugins.find(row => row.id === id)?.activeVersion, candidate.entry.version);
+  assert.equal((await f.client.rollbackPlugin({ id, version: history.entry.version, target: "any" })).version, history.entry.version);
+});
+
+test("control UI activity invalidates both kinds of in-progress switch even if the draft clears before publication",
+  { timeout: 15_000 }, async t => {
+    const f = await setup(t);
+    const id = "hikoo.preparing";
+    const gate = join(f.root, "gate"), started = join(f.root, "started");
+    const release = (version: string) => pack(f.root, f.privateKey, id, version, { fields: { privileges: ["identity-auth"] },
+      activate: `async () => {
+        const fs = await import("node:fs/promises");
+        if (await fs.stat(${JSON.stringify(gate)}).then(() => true, () => false)) {
+          await fs.writeFile(${JSON.stringify(started)}, ${JSON.stringify(version)});
+          for (let i = 0; i < 200 && await fs.stat(${JSON.stringify(gate)}).then(() => true, () => false); i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return { methods: { marker: () => ${JSON.stringify(version)} } };
+      }`,
+    });
+    const old = await release("1.0.0");
+    const next = await release("2.0.0-rc.1");
+    await f.client.installPlugin(old);
+    await sync(f.client, manifest(f.privateKey, 1, [next.entry]));
+    await f.client.stagePluginHotUpdate(next);
+    const invalidate = async (version: string, apply: () => Promise<unknown>) => {
+      await rm(started, { force: true });
+      await writeFile(gate, "");
+      const pending = apply();
+      try {
+        for (let i = 0; i < 150 && (await readFile(started, "utf8").catch(() => "")) !== version; i++) await delay(10);
+        assert.equal(await readFile(started, "utf8"), version);
+        assert.deepEqual(await f.client.checkPluginSwitchAdmission({ pluginId: id, uiIdle: true }),
+          { idle: false, reasons: ["switching"] });
+        await f.client.updatePluginHotUpdateUiActivity({ pluginId: id, uiIdle: false, uiBlockReasons: ["modal-open"] });
+        await f.client.updatePluginHotUpdateUiActivity({ pluginId: id, uiIdle: true });
+      } finally {
+        await rm(gate, { force: true });
+      }
+      assert.deepEqual(await pending, { applied: false, blockedReasons: ["modal-open"] });
+    };
+    await invalidate(next.entry.version, () => commit(f.client, next.entry));
+    assert.equal(await f.client.call(id, "marker", {}), old.entry.version);
+    assert.deepEqual((await f.client.getPluginHotUpdateDaemonState()).plugins.find(row => row.pluginId === id)?.quarantinedReleases, []);
+    const updated = waitEvent(f.client, "throne.plugin.updated");
+    assert.equal((await commit(f.client, next.entry)).applied, true);
+    assert.deepEqual(await updated, { pluginId: id, version: next.entry.version, hotUpdate: true });
+
+    await sync(f.client, manifest(f.privateKey, 2, [], [{
+      pluginId: id, version: next.entry.version, action: "rollback", rollbackToVersion: old.entry.version,
+      reason: "Fixture withdrawal", withdrawnAt: instant,
+    }]));
+    const apply = () => f.client.applyWithdrawnPluginRollback({ pluginId: id, version: next.entry.version, uiIdle: true });
+    await invalidate(old.entry.version, apply);
+    assert.equal(await f.client.call(id, "marker", {}), next.entry.version);
+    assert.deepEqual((await f.client.getPluginHotUpdateDaemonState()).plugins.find(row => row.pluginId === id)?.quarantinedReleases, []);
+    const rolledBack = waitEvent(f.client, "throne.plugin.updated");
+    assert.deepEqual(await apply(), { applied: true, blockedReasons: [], version: old.entry.version });
+    assert.deepEqual(await rolledBack, { pluginId: id, version: old.entry.version, rolledBack: true });
+  });
+
 function rawGet(origin: string, path: string, token: string) {
   return new Promise<number | undefined>((resolve, reject) => {
     request(origin + "/", { path, headers: { "X-Hikoo-Thin-Shell-Token": token } }, response => {
@@ -233,6 +354,14 @@ test("thin shell refreshes active HTML, JS and CSS, then follows an exact mount 
   assert.equal(current.entryPath, prior.entryPath);
   assert.equal((await fetch(entry, { headers })).headers.get("x-hikoo-plugin-version"), "2.0.0-rc.1");
   assert.match(await (await fetch(js, { headers: { cookie } })).text(), /2\.0\.0/);
+  assert.equal(await f.client.reportPluginUiHealth({
+    pluginId: id, mountKey: prior.mountKey, healthy: true, state: "mounting", viewId: "stale",
+  }), false);
+  for (const state of ["mounting", "cancelled"] as const) {
+    assert.equal(await f.client.reportPluginUiHealth({
+      pluginId: id, mountKey: current.mountKey, healthy: true, state, viewId: "lifecycle-fixture",
+    }), true);
+  }
   assert.equal(await f.client.reportPluginUiHealth({ pluginId: id, mountKey: prior.mountKey, healthy: false }), false);
   assert.equal((await stat(oldRoot)).isDirectory(), true);
   assert.equal(await f.client.reportPluginUiHealth({
@@ -255,7 +384,7 @@ test("thin shell refreshes active HTML, JS and CSS, then follows an exact mount 
   assert.equal((await listing()).mountKey, repair.mountKey);
 });
 
-test("a failed handshake quarantines one digest, then worker exit and restart recover the previous release", async t => {
+test("a failed handshake quarantines one digest, and a clean restart resumes observation on the new worker", async t => {
   const f = await setup(t);
   const id = "hikoo.watchdog";
   const old = await pack(f.root, f.privateKey, id, "1.0.0");
@@ -282,11 +411,54 @@ test("a failed handshake quarantines one digest, then worker exit and restart re
   await sync(f.client, manifest(f.privateKey, 3, [newest.entry]));
   await f.client.stagePluginHotUpdate(newest);
   assert.equal((await commit(f.client, newest.entry)).applied, true);
+  await delay(35);
   f.client.close();
   const afterRestart = await f.start();
+  assert.equal(await afterRestart.call(id, "marker", {}), newest.entry.version);
+  const resumed = (await afterRestart.getPluginHotUpdateDaemonState()).plugins.find(row => row.pluginId === id);
+  assert.equal(resumed?.observing?.candidate.version, newest.entry.version);
+  assert.ok(resumed?.observing && resumed.observing.deadlineMs > Date.now());
+  const registry = JSON.parse(await readFile(join(f.home, "registry.json"), "utf8"));
+  assert.ok(resumed.observing.deadlineMs - registry[id].observing.startedAtMs < 30_000);
+  assert.equal(registry[id].observing.cleanShutdownRemainingMs, undefined);
+  assert.ok(!resumed.quarantinedReleases.some(row => row.sha256 === newest.entry.sha256));
+  const resumedFailure = waitEvent(afterRestart, THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT);
+  assert.equal(await afterRestart.call(id, "crash", {}), true);
+  assert.equal((await resumedFailure as PluginHotUpdateRollbackNotice).reason, "watchdog-exit");
   assert.equal(await afterRestart.call(id, "marker", {}), "1.0.0");
-  assert.equal((await afterRestart.getPluginHotUpdateDaemonState()).recentRollbacks[0].reason, "watchdog-restart-recovery");
 });
+
+test("restart recovery quarantines an unclean observation or an unreadable candidate after a clean stop",
+  { timeout: 12_000 }, async t => {
+    for (const clean of [false, true]) await t.test(clean ? "corrupted manifest after a clean stop" : "no clean shutdown marker", async t => {
+      const f = await setupInstaller(t);
+      const id = "hikoo.restart-recovery";
+      const old = await pack(f.root, f.privateKey, id, "1.0.0");
+      const next = await pack(f.root, f.privateKey, id, "3.0.0-rc.1");
+      await f.install(old);
+      await f.stage(1, next);
+      assert.equal((await f.commit(next)).applied, true);
+      const finalize = clean ? f.installer.prepareHotUpdateShutdown() : undefined;
+      await f.close();
+      await finalize?.(true);
+      const registry = JSON.parse(await readFile(join(f.home, "registry.json"), "utf8"));
+      if (clean) {
+        assert.ok(registry[id].observing.cleanShutdownRemainingMs > 0);
+        await writeFile(join(f.home, "plugins", id, next.entry.version, "any", "plugin.json"), "{}");
+      } else {
+        assert.equal(registry[id].observing.cleanShutdownRemainingMs, undefined);
+      }
+      const runtime = new ThroneRuntime({ rootDir: f.home });
+      const installer = new PluginInstaller(runtime, f.privateRoot, f.officialKey);
+      t.after(() => runtime.stopAll());
+      await installer.load();
+      assert.equal(await runtime.call(id, "marker"), "1.0.0");
+      const state = await installer.getPluginHotUpdateDaemonState();
+      assert.equal(state.recentRollbacks[0].reason, "watchdog-restart-recovery");
+      assert.ok(state.plugins.find(row => row.pluginId === id)?.quarantinedReleases.some(row => row.sha256 === next.entry.sha256));
+      assert.equal(state.plugins.find(row => row.pluginId === id)?.observing, undefined);
+    });
+  });
 
 test("a higher revision during candidate preparation fences registry publication and releases admission", { timeout: 10_000 }, async t => {
   const root = await temporaryDirectory(t, "hot-fence-");
@@ -335,6 +507,96 @@ test("a higher revision during candidate preparation fences registry publication
   await assert.rejects(stat(join(home, "plugins", id, "2.0.0-rc.1", "any")), { code: "ENOENT" });
 });
 
+test("watchdog settlement waits for pending mounts, rolls back a missing completion, and promotes headless releases",
+  { timeout: 12_000 }, async t => {
+    for (const outcome of ["loaded", "failed", "timeout", "no-ui"] as const) await t.test(outcome, async t => {
+      const f = await setupInstaller(t, { observationMs: 180, uiMountTimeoutMs: 650 });
+      const id = "hikoo.watchdog-views";
+      const old = await pack(f.root, f.privateKey, id, "1.0.0");
+      const next = await pack(f.root, f.privateKey, id, "2.0.0-rc.1", { fields: outcome === "no-ui" ? { ui: undefined } : {} });
+      await f.install(old);
+      await f.stage(1, next);
+      const cleared = new Promise(resolve => f.runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, resolve));
+      const rollback = new Promise<PluginHotUpdateRollbackNotice>(resolve =>
+        f.runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT, row => resolve(row as PluginHotUpdateRollbackNotice)));
+      const state = async () => (await f.installer.getPluginHotUpdateDaemonState()).plugins.find(row => row.pluginId === id)!;
+      const result = await f.commit(next);
+      assert.equal(result.applied, true);
+      if (outcome === "no-ui") {
+        assert.deepEqual(await cleared, { pluginId: id, version: next.entry.version });
+        assert.equal((await state()).observing, undefined);
+        assert.equal((await state()).active?.version, next.entry.version);
+        return;
+      }
+      const files = await resolvePluginUiFiles(f.runtime.getPluginBaseDir(id)!, "ui/index.html",
+        next.entry.version, next.entry.sha256);
+      assert.ok(files);
+      const report = (state: "mounting" | "loaded" | "failed" | "cancelled", viewId: string) =>
+        f.installer.reportPluginUiHealth({ pluginId: id, mountKey: files.mountKey, state, viewId, healthy: state !== "failed" });
+      assert.equal(await report("mounting", "view-1"), true);
+      if (outcome === "loaded") assert.equal(await report("mounting", "view-2"), true);
+      await delay(Math.max(0, result.observingDeadlineMs! - Date.now()) + 25);
+      assert.ok((await state()).observing);
+      assert.equal(await report("mounting", "registered-too-late"), false);
+      if (outcome === "loaded") {
+        assert.equal(await report("loaded", "view-1"), true);
+        assert.ok((await state()).observing);
+        assert.equal(await report("cancelled", "view-2"), true);
+        assert.deepEqual(await cleared, { pluginId: id, version: next.entry.version });
+        assert.equal((await state()).active?.version, next.entry.version);
+      } else {
+        if (outcome === "failed") assert.equal(await report("failed", "view-1"), true);
+        assert.equal((await rollback).reason, "watchdog-ui-unhealthy");
+        assert.equal((await state()).active?.version, old.entry.version);
+        assert.ok((await state()).quarantinedReleases.some(row => row.sha256 === next.entry.sha256));
+      }
+      assert.equal((await state()).observing, undefined);
+    });
+  });
+
+test("a withdrawal accepted during watchdog recovery prevents the previous release from being republished",
+  { timeout: 10_000 }, async t => {
+    const id = "hikoo.watchdog-fence";
+    const { promise: preparing, resolve: start } = deferred();
+    const { promise: prepared, resolve: resume } = deferred();
+    let recovering = false;
+    const f = await setupInstaller(t, {}, async candidate => {
+      if (recovering && candidate.version === "1.0.0-rc.1") { start(); await prepared; }
+      return () => {};
+    });
+    t.after(() => resume());
+    const old = await pack(f.root, f.privateKey, id, "1.0.0-rc.1");
+    const next = await pack(f.root, f.privateKey, id, "2.0.0-rc.1");
+    await f.install(old);
+    await f.stage(1, next);
+    assert.equal((await f.commit(next)).applied, true);
+    const updated: unknown[] = [];
+    f.runtime.onEvent("throne.plugin.updated", row => updated.push(row));
+    recovering = true;
+    const files = await resolvePluginUiFiles(f.runtime.getPluginBaseDir(id)!, "ui/index.html",
+      next.entry.version, next.entry.sha256);
+    assert.ok(files);
+    const failure = f.installer.reportPluginUiHealth({ pluginId: id, mountKey: files.mountKey, healthy: false });
+    try {
+      await preparing;
+      await f.installer.syncPluginHotUpdateManifest("stable", manifest(f.privateKey, 2, [], [{
+        pluginId: id, version: old.entry.version, action: "rollback", reason: "Fixture withdrawal", withdrawnAt: instant,
+      }]));
+      assert.equal(f.runtime.getPluginManifest(id)?.version, next.entry.version);
+    } finally {
+      resume();
+    }
+    assert.equal(await failure, true);
+    assert.deepEqual(updated, []);
+    assert.equal(f.runtime.getPluginStatus(id), undefined);
+    const state = await f.installer.getPluginHotUpdateDaemonState();
+    const plugin = state.plugins.find(row => row.pluginId === id);
+    assert.equal(plugin?.active, undefined);
+    assert.equal(plugin?.observing, undefined);
+    assert.ok(plugin?.quarantinedReleases.some(row => row.sha256 === next.entry.sha256));
+    assert.deepEqual(state.recentRollbacks, []);
+  });
+
 test("a promoted RC survives older bundled preinstall and the same-line formal bundle takes precedence", async t => {
   const root = await temporaryDirectory(t, "hot-cold-");
   const home = join(root, "home"), privateRoot = join(root, "private");
@@ -376,31 +638,55 @@ test("a promoted RC survives older bundled preinstall and the same-line formal b
   assert.equal(await active.runtime.call(id, "marker"), "0.1.12");
 });
 
+const gatewayId = "hikoo.gate-of-ai";
+
+function packGateway(root: string, privateKey: KeyObject, version: string, fail = false) {
+  return pack(root, privateKey, gatewayId, version, { activate: `async () => {
+    const fs = await import("node:fs/promises");
+    const http = await import("node:http");
+    const config = ${JSON.stringify(join(root, "gateway-port"))};
+    const configured = await fs.readFile(config, "utf8").then(Number, () => 0);
+    let inFlight = 0, activeLeases = 0, arriveAfterSample = false, heldResponse;
+    const server = http.createServer((req, res) => {
+      if (req.url !== "/hold") return res.end(${JSON.stringify(version)});
+      inFlight++;
+      heldResponse = res;
+      res.once("close", () => { inFlight--; heldResponse = undefined; });
+      res.write("pending");
+    });
+    const bind = port => new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", resolve);
+    });
+    const close = () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    let portFallback = false;
+    try { await bind(configured); } catch { portFallback = true; await bind(0); }
+    const actualPort = server.address().port, configuredPort = configured || actualPort;
+    if (!configured) await fs.writeFile(config, String(configuredPort));
+    ${fail ? "throw Error('fixture activation failure while holding the port');" : ""}
+    return { methods: {
+      "gateway.status": async () => {
+        const snapshot = { running: server.listening, actualPort, configuredPort, portFallback, inFlight, activeLeases };
+        if (arriveAfterSample) {
+          arriveAfterSample = false;
+          await fetch("http://127.0.0.1:" + actualPort + "/hold");
+        }
+        return snapshot;
+      },
+      "fixture.run": counters => { ({ inFlight, activeLeases } = counters); return true; },
+      "fixture.arriveAfterSample": () => { arriveAfterSample = true; return true; },
+      "fixture.releaseRequest": () => { heldResponse?.end(); return Boolean(heldResponse); },
+      "fixture.releasePort": close,
+      "fixture.crash": () => { setTimeout(() => process.exit(7), 15); return true; },
+    }, dispose: close };
+  }` });
+}
+
 test("gateway switches on the same TCP port and restores its previous listener on handshake failure", async t => {
-  const root = await temporaryDirectory(t, "hot-gateway-");
-  const { privateKey, officialKey } = newKeys();
-  const id = "hikoo.gate-of-ai", config = join(root, "gateway-port");
-  const runtime = new ThroneRuntime({ rootDir: join(root, "home") });
   let activity: import("@hikoo-core/ai-law-contracts").PluginHotUpdateBlockReason[] = [];
-  const installer = new PluginInstaller(runtime, join(root, "private"), officialKey, undefined, undefined, undefined,
-    undefined, undefined, { allowLoopbackHttp: true, observationMs: 50, checkActivity: () => activity });
-  t.after(async () => { installer.disposeHotUpdates(); await runtime.stopAll(); });
-  await installer.load();
-  const writeGateway = (version: string, fail?: boolean) => pack(root, privateKey, id, version, { activate:
-    "async () => { " +
-    "const fs = await import('node:fs/promises'); const http = await import('node:http'); " +
-    "const configured = await fs.readFile(" + JSON.stringify(config) + ", 'utf8').then(Number, () => 0); " +
-    "const server = http.createServer((req, res) => res.end(" + JSON.stringify(version) + ")); " +
-    "const bind = port => new Promise((ok, fail) => { server.once('error', fail); server.listen(port, '127.0.0.1', ok); }); " +
-    "let portFallback = false; try { await bind(configured); } catch (error) { portFallback = true; await bind(0); } " +
-    "const actualPort = server.address().port; const configuredPort = configured || actualPort; " +
-    "if (!configured) await fs.writeFile(" + JSON.stringify(config) + ", String(configuredPort)); " +
-    (fail ? "throw Error('fixture activation failure while holding the port'); " : "") +
-    "let inFlight = 0, activeLeases = 0; " +
-    "return { methods: { 'gateway.status': () => ({ running:true, actualPort, configuredPort, portFallback, inFlight, activeLeases }), " +
-    "'fixture.run': counters => { ({inFlight,activeLeases} = counters); return true; } }, " +
-    "dispose: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }) }; }",
-  });
+  const { root, privateKey, runtime, installer } = await setupInstaller(t, { observationMs: 180, checkActivity: () => activity });
+  const id = gatewayId;
+  const writeGateway = (version: string, fail?: boolean) => packGateway(root, privateKey, version, fail);
   const old = await writeGateway("1.0.0");
   const updated = await writeGateway("2.0.0-rc.1");
   const failed = await writeGateway("3.0.0-rc.1", true);
@@ -430,6 +716,11 @@ test("gateway switches on the same TCP port and restores its previous listener o
     assert.equal(await get(), "1.0.0");
   }
   await runtime.call(id, "fixture.run", { inFlight: 0, activeLeases: 0 });
+  await runtime.call(id, "fixture.arriveAfterSample");
+  assert.deepEqual((await apply(updated)).blockedReasons, ["gateway-busy"]);
+  assert.equal(await get(), "1.0.0");
+  assert.equal(await runtime.call(id, "fixture.releaseRequest"), true);
+  for (let i = 0; i < 50 && (await runtime.call<{ inFlight: number }>(id, "gateway.status")).inFlight; i++) await delay(10);
   const promoted = new Promise(resolve => runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, resolve));
   assert.equal((await apply(updated)).applied, true);
   assert.equal(await get(), "2.0.0-rc.1");
@@ -442,4 +733,98 @@ test("gateway switches on the same TCP port and restores its previous listener o
   assert.equal(await get(), "2.0.0-rc.1");
   assert.equal((await status()).configuredPort, port);
   assert.equal((await status()).portFallback, false);
+
+  const unhealthy = await writeGateway("3.0.0-rc.2");
+  await stage(3, unhealthy);
+  assert.equal((await apply(unhealthy)).applied, true);
+  const files = await resolvePluginUiFiles(runtime.getPluginBaseDir(id)!, "ui/index.html", unhealthy.entry.version, unhealthy.entry.sha256);
+  assert.ok(files);
+  const rollback = new Promise(resolve => runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT, resolve));
+  await runtime.call(id, "fixture.arriveAfterSample");
+  assert.equal(await installer.reportPluginUiHealth({ pluginId: id, mountKey: files.mountKey, healthy: false }), true);
+  assert.equal(await get(), unhealthy.entry.version);
+  assert.equal(await runtime.call(id, "fixture.releaseRequest"), true);
+  assert.equal((await rollback as PluginHotUpdateRollbackNotice).rollbackVersion, updated.entry.version);
+  assert.equal(await get(), updated.entry.version);
 });
+
+test("a gateway listening on a fallback port fails both handshake restoration and watchdog recovery",
+  { timeout: 12_000 }, async t => {
+    const blocker = createServer(socket => socket.end());
+    const releasePort = () => new Promise<void>(resolve => blocker.close(() => resolve()));
+    t.after(releasePort);
+    let port: number;
+    const occupy = async () => { await once(blocker.listen(port, "127.0.0.1"), "listening"); };
+    const f = await setupInstaller(t, {}, async (candidate, instance) => {
+      if (candidate.version === "2.0.0-rc.1") {
+        await instance.methods!["fixture.releasePort"]({}, { callerKind: "host", callerId: "host" });
+        await occupy();
+        throw new Error("Candidate preparation failed");
+      }
+      return () => {};
+    });
+    const old = await packGateway(f.root, f.privateKey, "1.0.0");
+    const bad = await packGateway(f.root, f.privateKey, "2.0.0-rc.1");
+    const next = await packGateway(f.root, f.privateKey, "2.0.0-rc.2");
+    await f.install(old);
+    const status = () => f.runtime.call<{ running: boolean; actualPort: number; portFallback: boolean }>(gatewayId, "gateway.status");
+    port = (await status()).actualPort;
+    await f.stage(1, bad);
+    await assert.rejects(f.commit(bad), detail("PLUGIN_HOT_UPDATE_GATEWAY_PORT_NOT_RETAINED"));
+    assert.equal(f.runtime.getPluginStatus(gatewayId)?.state, "error");
+    assert.equal(f.runtime.getPluginManifest(gatewayId)?.version, old.entry.version);
+    await releasePort();
+    assert.equal((await status()).actualPort, port);
+    assert.equal((await status()).portFallback, false);
+
+    await f.stage(2, next);
+    assert.equal((await f.commit(next)).applied, true);
+    const cleared = new Promise(resolve => f.runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, resolve));
+    await f.runtime.call(gatewayId, "fixture.releasePort");
+    await occupy();
+    assert.equal(await f.runtime.call(gatewayId, "fixture.crash"), true);
+    assert.deepEqual(await cleared, { pluginId: gatewayId, version: next.entry.version, failed: true });
+    assert.equal(f.runtime.getPluginStatus(gatewayId), undefined);
+    const state = await f.installer.getPluginHotUpdateDaemonState();
+    assert.deepEqual(state.recentRollbacks, []);
+    assert.equal(state.plugins.find(row => row.pluginId === gatewayId)?.active, undefined);
+    assert.ok(state.plugins.find(row => row.pluginId === gatewayId)?.quarantinedReleases.some(row => row.sha256 === next.entry.sha256));
+    assert.match(f.installer.loadErrors.get(gatewayId) ?? "", /configured port/);
+  });
+
+test("the official market stops its stateful worker before starting a replacement and restores it on failure",
+  { timeout: 12_000 }, async t => {
+    const f = await setupInstaller(t, { observationMs: 60 });
+    const lock = join(f.root, "market-writer"), events = join(f.root, "market-events");
+    const release = (version: string, fail = false) => pack(f.root, f.privateKey, MARKET_PLUGIN_ID, version, {
+      fields: { privileges: ["market"], capabilities: [{ name: "market", version: 1 }] },
+      activate: `async () => {
+        const fs = await import("node:fs/promises");
+        const lock = ${JSON.stringify(lock)}, events = ${JSON.stringify(events)}, version = ${JSON.stringify(version)};
+        const writer = await fs.open(lock, "wx");
+        const dispose = async () => {
+          await fs.appendFile(events, "stop " + version + "\\n");
+          await writer.close();
+          await fs.unlink(lock);
+        };
+        await fs.appendFile(events, "start " + version + "\\n");
+        if (${fail}) { await dispose(); throw Error("Market handshake failed"); }
+        return { methods: { marker: () => version }, dispose };
+      }`,
+    });
+    const old = await release("1.0.0");
+    const next = await release("2.0.0-rc.1");
+    const bad = await release("2.0.0-rc.2", true);
+    await f.install(old);
+    await f.stage(1, next);
+    const promoted = new Promise(resolve => f.runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, resolve));
+    assert.equal((await f.commit(next)).applied, true);
+    await promoted;
+    await f.stage(2, bad);
+    await assert.rejects(f.commit(bad), detail("PLUGIN_HOT_UPDATE_QUARANTINED"));
+    assert.equal(await f.runtime.call(MARKET_PLUGIN_ID, "marker"), next.entry.version);
+    assert.deepEqual((await readFile(events, "utf8")).trim().split("\n"), [
+      "start 1.0.0", "stop 1.0.0", "start 2.0.0-rc.1", "stop 2.0.0-rc.1",
+      "start 2.0.0-rc.2", "stop 2.0.0-rc.2", "start 2.0.0-rc.1",
+    ]);
+  });

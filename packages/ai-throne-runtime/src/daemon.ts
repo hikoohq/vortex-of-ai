@@ -324,10 +324,10 @@ export async function startThroneDaemon(
     await removeIfOwnedJson(paths.hostToken, data => data.token === hostToken);
   };
   let stopping: Promise<void> | undefined;
-  const stop = () =>
+  const stop = (cleanShutdown = true) =>
     (stopping ??= (async () => {
       options.onStopping?.();
-      installerRef?.disposeHotUpdates();
+      const finishHotUpdates = installerRef?.prepareHotUpdateShutdown();
       resources?.setQuotaAutoRefresh(false);
       unwatch?.();
       hostMcp?.dispose();
@@ -335,6 +335,7 @@ export async function startThroneDaemon(
       await new Promise<void>((resolve) => setImmediate(resolve));
       for (const s of connections) s.destroy();
       if (service.listening) await new Promise<void>((done) => service.close(() => done()));
+      let clean = false;
       try {
         try {
           try {
@@ -343,11 +344,15 @@ export async function startThroneDaemon(
             finally { await chase.shutdown(); }
           } finally { await resources?.dispose(); }
         } finally { await memberKeys?.close(); }
+        clean = cleanShutdown;
       } catch (error) {
         rpcLogger.error("Could not stop the daemon.", { error });
         throw error;
       } finally {
-        try { await runtime.stopAll(); }
+        try {
+          await runtime.stopAll();
+          await finishHotUpdates?.(clean);
+        }
         finally { await lock.close(); acknowledgeStop(); }
       }
     })());
@@ -933,6 +938,7 @@ export async function startThroneDaemon(
         target: optional(p, "target"), sha256: optional(p, "sha256"),
       }), true);
       handle("plugins.hotUpdate.checkAdmission", p => installer.checkPluginSwitchAdmission(switchRequest(p)), true);
+      handle("plugins.hotUpdate.updateUiActivity", p => installer.updatePluginHotUpdateUiActivity(switchRequest(p)), true);
       handle("plugins.hotUpdate.commit", p => installer.commitPluginHotUpdate({
         ...switchRequest(p), version: nonEmptyString(p.version, "version"), target: nonEmptyString(p.target, "target"),
         sha256: nonEmptyString(p.sha256, "sha256"),
@@ -943,8 +949,12 @@ export async function startThroneDaemon(
       }), true);
       handle("plugins.reportUiHealth", p => {
         if (typeof p.healthy !== "boolean") throw invalidArgument("Missing plugin UI health state.");
+        const { state } = p;
+        if (state !== undefined && state !== "mounting" && state !== "loaded" && state !== "failed" && state !== "cancelled")
+          throw invalidArgument("Unknown plugin UI lifecycle state.");
         return installer.reportPluginUiHealth({
           pluginId: nonEmptyString(p.pluginId, "pluginId"), mountKey: nonEmptyString(p.mountKey, "mountKey"), healthy: p.healthy,
+          state, viewId: optional(p, "viewId"),
         });
       }, true);
       handle("plugins.hotUpdate.state", () => installer.getPluginHotUpdateDaemonState(), true);
@@ -1058,7 +1068,7 @@ export async function startThroneDaemon(
     void eagerReady.then(() => stopping ? undefined : openResources.reconcileNativeAssets()).catch(() => {});
     return { stop, closed, ready: Promise.allSettled([adaptersReady, eagerReady.then(syncHostMcp)]) };
   } catch (e) {
-    await stop();
+    await stop(false);
     throw e;
   }
 }
