@@ -247,10 +247,37 @@ export class HarnessAccountManager {
     return resolveHarnessAccountPool(targetId, await this.withQuota(records), Date.now(), buckets);
   }
 
+  async resumePoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, accountId: string, model?: string) {
+    requireAccountLogin(adapter);
+    return this.withAccountLock(accountId, async () => {
+      const account = await this.findRecord(accountId);
+      if (!account || account.targetId !== adapter.targetId || account.enabled === false)
+        throw failedPrecondition("The original Harness account is unavailable.");
+      const dir = account.isNative ? undefined : await existingAccountDir(this.options.privateRoot, account);
+      if (!account.isNative && !dir) throw accountLoginRequired(account);
+      const status = await readLoginStatus({ adapter, installation }, dir, model);
+      if (status.state === "unknown") throw accountLoginRequired(account);
+      const updated = await this.recordLoginStatus(accountId, status);
+      if (status.state !== "logged-in") throw accountLoginRequired(account);
+      return { ...updated, accountFingerprint: status.accountFingerprint };
+    });
+  }
+
   async selectPoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, model?: string): Promise<HarnessAccountRecord> {
     requireAccountLogin(adapter);
     const { targetId } = adapter;
-    const decision = await this.resolvePool(targetId, { model });
+    let decision = await this.resolvePool(targetId, { model });
+    const nativeId = nativeHarnessAccountId(targetId);
+    let recovered: HarnessAccountRecord | undefined;
+    if (decision.candidates.some(row => row.accountId === nativeId && row.reason === "logged-out")) {
+      recovered = await this.withAccountLock(nativeId, async () => {
+        const account = await this.findRecord(nativeId);
+        if (!account?.isNative || account.enabled === false || account.lastAuthState !== "logged-out") return;
+        const status = await readLoginStatus({ adapter, installation }, undefined, model).catch(() => undefined);
+        if (status?.state === "logged-in") return this.recordLoginStatus(nativeId, status);
+      });
+      decision = await this.resolvePool(targetId, { model });
+    }
     const rejected = new Map<string, HarnessAccountPoolCandidate["reason"]>();
     for (const tier of ["free-window", "paid-credits"] as const) {
       for (const { accountId } of decision.candidates.filter(candidate => candidate.tier === tier)) {
@@ -261,6 +288,7 @@ export class HarnessAccountManager {
           if (!account || account.targetId !== targetId) { rejected.set(accountId, "profile-unavailable"); return; }
           if (account.enabled === false) { rejected.set(accountId, "disabled"); return; }
           if (account.lastAuthState === "logged-out") { rejected.set(accountId, "logged-out"); return; }
+          if (account.isNative && recovered && account.updatedAt === recovered.updatedAt) return account;
           const native = account.isNative === true;
           const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account).catch(() => undefined);
           if (!native && !dir) { rejected.set(accountId, "profile-unavailable"); return; }

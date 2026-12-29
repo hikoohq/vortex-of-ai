@@ -413,12 +413,14 @@ export class TerminalService {
     const { pty, chase } = this.services;
     const terminalId = "terminalId" in source ? source.terminalId : undefined;
     let target: WorkbenchLaunchTarget;
+    let originalNativeId: string | undefined;
     if ("terminalId" in source) {
       const session = pty.info(source.terminalId);
       if (!session?.meta?.workbench) throw notFound("Workbench terminal not found.");
       if (!session.meta.recordId || !session.meta.nativeSessionId) {
         throw failedPrecondition("The native session ID is not available for migration.");
       }
+      originalNativeId = session.meta.nativeSessionId;
       target = { recordId: session.meta.recordId, ...(source.workspaceIsolation !== undefined && { workspaceIsolation: source.workspaceIsolation }) };
     } else target = source;
     const retryRecordId = "recordId" in target ? target.recordId : undefined;
@@ -442,6 +444,8 @@ export class TerminalService {
       const check = () => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       };
+      if (terminalId && (plan.options.action !== "resume" || recordId !== retryRecordId || nativeSessionId !== originalNativeId))
+        throw failedPrecondition("The original terminal session could not be resumed.");
       const launched = await openExternalTui(this.privateRoot, app, prepared.launch, async () => {
         check();
         if (terminalId) {
