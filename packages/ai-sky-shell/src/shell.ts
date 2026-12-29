@@ -665,6 +665,7 @@ export async function launchSkyShell(
       if (fromQuickFeedback) quickFeedbackNativeDialogs--;
       preview?.refresh();
       syncOverlayModalSuspension();
+      if (nativeDialogs === 0) pluginHotUpdateService?.notifyShellActivityChanged();
     }
   }
 
@@ -710,7 +711,7 @@ export async function launchSkyShell(
   const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
     const reasons = new Set<PluginHotUpdateBlockReason>();
     if (pageTurnInFlight) reasons.add("page-turn");
-    if (hostDialogOpen || hostBlockingModalOpen || nativeDialogs > 0) reasons.add("modal-open");
+    if (hostBlockingModalOpen || nativeDialogs > 0) reasons.add("modal-open");
     if (evaluationOpen && mountedEvaluationPluginId === targetPluginId) reasons.add("modal-open");
     if (marketPublishOpen && mountedMarketPublishPluginId === targetPluginId) reasons.add("modal-open");
     for (const reason of views.getPluginUiActivity(targetPluginId).reasons) reasons.add(reason);
@@ -1799,6 +1800,8 @@ export async function launchSkyShell(
     if (isMainHost && !standalone && method === "shell.identityReferences")
       return loadIdentityReferences(options.throne, identityReferenceTarget(params));
     if (isMainHost && method === "shell.syncHostContext") {
+      const prevBlocking = hostBlockingModalOpen;
+      const prevPageTurn = pageTurnInFlight;
       if (typeof params.dialogOpen === "boolean") hostDialogOpen = params.dialogOpen;
       if (typeof params.blockingModalOpen === "boolean") hostBlockingModalOpen = params.blockingModalOpen;
       if (typeof params.pageTurnInFlight === "boolean") pageTurnInFlight = params.pageTurnInFlight;
@@ -1809,6 +1812,9 @@ export async function launchSkyShell(
       }
       preview?.refresh();
       syncOverlayModalSuspension();
+      if ((prevBlocking && !hostBlockingModalOpen) || (prevPageTurn && !pageTurnInFlight)) {
+        pluginHotUpdateService?.notifyShellActivityChanged();
+      }
       return true;
     }
     if (isMainHost && method === "shell.setBookmarkPage") {
