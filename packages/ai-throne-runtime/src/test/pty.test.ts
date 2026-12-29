@@ -186,6 +186,7 @@ test("workbench binds a late adapter RPC thread and migrates the same record", {
     nativeSessionId: options.nativeSessionId && mismatch ? "other" : options.nativeSessionId,
     ...(discoverNativeSession && { discoverNativeSession: async () => {
       if (++probes === 2) { // Activity arrives while the final empty reply is in flight.
+        await until(() => events.at(-1)?.activity === "idle");
         for (const notify of manager["state"]) notify({ terminalId, activity: "active", workbench: true });
         return;
       }
