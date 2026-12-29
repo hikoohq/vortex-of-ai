@@ -16,6 +16,7 @@ export * from "./notifications.js";
 export * from "./gateway.js";
 export * from "./channel.js";
 export * from "./shell.js";
+export * from "./update-center.js";
 export * from "./feedback.js";
 export * from "./knowledge.js";
 export * from "./evaluation.js";
