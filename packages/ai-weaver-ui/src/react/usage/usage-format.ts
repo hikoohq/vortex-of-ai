@@ -179,15 +179,14 @@ export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true):
   return fmtUsd(value);
 }
 
+/** Returns `null` when billing is incomplete with no positive known burn, so callers avoid displaying `$0.00`. */
 export function fmtProjectedBudgetUsd(
   projectedUsd: number,
   unpricedRequests = 0,
   known = true,
-): string {
+): string | null {
   const incomplete = !known || unpricedRequests > 0;
-  if (incomplete && projectedUsd <= 0) {
-    return tr("shared.usage.fmt.projectionIncomplete", "暂无法估算");
-  }
+  if (incomplete && projectedUsd <= 0) return null;
   const formatted = fmtUsd(projectedUsd);
   return incomplete ? `${formatted}*` : formatted;
 }

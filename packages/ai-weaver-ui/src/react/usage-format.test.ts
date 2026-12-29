@@ -898,16 +898,26 @@ describe("shared usage UI perspective rendering", () => {
       const unknownZh = fmtBudgetUsd(0, 0, false);
       assert.doesNotMatch(unknownZh, /\$0\.00/);
       assert.match(unknownZh, /未完整计费/);
-      const projUnknownZh = fmtProjectedBudgetUsd(0, 0, false);
-      assert.doesNotMatch(projUnknownZh, /\$0\.00/);
+      assert.equal(fmtProjectedBudgetUsd(0, 0, false), null);
+      const bannerZh = renderToStaticMarkup(
+        createElement(UsageStatusBanners, {
+          perspective: "gateway", validCustom: true, error: null, showDegradedNotice: false, hasLegacyBuckets: false,
+          budgetStatus: {
+            config: { specVersion: "1" }, todayUsd: 0, todayTokens: 100, monthUsd: 0, monthTokens: 100,
+            dailyBurnUsd: 0, dailyBurnTokens: 100, todayUnpricedRequests: 0, monthUnpricedRequests: 0,
+            todayUsdKnown: false, monthUsdKnown: false, projectedMonthUsd: 0, projectedMonthTokens: 3000,
+            dailyUsdRatio: null, monthlyUsdRatio: null, dailyTokensRatio: 0.9, monthlyTokensRatio: null, alertLevel: "warn",
+          },
+        }),
+      );
+      assert.match(bannerZh, /月末暂无法预测/);
+      assert.doesNotMatch(bannerZh, /\$0\.00|预测月底\s*暂无法估算/);
 
       i18n.set("en");
       const unknownEn = fmtBudgetUsd(0, 0, false);
       assert.doesNotMatch(unknownEn, /\$0\.00/);
       assert.doesNotMatch(unknownEn, /[\u4e00-\u9fff]/);
-      const projUnknownEn = fmtProjectedBudgetUsd(0, 0, false);
-      assert.doesNotMatch(projUnknownEn, /\$0\.00/);
-      assert.doesNotMatch(projUnknownEn, /[\u4e00-\u9fff]/);
+      assert.equal(fmtProjectedBudgetUsd(0, 0, false), null);
 
       // Boundary 1: mixed known subtotal + incomplete request keeps priced subtotal and marks projection
       i18n.set("zh-CN");

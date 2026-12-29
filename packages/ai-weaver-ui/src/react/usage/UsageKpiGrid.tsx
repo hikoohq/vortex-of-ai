@@ -168,21 +168,20 @@ export function UsageKpiGrid({
       return tr("shared.usage.kpi.subBill", "按 API 参考价折算，不代表实际扣款");
     }
     if (perspective === "gateway" && budgetStatus) {
-      const projectionIncomplete =
-        budgetStatus.monthUsdKnown === false || (budgetStatus.monthUnpricedRequests ?? 0) > 0;
+      const projected = fmtProjectedBudgetUsd(
+        budgetStatus.projectedMonthUsd,
+        budgetStatus.monthUnpricedRequests,
+        budgetStatus.monthUsdKnown,
+      );
       const hasPredictableCost =
+        projected !== null &&
         (totals.requests > 0 || budgetStatus.monthUsd > 0 || budgetStatus.projectedMonthUsd > 0) &&
-        (totals.estimatedCostUsd !== null || budgetStatus.monthUsd > 0) &&
-        !(projectionIncomplete && budgetStatus.projectedMonthUsd <= 0);
+        (totals.estimatedCostUsd !== null || budgetStatus.monthUsd > 0);
       if (!hasPredictableCost) {
         return tr("shared.usage.kpi.noProjection", "暂无可预测用量");
       }
       return tr("shared.usage.kpi.projected", "真实 API 预测月底 {usd}{saved}{suffix}", {
-        usd: fmtProjectedBudgetUsd(
-          budgetStatus.projectedMonthUsd,
-          budgetStatus.monthUnpricedRequests,
-          budgetStatus.monthUsdKnown,
-        ),
+        usd: projected,
         saved: totals.cacheSavedUsd
           ? tr("shared.usage.kpi.savedSuffix", " · 缓存省 {usd}", { usd: fmtUsd(totals.cacheSavedUsd) })
           : "",

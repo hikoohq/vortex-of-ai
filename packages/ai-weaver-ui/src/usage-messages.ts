@@ -82,7 +82,6 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.fmt.pricedSubtotal": { "zh-CN": "已定价 {usd}（{extra}）", en: "Priced {usd} ({extra})" },
   "shared.usage.fmt.extraUnpriced": { "zh-CN": "另有 {n} 次未定价", en: "{n} unpriced" },
   "shared.usage.fmt.extraUnknown": { "zh-CN": "含未完整计费请求", en: "some unbilled" },
-  "shared.usage.fmt.projectionIncomplete": { "zh-CN": "暂无法估算", en: "unavailable" },
   "shared.usage.fmt.deltaFlat": { "zh-CN": "持平", en: "Flat" },
   "shared.usage.fmt.deltaNew": { "zh-CN": "新增", en: "New" },
 
@@ -143,6 +142,10 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.budgetNotice": {
     "zh-CN": "本月已消耗 {month}（预测月底 {projected}）；今日 {today} · {tokens} Token。",
     en: "Month to date: {month} (projected {projected}); today: {today} · {tokens} tokens.",
+  },
+  "shared.usage.budgetNoticeNoProjection": {
+    "zh-CN": "本月已消耗 {month}，月末暂无法预测；今日 {today} · {tokens} Token。",
+    en: "Month to date: {month}, month-end projection unavailable; today: {today} · {tokens} tokens.",
   },
   "shared.usage.nativeCacheHit": { "zh-CN": "已复用 {files} 份本地日志缓存", en: "Reused cache ({files} local log files)" },
   "shared.usage.nativeScan": { "zh-CN": "增量扫描 {scanned}{ofTotal} 份本地日志{hit}", en: "Scanned {scanned}{ofTotal} local log files{hit}" },

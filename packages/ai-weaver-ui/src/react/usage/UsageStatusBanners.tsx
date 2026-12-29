@@ -44,38 +44,47 @@ export function UsageStatusBanners({
         />
       )}
 
-      {perspective === "gateway" && budgetStatus && budgetStatus.alertLevel !== "none" && (
-        <Notice
-          tone={budgetStatus.alertLevel === "over" ? "error" : "warn"}
-          title={
-            budgetStatus.alertLevel === "over"
-              ? tr("shared.usage.budgetOverTitle", "网关费用或用量已超过预算上限")
-              : tr("shared.usage.budgetWarnTitle", "网关费用或用量接近预算上限")
-          }
-          text={tr(
-            "shared.usage.budgetNotice",
-            "本月已消耗 {month}（预测月底 {projected}）；今日 {today} · {tokens} Token。",
-            {
-              month: fmtBudgetUsd(
-                budgetStatus.monthUsd,
-                budgetStatus.monthUnpricedRequests,
-                budgetStatus.monthUsdKnown,
-              ),
-              projected: fmtProjectedBudgetUsd(
-                budgetStatus.projectedMonthUsd,
-                budgetStatus.monthUnpricedRequests,
-                budgetStatus.monthUsdKnown,
-              ),
-              today: fmtBudgetUsd(
-                budgetStatus.todayUsd,
-                budgetStatus.todayUnpricedRequests,
-                budgetStatus.todayUsdKnown,
-              ),
-              tokens: fmtCompactTokens(budgetStatus.todayTokens),
-            },
-          )}
-        />
-      )}
+      {perspective === "gateway" && budgetStatus && budgetStatus.alertLevel !== "none" && (() => {
+        const month = fmtBudgetUsd(
+          budgetStatus.monthUsd,
+          budgetStatus.monthUnpricedRequests,
+          budgetStatus.monthUsdKnown,
+        );
+        const projected = fmtProjectedBudgetUsd(
+          budgetStatus.projectedMonthUsd,
+          budgetStatus.monthUnpricedRequests,
+          budgetStatus.monthUsdKnown,
+        );
+        const today = fmtBudgetUsd(
+          budgetStatus.todayUsd,
+          budgetStatus.todayUnpricedRequests,
+          budgetStatus.todayUsdKnown,
+        );
+        const tokens = fmtCompactTokens(budgetStatus.todayTokens);
+        return (
+          <Notice
+            tone={budgetStatus.alertLevel === "over" ? "error" : "warn"}
+            title={
+              budgetStatus.alertLevel === "over"
+                ? tr("shared.usage.budgetOverTitle", "网关费用或用量已超过预算上限")
+                : tr("shared.usage.budgetWarnTitle", "网关费用或用量接近预算上限")
+            }
+            text={
+              projected === null
+                ? tr(
+                    "shared.usage.budgetNoticeNoProjection",
+                    "本月已消耗 {month}，月末暂无法预测；今日 {today} · {tokens} Token。",
+                    { month, today, tokens },
+                  )
+                : tr(
+                    "shared.usage.budgetNotice",
+                    "本月已消耗 {month}（预测月底 {projected}）；今日 {today} · {tokens} Token。",
+                    { month, projected, today, tokens },
+                  )
+            }
+          />
+        );
+      })()}
 
       {hasLegacyBuckets && (
         <Notice
