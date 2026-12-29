@@ -20,9 +20,88 @@ export type {
 };
 
 export interface PluginHotUpdateChromeModel {
-  phase: "ready" | "queued" | "applying";
+  phase: "ready" | "queued" | "applying" | "rollback";
   count: number;
   summary: string;
+}
+
+// Local bridge shapes matching the Update Center contract; re-exported from @hikoo-core/ai-law-contracts after backend merge.
+export type UpdateCenterMarketManualReason =
+  | "modified"
+  | "needs-rebind"
+  | "requires-confirmation"
+  | "not-ready"
+  | "preview-failed";
+
+export interface UpdateCenterMarketItem {
+  type: string;
+  localId: string;
+  marketId: string;
+  name: string;
+  currentVersion: string;
+  targetVersion: string;
+  targetCommit: string;
+  modified: boolean;
+  batchEligible: boolean;
+  needsRebind?: boolean;
+  previewId?: string;
+  requiresManualReason?: UpdateCenterMarketManualReason;
+}
+
+export interface UpdateCenterMarketSnapshot {
+  items: UpdateCenterMarketItem[];
+  catalogUnavailable?: boolean;
+  checkedAt?: string;
+}
+
+export interface UpdateCenterMarketSingleResult {
+  ok: boolean;
+  requiresManual?: boolean;
+  reason?: UpdateCenterMarketManualReason;
+  localId: string;
+  marketId: string;
+  type: string;
+  version?: string;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface UpdateCenterMarketBatchResult {
+  updated: Array<{ localId: string; marketId: string; version: string }>;
+  skippedModified: Array<{ localId: string; marketId: string }>;
+  skippedManual: Array<{ localId: string; marketId: string; reason: UpdateCenterMarketManualReason }>;
+  failed: Array<{ localId: string; marketId: string; errorCode?: string; message?: string }>;
+}
+
+export function normalizeUpdateCenterMarketSnapshot(raw: unknown): UpdateCenterMarketSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<UpdateCenterMarketSnapshot>;
+  if (!Array.isArray(candidate.items)) return null;
+  return {
+    items: candidate.items.filter(
+      (item): item is UpdateCenterMarketItem =>
+        Boolean(item && typeof item === "object" && typeof item.localId === "string" && typeof item.marketId === "string"),
+    ),
+    ...(candidate.catalogUnavailable === true ? { catalogUnavailable: true } : {}),
+    ...(typeof candidate.checkedAt === "string" ? { checkedAt: candidate.checkedAt } : {}),
+  };
+}
+
+export function countSafeBatchMarketItems(snapshot: UpdateCenterMarketSnapshot | null): number {
+  if (!snapshot) return 0;
+  return snapshot.items.filter((item) => !item.modified && item.batchEligible).length;
+}
+
+export function formatMarketAdoptedTypeLabel(type: string): string {
+  switch (type) {
+    case "skill": return tr("sky.updateCenter.typeSkill", "技能");
+    case "mcp": return tr("sky.updateCenter.typeMcp", "MCP");
+    case "identity_template": return tr("sky.updateCenter.typeIdentity", "身份模板");
+    case "group_template": return tr("sky.updateCenter.typeGroup", "项目组模板");
+    case "secretary_template": return tr("sky.updateCenter.typeSecretary", "秘书模板");
+    case "provider_preset": return tr("sky.updateCenter.typeProvider", "模型商预设");
+    default: return tr("sky.updateCenter.typeOther", "扩展");
+  }
 }
 
 export function resolveHotUpdatePluginTitle(pluginId: string, providedTitle?: string): string {
@@ -97,18 +176,27 @@ export function normalizePluginHotUpdateState(raw: unknown): PluginHotUpdateStat
 }
 
 export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null): PluginHotUpdateChromeModel | null {
-  if (!state || !Array.isArray(state.items) || state.items.length === 0) return null;
-  const applying = state.items.filter((item) => item.phase === "applying");
+  if (!state) return null;
+  const items = Array.isArray(state.items) ? state.items : [];
+  const applying = items.filter((item) => item.phase === "applying");
   if (applying.length > 0) {
     return { phase: "applying", count: applying.length, summary: summarizeHotUpdateItems(applying) };
   }
-  const queued = state.items.filter((item) => item.phase === "queued-apply");
+  const queued = items.filter((item) => item.phase === "queued-apply");
   if (queued.length > 0) {
     return { phase: "queued", count: queued.length, summary: summarizeHotUpdateItems(queued) };
   }
-  const ready = state.items.filter((item) => item.phase === "ready");
+  const ready = items.filter((item) => item.phase === "ready");
   if (ready.length > 0) {
     return { phase: "ready", count: ready.length, summary: summarizeHotUpdateItems(ready) };
+  }
+  if (Array.isArray(state.recentRollbacks) && state.recentRollbacks.length > 0) {
+    const first = state.recentRollbacks[0]!;
+    return {
+      phase: "rollback",
+      count: state.recentRollbacks.length,
+      summary: resolveHotUpdatePluginTitle(first.pluginId, first.pluginTitle),
+    };
   }
   return null;
 }

@@ -970,6 +970,138 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "最近自动回退记录",
     en: "Recent Automatic Rollbacks",
   },
+  // Unified Update Center & Tiered Capsule
+  "sky.updateCenter.title": {
+    "zh-CN": "更新中心",
+    en: "Update Center",
+  },
+  "sky.updateCenter.closeAria": {
+    "zh-CN": "关闭更新中心",
+    en: "Close Update Center",
+  },
+  "sky.updateCenter.checkAllBtn": {
+    "zh-CN": "检查更新",
+    en: "Check for Updates",
+  },
+  "sky.updateCenter.checkingBtn": {
+    "zh-CN": "检查中…",
+    en: "Checking…",
+  },
+  "sky.updateCenter.coreSectionTitle": {
+    "zh-CN": "软件本体与官方插件",
+    en: "App & Official Plugins",
+  },
+  "sky.updateCenter.desktopHeading": {
+    "zh-CN": "Hikoo 桌面端",
+    en: "Hikoo Desktop",
+  },
+  "sky.updateCenter.desktopUpToDate": {
+    "zh-CN": "桌面端本体当前已是最新版本。",
+    en: "Hikoo Desktop is up to date.",
+  },
+  "sky.updateCenter.openSettingsBtn": {
+    "zh-CN": "前往设置详情",
+    en: "Open in Settings",
+  },
+  "sky.updateCenter.hotPluginsHeading": {
+    "zh-CN": "官方插件热更新",
+    en: "Official Plugin Hot Updates",
+  },
+  "sky.updateCenter.hotPluginsIdle": {
+    "zh-CN": "官方插件已保持最新；新版本将在空闲时自动静默应用。",
+    en: "Official plugins are up to date; new releases apply silently when idle.",
+  },
+  "sky.updateCenter.marketSectionTitle": {
+    "zh-CN": "市场已装扩展",
+    en: "Installed Market Extensions",
+  },
+  "sky.updateCenter.marketEmpty": {
+    "zh-CN": "已安装的市场扩展当前均为最新版本。",
+    en: "All installed Market extensions are up to date.",
+  },
+  "sky.updateCenter.marketUnavailable": {
+    "zh-CN": "暂无法读取市场目录，请稍后点击「检查更新」重试。",
+    en: "Market catalog is temporarily unavailable. Click Check for Updates to retry.",
+  },
+  "sky.updateCenter.marketBatchBtn": {
+    "zh-CN": "一键更新 ({count})",
+    en: "Update All ({count})",
+  },
+  "sky.updateCenter.marketBatchBusy": {
+    "zh-CN": "正在更新…",
+    en: "Updating…",
+  },
+  "sky.updateCenter.marketUpdateOneBtn": {
+    "zh-CN": "更新",
+    en: "Update",
+  },
+  "sky.updateCenter.marketReviewBtn": {
+    "zh-CN": "查看合并",
+    en: "Review",
+  },
+  "sky.updateCenter.modifiedBadge": {
+    "zh-CN": "本地已修改",
+    en: "Modified locally",
+  },
+  "sky.updateCenter.modifiedHint": {
+    "zh-CN": "已默认排除在一键更新外，点击「查看合并」安全核对改动。",
+    en: "Excluded from Update All to protect your changes. Click Review to merge safely.",
+  },
+  "sky.updateCenter.manualConfirmHint": {
+    "zh-CN": "需在市场页确认依赖或权限后更新。",
+    en: "Requires review in Market before updating.",
+  },
+  "sky.updateCenter.batchSummaryDone": {
+    "zh-CN": "已更新 {updated} 项市场扩展。",
+    en: "Updated {updated} Market extensions.",
+  },
+  "sky.updateCenter.batchSummarySkipped": {
+    "zh-CN": "已更新 {updated} 项，已跳过 {skipped} 项本地已修改或需确认扩展。",
+    en: "Updated {updated}, skipped {skipped} locally modified or manual-review extensions.",
+  },
+  "sky.updateCenter.batchSummaryFailed": {
+    "zh-CN": "已更新 {updated} 项，{failed} 项更新未完成，请稍后重试。",
+    en: "Updated {updated}; {failed} failed. Please retry later.",
+  },
+  "sky.updateCenter.singleUpdatedToast": {
+    "zh-CN": "「{name}」已更新至 v{version}。",
+    en: "\"{name}\" updated to v{version}.",
+  },
+  "sky.updateCenter.pillMarketSubtle": {
+    "zh-CN": "更新 · {count}",
+    en: "Updates · {count}",
+  },
+  "sky.updateCenter.pillMarketSubtleShort": {
+    "zh-CN": "更新 {count}",
+    en: "{count} upd",
+  },
+  "sky.updateCenter.pillMarketSubtleTitle": {
+    "zh-CN": "有 {count} 项市场已装扩展可更新，点击打开更新中心",
+    en: "{count} installed Market extensions have updates available. Click to open Update Center.",
+  },
+  "sky.updateCenter.pillRollback": {
+    "zh-CN": "插件已自动回退 · 查看",
+    en: "Plugin rolled back · View",
+  },
+  "sky.updateCenter.pillRollbackShort": {
+    "zh-CN": "已回退",
+    en: "Rolled back",
+  },
+  "sky.updateCenter.pillRollbackTitle": {
+    "zh-CN": "官方插件热更新触发自动回退，点击打开更新中心查看详情",
+    en: "An official plugin update rolled back automatically. Click to view details.",
+  },
+  "sky.updateCenter.typeSkill": { "zh-CN": "技能", en: "Skill" },
+  "sky.updateCenter.typeMcp": { "zh-CN": "MCP", en: "MCP" },
+  "sky.updateCenter.typeIdentity": { "zh-CN": "身份模板", en: "Identity" },
+  "sky.updateCenter.typeGroup": { "zh-CN": "项目组模板", en: "Group" },
+  "sky.updateCenter.typeSecretary": { "zh-CN": "秘书模板", en: "Secretary" },
+  "sky.updateCenter.typeProvider": { "zh-CN": "模型商预设", en: "Provider" },
+  "sky.updateCenter.typeOther": { "zh-CN": "扩展", en: "Extension" },
+  "sky.hotUpdate.unifiedCheckHint": {
+    "zh-CN": "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
+    en: "Clicking Check for Updates above checks desktop releases, official plugin hot updates, and Market extensions together.",
+  },
   "sky.settings.tabHarnessFallback": { "zh-CN": "本机引擎兜底", en: "Local Engines Fallback" },
   "sky.settings.harnessFallbackTitle": { "zh-CN": "本机 AI 引擎", en: "Local AI Engines" },
   "sky.settings.harnessFallbackDescPathReady": {

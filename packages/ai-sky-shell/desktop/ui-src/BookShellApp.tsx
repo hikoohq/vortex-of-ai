@@ -101,12 +101,18 @@ import {
   formatManualChannelCopy,
   formatUpdateFailureReason,
   normalizePluginHotUpdateState,
+  normalizeUpdateCenterMarketSnapshot,
   pluginHotUpdateSignature,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
   summarizeHotUpdateItems,
   type PluginHotUpdateState,
+  type UpdateCenterMarketBatchResult,
+  type UpdateCenterMarketItem,
+  type UpdateCenterMarketSingleResult,
+  type UpdateCenterMarketSnapshot,
 } from "./update-ui-helpers.js";
+import { UpdateCenterPopover } from "./UpdateCenterPopover.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   MAIN_APP_PLUGIN_ID,
@@ -146,6 +152,7 @@ interface ShellUpdateState {
   channel?: string;
   version?: string;
   sha256?: string;
+  notesMd?: string;
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   githubReleaseUrl?: string;
@@ -164,7 +171,7 @@ interface ShellUpdateEventPayload {
   currentVersion?: string;
   channel?: string;
   status?: string;
-  latest?: { version?: string; minSupportedVersion?: string; sha256?: string; githubReleaseUrl?: string };
+  latest?: { version?: string; minSupportedVersion?: string; sha256?: string; githubReleaseUrl?: string; notesMd?: string };
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   downloadState?: string;
@@ -201,6 +208,7 @@ function buildShellUpdateState(
     channel: channel ?? fallback?.channel,
     version,
     sha256: sha256 ?? fallback?.sha256,
+    notesMd: next.latest?.notesMd ?? fallback?.notesMd,
     minSupportedVersion: next.minSupportedVersion ?? next.latest?.minSupportedVersion ?? fallback?.minSupportedVersion,
     downloadPageUrl: next.downloadPageUrl ?? fallback?.downloadPageUrl,
     githubReleaseUrl: next.latest?.githubReleaseUrl ?? fallback?.githubReleaseUrl,
@@ -334,6 +342,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [pluginHotUpdateState, setPluginHotUpdateState] = useState<PluginHotUpdateState | null>(null);
   const pluginHotUpdateRef = useRef<PluginHotUpdateState | null>(pluginHotUpdateState);
   pluginHotUpdateRef.current = pluginHotUpdateState;
+  const [marketUpdates, setMarketUpdates] = useState<UpdateCenterMarketSnapshot | null>(null);
+  const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
+  const updateCenterRef = useRef<HTMLDivElement | null>(null);
+  const prevUpdateCenterOpenRef = useRef(false);
+  const [checkingAllUpdates, setCheckingAllUpdates] = useState(false);
+  const [marketBusyLocalId, setMarketBusyLocalId] = useState<string | null>(null);
+  const [marketBatchBusy, setMarketBatchBusy] = useState(false);
+  const [marketBatchSummary, setMarketBatchSummary] = useState<UpdateCenterMarketBatchResult | null>(null);
   const [dismissedHotUpdateSig, setDismissedHotUpdateSig] = useState<string | null>(null);
   const lastAppliedHotUpdateKeyRef = useRef<string | null>(null);
   const autoReloadPluginIdsRef = useRef<Set<string>>(new Set());
@@ -1056,18 +1072,36 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       });
   }, [bridge]);
 
-  const handleApplyPluginHotUpdates = useCallback(() => {
-    if (!bridge) return;
-    void bridge
-      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.apply", {})
-      .then((res) => {
-        const normalized = normalizePluginHotUpdateState(res);
-        if (normalized) setPluginHotUpdateState(normalized);
-      })
-      .catch((error) => {
-        toast.push({ tone: "error", text: formatVortexError(error) });
-      });
-  }, [bridge, toast]);
+  const handleCloseUpdateCenter = useCallback(() => {
+    setUpdateCenterOpen(false);
+  }, []);
+
+  useOverlayFocusAndEscape({
+    open: updateCenterOpen,
+    containerRef: updateCenterRef,
+    onRequestClose: handleCloseUpdateCenter,
+  });
+
+  useEffect(() => {
+    if (!updateCenterOpen) return;
+    return dialogStack.registerOverlay();
+  }, [updateCenterOpen]);
+
+  const handleApplyPluginHotUpdates = useCallback(
+    (pluginId?: string) => {
+      if (!bridge) return;
+      void bridge
+        .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.apply", pluginId ? { pluginId } : {})
+        .then((res) => {
+          const normalized = normalizePluginHotUpdateState(res);
+          if (normalized) setPluginHotUpdateState(normalized);
+        })
+        .catch((error) => {
+          toast.push({ tone: "error", text: formatVortexError(error) });
+        });
+    },
+    [bridge, toast],
+  );
 
   const handleDismissPluginRollbackNotice = useCallback(
     (noticeId: string) => {
@@ -1083,33 +1117,46 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [bridge],
   );
 
+  const handleCheckAllUpdates = useCallback(async () => {
+    if (!bridge || checkingAllUpdates) return;
+    setCheckingAllUpdates(true);
+    setMarketBatchSummary(null);
+    try {
+      const res = await bridge.invoke<ShellUpdateEventPayload>("shell.update.check", {});
+      if (res) syncUpdateNotification(res);
+      const hot = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {}).catch(() => null);
+      const normalizedHot = normalizePluginHotUpdateState(hot);
+      if (normalizedHot) setPluginHotUpdateState(normalizedHot);
+      const market = await bridge.invoke<UpdateCenterMarketSnapshot>("shell.update.marketStatus", {}).catch(() => null);
+      const normalizedMarket = normalizeUpdateCenterMarketSnapshot(market);
+      if (normalizedMarket) setMarketUpdates(normalizedMarket);
+    } catch (error) {
+      toast.push({ tone: "error", text: formatVortexError(error) });
+    } finally {
+      setCheckingAllUpdates(false);
+    }
+  }, [bridge, checkingAllUpdates, syncUpdateNotification, toast]);
+
+  const handleMarketUpdateAllSafe = useCallback(async () => {
+    if (!bridge || marketBatchBusy || marketBusyLocalId !== null) return;
+    setMarketBatchBusy(true);
+    setMarketBatchSummary(null);
+    try {
+      const result = await bridge.invoke<UpdateCenterMarketBatchResult>("shell.update.marketUpdateAll", {});
+      if (result) setMarketBatchSummary(result);
+      const refreshed = await bridge.invoke<UpdateCenterMarketSnapshot>("shell.update.marketStatus", {}).catch(() => null);
+      const normalized = normalizeUpdateCenterMarketSnapshot(refreshed);
+      if (normalized) setMarketUpdates(normalized);
+    } catch (error) {
+      toast.push({ tone: "error", text: formatVortexError(error) });
+    } finally {
+      setMarketBatchBusy(false);
+    }
+  }, [bridge, marketBatchBusy, marketBusyLocalId, toast]);
+
   const handleUpdatePillAction = useCallback(() => {
-    const cur = updateStateRef.current;
-    if (cur) {
-      if (cur.manualChannelUpgradeOnly || cur.downloadState === "error" || cur.installState === "error") {
-        handleOpenSettingsUpdates();
-        return;
-      }
-      if (cur.downloadState === "downloading" || cur.installState === "installing") {
-        return;
-      }
-      if (cur.downloadState === "verified") {
-        handleInstallAndRestartUpdate();
-        return;
-      }
-      handleStartUpdateDownload();
-      return;
-    }
-    const hotChrome = derivePluginHotUpdateChrome(pluginHotUpdateRef.current);
-    if (!hotChrome) return;
-    if (hotChrome.phase === "ready") {
-      handleApplyPluginHotUpdates();
-      return;
-    }
-    if (hotChrome.phase === "queued") {
-      handleOpenSettingsUpdates();
-    }
-  }, [handleApplyPluginHotUpdates, handleInstallAndRestartUpdate, handleOpenSettingsUpdates, handleStartUpdateDownload]);
+    setUpdateCenterOpen((open) => !open);
+  }, []);
 
   const handleDismissUpdateBanner = useCallback(() => {
     const cur = updateStateRef.current;
@@ -1124,6 +1171,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     () => derivePluginHotUpdateChrome(pluginHotUpdateState),
     [pluginHotUpdateState],
   );
+
+  const marketUpdateCount = marketUpdates?.items.length ?? 0;
 
   const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
     if (updateState) {
@@ -1149,8 +1198,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         ...pluginHotUpdateChrome,
       };
     }
+    if (marketUpdateCount > 0) {
+      return {
+        kind: "market-subtle",
+        count: marketUpdateCount,
+      };
+    }
     return null;
-  }, [updateState, pluginHotUpdateChrome]);
+  }, [updateState, pluginHotUpdateChrome, marketUpdateCount]);
 
   const updateBannerVisible = Boolean(
     updateState &&
@@ -1256,6 +1311,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     terminalSummary,
     notificationSummary,
     updateSummary,
+    updateCenterOpen,
     serviceOffline,
     onToggleNotifications: handleToggleNotifications,
     onToggleTerminal: handleToggleTerminal,
@@ -1759,6 +1815,56 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     handleGotoPage("market", target);
   }, [handleGotoPage]);
 
+  const handleMarketUpdateOne = useCallback(
+    async (item: UpdateCenterMarketItem) => {
+      if (!bridge || marketBatchBusy || marketBusyLocalId !== null) return;
+      setMarketBusyLocalId(item.localId);
+      setMarketBatchSummary(null);
+      try {
+        const res = await bridge.invoke<UpdateCenterMarketSingleResult>("shell.update.marketUpdateOne", {
+          type: item.type,
+          localId: item.localId,
+          marketId: item.marketId,
+          version: item.targetVersion,
+          commit: item.targetCommit,
+        });
+        if (res?.requiresManual) {
+          setUpdateCenterOpen(false);
+          handleGotoPage("market", { itemId: item.marketId });
+          return;
+        }
+        if (res?.ok) {
+          toast.push({
+            id: `market-update-one-${item.localId}`,
+            tone: "ok",
+            text: tr("sky.updateCenter.singleUpdatedToast", "「{name}」已更新至 v{version}。", {
+              name: item.name || item.localId,
+              version: (res.version ?? item.targetVersion).replace(/^v/i, ""),
+            }),
+          });
+        } else if (res?.message) {
+          toast.push({ tone: "error", text: res.message });
+        }
+        const refreshed = await bridge.invoke<UpdateCenterMarketSnapshot>("shell.update.marketStatus", {}).catch(() => null);
+        const normalized = normalizeUpdateCenterMarketSnapshot(refreshed);
+        if (normalized) setMarketUpdates(normalized);
+      } catch (error) {
+        toast.push({ tone: "error", text: formatVortexError(error) });
+      } finally {
+        setMarketBusyLocalId(null);
+      }
+    },
+    [bridge, handleGotoPage, marketBatchBusy, marketBusyLocalId, toast],
+  );
+
+  const handleMarketReviewItem = useCallback(
+    (item: UpdateCenterMarketItem) => {
+      setUpdateCenterOpen(false);
+      handleGotoPage("market", { itemId: item.marketId });
+    },
+    [handleGotoPage],
+  );
+
   const handleInstallBundledSlot = useCallback(async (slot: ShellBookmarkSlot) => {
     const pluginId = slot.pluginId;
     if (!bridge || !pluginId || installingBundledPluginId) return;
@@ -2201,6 +2307,27 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     },
     [toast],
   );
+  useEffect(() => {
+    const wasOpen = prevUpdateCenterOpenRef.current;
+    prevUpdateCenterOpenRef.current = updateCenterOpen;
+    if (updateCenterOpen) {
+      void hideAll();
+      return;
+    }
+    if (wasOpen) {
+      const page = activePageRef.current;
+      void syncActive(page, toolsRef.current);
+      if (typeof document !== "undefined" && dialogStack.size() === 0) {
+        const pill = document.getElementById("btn-sky-update") as HTMLButtonElement | null;
+        if (pill && !pill.hidden) pill.focus();
+      }
+    }
+  }, [updateCenterOpen, hideAll, syncActive]);
+
+  useUiEvent("shell.update.marketChanged", (payload) => {
+    const normalized = normalizeUpdateCenterMarketSnapshot(payload);
+    if (normalized) setMarketUpdates(normalized);
+  });
   useUiEvent("shell.pluginHotUpdate.changed", (payload) => {
     const normalized = normalizePluginHotUpdateState(payload);
     if (normalized) syncPluginHotUpdateState(normalized);
@@ -2224,6 +2351,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           }
           setPluginHotUpdateState(normalized);
         }
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<UpdateCenterMarketSnapshot>("shell.update.marketStatus", {})
+      .then((res) => {
+        const normalized = normalizeUpdateCenterMarketSnapshot(res);
+        if (alive && normalized) setMarketUpdates(normalized);
       })
       .catch(() => {});
     return () => {
@@ -2761,7 +2895,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                 size="small"
                 variant="primary"
                 data-action="hot-update-apply-now"
-                onClick={handleApplyPluginHotUpdates}
+                onClick={() => handleApplyPluginHotUpdates()}
               >
                 {tr("sky.hotUpdate.bannerApplyBtn", "点击应用")}
               </Button>
@@ -2970,6 +3104,33 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             (slots?.updateBannerSlot ?? slots?.workArea)!,
           );
         })()}
+
+      {updateCenterOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <UpdateCenterPopover
+            containerRef={updateCenterRef}
+            checking={checkingAllUpdates}
+            desktopUpdate={updateState}
+            pluginHotUpdate={pluginHotUpdateState}
+            marketUpdates={marketUpdates}
+            marketBusyLocalId={marketBusyLocalId}
+            marketBatchBusy={marketBatchBusy}
+            marketBatchSummary={marketBatchSummary}
+            onClose={handleCloseUpdateCenter}
+            onCheckAll={() => void handleCheckAllUpdates()}
+            onOpenSettingsUpdates={handleOpenSettingsUpdates}
+            onOpenExternal={(url) => void bridge?.openExternal?.(url)}
+            onDesktopDownload={handleStartUpdateDownload}
+            onDesktopInstallAndRestart={handleInstallAndRestartUpdate}
+            onApplyHotUpdate={(id) => handleApplyPluginHotUpdates(id)}
+            onDismissRollbackNotice={handleDismissPluginRollbackNotice}
+            onMarketUpdateOne={(item) => void handleMarketUpdateOne(item)}
+            onMarketReviewItem={handleMarketReviewItem}
+            onMarketUpdateAllSafe={() => void handleMarketUpdateAllSafe()}
+          />,
+          document.body,
+        )}
 
       {!useNativeNotification &&
         notificationOpen &&

@@ -482,14 +482,24 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 1);
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.8 · 立即更新");
 
-            // 3. Clicking topbar capsule directly calls shell.update.download
+            // 3. Clicking topbar capsule opens the split-column Update Center popover (does not auto-trigger download);
+            // clicking the desktop primary CTA inside column 1 invokes shell.update.download
             await act(async () => {
               dom.triggerDomClick(dom.updatePill);
               await flushMicrotasks();
             });
+            assert.equal(invoked.some((c) => c.method === "shell.update.download"), false, "opening Update Center must not auto-start download");
+            const ucPanel1 = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanel1, "expected [data-update-center] popover after clicking #btn-sky-update");
+            const ucDownloadBtn = ucPanel1.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+            assert.ok(ucDownloadBtn, "expected desktop download CTA inside Update Center");
+            await act(async () => {
+              clickReactElement(ucDownloadBtn);
+              await flushMicrotasks();
+            });
             assert.equal(invoked.some((c) => c.method === "shell.update.download"), true);
 
-            // 4. Downloading progress updates capsule in-place to "下载中 64%" and disables click
+            // 4. Downloading progress updates capsule in-place to "下载中 64%"; capsule stays clickable to inspect Update Center while download CTA inside popover is disabled
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -502,8 +512,12 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
-            assert.equal(dom.updatePill.disabled, true);
+            assert.equal(dom.updatePill.disabled, false);
             assert.equal(dom.updateLabelFull.textContent, "下载中 64%");
+            const ucPanelDownloading = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanelDownloading);
+            const ucDownloadingBtn = ucPanelDownloading.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+            assert.ok(ucDownloadingBtn && ucDownloadingBtn.disabled === true, "download button inside Update Center must be disabled while downloading");
 
             // Periodic "checking" event must not flicker active update UI away
             await act(async () => {
@@ -512,7 +526,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
 
-            // 5. Verified state switches capsule to "重启更新" and click invokes shell.update.installAndRestart
+            // 5. Verified state switches capsule to "重启更新" and clicking the Update Center CTA invokes shell.update.installAndRestart
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -528,13 +542,23 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
             assert.equal(dom.updatePill.disabled, false);
             assert.equal(dom.updateLabelFull.textContent, "重启更新");
+            const ucPanelReady = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanelReady);
+            const ucRestartBtn = ucPanelReady.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0];
+            assert.ok(ucRestartBtn, "expected restart CTA inside Update Center");
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              clickReactElement(ucRestartBtn);
               await flushMicrotasks();
             });
             assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
 
-            // 6. Error state via real rejected download call: zero blocking toast, sanitized reason in banner, clicking pill scrolls to appUpdates & shows red error notice + formatted notes
+            // Close Update Center before error scenario
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+
+            // 6. Error state via real rejected download call: zero blocking toast, sanitized reason in banner & Update Center column 1 + formatted notes & retry CTA, plus Settings jump
             rejectNextDownloadWith = new Error(rawHashError);
             await act(async () => {
               emit("shell.update.changed", {
@@ -556,7 +580,9 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const bannerDownloadBtn = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+              assert.ok(bannerDownloadBtn);
+              clickReactElement(bannerDownloadBtn);
               await flushMicrotasks(8);
             });
             await act(async () => {
@@ -588,6 +614,25 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.match(errBanner.textContent, /校验未通过/);
             assert.doesNotMatch(errBanner.textContent, /ece7934d|73cf1b23|expected|got/);
 
+            // Clicking error capsule opens Update Center column 1 with sanitized red error notice, formatted notes & retry CTA
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks(6);
+            });
+            const ucErrPanel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucErrPanel, "clicking error capsule must open Update Center");
+            assert.match(ucErrPanel.textContent, /更新至 v0\.1\.8 失败.*校验未通过/);
+            assert.doesNotMatch(ucErrPanel.textContent, /ece7934d|73cf1b23|expected|got/);
+            assert.ok(
+              ucErrPanel.findAll((el) => el.getAttribute("data-action") === "update-retry-download").length >= 1,
+              "Update Center error card must provide retry download button",
+            );
+            const ucNotesBox = ucErrPanel.findAll((el) => el.classList.contains("sky-update-notes"))[0];
+            assert.ok(ucNotesBox, "expected formatted release notes box in Update Center");
+            assert.equal(ucNotesBox.findAll((el) => el.tagName === "LI").length, 2);
+            assert.doesNotMatch(ucNotesBox.textContent, /##\s|-\s/);
+
+            // Clicking "前往设置详情" inside Update Center still navigates to Settings -> appUpdates and scrolls into view
             let appUpdatesScrollCalls = 0;
             const origScrollIntoView = FakeElement.prototype.scrollIntoView;
             FakeElement.prototype.scrollIntoView = function (this: FakeElement) {
@@ -596,8 +641,10 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               }
             };
             try {
+              const openSettingsBtn = ucErrPanel.findAll((el) => el.getAttribute("data-action") === "update-open-settings")[0];
+              assert.ok(openSettingsBtn);
               await act(async () => {
-                dom.triggerDomClick(dom.updatePill);
+                clickReactElement(openSettingsBtn);
                 await flushMicrotasks(12);
               });
             } finally {
@@ -605,7 +652,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             }
             const settingsTabBtn = document.body.findAll((el) => el.getAttribute("id") === "tab-settings")[0];
             assert.equal(settingsTabBtn?.getAttribute("aria-selected"), "true");
-            assert.ok(appUpdatesScrollCalls >= 1, "clicking error capsule must scroll appUpdates row into view");
+            assert.ok(appUpdatesScrollCalls >= 1, "navigating from Update Center to Settings must scroll appUpdates row into view");
             const appUpdatesRow = document.body.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0];
             assert.ok(appUpdatesRow, "expected appUpdates row in Settings -> System & Updates");
             assert.match(appUpdatesRow.textContent, /更新至 v0\.1\.8 失败.*校验未通过/);
@@ -765,7 +812,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart").length, 1);
 
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const restartBannerBtn = readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0]!;
+              clickReactElement(restartBannerBtn);
               await flushMicrotasks();
             });
             assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
@@ -792,7 +840,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               installState: "idle",
             });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const dlBtn = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
+              clickReactElement(dlBtn);
               await flushMicrotasks(4);
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
@@ -877,7 +926,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const dlBtnG = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
+              clickReactElement(dlBtnG);
               await flushMicrotasks();
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
@@ -933,7 +983,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             nextDownloadPromise = new Promise((_resolve, reject) => { rejectOldSha = reject; });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const dlBtnI1 = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
+              clickReactElement(dlBtnI1);
               await flushMicrotasks();
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
@@ -954,7 +1005,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             nextDownloadPromise = new Promise((resolve) => { resolveNewSha = resolve; });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const dlBtnI2 = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0]!;
+              clickReactElement(dlBtnI2);
               emit("shell.update.changed", {
                 status: "update-available",
                 channel: "beta",
@@ -1010,6 +1062,100 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     assert.ok(props.length > 0);
     for (const prop of props) {
       assert.ok(["opacity", "transform"].includes(prop), `infinite animation property must be compositor-only, got ${prop}`);
+    }
+    assert.match(css, /\.sky-update-pill\.is-market-subtle\s*>\s*\.sky-update-pill-dot\s*\{[^}]*animation:\s*none/, "Tier 3 market subtle pill must disable pulse animation");
+    const ucBlocks = [...css.matchAll(/(?:\.sky-uc-[^{]*)\{[^}]*\}/g)].map((m) => m[0]);
+    assert.ok(ucBlocks.length >= 6, "expected .sky-uc-* Update Center CSS rules");
+    for (const block of ucBlocks) {
+      assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(block), false, `hardcoded hex in Update Center CSS: ${block}`);
+      assert.equal(/transition\s*:\s*all\b/i.test(block), false, `transition: all in Update Center CSS: ${block}`);
+    }
+  });
+
+  it("unified Update Center: enforces 3-tier pill hierarchy, zero banner on Tier 3 market updates, and excludes modified items from batch update", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod);
+        try {
+          // Tier 3: only Market extensions have updates -> subtle count pill, zero banner
+          await act(async () => {
+            emit("shell.update.marketChanged", {
+              items: [
+                {
+                  type: "skill",
+                  localId: "my-skill",
+                  marketId: "skills/my-skill",
+                  name: "SQL 助手",
+                  currentVersion: "1.0.0",
+                  targetVersion: "1.1.0",
+                  targetCommit: "a".repeat(40),
+                  modified: false,
+                  batchEligible: true,
+                },
+                {
+                  type: "group_template",
+                  localId: "custom-team",
+                  marketId: "group-templates/custom-team",
+                  name: "自改研发组",
+                  currentVersion: "1.0.0",
+                  targetVersion: "1.2.0",
+                  targetCommit: "b".repeat(40),
+                  modified: true,
+                  batchEligible: false,
+                  requiresManualReason: "modified",
+                },
+              ],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+          assert.equal(dom.updatePill.classList.contains("is-market-subtle"), true);
+          assert.equal(dom.updateLabelFull.textContent, "更新 · 2");
+          assert.equal(dom.updateLabelShort.textContent, "更新 2");
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0, "Tier 3 market updates must not render top banner");
+
+          // Open Update Center popover: verify both columns, modified badge, and safe batch count = 1
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks();
+          });
+          const panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+          assert.ok(panel, "expected Update Center popover");
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-section") === "core").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-section") === "market").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-badge") === "modified-locally").length, 1);
+          const batchBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-batch")[0];
+          assert.ok(batchBtn);
+          assert.match(batchBtn.textContent, /一键更新 \(1\)/);
+
+          // Clicking unified Check for Updates button invokes shell.update.check
+          const checkAllBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-check")[0];
+          assert.ok(checkAllBtn);
+          await act(async () => {
+            clickReactElement(checkAllBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(invoked.some((c) => c.method === "shell.update.check"), true);
+
+          // English locale check for Tier 3 pill + modified badge
+          await act(async () => {
+            i18n.set("en");
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updateLabelFull.textContent, "Updates · 2");
+          assert.equal(dom.updateLabelShort.textContent, "2 upd");
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /[\u4e00-\u9fff]/);
+          assert.match(panel.textContent, /Modified locally/);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 

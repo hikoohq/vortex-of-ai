@@ -1232,11 +1232,14 @@ function SystemUpdatesSettingsTab({
           channel ? { channel } : {},
         );
         setUpdateInfo(res);
+        const hot = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {}).catch(() => null);
+        const normalizedHot = normalizePluginHotUpdateState(hot);
+        if (normalizedHot) setPluginHotUpdate(normalizedHot);
       } catch (err) {
         setUpdateActionError(formatVortexError(err));
       }
     },
-    [bridge],
+    [bridge, setUpdateActionError],
   );
 
   const handleDownloadUpdate = useCallback(async () => {
@@ -1285,17 +1288,6 @@ function SystemUpdatesSettingsTab({
     setUpdateActionError("");
     try {
       await bridge.invoke("shell.update.reveal", {});
-    } catch (err) {
-      setUpdateActionError(formatVortexError(err));
-    }
-  }, [bridge, setUpdateActionError]);
-
-  const handleCheckPluginHotUpdates = useCallback(async () => {
-    if (!bridge) return;
-    try {
-      const res = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.check", {});
-      const normalized = normalizePluginHotUpdateState(res);
-      if (normalized) setPluginHotUpdate(normalized);
     } catch (err) {
       setUpdateActionError(formatVortexError(err));
     }
@@ -1860,22 +1852,14 @@ function SystemUpdatesSettingsTab({
                 {tr(
                   "sky.hotUpdate.settingsDesc",
                   "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+                )}{" "}
+                {tr(
+                  "sky.hotUpdate.unifiedCheckHint",
+                  "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
                 )}
               </p>
-              <div className="sky-update-toolbar">
-                <Button
-                  size="small"
-                  variant="default"
-                  data-action="plugin-hot-update-check"
-                  busy={pluginHotUpdate?.status === "checking"}
-                  disabled={!bridge || pluginHotUpdate?.status === "checking"}
-                  onClick={() => void handleCheckPluginHotUpdates()}
-                >
-                  {pluginHotUpdate?.status === "checking"
-                    ? tr("sky.hotUpdate.checkingBtn", "检查中…")
-                    : tr("sky.hotUpdate.checkBtn", "检查插件更新")}
-                </Button>
-                {pluginHotUpdate && pluginHotUpdate.items.some((item) => item.phase === "ready") && (
+              {pluginHotUpdate && pluginHotUpdate.items.some((item) => item.phase === "ready") && (
+                <div className="sky-update-toolbar">
                   <Button
                     size="small"
                     variant="primary"
@@ -1886,16 +1870,16 @@ function SystemUpdatesSettingsTab({
                   >
                     {tr("sky.hotUpdate.applyAllBtn", "应用全部就绪更新")}
                   </Button>
-                )}
-              </div>
+                </div>
+              )}
 
               {pluginHotUpdate?.status === "error" && (
                 <Notice
                   tone="error"
                   text={tr("sky.hotUpdate.checkError", "检查官方插件热更新失败，请检查网络连接或代理设置后重试。")}
                   actions={
-                    <Button size="small" variant="default" onClick={() => void handleCheckPluginHotUpdates()}>
-                      {tr("sky.hotUpdate.checkBtn", "检查插件更新")}
+                    <Button size="small" variant="default" onClick={() => void handleCheckUpdate()}>
+                      {tr("sky.settings.updateCheckBtn", "检查更新")}
                     </Button>
                   }
                 />

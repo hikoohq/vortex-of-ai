@@ -104,10 +104,14 @@ body {
   border-radius: 999px;
   background: currentColor;
 }
-.sky-update-pill.is-available > .sky-update-pill-dot,
+.sky-update-pill.is-available:not(.is-hot-update):not(.is-market-subtle) > .sky-update-pill-dot,
 .sky-update-pill.is-required > .sky-update-pill-dot,
-.sky-update-pill.is-ready > .sky-update-pill-dot {
+.sky-update-pill.is-ready:not(.is-hot-update):not(.is-market-subtle) > .sky-update-pill-dot {
   animation: sky-update-dot-pulse 2.2s ease-in-out infinite;
+}
+.sky-update-pill.is-hot-update > .sky-update-pill-dot,
+.sky-update-pill.is-market-subtle > .sky-update-pill-dot {
+  animation: none;
 }
 
 .sky-update-pill-label-full {
@@ -145,6 +149,28 @@ body {
   background: color-mix(in srgb, var(--sp-tone-error) 16%, var(--sp-paper-raised));
   color: var(--sp-tone-error-ink);
   box-shadow: none;
+}
+.sky-update-pill.is-hot-update.is-ready {
+  border-color: var(--sp-tone-ok-border);
+  background: color-mix(in srgb, var(--sp-tone-ok) 18%, var(--sp-paper-raised));
+  color: var(--sp-tone-ok-ink);
+  box-shadow: none;
+}
+.sky-update-pill.is-hot-update.is-available {
+  border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 18%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+  box-shadow: none;
+}
+.sky-update-pill.is-market-subtle {
+  border-color: var(--sp-line-strong);
+  background: color-mix(in srgb, var(--sp-paper-raised) 86%, transparent);
+  color: var(--sp-ink-2);
+  font-weight: 500;
+  box-shadow: none;
+}
+.sky-update-pill.is-market-subtle > .sky-update-pill-dot {
+  opacity: 0.72;
 }
 
 :root[data-sp-frame="borderless"] .sky-update-pill:focus-visible {
@@ -1788,6 +1814,210 @@ body {
   color: var(--sp-ink-2);
   font-size: var(--sp-text-meta, 0.8125rem);
   font-weight: 600;
+}
+
+/* Unified Update Center Split-Column Popover (Paper & Ink semantic tokens only, 0 Hex, 0 transition: all) */
+.sky-uc-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--sp-z-modal);
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 46px 14px 16px;
+}
+.sky-uc-scrim {
+  position: fixed;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: color-mix(in srgb, var(--sp-ink) 18%, transparent);
+  cursor: default;
+}
+.sky-uc-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 28px));
+  max-height: min(640px, calc(100vh - 64px));
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-l, 10px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: var(--sp-shadow-modal, var(--sp-shadow-popover));
+  overflow: hidden;
+  outline: none;
+}
+.sky-uc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--sp-line);
+  background: var(--sp-paper);
+  flex: none;
+}
+.sky-uc-title {
+  margin: 0;
+  font-size: var(--sp-text-section, 0.9375rem);
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+.sky-uc-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sky-uc-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding: 14px 16px 16px;
+  overflow: auto;
+  min-height: 0;
+}
+@media (max-width: 720px) {
+  .sky-uc-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.sky-uc-column {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.sky-uc-column-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+.sky-uc-column-title {
+  margin: 0;
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+  color: var(--sp-ink-2);
+}
+.sky-uc-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+.sky-uc-card-quiet {
+  background: var(--sp-paper-sunken);
+}
+.sky-uc-card-desktop.is-ready {
+  border-color: var(--sp-tone-ok-border);
+}
+.sky-uc-card-desktop.is-required,
+.sky-uc-card-desktop.is-error {
+  border-color: var(--sp-tone-error-border);
+}
+.sky-uc-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.sky-uc-card-title-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.sky-uc-card-title {
+  font-size: var(--sp-text-control, 0.875rem);
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+.sky-uc-version {
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  color: var(--sp-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.sky-uc-copy,
+.sky-uc-muted,
+.sky-uc-market-hint {
+  margin: 0;
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.5;
+  color: var(--sp-ink-2);
+  overflow-wrap: anywhere;
+}
+.sky-uc-muted {
+  color: var(--sp-ink-3);
+}
+.sky-uc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sky-uc-market-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.sky-uc-market-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+.sky-uc-market-item.is-modified {
+  border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 6%, var(--sp-paper));
+}
+.sky-uc-market-item-info {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sky-uc-market-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.sky-uc-type-badge,
+.sky-uc-modified-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.sky-uc-type-badge {
+  border: 1px solid var(--sp-line);
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink-2);
+}
+.sky-uc-modified-badge {
+  border: 1px solid var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 16%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+}
+.sky-uc-market-item-action {
+  flex: none;
 }
 
 /* Non-Electron browser fallback popover for Notification Center (0 Hex, 0 transition: all) */

@@ -41,9 +41,13 @@ export type SkyUpdateChromeSummary =
     }
   | {
       kind: "plugin-hot-update";
-      phase: "ready" | "queued" | "applying";
+      phase: "ready" | "queued" | "applying" | "rollback";
       count: number;
       summary: string;
+    }
+  | {
+      kind: "market-subtle";
+      count: number;
     };
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
@@ -66,6 +70,7 @@ export function useSkyChrome({
   terminalSummary,
   notificationSummary,
   updateSummary = null,
+  updateCenterOpen = false,
   serviceOffline = false,
   onToggleNotifications,
   onToggleTerminal,
@@ -85,6 +90,7 @@ export function useSkyChrome({
   terminalSummary?: TerminalDockSummary;
   notificationSummary?: { open: boolean; unreadCount: number };
   updateSummary?: SkyUpdateChromeSummary | null;
+  updateCenterOpen?: boolean;
   /** True while the shell has lost its connection to the background service and is retrying. */
   serviceOffline?: boolean;
   onToggleNotifications?: () => void;
@@ -153,14 +159,61 @@ export function useSkyChrome({
         updateBtn.removeAttribute("disabled");
         updateBtn.removeAttribute("data-update-phase");
         updateBtn.removeAttribute("data-update-kind");
+        updateBtn.removeAttribute("data-update-tier");
+        updateBtn.setAttribute("aria-expanded", "false");
         updateBtn.setAttribute("aria-busy", "false");
-        updateBtn.classList.remove("is-available", "is-required", "is-downloading", "is-ready", "is-installing", "is-error");
+        updateBtn.classList.remove(
+          "is-available",
+          "is-required",
+          "is-downloading",
+          "is-ready",
+          "is-installing",
+          "is-error",
+          "is-hot-update",
+          "is-market-subtle",
+        );
+      } else if (updateSummary.kind === "market-subtle") {
+        const count = Math.max(1, updateSummary.count);
+        const fullText = tr("sky.updateCenter.pillMarketSubtle", "更新 · {count}", { count });
+        const shortText = tr("sky.updateCenter.pillMarketSubtleShort", "更新 {count}", { count });
+        const titleText = tr(
+          "sky.updateCenter.pillMarketSubtleTitle",
+          "有 {count} 项市场已装扩展可更新，点击打开更新中心",
+          { count },
+        );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "market-subtle");
+        updateBtn.setAttribute("data-update-tier", "subtle");
+        updateBtn.setAttribute("data-update-phase", "market");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", true);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "plugin-hot-update") {
-        let phase: "ready" | "downloading" | "installing";
+        let phase: "ready" | "downloading" | "installing" | "available";
         let fullText: string;
         let shortText: string;
         let titleText: string;
-        if (updateSummary.phase === "applying") {
+        if (updateSummary.phase === "rollback") {
+          phase = "available";
+          fullText = tr("sky.updateCenter.pillRollback", "插件已自动回退 · 查看");
+          shortText = tr("sky.updateCenter.pillRollbackShort", "已回退");
+          titleText = tr("sky.updateCenter.pillRollbackTitle", "官方插件热更新触发自动回退，点击打开更新中心查看详情");
+        } else if (updateSummary.phase === "applying") {
           phase = "installing";
           fullText = tr("sky.hotUpdate.pillApplying", "正在应用插件热更新…");
           shortText = tr("sky.hotUpdate.pillApplyingShort", "应用中…");
@@ -188,24 +241,29 @@ export function useSkyChrome({
         const busy = updateSummary.phase === "applying";
         updateBtn.hidden = false;
         updateBtn.removeAttribute("hidden");
-        updateBtn.disabled = busy;
-        if (busy) updateBtn.setAttribute("disabled", "");
-        else updateBtn.removeAttribute("disabled");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
         updateBtn.setAttribute("data-update-kind", "plugin-hot-update");
+        updateBtn.setAttribute("data-update-tier", "medium");
         updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
         updateBtn.setAttribute("aria-busy", String(busy));
         updateBtn.setAttribute("aria-label", fullText);
         updateBtn.title = titleText;
-        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-available", phase === "available");
         updateBtn.classList.toggle("is-required", false);
         updateBtn.classList.toggle("is-downloading", phase === "downloading");
         updateBtn.classList.toggle("is-ready", phase === "ready");
         updateBtn.classList.toggle("is-installing", phase === "installing");
         updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", true);
+        updateBtn.classList.toggle("is-market-subtle", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else {
         updateBtn.setAttribute("data-update-kind", "desktop");
+        updateBtn.setAttribute("data-update-tier", "strong");
         const ver = updateSummary.version.replace(/^v/i, "");
         const isRequired = updateSummary.status === "update-required";
         const isManualChannel = Boolean(updateSummary.manualChannelUpgradeOnly);
@@ -291,10 +349,11 @@ export function useSkyChrome({
         const busy = !isManualChannel && (isDownloading || isInstalling);
         updateBtn.hidden = false;
         updateBtn.removeAttribute("hidden");
-        updateBtn.disabled = busy;
-        if (busy) updateBtn.setAttribute("disabled", "");
-        else updateBtn.removeAttribute("disabled");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
         updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
         updateBtn.setAttribute("aria-busy", String(busy));
         updateBtn.setAttribute("aria-label", fullText);
         updateBtn.title = titleText;
@@ -304,6 +363,8 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-ready", phase === "ready");
         updateBtn.classList.toggle("is-installing", phase === "installing");
         updateBtn.classList.toggle("is-error", phase === "error");
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       }
@@ -391,7 +452,7 @@ export function useSkyChrome({
       themeBtn.title = themeTip;
       themeBtn.setAttribute("aria-label", themeTip);
     }
-  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, serviceOffline]);
+  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, updateCenterOpen, serviceOffline]);
 
   useEffect(() => {
     const popoutBtn = document.getElementById("btn-popout-tool");
