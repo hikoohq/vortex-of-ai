@@ -60,6 +60,7 @@ type AccountPanelNotice =
   | { tone: NoticeTone; kind: "checkedAll"; count: number }
   | { tone: NoticeTone; kind: "checkedOne"; text: string }
   | { tone: NoticeTone; kind: "reordered" }
+  | { tone: NoticeTone; kind: "browserOpened"; label: string; isolated: boolean }
   | { tone: NoticeTone; kind: "poolRefreshed"; summary: PoolRefreshSummary }
   | {
       tone: NoticeTone;
@@ -78,6 +79,13 @@ function renderAccountPanelNotice(notice: AccountPanelNotice, locale: string): s
       return notice.text;
     case "reordered":
       return tr("shared.harnessAccounts.reorderedOk", "已更新账号顺序池优先级。");
+    case "browserOpened":
+      return notice.isolated
+        ? tr("shared.harnessAccounts.browserOpened", "已打开账号「{label}」的专属浏览器。", { label: notice.label })
+        : tr(
+            "shared.harnessAccounts.browserFallback",
+            "未检测到支持隔离配置目录的浏览器，已回退系统默认浏览器。",
+          );
     case "poolRefreshed":
       return formatPoolRefreshNotice(notice.summary, locale).text;
     case "setPrimary":
@@ -462,6 +470,25 @@ export function HarnessAccountsPanel({
     }
   };
 
+  const handleOpenBrowser = async (acc: HarnessAccountSummary) => {
+    if (!bridge || busyKey || acc.isNative === true) return;
+    setBusyKey(`browser:${acc.id}`);
+    setNotice(null);
+    try {
+      const res = await bridge.invoke<{ isolated?: boolean }>("browsers.open", { accountId: acc.id });
+      setNotice({
+        tone: res?.isolated === false ? "warn" : "ok",
+        kind: "browserOpened",
+        label: formatHarnessAccountDisplayLabel(acc),
+        isolated: res?.isolated !== false,
+      });
+    } catch (error) {
+      setNotice({ tone: "error", kind: "error", error });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleRenameSubmit = async (event: FormEvent<HTMLFormElement>, acc: HarnessAccountSummary) => {
     event.preventDefault();
     const trimmed = renameDraft.trim();
@@ -669,7 +696,7 @@ export function HarnessAccountsPanel({
     const prefix = busyKey.slice(0, idx);
     const id = busyKey.slice(idx + 1);
     if (id === "all" || id === "reorder") return null;
-    return ["quota", "primary", "toggle", "check", "rename", "logout", "delete"].includes(prefix) ? id : null;
+    return ["quota", "primary", "toggle", "check", "browser", "rename", "logout", "delete"].includes(prefix) ? id : null;
   })();
 
   const listSep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
@@ -832,6 +859,16 @@ export function HarnessAccountsPanel({
                     {tr("shared.harnessAccounts.signIn", "登录")}
                   </Button>
                 )}
+                <Button
+                  size="small"
+                  variant="quiet"
+                  data-action="harness-account-open-browser"
+                  busy={busyKey === `browser:${acc.id}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleOpenBrowser(acc)}
+                >
+                  {tr("shared.harnessAccounts.openBrowser", "打开浏览器")}
+                </Button>
                 <ActionMenu
                   ariaLabel={tr("shared.action.more", "更多操作")}
                   disabled={Boolean(busyKey)}
