@@ -55,6 +55,18 @@ test("embedded views fail slow loads with a timeout and report renderer hangs an
   mgr.disposeAll();
 });
 
+test("Written receives Gate quota changes only from Gate", async t => {
+  const view = fakeView(async () => {}).view;
+  const send = t.mock.method(view.webContents, "send");
+  const manager = new EmbeddedViewManager({ window: win, preloadPath: "/p", createView: () => view });
+  t.after(() => manager.disposeAll());
+  await manager.mount({ id: "chat", pluginId: "hikoo.as-ai-has-written", url: view.webContents.getURL() });
+  const topic = "hikoo.gate-of-ai.quota.changed";
+  manager.broadcastEvent(topic, { gatewayId: "wrong" }, "plugin:example.community");
+  manager.broadcastEvent(topic, { gatewayId: "team" }, "plugin:hikoo.gate-of-ai");
+  assert.deepEqual(send.mock.calls.map(call => call.arguments.slice(1)), [[topic, { gatewayId: "team" }]]);
+});
+
 test("hidden views retain legacy and dirty pages until the reclaim timer has an eligible candidate", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const timer = t.mock.method(globalThis, "setInterval"), clear = t.mock.method(globalThis, "clearInterval");
