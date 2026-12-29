@@ -376,13 +376,16 @@ export class PluginHotUpdateService {
     const excluded = new Set(daemon.noAutoInstall);
     for (const [pluginId, candidates] of entries) {
       const plugin = installed.get(pluginId);
-      if (next.has(pluginId) || excluded.has(pluginId) || plugin?.enabled === false || plugin?.observing) continue;
+      if (excluded.has(pluginId) || plugin?.enabled === false || plugin?.observing) continue;
       const versions = candidates.filter(row => !plugin?.active || compareStrictSemver(row.version, plugin.active.version) > 0)
         .sort(compareEntries);
       const entry = versions.find(row => !plugin?.quarantinedReleases.some(release => sameIdentity(release, row))) ?? versions[0];
       if (!entry) continue;
       const phase = plugin?.quarantinedReleases.some(row => sameIdentity(row, entry)) ? "quarantined" :
         sameIdentity(plugin?.staged, entry) ? "staged" : "downloading";
+      const rollback = next.get(pluginId), current = this.plans.get(pluginId);
+      const stalled = current?.rollback && current.key === rollback?.key && current.status.phase === "ready";
+      if (rollback && (phase === "quarantined" || !stalled && !sameIdentity(current?.entry, entry))) continue;
       next.set(pluginId, { key: canonicalHotUpdateJson(entry), entry, staged: phase === "staged",
         status: this.forwardStatus(entry, plugin, phase) });
     }

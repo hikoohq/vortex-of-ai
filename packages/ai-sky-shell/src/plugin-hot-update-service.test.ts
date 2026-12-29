@@ -49,6 +49,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   let staged: OfficialPluginHotUpdateEntry | undefined;
   let observing: PluginHotUpdateDaemonState["plugins"][number]["observing"];
   let expectedWithdrawal = identity.version;
+  let rollbackMissed = false;
   let versions = [previous];
   const makeManifest = (): OfficialPluginHotUpdateManifest => {
     const manifest = { schemaVersion: 1 as const, channel: "stable" as const, revision, generatedAt: instant,
@@ -120,7 +121,10 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async applyWithdrawnPluginRollback(request) {
         assert.equal(request.version, expectedWithdrawal);
-        if (versions[0]?.version !== previous.version) return { applied: false, blockedReasons: [] };
+        if (versions[0]?.version !== previous.version) {
+          rollbackMissed = true;
+          return { applied: false, blockedReasons: [] };
+        }
         rolledBack++;
         active = previous;
         return { applied: true, blockedReasons: [], version: previous.version };
@@ -139,6 +143,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   return {
     service, requests, updates, uiActivity, waitFor, entry, dismissedReleases,
     stats: () => ({ downloads, stages, commits, discards, rolledBack }),
+    rollbackMissed: () => rollbackMissed,
     allow: (value: boolean) => { allow = value; },
     slow: (handler: typeof slowArchive) => { slowArchive = handler; },
     fresh: (handler: typeof onFresh) => { onFresh = handler; },
@@ -177,6 +182,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       versions = [{ ...previous, version: "1.1.0-rc.1" }];
       withdrawals = [...versions, active].map(({ version }) =>
         ({ pluginId, version, action: "rollback", reason: "Withdrawn", withdrawnAt: instant }));
+      versions.push(previous); // Still listed, but no installable copy remains on disk.
       revision++;
       recommend = repair;
     },
@@ -208,6 +214,7 @@ test("a repair replaces an unfulfillable rollback even with a withdrawn local ve
   f.allow(true);
   f.withdrawPair(false);
   await f.service.checkForUpdates();
+  await f.waitFor(f.rollbackMissed);
   f.withdrawPair(true);
   await f.service.checkForUpdates();
   assert.equal(f.service.getState().items[0]?.targetVersion, identity.version);
