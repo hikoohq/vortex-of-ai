@@ -2,7 +2,7 @@ import { lstat, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  alreadyExists, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
+  alreadyExists, configuredGatewayName, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
   registeredHarnessDisplayNames,
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
   type HarnessAccountRecord, type HarnessModelQuotaResolution, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
@@ -214,7 +214,7 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
       ...(resource.defaultReasoningEffort !== undefined && { defaultReasoningEffort: resource.defaultReasoningEffort }) }),
     harnessId, pendingSetup: !defaultIdentity && !harnessId,
     targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
-    gateway: identity?.gateway, gatewayName: gateway?.name,
+    gateway: identity?.gateway, gatewayName: configuredGatewayName(gateway?.document.name),
     model: options.model, reasoningEffort: options.reasoningEffort, ...(quotaBuckets?.length && { quotaBuckets }),
     ...(quotaScopeBucket && resolveSessionRoute(identity).mode === "native" && { quotaScopeBucket }),
     accountId: identity?.accountId,

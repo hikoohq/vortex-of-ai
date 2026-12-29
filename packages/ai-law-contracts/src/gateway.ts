@@ -156,6 +156,11 @@ export interface GatewayProviderHealth {
 export type GatewayQuotaState = QuotaState;
 export type GatewayQuotaSource = Exclude<QuotaSource, "harness-event">;
 
+/** Read the explicit name before the resource catalog substitutes the gateway ID. */
+export function configuredGatewayName(name: unknown): string | undefined {
+  return typeof name === "string" ? name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim() || undefined : undefined;
+}
+
 export interface GatewayQuotaSnapshot extends QuotaMetadata {
   scope?: "gateway";
   scopeId?: string;
