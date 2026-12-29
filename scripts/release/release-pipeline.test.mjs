@@ -128,7 +128,8 @@ test("assemble-release forwards installer identity for the main app and all five
   await writeFile(pub, publicPem);
   const fixtures = join(root, "signed-plugins");
   const pluginDirs = new Map();
-  for (const { appCode, pluginId } of APPS) {
+  const channels = ["wechat", "discord"].map(appCode => ({ appCode, pluginId: "hikoo.channel-" + appCode }));
+  for (const { appCode, pluginId } of [...APPS, ...channels]) {
     if (!pluginId) continue;
     const pluginDir = join(root, "plugins", appCode);
     await mkdir(pluginDir, { recursive: true });
@@ -156,7 +157,7 @@ test("assemble-release forwards installer identity for the main app and all five
   await writeFile(preload, String.raw`
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 
@@ -169,6 +170,11 @@ childProcess.execFileSync = (command, args, options) => {
     assert.equal(command, process.execPath);
     assert.equal(args[0], process.env.npm_execpath);
     assert.ok(!options.shell);
+    if (!args.includes("--standalone-plugin")) {
+      const channels = readdirSync(value("--bundled")).filter(name => name.startsWith("hikoo.channel-"));
+      assert.ok(channels.some(name => name.startsWith("hikoo.channel-wechat-")));
+      assert.ok(!channels.some(name => name.startsWith("hikoo.channel-discord-")));
+    }
     const name = value("--name");
     writeFileSync(join(value("--out"), "..", "desktop-args.json"), JSON.stringify(args));
     const directory = join(value("--out"), [name, value("--platform"), value("--arch")].join("-"));

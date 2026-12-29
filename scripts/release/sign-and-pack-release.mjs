@@ -11,7 +11,7 @@ import { parseArgs, promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { installerToolEnv } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, isStrictSemver,
-  normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
+  isMainBundledPlugin, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
 
 const shellScripts = fileURLToPath(new URL("../../packages/ai-sky-shell/scripts/", import.meta.url));
 const exec = promisify(execFile);
@@ -116,7 +116,8 @@ function parseStage(stage) {
     const catalog = APPS[index];
     if (app.appCode !== catalog.appCode || !Array.isArray(app.pluginIds) || app.pluginIds.some(id => !ids.has(id)) ||
         new Set(app.pluginIds).size !== app.pluginIds.length ||
-        (catalog.pluginId ? !app.pluginIds.includes(catalog.pluginId) : app.pluginIds.length !== ids.size)) {
+        (catalog.pluginId ? !app.pluginIds.includes(catalog.pluginId)
+          : [...ids].some(id => app.pluginIds.includes(id) !== isMainBundledPlugin(id)))) {
       throw new Error("Invalid unsigned-stage application: " + app.appCode);
     }
   }
@@ -237,12 +238,12 @@ async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fi
     await mkdir(desktopOut, { recursive: true });
     const plugins = stage.plugins.filter(plugin => app.pluginIds.includes(plugin.pluginId));
     const checksums = new Map();
-    for (const plugin of plugins) {
+    for (const plugin of catalog.pluginId ? plugins : stage.plugins) {
       await mkdir(dirname(join(appOut, plugin.archive)), { recursive: true });
       for (const suffix of pluginSuffixes) {
         const signedFile = join(staging, plugin.archive + suffix);
         await copyFile(signedFile, join(appOut, plugin.archive + suffix));
-        if (suffix !== ".sha256") await copyFile(signedFile, join(bundled, basename(signedFile)));
+        if (suffix !== ".sha256" && app.pluginIds.includes(plugin.pluginId)) await copyFile(signedFile, join(bundled, basename(signedFile)));
         checksums.set(plugin.archive + suffix, suffix ? await fileSha256(signedFile) : plugin.sha256);
       }
     }

@@ -13,6 +13,7 @@ import {
   assertUniqueAssetNames,
   CORE_PLUGIN_REPOS,
   findReleaseApp,
+  isMainBundledPlugin,
   isStrictSemver,
   normalizeArtifactFilename,
   RELEASE_TARGETS,
@@ -203,7 +204,9 @@ try {
     plugins.push({ pluginId, version, target, sha256: sig.sha256, archive: relativePath(archive), signaturePath: relativePath(signaturePath) });
     files.push(archive, signaturePath, archive + ".sha256");
     checksumsByPath.set(relativePath(archive), digest);
-    if (bundled) for (const file of [archive, signaturePath]) await copyFile(file, join(bundled, basename(file)));
+    if (bundled && (standalonePlugin || isMainBundledPlugin(pluginId))) {
+      for (const file of [archive, signaturePath]) await copyFile(file, join(bundled, basename(file)));
+    }
   }
   if (stageUnsigned) await writeUnsignedStage();
   else await writeSignedRelease();
@@ -236,7 +239,7 @@ async function writeUnsignedStage() {
     if (directories.length !== 1 || resolve(directories[0]) !== expected) {
       throw new Error(`Unsigned desktop build did not produce ${expected}.`);
     }
-    const pluginIds = plugins.map(({ pluginId }) => pluginId).filter(id => !standalone || id === app.pluginId ||
+    const pluginIds = plugins.map(({ pluginId }) => pluginId).filter(id => !standalone ? isMainBundledPlugin(id) : id === app.pluginId ||
       (standalone.privileges?.includes("harness") && unsignedManifests.get(id).kind === "harness-adapter"));
     apps.push({ appCode: app.appCode, pluginIds });
   }
@@ -348,9 +351,10 @@ async function writeSignedRelease() {
     ...(minSupportedVersion ? { minSupportedVersion } : {}),
     artifacts: desktopArtifacts,
   } : undefined;
+  const selected = bundled && !standalonePlugin ? plugins.filter(p => isMainBundledPlugin(p.pluginId)) : plugins;
   const manifest = { specVersion: "2", label: values.label ?? build, build, publicKeySha256: sha256(pem),
     officialKeyFingerprint: sha256(publicKey.export({ type: "spki", format: "der" })).slice(0, 16),
-    bundledPluginCount: plugins.length, plugins, desktop: desktopMeta };
+    bundledPluginCount: selected.length, plugins: selected, desktop: desktopMeta };
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
   const checksums = [];
   for (const path of nextPaths) {
