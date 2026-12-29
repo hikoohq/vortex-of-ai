@@ -1356,6 +1356,10 @@ export async function launchSkyShell(
     const action = method.slice("throne.plugins.".length);
     const changesPages = PLUGIN_CHANGE_ACTIONS.has(action);
     const id = action === "install" ? (params.signature as { pluginId?: unknown } | undefined)?.pluginId : params.id;
+    if (action === "rollback" && isValidPluginId(id)) {
+      const { idle, reasons } = checkShellUiIdle(id);
+      params = { ...params, uiIdle: idle, uiBlockReasons: reasons };
+    }
     if (changesPages) invalidatePluginPages(throne);
     let response: unknown;
     try {

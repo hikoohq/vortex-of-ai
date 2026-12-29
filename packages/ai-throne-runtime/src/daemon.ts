@@ -418,8 +418,8 @@ export async function startThroneDaemon(
         if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
         return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);
       },
-      rollback: (p: Record<string, unknown>) =>
-        installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target")),
+      rollback: (p: Record<string, unknown>, activity?: PluginSwitchRequest) =>
+        installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target"), undefined, activity),
     };
     memberKeys = new MemberKeys(paths.home, paths.privateRoot);
     const authority: CoreAuthority = {
@@ -1014,7 +1014,8 @@ export async function startThroneDaemon(
           throw invalidArgument("allowAdapter must be a boolean.");
         return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
       }, true);
-      handle("plugins.rollback", pluginHost.rollback, true);
+      handle("plugins.rollback", p => pluginHost.rollback(p,
+        p.uiIdle === undefined ? undefined : switchRequest({ ...p, pluginId: p.id })), true);
       handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id"), p.allowRecoveryDowngrade === true), true);
       handle("plugins.preinstallBundled", async (p) => {
         const dir = nonEmptyString(p.dir, "dir");
