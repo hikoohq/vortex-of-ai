@@ -21,11 +21,13 @@ import { UsageTrendChart } from "./usage/UsageCharts.js";
 import { shouldShowUsageNativeMetaStrip, UsageNativeMetaStrip, UsageStatusBanners } from "./usage/UsageStatusBanners.js";
 import type { UsageDashboardActionContext } from "./usage/types.js";
 import {
+  fmtBudgetUsd,
   fmtCompactTokens,
   fmtDelta,
   fmtEquivUsd,
   fmtMs,
   fmtPercent,
+  fmtProjectedBudgetUsd,
   fmtQuotaDeltaPercent,
   fmtTps,
   fmtUsd,
@@ -883,6 +885,38 @@ describe("shared usage UI perspective rendering", () => {
       assert.ok(nativeHtml.includes('class="sp-usage-native-details"'), "native scan diagnostics must be collapsed inside <details>");
       assert.ok(!nativeHtml.includes("<details open"), "native scan details must be closed by default");
       assert.match(nativeHtml, /<summary\b[^>]*>.*本地日志索引详情.*<\/summary>/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("F21-06: never formats pure unknown/incomplete budget or projection as definite $0.00 while preserving known subtotals", () => {
+    const prevLocale = i18n.get();
+    try {
+      // Positive: paid stream missing usage without pricing -> todayUsd=0, unpricedRequests=0, known=false
+      i18n.set("zh-CN");
+      const unknownZh = fmtBudgetUsd(0, 0, false);
+      assert.doesNotMatch(unknownZh, /\$0\.00/);
+      assert.match(unknownZh, /未完整计费/);
+      const projUnknownZh = fmtProjectedBudgetUsd(0, 0, false);
+      assert.doesNotMatch(projUnknownZh, /\$0\.00/);
+
+      i18n.set("en");
+      const unknownEn = fmtBudgetUsd(0, 0, false);
+      assert.doesNotMatch(unknownEn, /\$0\.00/);
+      assert.doesNotMatch(unknownEn, /[\u4e00-\u9fff]/);
+      const projUnknownEn = fmtProjectedBudgetUsd(0, 0, false);
+      assert.doesNotMatch(projUnknownEn, /\$0\.00/);
+      assert.doesNotMatch(projUnknownEn, /[\u4e00-\u9fff]/);
+
+      // Boundary 1: mixed known subtotal + incomplete request keeps priced subtotal and marks projection
+      i18n.set("zh-CN");
+      assert.match(fmtBudgetUsd(1.5, 0, false), /\$1\.500.*未完整计费/);
+      assert.equal(fmtProjectedBudgetUsd(6, 0, false), "$6.000*");
+
+      // Boundary 2: truly known zero (e.g. subscription / failed / empty) still renders $0.00
+      assert.equal(fmtBudgetUsd(0, 0, true), "$0.00");
+      assert.equal(fmtProjectedBudgetUsd(0, 0, true), "$0.00");
     } finally {
       i18n.set(prevLocale);
     }

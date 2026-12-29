@@ -163,8 +163,10 @@ export function formatRowQuotaConsumption(quota?: RowQuotaConsumptionSummary | n
 
 export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true): string {
   if (!known || unpricedRequests > 0) {
-    if (value === 0 && unpricedRequests > 0) {
-      return tr("shared.usage.fmt.unpricedCount", "未定价（{n} 次）", { n: unpricedRequests });
+    if (value === 0) {
+      return unpricedRequests > 0
+        ? tr("shared.usage.fmt.unpricedCount", "未定价（{n} 次）", { n: unpricedRequests })
+        : tr("shared.usage.fmt.incompleteCost", "未知（含未完整计费请求）");
     }
     return tr("shared.usage.fmt.pricedSubtotal", "已定价 {usd}（{extra}）", {
       usd: fmtUsd(value),
@@ -175,6 +177,19 @@ export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true):
     });
   }
   return fmtUsd(value);
+}
+
+export function fmtProjectedBudgetUsd(
+  projectedUsd: number,
+  unpricedRequests = 0,
+  known = true,
+): string {
+  const incomplete = !known || unpricedRequests > 0;
+  if (incomplete && projectedUsd <= 0) {
+    return tr("shared.usage.fmt.projectionIncomplete", "暂无法估算");
+  }
+  const formatted = fmtUsd(projectedUsd);
+  return incomplete ? `${formatted}*` : formatted;
 }
 
 export function fmtRate(rate: number): string {

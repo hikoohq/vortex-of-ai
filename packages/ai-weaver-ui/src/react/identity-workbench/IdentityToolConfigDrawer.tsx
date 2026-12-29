@@ -33,6 +33,7 @@ import {
   isCombinationDrawerDirty,
   isMcpDrawerDirty,
   isSensitivePublicBindingKey,
+  isSkillContentChanged,
   isSkillDrawerDirty,
   ownBool,
   ownString,
@@ -394,7 +395,7 @@ export function IdentityToolConfigDrawer({
         focusFormField(`${idPrefix}-name`);
         return;
       }
-      if (!skillDraft.content.trim()) {
+      if (isSkillContentChanged(skillDraft, detail) && !skillDraft.content.trim()) {
         focusFormField(`${idPrefix}-skill-content`);
         return;
       }
@@ -985,7 +986,7 @@ export function IdentityToolConfigDrawer({
               : undefined
           }
           error={
-            submitAttempted && !readOnly && !draft.content.trim()
+            submitAttempted && !readOnly && isSkillContentChanged(draft, skillDetail) && !draft.content.trim()
               ? tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。")
               : undefined
           }

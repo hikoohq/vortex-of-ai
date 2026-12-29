@@ -377,11 +377,18 @@ export function areSkillTagsChanged(draft: Pick<SkillDrawerDraft, "userTags">, d
   return JSON.stringify(draft.userTags) !== JSON.stringify(detail.userTags ?? []);
 }
 
+export function isSkillContentChanged(
+  draft: Pick<SkillDrawerDraft, "content">,
+  detail: Pick<InlineToolSkillDetail, "content">,
+): boolean {
+  return draft.content !== (detail.content ?? "");
+}
+
 export function isSkillDrawerDirty(draft: SkillDrawerDraft, detail: InlineToolSkillDetail): boolean {
   return (
     draft.name !== (detail.name ?? "") ||
     draft.description !== (detail.description ?? "") ||
-    draft.content !== (detail.content ?? "") ||
+    isSkillContentChanged(draft, detail) ||
     areSkillTagsChanged(draft, detail)
   );
 }
@@ -395,7 +402,7 @@ export function buildSkillSavePayload(
     id: detail.id,
     name: draft.name.trim(),
     description: draft.description.trim(),
-    content: draft.content,
+    ...(isSkillContentChanged(draft, detail) ? { content: draft.content } : {}),
     ...(areSkillTagsChanged(draft, detail) ? { userTags: [...draft.userTags] } : {}),
   };
 }

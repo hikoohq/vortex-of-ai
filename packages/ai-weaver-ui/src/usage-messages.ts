@@ -78,9 +78,11 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.fmt.cacheRead": { "zh-CN": "读 {v}", en: "R {v}" },
   "shared.usage.fmt.cacheWrite": { "zh-CN": "写 {v}", en: "W {v}" },
   "shared.usage.fmt.unpricedCount": { "zh-CN": "未定价（{n} 次）", en: "Unpriced ({n})" },
+  "shared.usage.fmt.incompleteCost": { "zh-CN": "未知（含未完整计费请求）", en: "Unknown (incomplete billing)" },
   "shared.usage.fmt.pricedSubtotal": { "zh-CN": "已定价 {usd}（{extra}）", en: "Priced {usd} ({extra})" },
   "shared.usage.fmt.extraUnpriced": { "zh-CN": "另有 {n} 次未定价", en: "{n} unpriced" },
   "shared.usage.fmt.extraUnknown": { "zh-CN": "含未完整计费请求", en: "some unbilled" },
+  "shared.usage.fmt.projectionIncomplete": { "zh-CN": "暂无法估算", en: "unavailable" },
   "shared.usage.fmt.deltaFlat": { "zh-CN": "持平", en: "Flat" },
   "shared.usage.fmt.deltaNew": { "zh-CN": "新增", en: "New" },
 

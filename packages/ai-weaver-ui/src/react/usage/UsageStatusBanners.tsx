@@ -6,7 +6,7 @@ import type {
   UnifiedUsageSourceFilter,
   UsagePerspective,
 } from "./types.js";
-import { fmtBudgetUsd, fmtCompactTokens, fmtCount, fmtUsd } from "./usage-format.js";
+import { fmtBudgetUsd, fmtCompactTokens, fmtCount, fmtProjectedBudgetUsd } from "./usage-format.js";
 
 export function UsageStatusBanners({
   perspective,
@@ -61,7 +61,11 @@ export function UsageStatusBanners({
                 budgetStatus.monthUnpricedRequests,
                 budgetStatus.monthUsdKnown,
               ),
-              projected: fmtUsd(budgetStatus.projectedMonthUsd),
+              projected: fmtProjectedBudgetUsd(
+                budgetStatus.projectedMonthUsd,
+                budgetStatus.monthUnpricedRequests,
+                budgetStatus.monthUsdKnown,
+              ),
               today: fmtBudgetUsd(
                 budgetStatus.todayUsd,
                 budgetStatus.todayUnpricedRequests,
