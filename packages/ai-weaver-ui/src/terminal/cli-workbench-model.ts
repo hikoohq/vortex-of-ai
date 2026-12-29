@@ -6,6 +6,7 @@ import {
   type TerminalExitEvent,
   type TerminalSessionInfo,
   type TerminalSessionMeta,
+  type TerminalStateEvent,
   type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import { formatShortDirectoryName } from "../react/identity-workbench/model.js";
@@ -250,10 +251,26 @@ export function mergeWorkbenchSessionList(
   dismissedIds: ReadonlySet<string>,
   options: { authoritative?: boolean } = {},
 ): WorkbenchTerminalSession[] {
+  const prevById = options.authoritative
+    ? null
+    : new Map(prev.map((item) => [item.terminalId, item]));
   const byId = new Map<string, WorkbenchTerminalSession>();
   for (const session of fetched) {
     if (!isWorkbenchTerminalSession(session) || dismissedIds.has(session.terminalId)) continue;
-    byId.set(session.terminalId, session);
+    const local = prevById?.get(session.terminalId);
+    const preservedNativeId =
+      !session.meta?.nativeSessionId &&
+      local?.status === "running" &&
+      local.meta?.nativeSessionId &&
+      local.meta.recordId === session.meta?.recordId
+        ? local.meta.nativeSessionId
+        : undefined;
+    byId.set(
+      session.terminalId,
+      preservedNativeId
+        ? { ...session, meta: { ...session.meta, nativeSessionId: preservedNativeId } }
+        : session,
+    );
   }
   if (!options.authoritative) {
     // Keep recently exited sessions in local view until user manually closes the capsule.
@@ -269,6 +286,37 @@ export function mergeWorkbenchSessionList(
     }
   }
   return [...byId.values()];
+}
+
+export type WorkbenchTerminalStateEvent = TerminalStateEvent & {
+  nativeSessionId?: string;
+};
+
+export function applyWorkbenchSessionState(
+  prev: readonly WorkbenchTerminalSession[],
+  ev: WorkbenchTerminalStateEvent,
+): WorkbenchTerminalSession[] {
+  if (!ev?.terminalId || ev.workbench !== true) return prev as WorkbenchTerminalSession[];
+  const idx = prev.findIndex((item) => item.terminalId === ev.terminalId);
+  if (idx === -1) return prev as WorkbenchTerminalSession[];
+  const cur = prev[idx]!;
+  if (cur.status === "exited") return prev as WorkbenchTerminalSession[];
+  const nextNativeId =
+    typeof ev.nativeSessionId === "string" && ev.nativeSessionId.trim()
+      ? ev.nativeSessionId.trim()
+      : undefined;
+  const nativeChanged = Boolean(nextNativeId && nextNativeId !== cur.meta?.nativeSessionId);
+  const activityChanged = cur.activity !== ev.activity;
+  const outputChanged = Boolean(ev.lastOutputAt && cur.lastOutputAt !== ev.lastOutputAt);
+  if (!nativeChanged && !activityChanged && !outputChanged) return prev as WorkbenchTerminalSession[];
+  const next = prev.slice();
+  next[idx] = {
+    ...cur,
+    activity: ev.activity,
+    ...(ev.lastOutputAt ? { lastOutputAt: ev.lastOutputAt } : {}),
+    ...(nativeChanged ? { meta: { ...cur.meta, nativeSessionId: nextNativeId } } : {}),
+  };
+  return next;
 }
 
 export { classifyTerminalSeq, type TerminalSeqAction } from "../terminal-seq.js";

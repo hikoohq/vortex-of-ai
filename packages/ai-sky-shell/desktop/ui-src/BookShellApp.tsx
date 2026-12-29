@@ -106,6 +106,7 @@ import {
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
   summarizeHotUpdateItems,
+  type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
   type UpdateCenterMarketBatchResult,
@@ -164,6 +165,8 @@ interface ShellUpdateEventPayload {
   canAutoInstall?: boolean;
   installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
+  error?: string;
+  checkedAt?: string;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -317,6 +320,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
   const [updateState, setUpdateState] = useState<ShellUpdateState | null>(null);
+  const [desktopCheckError, setDesktopCheckError] = useState<DesktopUpdateCheckError | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
   updateStateRef.current = updateState;
@@ -883,6 +887,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       };
 
       if (next.status === "update-required" || next.status === "update-available") {
+        setDesktopCheckError(null);
         const version = normalizeUpdateVersion(next.latest?.version);
         const sha256 = normalizeUpdateSha256(next.latest?.sha256);
         const required = next.status === "update-required";
@@ -944,10 +949,21 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             .catch(() => undefined);
         }
       } else if (next.status === "checking" || next.status === "error") {
+        const checkFailure: DesktopUpdateCheckError = {
+          ...(typeof next.error === "string" && next.error.trim() ? { error: next.error.trim() } : {}),
+          ...(typeof next.checkedAt === "string" && next.checkedAt.trim() ? { checkedAt: next.checkedAt.trim() } : {}),
+          ...(typeof next.downloadPageUrl === "string" && next.downloadPageUrl.trim()
+            ? { downloadPageUrl: next.downloadPageUrl.trim() }
+            : {}),
+        };
         const version = normalizeUpdateVersion(next.latest?.version);
         if (!version) {
-          if (next.status === "error" || channelChanged) {
+          if (next.status === "error") {
             clearUpdateUi();
+            setDesktopCheckError(checkFailure);
+          } else if (channelChanged) {
+            clearUpdateUi();
+            setDesktopCheckError(null);
           }
           return;
         }
@@ -960,9 +976,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         const isRequiredByMin = minCmp !== null && minCmp < 0;
         const isSameVersion = Boolean(lastUpdateVersionRef.current && lastUpdateVersionRef.current === version);
         if (!isSameVersion && !isHigherThanCurrent && !isRequiredByMin) {
-          if (next.status === "error") clearUpdateUi();
+          if (next.status === "error") {
+            clearUpdateUi();
+            setDesktopCheckError(checkFailure);
+          }
           return;
         }
+        setDesktopCheckError(null);
         lastUpdateVersionRef.current = version;
         syncArtifactKey(`${nextChannel ?? ""}:${version}:${sha256 ?? ""}`);
         setUpdateState((prev) => {
@@ -982,6 +1002,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         });
       } else if (next.status === "up-to-date" || next.status === "unavailable") {
         clearUpdateUi();
+        setDesktopCheckError(null);
         if (next.status === "up-to-date") {
           setDismissedUpdateVersion(null);
           writeDismissedUpdateVersion(null);
@@ -1111,6 +1132,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       const res = await bridge.invoke<ShellUpdateEventPayload>("shell.update.check", {});
       if (res && updateEventSeqRef.current === seqBefore) syncUpdateNotification(res);
     } catch (error) {
+      if (!updateStateRef.current) {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        setDesktopCheckError({ ...(rawMessage.trim() ? { error: rawMessage.trim() } : {}) });
+      }
       toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setCheckingAllUpdates(false);
@@ -1125,6 +1150,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       const result = await bridge.invoke<UpdateCenterMarketBatchResult>("shell.update.marketUpdateAll", {});
       if (result) setMarketBatchSummary(result);
     } catch (error) {
+      if (!updateStateRef.current) {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        setDesktopCheckError({ ...(rawMessage.trim() ? { error: rawMessage.trim() } : {}) });
+      }
       toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setMarketBatchBusy(false);
@@ -3068,6 +3097,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             containerRef={updateCenterRef}
             checking={checkingAllUpdates}
             desktopUpdate={updateState}
+            desktopCheckError={desktopCheckError}
             pluginHotUpdate={pluginHotUpdateState}
             marketUpdates={marketUpdates}
             marketBusyLocalId={marketBusyLocalId}
