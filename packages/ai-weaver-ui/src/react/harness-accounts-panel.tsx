@@ -859,20 +859,15 @@ export function HarnessAccountsPanel({
                     {tr("shared.harnessAccounts.signIn", "登录")}
                   </Button>
                 )}
-                <Button
-                  size="small"
-                  variant="quiet"
-                  data-action="harness-account-open-browser"
-                  busy={busyKey === `browser:${acc.id}`}
-                  disabled={Boolean(busyKey)}
-                  onClick={() => void handleOpenBrowser(acc)}
-                >
-                  {tr("shared.harnessAccounts.openBrowser", "打开浏览器")}
-                </Button>
                 <ActionMenu
                   ariaLabel={tr("shared.action.more", "更多操作")}
                   disabled={Boolean(busyKey)}
                   items={[
+                    {
+                      id: "browser",
+                      label: tr("shared.harnessAccounts.openBrowser", "打开浏览器"),
+                      onSelect: () => void handleOpenBrowser(acc),
+                    },
                     {
                       id: "auth",
                       label:
