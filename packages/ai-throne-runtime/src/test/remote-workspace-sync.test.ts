@@ -63,6 +63,7 @@ test("a shared lane preserves S3 across unchanged dispatches and fast-forwards a
   await git(worker, "add", "code.txt");
   await writeFile(join(worker, "code.txt"), "acknowledged change\n");
   const [dirty] = await collect();
+  assert.equal(dirty.pendingIndex, true);
   await git(source, "merge", "--ff-only", dirty.workerResultOid);
   await writeFile(join(source, "code.txt"), "hub continued in the same file\n");
   await commit(source, "code.txt", "after acknowledgement");
@@ -275,8 +276,29 @@ test("a clean writer follows a withdrawn dirty dispatch without returning it as 
   await writeFile(join(lib, "code.txt"), "temporary\n");
   await qa.sync("withdrawn");
   assert.equal(await git(join(qa.root, "repo-app"), "rev-parse", "HEAD"), first.repos[0].hubHeadOid);
+  await assert.rejects(qa.collect(), /暂存/);
   assert.equal(await git(lib, "show", ":code.txt"), "staged");
+  await git(lib, "restore", "--staged", "code.txt");
+  await qa.sync("withdrawn-again");
+  assert.equal(await git(lib, "rev-parse", "HEAD"), first.repos[1].hubHeadOid);
+  assert.ok(!(await qa.collect()).some(row => row.repoId === "repo-lib"));
   assert.ok(!(await qa.collect()).some(row => row.repoId === "repo-app"));
+});
+
+test("a return cannot discard an independent index, but accepts ordinary staged changes", async t => {
+  const { seat } = await workerFixture(t);
+  const qa = await seat("qa", undefined, writer);
+  await qa.sync("base");
+  const app = join(qa.root, "repo-app");
+  await writeFile(join(app, "code.txt"), "staged\n");
+  await git(app, "add", "code.txt");
+  await writeFile(join(app, "code.txt"), "base\n");
+  await assert.rejects(qa.collect(), /暂存/);
+  assert.equal(await git(app, "show", ":code.txt"), "staged");
+  await git(app, "restore", "code.txt");
+  const [returned] = await qa.collect();
+  assert.equal(returned.changedFiles, 1);
+  assert.equal(returned.pendingIndex, undefined);
 });
 
 test("a later ignored-file conflict rolls back the first writer repo and its hub ref", async t => {

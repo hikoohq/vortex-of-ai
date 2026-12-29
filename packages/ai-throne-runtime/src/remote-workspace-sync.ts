@@ -123,14 +123,14 @@ async function checkoutBranch(path: string, branch: string, rollback?: Undo[]) {
   });
 }
 
-async function requireSavedIndex(path: string, head: string, acknowledged?: string) {
+async function hasIndependentIndex(path: string, head: string, savedTree?: string) {
   const changes = async (base: string) => (await git(path, ["diff", "--cached", "--no-renames", "--name-only", "-z", base, "--"]))
     .split("\0").filter(Boolean);
   const staged = await changes(head);
-  if (!staged.length) return;
-  const unmatched = new Set(acknowledged ? await changes(acknowledged) : staged);
-  if (staged.some(file => unmatched.has(file)))
-    throw failedPrecondition("泳道存在尚未合入的暂存内容。请先检查并保存暂存区，再同步主控变更。");
+  if (!staged.length) return false;
+  if (!savedTree) return true;
+  const unmatched = new Set(await changes(savedTree));
+  return staged.some(file => unmatched.has(file));
 }
 
 async function hashFile(path: string) {
@@ -149,13 +149,13 @@ const offsetSchema = z.number().nonnegative().int().safe();
 const chunkSchema = z.strictObject({ offset: offsetSchema, data: z.string().min(1).max(4 * Math.ceil(chunkBytes / 3)), sha256: digest });
 type Bundle = z.infer<typeof bundleSchema>;
 type Chunk = z.infer<typeof chunkSchema>;
-type ReturnBundle = { id: string; pin: RepoBaselinePin; result: string; info: Bundle };
+type ReturnBundle = { id: string; pin: RepoBaselinePin; result: string; info: Bundle; pendingIndex?: boolean };
 type Transfer = { pin: RepoBaselinePin; info: Bundle; returned?: { dispatchId: string; result: string; canonical: boolean } };
 type Call = <T>(method: string, params: Record<string, unknown>) => Promise<T>;
 type ReturnedRef = {
   repoId: string; branch: string; trackingRef: string; hubHeadOid: string; dispatchBaseOid: string;
   workerResultOid: string; changedFiles: number; updatedAt: string;
-  archivedPreviousOid?: string; hubDiverged?: boolean;
+  archivedPreviousOid?: string; hubDiverged?: boolean; pendingIndex?: boolean;
 };
 type SnapshotSource = { dir: string; pin: RepoBaselinePin };
 
@@ -336,6 +336,7 @@ export class RemoteWorkspaceSync {
           if (kind !== "snapshot" && Array.isArray(returned)) await call("remote.workspace.bundle.ack", { ...coords, id });
           rows.push({ repoId: repo.id, branch: pin.branch, trackingRef, hubHeadOid: pin.hubHeadOid,
             dispatchBaseOid: pin.dispatchBaseOid, workerResultOid: result, changedFiles, updatedAt: new Date().toISOString(),
+            ...(bundle.pendingIndex === true && { pendingIndex: true }),
             ...(archivedPreviousOid && { archivedPreviousOid }), ...(pin.hubDiverged !== undefined && { hubDiverged: pin.hubDiverged }) });
         }
       } finally {
@@ -479,9 +480,10 @@ export class RemoteWorkspaceSync {
             returnRef(previous.memberId, previous.dispatchId)]).catch(() => undefined));
           const saved = previousReturn && await ancestor(repo, previousReturn, deliveredHubOid) ? previousReturn : undefined;
           const acknowledged = saved && tree === await git(repo, ["rev-parse", saved + "^{tree}"]);
-          const replace = priorSnapshot && clean && !await git(path, ["diff", "--cached", "--name-only", "-z", head, "--"]);
+          const replace = priorSnapshot && clean && !await hasIndependentIndex(path, head);
           if (replace || (hubDiverged && await ancestor(repo, head, deliveredHubOid) && (clean || acknowledged))) {
-            await requireSavedIndex(path, head, saved);
+            if (!replace && await hasIndependentIndex(path, head, saved))
+              throw failedPrecondition("泳道存在尚未合入的暂存内容。请先检查并保存暂存区，再同步主控变更。");
             const index = await gitIndex(path);
             const bytes = await readFile(index);
             if (clean) await git(path, ["checkout", "-B", mount.branch, "--no-overwrite-ignore", deliveredHubOid]);
@@ -492,6 +494,10 @@ export class RemoteWorkspaceSync {
               await writeFile(index, bytes);
             });
             hubDiverged = false;
+          } else if (priorSnapshot) {
+            // The withdrawn snapshot is still mounted until its local edits are resolved.
+            repos.push({ ...old, deliveredHubOid, hubDiverged: true });
+            continue;
           } else {
             integratedHubOid = await git(repo, ["merge-base", deliveredHubOid, head]).catch(error => {
               if (error.code !== 1) throw error;
@@ -641,8 +647,12 @@ export class RemoteWorkspaceSync {
           const clean = tree === await git(dir, ["rev-parse", head + "^{tree}"]);
           const preserveHistory = mount !== undefined || method === "snapshot";
           const base = preserveHistory ? await git(dir, ["merge-base", baseline.dispatchBaseOid, head]) : baseline.dispatchBaseOid;
+          const pendingIndex = method === "collect" && await hasIndependentIndex(dir, head, tree);
           if (method !== "snapshot" && (preserveHistory ? clean && head === base
-            : tree === await git(dir, ["rev-parse", base + "^{tree}"]))) continue;
+            : tree === await git(dir, ["rev-parse", base + "^{tree}"]))) {
+            if (pendingIndex) throw failedPrecondition("远端暂存区仍有未回传的内容，请先保存暂存区。");
+            continue;
+          }
           const branch = canonical && mount?.mode === "lane-writer" ? mount.branch : baseline.branch;
           if (bundles.some(bundle => bundle.pin.branch === branch))
             throw failedPrecondition("The remote checkout and mounted worktree have changes on the same return branch.");
@@ -654,7 +664,7 @@ export class RemoteWorkspaceSync {
           const info = await bundleInfo(file);
           const transfer: Transfer = { pin: { ...baseline, branch }, info, returned: { dispatchId: manifest.dispatchId, result, canonical } };
           await writeFile(meta, JSON.stringify(transfer), { flag: "wx", mode: 0o600 });
-          bundles.push({ id, pin: transfer.pin, result, info });
+          bundles.push({ id, pin: transfer.pin, result, info, ...(pendingIndex && { pendingIndex }) });
         }
         return includeMounted ? bundles : bundles[0] ?? null;
       } catch (error) {
