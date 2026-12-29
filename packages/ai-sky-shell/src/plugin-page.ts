@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { CHANNEL_PROVIDER_CAPABILITY, forbidden, invalidArgument, isValidPluginId, type OfficialPrivilege, type PluginManifest, type PluginStatus,
   type RpcCallContext, type CapabilityDeclaration } from "@hikoo-core/ai-law-contracts";
-import { isPathWithin } from "@hikoo-core/ai-tide-core";
+import { isPathWithin, pluginUiMountKey } from "@hikoo-core/ai-tide-core";
 import type { PluginVerifyParams, ThroneClient } from "@hikoo-core/ai-throne-runtime";
 
 type MaybePromise<T> = T | Promise<T>;
@@ -13,9 +12,18 @@ export interface SkyThrone {
   listPlugins(): MaybePromise<PluginStatus[]>;
   listCapabilities(): MaybePromise<CapabilityDeclaration[]>;
   getPluginManifest(id: string): MaybePromise<PluginManifest | undefined>;
-  getPluginDescriptor?(id: string): MaybePromise<{manifest: PluginManifest; baseDir: string} | undefined>;
+  getPluginDescriptor?(id: string): MaybePromise<{ manifest: PluginManifest; baseDir: string; releaseSha256?: string } | undefined>;
   getPluginBaseDir(id: string): MaybePromise<string | undefined>;
   getPluginInventory?: ThroneClient["getPluginInventory"];
+  syncPluginHotUpdateManifest?: ThroneClient["syncPluginHotUpdateManifest"];
+  stagePluginHotUpdate?: ThroneClient["stagePluginHotUpdate"];
+  discardStagedPluginHotUpdate?: ThroneClient["discardStagedPluginHotUpdate"];
+  checkPluginSwitchAdmission?: ThroneClient["checkPluginSwitchAdmission"];
+  commitPluginHotUpdate?: ThroneClient["commitPluginHotUpdate"];
+  applyWithdrawnPluginRollback?: ThroneClient["applyWithdrawnPluginRollback"];
+  reportPluginUiHealth?: ThroneClient["reportPluginUiHealth"];
+  getPluginHotUpdateDaemonState?: ThroneClient["getPluginHotUpdateDaemonState"];
+  getThinShellInfo?: ThroneClient["getThinShellInfo"];
   verifyPluginRelease?: ThroneClient["verifyPluginRelease"];
   installPlugin?: ThroneClient["installPlugin"];
   setPluginEnabled?: ThroneClient["setPluginEnabled"];
@@ -42,7 +50,7 @@ export interface PluginPage {
   privileges?: PluginManifest["privileges"];
 }
 
-type PluginDescriptor = { manifest: PluginManifest; baseDir?: string };
+type PluginDescriptor = { manifest: PluginManifest; baseDir?: string; releaseSha256?: string };
 interface ActivePlugin {
   descriptor: Promise<PluginDescriptor | undefined>;
   page?: Promise<PluginPage | undefined>;
@@ -137,7 +145,7 @@ async function resolvePluginPage(id: string, descriptor?: PluginDescriptor): Pro
   const root = await realpath(join(bundle, segments[0]));
   const target = await realpath(join(root, ...segments.slice(1)));
   if (root === bundle || !isPathWithin(bundle, root) || !isPathWithin(root, target)) throw forbidden("Invalid plugin UI root.");
-  const mountKey = `${manifest.version}+${createHash("sha256").update(root).digest("hex").slice(0, 8)}`;
+  const mountKey = pluginUiMountKey(manifest.version, root, descriptor?.releaseSha256);
   const path = [mountKey, ...segments.slice(1)].map(encodeURIComponent).join("/");
   return { id, version: manifest.version, mountKey, root, url: "vortex://" + id + "/" + path,
     title: manifest.ui.title ?? manifest.name, modes: manifest.ui.modes, privileges: manifest.privileges };

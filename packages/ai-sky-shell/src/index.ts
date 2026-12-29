@@ -12,3 +12,4 @@ export * from "./macos-app-location.js";
 export * from "./macos-permissions.js";
 export * from "./update-poller.js";
 export * from "./update-service.js";
+export * from "./plugin-hot-update-service.js";

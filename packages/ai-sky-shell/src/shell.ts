@@ -19,6 +19,7 @@ import {
   NOTIFICATIONS_CHANGED_EVENT,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  PLUGIN_HOT_UPDATE_CHANGED_EVENT,
   PREVIEW_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   invalidArgument,
@@ -35,6 +36,8 @@ import {
   SHELL_BOOKMARK_PAGE_IDS,
   type MarketPage,
   type OfficialPrivilege,
+  type PluginHotUpdateBlockReason,
+  type PluginHotUpdateChannel,
   type PluginStatus,
   type DirectoryDialogOptions,
   type EmbeddedViewBounds,
@@ -96,6 +99,11 @@ import {
   pluginHostRoute, secretaryReplyNotice, terminalFocusId,
 } from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
+import {
+  PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS,
+  PluginHotUpdatePoller,
+  PluginHotUpdateService,
+} from "./plugin-hot-update-service.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
 import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
@@ -229,8 +237,12 @@ export interface LaunchSkyShellOptions {
   standalonePlugin?: string;
   /** Optional explicit update service override (useful for testing). */
   updateService?: DesktopUpdateService;
+  /** Optional explicit official plugin hot-update service override (useful for testing). */
+  pluginHotUpdateService?: PluginHotUpdateService;
   /** Optional update polling interval override in milliseconds (defaults to 20 minutes). */
   updatePollIntervalMs?: number;
+  /** Optional plugin hot-update polling interval override in milliseconds (defaults to 20 minutes). */
+  pluginHotUpdatePollIntervalMs?: number;
   /** Optional clock override for update polling (useful for virtual-clock tests). */
   updatePollClock?: Partial<UpdatePollerClock>;
   /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
@@ -497,6 +509,7 @@ export async function launchSkyShell(
       pendingTerminalFocus = undefined;
       focusMainTerminal(terminalId);
     }
+    pluginHotUpdateService?.notifyShellActivityChanged();
   };
   const bindKeyboardShortcuts = (contents: Electron.WebContents, isWrittenView = false) => {
     if (standalone) return;
@@ -526,6 +539,7 @@ export async function launchSkyShell(
     });
   };
   bindKeyboardShortcuts(mainWindow.webContents);
+  let pluginHotUpdateService: PluginHotUpdateService | undefined;
   const views = new EmbeddedViewManager({
     window: mainWindow,
     preloadPath,
@@ -539,9 +553,21 @@ export async function launchSkyShell(
       }
       sendMainEvent("shell.view.state", { id, ...event });
     },
+    onPluginUiHealth(event) {
+      if (!event.mountKey || !options.throne?.reportPluginUiHealth) return;
+      void options.throne.reportPluginUiHealth({
+        pluginId: event.pluginId,
+        mountKey: event.mountKey,
+        healthy: event.healthy,
+        reason: event.reason,
+      }).catch(() => {});
+    },
     onActiveModalChange: () => {
       preview?.refresh();
       syncOverlayModalSuspension();
+    },
+    onActivityChange: () => {
+      pluginHotUpdateService?.notifyShellActivityChanged();
     },
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
@@ -670,13 +696,27 @@ export async function launchSkyShell(
     getShellLogPath: options.getShellLogPath, flushShellLog: flushProcessLog,
   });
   let updateService: DesktopUpdateService | undefined;
+  const smokeUpdatesEnabled = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1";
+  const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
+    const reasons = new Set<PluginHotUpdateBlockReason>();
+    if (pageTurnInFlight) reasons.add("page-turn");
+    if (hostDialogOpen || hostBlockingModalOpen || nativeDialogs > 0) reasons.add("modal-open");
+    if (evaluationOpen && mountedEvaluationPluginId === targetPluginId) reasons.add("modal-open");
+    if (marketPublishOpen && mountedMarketPublishPluginId === targetPluginId) reasons.add("modal-open");
+    for (const reason of views.getPluginUiActivity(targetPluginId).reasons) reasons.add(reason);
+    return { idle: reasons.size === 0, reasons: [...reasons] };
+  };
   if (!standalone) {
+    const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
+    const isPackaged = Boolean(app.isPackaged);
+    const envOrigin = process.env.HIKOO_MARKET_ORIGIN?.trim();
+    const allowLoopbackHttp = smokeUpdatesEnabled && Boolean(envOrigin && /^http:\/\/127\.0\.0\.1(:\d+)?(?:\/|$)/.test(envOrigin));
+    const egressEndpoint = async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},
+      { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined;
     if (options.updateService) {
       updateService = options.updateService;
     } else {
       const resolvedVersion = options.appVersion ?? app.getVersion();
-      const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
-      const isPackaged = Boolean(app.isPackaged);
       try {
         updateService = new DesktopUpdateService({
           currentVersion: resolvedVersion,
@@ -685,8 +725,7 @@ export async function launchSkyShell(
             ? detectLinuxInstallFormat({ execPath: app.getPath("exe"), env: process.env, isPackaged }) : undefined,
           downloadsDir: app.getPath("downloads"),
           clientKeyPath: defaultClientKeyPath(hikooHome),
-          egressEndpoint: async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},
-            { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined,
+          egressEndpoint,
           releasePublicKeyPem: resolvedReleasePubKey,
           requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
           verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
@@ -699,6 +738,44 @@ export async function launchSkyShell(
         });
       } catch (error) {
         logShell("warn", `update checker disabled: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (options.pluginHotUpdateService) {
+      pluginHotUpdateService = options.pluginHotUpdateService;
+    } else if (
+      options.throne?.syncPluginHotUpdateManifest &&
+      options.throne.stagePluginHotUpdate &&
+      options.throne.discardStagedPluginHotUpdate &&
+      options.throne.checkPluginSwitchAdmission &&
+      options.throne.commitPluginHotUpdate &&
+      options.throne.applyWithdrawnPluginRollback &&
+      options.throne.getPluginHotUpdateDaemonState
+    ) {
+      const hotThrone = options.throne as Required<Pick<
+        SkyThrone,
+        | "syncPluginHotUpdateManifest"
+        | "stagePluginHotUpdate"
+        | "discardStagedPluginHotUpdate"
+        | "checkPluginSwitchAdmission"
+        | "commitPluginHotUpdate"
+        | "applyWithdrawnPluginRollback"
+        | "getPluginHotUpdateDaemonState"
+      >>;
+      try {
+        const envChannel = process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
+        pluginHotUpdateService = new PluginHotUpdateService({
+          throne: hotThrone,
+          origin: envOrigin || undefined,
+          channel: updateService?.getState().channel ?? envChannel,
+          allowLoopbackHttp,
+          releasePublicKeyPem: resolvedReleasePubKey,
+          downloadsDir: join(hikooHome, "cache", "plugin-hot-updates"),
+          egressEndpoint,
+          checkShellUiIdle,
+          onChange: (state) => sendMainEvent(PLUGIN_HOT_UPDATE_CHANGED_EVENT, state),
+        });
+      } catch (error) {
+        logShell("warn", `plugin hot-update service disabled: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
@@ -782,6 +859,7 @@ export async function launchSkyShell(
         });
       },
       onStateChange(state) {
+        const drawerChanged = evaluationOpen !== state.evaluationOpen || marketPublishOpen !== state.marketPublishOpen;
         notificationOpen = state.notificationOpen;
         terminalDockOpen = state.terminalOpen;
         evaluationOpen = state.evaluationOpen;
@@ -790,6 +868,7 @@ export async function launchSkyShell(
         if (notificationOpen || !state.quickFeedbackAvailable) pendingQuickFeedbackCapture = undefined;
         preview?.refresh();
         sendMainEvent("shell.overlay.state", state);
+        if (drawerChanged) pluginHotUpdateService?.notifyShellActivityChanged();
       },
     });
     mainWindow.on("resize", () => overlayViews?.refreshBounds());
@@ -924,6 +1003,7 @@ export async function launchSkyShell(
   }
 
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
+    pluginHotUpdateService?.handleDaemonEvent(topic, payload);
     if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
       if (standalone || ownerCallerId !== SECRETARY_REPLY_EVENT_OWNER) return;
       for (const [contentsId, page] of pages) {
@@ -971,6 +1051,20 @@ export async function launchSkyShell(
     if (options.throne && topic === "throne.plugin.updated") {
       const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
       invalidatePluginPages(options.throne, isValidPluginId(id) ? id : undefined);
+      if (isValidPluginId(id)) {
+        const throneRef = options.throne;
+        void pluginPage(throneRef, id)
+          .then((nextPage) => {
+            if (nextPage) {
+              staticProtocol.mountVersion(nextPage.id, nextPage.mountKey, nextPage.root);
+              const keep = new Set<string>([...views.getMountedPluginMountKeys(id), nextPage.mountKey]);
+              staticProtocol.pruneVersions(id, keep);
+            } else {
+              staticProtocol.pruneVersions(id, views.getMountedPluginMountKeys(id));
+            }
+          })
+          .catch(() => {});
+      }
       if (mountedEvaluationPluginId && id === mountedEvaluationPluginId) {
         mountedEvaluationPluginId = undefined;
         overlayViews?.disposeLayer("evaluation-drawer");
@@ -1464,6 +1558,37 @@ export async function launchSkyShell(
         case "shell.feedback.pickImages": return withNativeDialog(() => feedback.pickFeedbackImages(), isQuickFeedbackOverlay);
         case "shell.feedback.captureAndOpen": return captureAndOpenFeedback(params.originPageId);
         default: throw notFound("Unknown feedback method.");
+      }
+    }
+    if (method.startsWith("shell.pluginHotUpdate.")) {
+      if (!isMainHost) throw forbidden("Plugin hot-update actions require the main host window.");
+      switch (method) {
+        case "shell.pluginHotUpdate.status":
+          return pluginHotUpdateService?.getState() ?? null;
+        case "shell.pluginHotUpdate.check": {
+          if (!pluginHotUpdateService) return null;
+          const channel = params.channel === "beta" ? "beta" : params.channel === "stable" ? "stable" : undefined;
+          return pluginHotUpdateService.checkForUpdates({
+            ...(channel ? { channel: channel as PluginHotUpdateChannel } : {}),
+            forceNoCache: params.forceNoCache === true,
+          });
+        }
+        case "shell.pluginHotUpdate.apply": {
+          if (!pluginHotUpdateService) return null;
+          const targetId = typeof params.pluginId === "string" && isValidPluginId(params.pluginId) ? params.pluginId : undefined;
+          return pluginHotUpdateService.requestApply(targetId);
+        }
+        case "shell.pluginHotUpdate.dismissNotice": {
+          if (!pluginHotUpdateService) return null;
+          if (typeof params.noticeId !== "string" || !params.noticeId.trim()) {
+            throw invalidArgument("Expected a non-empty noticeId.");
+          }
+          return pluginHotUpdateService.dismissRollbackNotice(params.noticeId.trim());
+        }
+        case "shell.pluginHotUpdate.thinShellInfo":
+          return (await options.throne?.getThinShellInfo?.()) ?? { enabled: false };
+        default:
+          throw notFound("Unknown plugin hot-update method.");
       }
     }
     if (method.startsWith("shell.update.")) {
@@ -1993,7 +2118,7 @@ export async function launchSkyShell(
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
   const updatePoller =
-    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && !process.env.HIKOO_SMOKE_READY_FILE
+    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
       ? new DesktopUpdatePoller({
           service: updateService,
           intervalMs: options.updatePollIntervalMs ?? UPDATE_POLL_INTERVAL_MS,
@@ -2002,9 +2127,25 @@ export async function launchSkyShell(
           clock: options.updatePollClock,
         })
       : undefined;
+  const envHotPollMs = Number(process.env.HIKOO_PLUGIN_HOT_UPDATE_POLL_MS);
+  const pluginHotUpdatePoller =
+    pluginHotUpdateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+      ? new PluginHotUpdatePoller({
+          service: pluginHotUpdateService,
+          intervalMs: options.pluginHotUpdatePollIntervalMs ??
+            (Number.isFinite(envHotPollMs) && envHotPollMs > 0 ? envHotPollMs : PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS),
+          powerMonitor,
+          isAlive: () => !mainWindow.isDestroyed(),
+          clock: options.updatePollClock,
+        })
+      : undefined;
+  if (pluginHotUpdatePoller) {
+    mainWindow.on("focus", () => pluginHotUpdatePoller.triggerFocus());
+  }
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
     updatePoller?.start();
+    pluginHotUpdatePoller?.start();
   });
   const unsubscribeEvents = options.throne?.onEvent?.((topic, payload, owner, terminalWebContentsId) => {
     if (topic !== SECRETARY_REPLY_COMPLETED_EVENT || !options.desktopRoutesSecretaryReplies)
@@ -2013,6 +2154,8 @@ export async function launchSkyShell(
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
   const cleanup = () => {
     updatePoller?.dispose();
+    pluginHotUpdatePoller?.dispose();
+    pluginHotUpdateService?.dispose();
     notifications.dispose();
     unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
     if (!standalone) {
@@ -2024,6 +2167,8 @@ export async function launchSkyShell(
   try { await mainWindow.loadURL(targetUrl); }
   catch (error) {
     updatePoller?.dispose();
+    pluginHotUpdatePoller?.dispose();
+    pluginHotUpdateService?.dispose();
     if (!mainWindow.isDestroyed()) mainWindow.destroy();
     throw error;
   }

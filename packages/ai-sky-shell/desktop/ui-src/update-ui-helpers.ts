@@ -1,70 +1,23 @@
+import type {
+  PluginHotUpdateBlockReason,
+  PluginHotUpdateItemPhase,
+  PluginHotUpdateItemStatus,
+  PluginHotUpdateRollbackNotice,
+  PluginHotUpdateRollbackReason,
+  PluginHotUpdateState,
+} from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
 import { SHELL_SLOTS, slotTitle } from "./types.js";
 
-// Synced with docs/005; re-exported from @hikoo-core/ai-law-contracts after backend merge.
-export type PluginHotUpdateBlockReason =
-  | "active-turn"
-  | "opening-session"
-  | "active-session"
-  | "in-flight-rpc"
-  | "gateway-busy"
-  | "active-terminal"
-  | "dirty-view"
-  | "modal-open"
-  | "page-turn"
-  | "switching";
-
-export type PluginHotUpdateItemPhase =
-  | "downloading"
-  | "staged"
-  | "ready"
-  | "queued-apply"
-  | "applying"
-  | "observing"
-  | "quarantined"
-  | "error";
-
-export interface PluginHotUpdateItemStatus {
-  pluginId: string;
-  title?: string;
-  currentVersion?: string;
-  targetVersion: string;
-  target: string;
-  phase: PluginHotUpdateItemPhase;
-  userRequestedApply?: boolean;
-  blockedReasons?: PluginHotUpdateBlockReason[];
-  observingDeadlineMs?: number;
-  errorCode?: string;
-}
-
-export type PluginHotUpdateRollbackReason =
-  | "watchdog-exit"
-  | "watchdog-error"
-  | "watchdog-ui-unhealthy"
-  | "watchdog-restart-recovery"
-  | "withdrawn-rollback";
-
-export interface PluginHotUpdateRollbackNotice {
-  id: string;
-  pluginId: string;
-  pluginTitle: string;
-  failedVersion: string;
-  rollbackVersion: string;
-  reason: PluginHotUpdateRollbackReason;
-  at: string;
-}
-
-export interface PluginHotUpdateState {
-  channel: "stable" | "beta";
-  status: "idle" | "checking" | "ready" | "applying" | "error";
-  revision: number;
-  checkedAt?: string;
-  errorCode?: string;
-  items: PluginHotUpdateItemStatus[];
-  recentRollbacks: PluginHotUpdateRollbackNotice[];
-  lastApplied?: { pluginId: string; pluginTitle?: string; version: string; at: string };
-}
+export type {
+  PluginHotUpdateBlockReason,
+  PluginHotUpdateItemPhase,
+  PluginHotUpdateItemStatus,
+  PluginHotUpdateRollbackNotice,
+  PluginHotUpdateRollbackReason,
+  PluginHotUpdateState,
+};
 
 export interface PluginHotUpdateChromeModel {
   phase: "ready" | "queued" | "applying";
