@@ -1241,7 +1241,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               : null;
   const anyBannerVisible = updateBannerVisible || pluginHotUpdateBannerMode !== null;
 
-  const quotaOverlayOpenRef = useRef(false);
+  const overlaySuspendsViewRef = useRef(false);
 
   const {
     embedErrors,
@@ -1268,7 +1268,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const syncActive = useCallback(
     (pageId: string, nextTools: readonly ToolEntry[]) =>
-      quotaOverlayOpenRef.current ? Promise.resolve() : rawSyncActive(pageId, nextTools),
+      overlaySuspendsViewRef.current ? Promise.resolve() : rawSyncActive(pageId, nextTools),
     [rawSyncActive],
   );
 
@@ -2310,19 +2310,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   useEffect(() => {
     const wasOpen = prevUpdateCenterOpenRef.current;
     prevUpdateCenterOpenRef.current = updateCenterOpen;
-    if (updateCenterOpen) {
-      void hideAll();
-      return;
+    if (wasOpen && !updateCenterOpen && typeof document !== "undefined" && dialogStack.size() === 0) {
+      const pill = document.getElementById("btn-sky-update") as HTMLButtonElement | null;
+      if (pill && !pill.hidden) pill.focus();
     }
-    if (wasOpen) {
-      const page = activePageRef.current;
-      void syncActive(page, toolsRef.current);
-      if (typeof document !== "undefined" && dialogStack.size() === 0) {
-        const pill = document.getElementById("btn-sky-update") as HTMLButtonElement | null;
-        if (pill && !pill.hidden) pill.focus();
-      }
-    }
-  }, [updateCenterOpen, hideAll, syncActive]);
+  }, [updateCenterOpen]);
 
   useUiEvent("shell.update.marketChanged", (payload) => {
     const normalized = normalizeUpdateCenterMarketSnapshot(payload);
@@ -2526,12 +2518,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     preferences,
   });
 
-  // QF-B09: Native Electron WebContentsView sits above mainWindow DOM; when the capsule hover card
-  // or config popover opens over an embedded plugin page, capture a crisp live backdrop image into
-  // the embedded host container and temporarily hide the child WebContentsView so the entire overlay
-  // is unoccluded and clickable, then restore the live view immediately on close.
+  // QF-B09: Native Electron WebContentsView sits above mainWindow DOM; when a shell overlay
+  // (quota forecast card/popover or the Unified Update Center) opens over an embedded plugin page,
+  // capture a crisp live backdrop image into the embedded host container and temporarily hide the
+  // child WebContentsView so the entire overlay is unoccluded and clickable, then restore the live
+  // view immediately on close.
   const [quotaOverlayOpen, setQuotaOverlayOpen] = useState(false);
-  quotaOverlayOpenRef.current = quotaOverlayOpen;
+  const overlaySuspendsView = quotaOverlayOpen || updateCenterOpen;
+  overlaySuspendsViewRef.current = overlaySuspendsView;
   const quotaOverlaySeqRef = useRef(0);
   const quotaSuspendedViewRef = useRef(false);
   const quotaBackdropElRef = useRef<HTMLImageElement | null>(null);
@@ -2548,7 +2542,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const seq = ++quotaOverlaySeqRef.current;
     if (!views) return;
 
-    if (quotaOverlayOpen) {
+    if (overlaySuspendsView) {
       const pageId = activePageRef.current;
       if (BUILTIN_PAGE_IDS.has(pageId)) return;
       const viewId = viewIdForPageId(pageId);
@@ -2584,7 +2578,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     } else {
       clearQuotaOverlayBackdrop();
     }
-  }, [quotaOverlayOpen, views, hideAll, rawSyncActive, clearQuotaOverlayBackdrop]);
+  }, [overlaySuspendsView, views, hideAll, rawSyncActive, clearQuotaOverlayBackdrop]);
 
   useEffect(() => () => {
     quotaOverlaySeqRef.current += 1;
