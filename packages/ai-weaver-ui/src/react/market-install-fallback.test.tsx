@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contracts";
+import { FakeElement, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
@@ -332,88 +333,39 @@ describe("Market UI IA overhaul & catalog cleanup", () => {
   });
 
   it("interactive DOM: 4-choice selector sends identityBindings across all 4 modes, preserves substitutes, and renders human-readable diffs", async () => {
-    class MiniNode {
-      parentNode: MiniNode | null = null;
-      childNodes: MiniNode[] = [];
-      private _t = "";
-      constructor(public nodeType: number, public nodeName: string, public ownerDocument: MiniDoc | null, text = "") { this._t = text; }
-      get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
-      get lastChild(): MiniNode | null { return this.childNodes.at(-1) ?? null; }
-      get nextSibling(): MiniNode | null { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; return i >= 0 ? this.parentNode!.childNodes[i + 1] ?? null : null; }
-      get previousSibling(): MiniNode | null { const i = this.parentNode?.childNodes.indexOf(this) ?? -1; return i > 0 ? this.parentNode!.childNodes[i - 1] ?? null : null; }
-      get nodeValue() { return this._t; }
-      set nodeValue(v: string) { this._t = String(v ?? ""); }
-      get textContent(): string { return this.nodeType === 3 || this.nodeType === 8 ? this._t : this.childNodes.map((c) => c.textContent).join(""); }
-      set textContent(v: string) { if (this.nodeType === 3 || this.nodeType === 8) { this._t = String(v ?? ""); return; } this.childNodes.forEach((c) => { c.parentNode = null; }); this.childNodes = []; if (v) this.appendChild(new MiniNode(3, "#text", this.ownerDocument, String(v))); }
-      appendChild<T extends MiniNode>(c: T): T { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.childNodes.push(c); return c; }
-      insertBefore<T extends MiniNode>(c: T, ref: MiniNode | null): T { if (!ref) return this.appendChild(c); if (c.parentNode) c.parentNode.removeChild(c); const i = this.childNodes.indexOf(ref); c.parentNode = this; if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c); return c; }
-      removeChild<T extends MiniNode>(c: T): T { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; return c; }
-      contains(other: MiniNode | null) { let cur = other; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; }
-    }
-    class MiniEl extends MiniNode {
-      tagName: string;
-      attributes = new Map<string, string>();
-      dataset: Record<string, string> = {};
-      style: Record<string, unknown> = { setProperty() {}, removeProperty() { return ""; } };
-      className = ""; disabled = false; checked = false; value = ""; clientWidth = 1280; offsetWidth = 200; offsetHeight = 120;
-      constructor(tag: string, doc: MiniDoc, public namespaceURI = "http://www.w3.org/1999/xhtml") { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
-      get parentElement(): MiniEl | null { return this.parentNode instanceof MiniEl ? this.parentNode : null; }
-      setAttribute(k: string, v: string) { this.attributes.set(k, String(v)); if (k === "class") this.className = String(v); if (k === "disabled") this.disabled = true; }
-      removeAttribute(k: string) { this.attributes.delete(k); if (k === "class") this.className = ""; if (k === "disabled") this.disabled = false; }
-      getAttribute(k: string) { return this.attributes.get(k) ?? null; }
-      hasAttribute(k: string) { return this.attributes.has(k); }
-      addEventListener() {}
-      removeEventListener() {}
-      focus() {}
-      blur() {}
-      scrollIntoView() {}
-      closest() { return null; }
-      getBoundingClientRect() { return { top: 0, left: 0, right: 200, bottom: 32, width: 200, height: 32, x: 0, y: 0, toJSON: () => ({}) }; }
-      findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
-        const out: MiniEl[] = [];
-        const walk = (n: MiniNode) => { for (const c of n.childNodes) { if (c instanceof MiniEl) { if (pred(c)) out.push(c); walk(c); } } };
-        walk(this);
-        return out;
-      }
-      querySelectorAll() { return []; }
-      querySelector() { return null; }
-    }
-    class MiniIFrame extends MiniEl {}
-    class MiniDoc extends MiniNode {
-      documentElement: MiniEl; body: MiniEl; activeElement: MiniEl | null = null; defaultView: Record<string, unknown> | null = null;
-      constructor() { super(9, "#document", null); this.documentElement = new MiniEl("html", this); this.body = new MiniEl("body", this); this.documentElement.appendChild(this.body); this.appendChild(this.documentElement); this.activeElement = this.body; }
-      createElement(tag: string) { return new MiniEl(tag, this); }
-      createElementNS(ns: string, tag: string) { return new MiniEl(tag, this, ns); }
-      createTextNode(t: string) { return new MiniNode(3, "#text", this, String(t)); }
-      createComment(t: string) { return new MiniNode(8, "#comment", this, String(t)); }
-      addEventListener() {}
-      removeEventListener() {}
-      querySelector() { return null; }
-      querySelectorAll() { return []; }
-    }
-    const g = globalThis as Record<string, unknown>;
-    const keys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"] as const;
-    const saved = new Map<string, unknown>();
-    for (const k of keys) if (k in g) saved.set(k, g[k]);
-    const doc = new MiniDoc();
-    const container = doc.createElement("div");
-    doc.body.appendChild(container);
-    const win = { document: doc, innerWidth: 1280, innerHeight: 800, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl, setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {}, getComputedStyle: () => ({ getPropertyValue: () => "", position: "static", overflow: "visible", overflowY: "visible", overflowX: "visible", transform: "none" }), matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
-    doc.defaultView = win;
-    Object.assign(g, { window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl, IS_REACT_ACT_ENVIRONMENT: true, requestAnimationFrame: win.requestAnimationFrame, cancelAnimationFrame: win.cancelAnimationFrame });
+    await withFakeDom(async ({ doc, window: win, container }) => {
+      const patchEl = (el: FakeElement) => {
+        el.offsetHeight = 120;
+        Object.defineProperty(el, "parentElement", {
+          get: () => (el.parentNode instanceof FakeElement ? el.parentNode : null),
+          configurable: true,
+        });
+        return el;
+      };
+      const origCreate = doc.createElement.bind(doc);
+      const origCreateNS = doc.createElementNS.bind(doc);
+      doc.createElement = (tag: string) => patchEl(origCreate(tag));
+      doc.createElementNS = (ns: string, tag: string) => patchEl(origCreateNS(ns, tag));
+      patchEl(doc.documentElement);
+      patchEl(doc.body);
+      patchEl(container);
+      win.getComputedStyle = () => ({
+        getPropertyValue: () => "",
+        position: "static",
+        overflow: "visible",
+        overflowY: "visible",
+        overflowX: "visible",
+        transform: "none",
+      });
 
-    const rProps = (el: MiniEl) => {
-      const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-      return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
-    };
-    const clickEl = async (el: MiniEl) => {
-      const onClick = rProps(el)?.onClick as ((e: { preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
-      assert.ok(onClick, `missing onClick on "${el.textContent}"`);
-      await act(async () => { onClick({ preventDefault() {}, stopPropagation() {} }); await Promise.resolve(); });
-    };
+      const clickEl = async (el: FakeElement) => {
+        const onClick = getReactProps(el)?.onClick as ((e: { preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
+        assert.ok(onClick, `missing onClick on "${el.textContent}"`);
+        await act(async () => { onClick({ preventDefault() {}, stopPropagation() {} }); await Promise.resolve(); });
+      };
 
-    let root: ReturnType<typeof createRoot> | null = null;
-    try {
+      let root: ReturnType<typeof createRoot> | null = null;
+      try {
       const seenOptions: Array<MarketOptions | undefined> = [];
       const pin: MarketPin = { id: "group-templates/dev-squad", version: "2.0.0", commit: "e".repeat(40) };
       const pkg: MarketPackage = {
@@ -608,14 +560,11 @@ describe("Market UI IA overhaul & catalog cleanup", () => {
         mode: "use-existing",
         localId: "cheap-mini",
       });
-    } finally {
-      if (root) {
-        await act(async () => { root!.unmount(); });
+      } finally {
+        if (root) {
+          await act(async () => { root!.unmount(); });
+        }
       }
-      for (const k of keys) {
-        if (saved.has(k)) g[k] = saved.get(k);
-        else delete g[k];
-      }
-    }
+    });
   });
 });

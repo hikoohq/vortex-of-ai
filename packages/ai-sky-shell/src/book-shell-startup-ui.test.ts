@@ -131,13 +131,7 @@ function installBookShellDom(
   assert.ok(document);
   const g = globalThis as Record<string, unknown>;
   const prevCss = g.CSS;
-  const prevMutationObserver = g.MutationObserver;
   g.CSS = { escape: (val: string) => val, supports: () => false };
-  g.MutationObserver = class FakeMutationObserver {
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  };
 
   const makeEl = (tag: string, id?: string, className?: string): FakeElement => {
     const el = document.createElement(tag);
@@ -153,15 +147,6 @@ function installBookShellDom(
   const capabilityRailFooter = makeEl("div", "capability-rail-footer");
   const capabilityPanels = makeEl("div", "capability-panels");
   const catalogReturn = makeEl("button", "catalog-return");
-  const catalogReturnListeners: Array<() => void> = [];
-  catalogReturn.addEventListener = ((type: string, fn: () => void) => {
-    if (type === "click") catalogReturnListeners.push(fn);
-  }) as typeof catalogReturn.addEventListener;
-  catalogReturn.removeEventListener = ((type: string, fn: () => void) => {
-    if (type !== "click") return;
-    const idx = catalogReturnListeners.indexOf(fn);
-    if (idx >= 0) catalogReturnListeners.splice(idx, 1);
-  }) as typeof catalogReturn.removeEventListener;
   const catalogPanel = makeEl("section", "panel-catalog");
   const catalogContent = makeEl("div", "catalog-content");
   catalogPanel.appendChild(catalogContent);
@@ -241,11 +226,6 @@ function installBookShellDom(
         for (const n of nodes) el.appendChild(n);
       };
     }
-    if (typeof anyEl.remove !== "function") {
-      anyEl.remove = () => {
-        if (el.parentNode) el.parentNode.removeChild(el);
-      };
-    }
   };
 
   const origCreate = document.createElement.bind(document);
@@ -310,13 +290,11 @@ function installBookShellDom(
     tabsByPage,
     panelsByPage,
     clickCatalogReturn: () => {
-      for (const fn of [...catalogReturnListeners]) fn();
+      catalogReturn.dispatchEvent({ type: "click" });
     },
     cleanup: () => {
       if (prevCss === undefined) delete g.CSS;
       else g.CSS = prevCss;
-      if (prevMutationObserver === undefined) delete g.MutationObserver;
-      else g.MutationObserver = prevMutationObserver;
     },
   };
 }

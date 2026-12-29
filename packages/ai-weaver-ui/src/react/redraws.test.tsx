@@ -2,100 +2,56 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import {
+  FakeElement as SharedFakeElement,
+  getReactProps,
+  withFakeDom,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { useAccountPoolExpiryClock } from "./identity-workbench/account-pool-view.js";
 import { deepEqualSlice } from "./page-draft-state.js";
 import { PaperTabs } from "./paper-tabs.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
 import { WorkbenchList } from "./workbench-list.js";
 
-class FakeNode {
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  nodeValue = "";
-  constructor(readonly nodeType: number, readonly nodeName: string, readonly ownerDocument: FakeDocument | null) {}
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
-  get nextSibling(): FakeNode | null {
-    const siblings = this.parentNode?.childNodes ?? [];
-    return siblings[siblings.indexOf(this) + 1] ?? null;
-  }
-  set textContent(text: string) {
-    this.childNodes = [];
-    if (text) this.appendChild(this.ownerDocument!.createTextNode(text));
-  }
-  appendChild<T extends FakeNode>(child: T): T { return this.insertBefore(child, null); }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    child.parentNode?.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.splice(ref ? this.childNodes.indexOf(ref) : this.childNodes.length, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    this.childNodes.splice(this.childNodes.indexOf(child), 1);
-    child.parentNode = null;
-    return child;
-  }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-}
+type FakeElement = Omit<SharedFakeElement, "querySelectorAll"> & {
+  properties: Map<string, string>;
+  querySelectorAll(selector: string): FakeElement[];
+};
 
-class FakeElement extends FakeNode {
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  offsetHeight = 120;
-  dataset: Record<string, string> = {};
-  attributes = new Map<string, string>();
-  properties = new Map<string, string>();
-  style = { setProperty: (name: string, value: string) => { this.properties.set(name, value); } };
-  constructor(readonly tagName: string, doc: FakeDocument) { super(1, tagName, doc); }
-  setAttribute(name: string, value: string): void { this.attributes.set(name, String(value)); }
-  removeAttribute(name: string): void { this.attributes.delete(name); }
-  /** Class selectors only. */
-  querySelectorAll(selector: string): FakeElement[] {
-    return this.childNodes.flatMap((child) => child instanceof FakeElement
-      ? [...(child.attributes.get("class")?.split(" ").includes(selector.slice(1)) ? [child] : []), ...child.querySelectorAll(selector)]
-      : []);
-  }
+function patchRedrawEl(el: SharedFakeElement): FakeElement {
+  const rec = el as FakeElement;
+  rec.offsetHeight = 120;
+  rec.properties = new Map<string, string>();
+  const origSet = rec.style.setProperty.bind(rec.style);
+  rec.style.setProperty = (name: string, value: string) => {
+    rec.properties.set(name, value);
+    origSet(name, value);
+  };
   /** Lookups for measuring; nothing here has a size to animate. */
-  querySelector(): null { return null; }
-}
-
-class FakeDocument extends FakeNode {
-  defaultView: unknown = null;
-  constructor() { super(9, "#document", null); }
-  createElement(tag: string): FakeElement { return new FakeElement(tag.toUpperCase(), this); }
-  createElementNS(_ns: string, tag: string): FakeElement { return new FakeElement(tag, this); }
-  createTextNode(text: string): FakeNode {
-    const node = new FakeNode(3, "#text", this);
-    node.nodeValue = text;
-    return node;
-  }
+  rec.querySelector = () => null;
+  return rec;
 }
 
 async function withHost(run: (host: FakeElement, render: (node: React.ReactNode) => Promise<void>) => Promise<void>) {
-  const doc = new FakeDocument();
-  class FakeIFrame extends FakeElement {}
-  const win = { document: doc, Node: FakeNode, Element: FakeElement, HTMLElement: FakeElement, HTMLIFrameElement: FakeIFrame, addEventListener() {}, removeEventListener() {} };
-  doc.defaultView = win;
-  const g = globalThis as Record<string, unknown>;
-  const fakes: Record<string, unknown> = { ...win, window: win, IS_REACT_ACT_ENVIRONMENT: true };
-  const saved = Object.fromEntries(Object.keys(fakes).map((key) => [key, Object.getOwnPropertyDescriptor(g, key)]));
-  Object.assign(g, fakes);
-  const host = doc.appendChild(doc.createElement("div"));
-  const root = createRoot(host as unknown as Element);
-  try {
-    await run(host, (node) => act(async () => { root.render(node); }));
-  } finally {
-    await act(async () => { root.unmount(); });
-    for (const [key, descriptor] of Object.entries(saved)) {
-      if (descriptor) Object.defineProperty(g, key, descriptor);
-      else delete g[key];
+  await withFakeDom(async ({ doc, container }) => {
+    const origCreate = doc.createElement.bind(doc);
+    const origCreateNS = doc.createElementNS.bind(doc);
+    doc.createElement = (tag: string) => patchRedrawEl(origCreate(tag));
+    doc.createElementNS = (ns: string, tag: string) => patchRedrawEl(origCreateNS(ns, tag));
+    patchRedrawEl(doc.documentElement);
+    patchRedrawEl(doc.body);
+    const host = patchRedrawEl(container);
+    const root = createRoot(host as unknown as Element);
+    try {
+      await run(host, (node) => act(async () => { root.render(node); }));
+    } finally {
+      await act(async () => { root.unmount(); });
     }
-  }
+  });
 }
 
 function reactProps(el: FakeElement): Record<string, (event: unknown) => void> {
-  const key = Object.keys(el).find((name) => name.startsWith("__reactProps$"))!;
-  return (el as unknown as Record<string, Record<string, (event: unknown) => void>>)[key];
+  return getReactProps(el) as Record<string, (event: unknown) => void>;
 }
 
 interface Item { id: string; title: string; version: number }

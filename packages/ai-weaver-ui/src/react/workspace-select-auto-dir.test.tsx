@@ -12,6 +12,13 @@ import {
   type UiPreferences,
   type WorkspaceInspectTargetsResult,
 } from "@hikoo-core/ai-law-contracts";
+import {
+  FakeElement,
+  FakeNode,
+  getReactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { PaperToastProvider } from "./paper-toast.js";
@@ -24,114 +31,13 @@ import {
   type WorkspaceSelectHandle,
 } from "./workspace-select.js";
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(val: string) { this._text = String(val ?? ""); }
-  get textContent(): string {
-    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) {
-      this._text = String(val ?? "");
-      return;
-    }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    if (idx < 0) return this.appendChild(child);
-    child.parentNode = this;
-    this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) {
-      this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-}
-
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI: string;
-  attributes = new Map<string, string>();
-  style: Record<string, string> = {};
-  dataset: Record<string, string> = {};
-  value = "";
-  disabled = false;
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor(tag: string, ownerDocument: FakeDocument, ns = "http://www.w3.org/1999/xhtml") {
-    super(1, tag.toUpperCase(), ownerDocument);
-    this.tagName = tag.toUpperCase();
-    this.namespaceURI = ns;
-  }
-
-  get className(): string { return this.attributes.get("class") ?? ""; }
-  set className(val: string) { this.attributes.set("class", val); }
-  get id(): string { return this.attributes.get("id") ?? ""; }
-  set id(val: string) { this.attributes.set("id", String(val ?? "")); }
-  get placeholder(): string { return this.attributes.get("placeholder") ?? ""; }
-  set placeholder(val: string) { this.attributes.set("placeholder", String(val ?? "")); }
-
-  setAttribute(name: string, val: string): void {
-    this.attributes.set(name, String(val));
-    if (name === "disabled") this.disabled = true;
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name === "disabled") this.disabled = false;
-  }
-  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
-  hasAttribute(name: string): boolean { return this.attributes.has(name); }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchEvent(event: Record<string, unknown>): boolean {
-    const type = String(event.type ?? "");
-    const target = event.target ?? this;
+function patchAutoDirEl(el: FakeElement): FakeElement {
+  Object.defineProperty(el, "placeholder", {
+    get: () => el.getAttribute("placeholder") ?? "",
+    set: (val: string) => { el.setAttribute("placeholder", String(val ?? "")); },
+    configurable: true,
+  });
+  el.dispatchEvent = <E extends { type: string }>(event: E): boolean => {
     const enriched = {
       bubbles: true,
       cancelable: true,
@@ -139,87 +45,22 @@ class FakeElement extends FakeNode {
       preventDefault() { this.defaultPrevented = true; },
       stopPropagation() {},
       ...event,
-      target,
-      currentTarget: this,
+      target: (event as Record<string, unknown>).target ?? el,
+      currentTarget: el,
     };
-    for (const listener of this.listeners.get(type) ?? []) listener(enriched);
-    if (enriched.bubbles && this.parentNode instanceof FakeElement) {
-      this.parentNode.dispatchEvent(enriched);
-    } else if (enriched.bubbles && this.ownerDocument) {
-      this.ownerDocument.dispatchEvent(enriched);
+    for (const listener of el.listeners.get(enriched.type) ?? []) listener(enriched);
+    if (enriched.bubbles && el.parentNode instanceof FakeElement) {
+      el.parentNode.dispatchEvent(enriched);
+    } else if (enriched.bubbles && el.ownerDocument) {
+      el.ownerDocument.dispatchEvent(enriched);
     }
     return !enriched.defaultPrevented;
-  }
-  focus(): void {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
-    const out: FakeElement[] = [];
-    const walk = (node: FakeNode) => {
-      for (const child of node.childNodes) {
-        if (child instanceof FakeElement) {
-          if (predicate(child)) out.push(child);
-          walk(child);
-        }
-      }
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class FakeInputElement extends FakeElement {}
-class FakeButtonElement extends FakeElement {}
-class FakeIFrameElement extends FakeElement {}
-
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  activeElement: FakeElement | null = null;
-  defaultView: Record<string, unknown> | null = null;
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-    this.activeElement = this.body;
-  }
-  createElement(tag: string): FakeElement {
-    const lower = tag.toLowerCase();
-    if (lower === "input") return new FakeInputElement(tag, this);
-    if (lower === "button") return new FakeButtonElement(tag, this);
-    return new FakeElement(tag, this);
-  }
-  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
-  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
-  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchEvent(event: Record<string, unknown>): boolean {
-    const type = String(event.type ?? "");
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-    return true;
-  }
-  getElementById(id: string): FakeElement | null {
-    return this.documentElement.findAll((el) => el.id === id)[0] ?? null;
-  }
+  };
+  return el;
 }
 
 function reactProps(el: FakeElement): Record<string, unknown> {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {} : {};
+  return getReactProps(el) ?? {};
 }
 
 function setReactInputValue(el: FakeElement, value: string): void {
@@ -229,7 +70,7 @@ function setReactInputValue(el: FakeElement, value: string): void {
     (props.onChange as (event: unknown) => void)({ target: el, currentTarget: el });
     return;
   }
-  el.dispatchEvent({ type: "input", target: el });
+  el.dispatchEvent({ type: "input", target: el } as { type: string });
 }
 
 function pasteReactInput(el: FakeElement, text: string): boolean {
@@ -253,7 +94,7 @@ function blurElement(el: FakeElement): void {
     (props.onBlur as (event: unknown) => void)({ target: el, currentTarget: el });
     return;
   }
-  el.dispatchEvent({ type: "blur", target: el });
+  el.dispatchEvent({ type: "blur", target: el } as { type: string });
 }
 
 function clickElement(el: FakeElement): void {
@@ -268,7 +109,7 @@ function clickElement(el: FakeElement): void {
     });
     return;
   }
-  el.dispatchEvent({ type: "click", target: el, button: 0 });
+  el.dispatchEvent({ type: "click", target: el, button: 0 } as { type: string });
 }
 
 function pressKey(el: FakeElement, key: string, extra: { isComposing?: boolean; keyCode?: number } = {}): void {
@@ -299,70 +140,21 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 async function withFakeDom<T>(
   fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>,
 ): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window",
-    "document",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "HTMLInputElement",
-    "HTMLTextAreaElement",
-    "HTMLIFrameElement",
-    "HTMLButtonElement",
-    "SVGElement",
-    "IS_REACT_ACT_ENVIRONMENT",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) if (key in g) saved.set(key, g[key]);
-
-  const document = new FakeDocument();
-  const fakeWindow: Record<string, unknown> = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLInputElement: FakeInputElement,
-    HTMLTextAreaElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    HTMLButtonElement: FakeButtonElement,
-    SVGElement: FakeElement,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
-    requestAnimationFrame: (cb: FrameRequestCallback) => { cb(0); return 1; },
-    cancelAnimationFrame: () => {},
-  };
-  document.defaultView = fakeWindow;
-
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLInputElement = FakeInputElement;
-  g.HTMLTextAreaElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.HTMLButtonElement = FakeButtonElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
-  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+  return withSharedFakeDom(async ({ document, window, container }) => {
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    document.createElement = (tag: string) => patchAutoDirEl(origCreate(tag));
+    document.createElementNS = (ns: string, tag: string) => patchAutoDirEl(origCreateNS(ns, tag));
+    patchAutoDirEl(document.documentElement);
+    patchAutoDirEl(document.body);
+    patchAutoDirEl(container);
+    const syncRaf = (cb: (time: number) => void) => { cb(0); return 1 as unknown as ReturnType<typeof setTimeout>; };
+    window.requestAnimationFrame = syncRaf;
+    window.cancelAnimationFrame = () => {};
+    (globalThis as Record<string, unknown>).requestAnimationFrame = syncRaf;
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
     return await fn({ document, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
+  });
 }
 
 function makeBridge(options: {

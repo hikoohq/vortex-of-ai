@@ -10,6 +10,7 @@ import {
   type NotificationCenterSnapshot,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
+import { FakeElement, getReactProps, installFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
@@ -228,173 +229,12 @@ test("V18-33: resolveNotificationCopy resolves managed account labels and never 
   assert.doesNotMatch(`${deletedEn.title} ${deletedEn.body}`, new RegExp(uuid, "i"));
 });
 
-class MiniNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: MiniDoc | null;
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-  }
-  get firstChild() { return this.childNodes[0] ?? null; }
-  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
-  get isConnected(): boolean { return this.parentNode !== null; }
-  get nextSibling(): MiniNode | null {
-    if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-  }
-  get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
-  set textContent(v: string) {
-    for (const c of this.childNodes) c.parentNode = null;
-    this.childNodes = [];
-    if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
-  }
-  appendChild<T extends MiniNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx >= 0) this.childNodes.splice(idx, 0, child);
-    else this.childNodes.push(child);
-    return child;
-  }
-  removeChild<T extends MiniNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class MiniText extends MiniNode {
-  nodeValue: string;
-  constructor(text: string, doc: MiniDoc) {
-    super(3, "#text", doc);
-    this.nodeValue = text;
-  }
-  override get textContent() { return this.nodeValue; }
-}
-
-class MiniEl extends MiniNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attrs = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
-  disabled = false;
-  constructor(tag: string, doc: MiniDoc) {
-    super(1, tag.toUpperCase(), doc);
-    this.tagName = tag.toUpperCase();
-  }
-  get className() { return this.attrs.get("class") ?? ""; }
-  set className(v: string) { this.attrs.set("class", v); }
-  setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-  removeAttribute(k: string) { this.attrs.delete(k); }
-  addEventListener() {}
-  removeEventListener() {}
-  closest(selector: string): MiniEl | null {
-    const tags = selector.split(",").map((s) => s.trim().toUpperCase());
-    let cur: MiniNode | null = this;
-    while (cur) {
-      if (cur instanceof MiniEl && tags.includes(cur.tagName)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
-    const out: MiniEl[] = [];
-    const walk = (n: MiniNode) => {
-      if (n instanceof MiniEl && pred(n)) out.push(n);
-      for (const c of n.childNodes) walk(c);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class MiniDoc extends MiniNode {
-  defaultView: unknown = null;
-  body: MiniEl;
-  documentElement: MiniEl;
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new MiniEl("html", this);
-    this.body = new MiniEl("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createElement(tag: string) { return new MiniEl(tag, this); }
-  createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-  createTextNode(text: string) { return new MiniText(text, this); }
-  addEventListener() {}
-  removeEventListener() {}
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-}
-
-class MiniIFrame extends MiniEl {}
-
 function setupMiniDom() {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement",
-    "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of keys) if (k in g) saved.set(k, g[k]);
-
-  const doc = new MiniDoc();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-  const win = {
-    document: doc,
-    Node: MiniNode,
-    Element: MiniEl,
-    HTMLElement: MiniEl,
-    HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniEl,
-    requestAnimationFrame: raf,
-    cancelAnimationFrame: cancelRaf,
-    getSelection: () => ({ toString: () => "" }),
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  Object.assign(g, {
-    window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl,
-    HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl, requestAnimationFrame: raf,
-    cancelAnimationFrame: cancelRaf, IS_REACT_ACT_ENVIRONMENT: true,
-  });
-
-  const reactProps = (el: MiniEl) => {
-    const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-    return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
-  };
+  const { doc, window: win, container, restore } = installFakeDom();
+  win.getSelection = () => ({ toString: () => "" });
+  const reactProps = (el: FakeElement) => getReactProps(el) ?? {};
   const flush = async (n = 6) => {
     for (let i = 0; i < n; i++) await Promise.resolve();
-  };
-  const restore = () => {
-    for (const k of keys) {
-      if (saved.has(k)) g[k] = saved.get(k);
-      else delete g[k];
-    }
   };
   return { doc, container, reactProps, flush, restore };
 }
@@ -668,99 +508,7 @@ test("NotificationCenterPanel card body click & keyboard open primary navigate t
 });
 
 test("V18-33: NotificationCenterPanel renders managed account label from harnessAccounts.list instead of raw UUID", async () => {
-  class MiniNode {
-    parentNode: MiniNode | null = null;
-    childNodes: MiniNode[] = [];
-    constructor(public nodeType: number, public nodeName: string, public ownerDocument: MiniDoc | null) {}
-    get firstChild() { return this.childNodes[0] ?? null; }
-    get nextSibling(): MiniNode | null { return this.parentNode ? (this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null) : null; }
-    get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
-    set textContent(v: string) {
-      for (const c of this.childNodes) c.parentNode = null;
-      this.childNodes = [];
-      if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
-    }
-    appendChild<T extends MiniNode>(child: T): T {
-      child.parentNode?.removeChild(child);
-      child.parentNode = this;
-      this.childNodes.push(child);
-      return child;
-    }
-    insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-      if (!ref) return this.appendChild(child);
-      child.parentNode?.removeChild(child);
-      const idx = this.childNodes.indexOf(ref);
-      child.parentNode = this;
-      if (idx >= 0) this.childNodes.splice(idx, 0, child);
-      else this.childNodes.push(child);
-      return child;
-    }
-    removeChild<T extends MiniNode>(child: T): T {
-      const idx = this.childNodes.indexOf(child);
-      if (idx >= 0) this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-      return child;
-    }
-  }
-  class MiniText extends MiniNode {
-    constructor(public nodeValue: string, doc: MiniDoc) { super(3, "#text", doc); }
-    override get textContent() { return this.nodeValue; }
-  }
-  class MiniEl extends MiniNode {
-    tagName: string;
-    namespaceURI = "http://www.w3.org/1999/xhtml";
-    attrs = new Map<string, string>();
-    dataset: Record<string, string> = {};
-    style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
-    disabled = false;
-    constructor(tag: string, doc: MiniDoc) { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
-    get className() { return this.attrs.get("class") ?? ""; }
-    set className(v: string) { this.attrs.set("class", v); }
-    setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-    removeAttribute(k: string) { this.attrs.delete(k); }
-    addEventListener() {}
-    removeEventListener() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  }
-  class MiniDoc extends MiniNode {
-    defaultView: unknown = null;
-    documentElement = new MiniEl("html", this);
-    body = new MiniEl("body", this);
-    constructor() { super(9, "#document", null); this.documentElement.appendChild(this.body); this.appendChild(this.documentElement); }
-    createElement(tag: string) { return new MiniEl(tag, this); }
-    createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-    createTextNode(text: string) { return new MiniText(text, this); }
-    addEventListener() {}
-    removeEventListener() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
-  }
-
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of keys) if (k in g) saved.set(k, g[k]);
-  class MiniIFrame extends MiniEl {}
-  const doc = new MiniDoc();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-  const win = {
-    document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl,
-    requestAnimationFrame: raf, cancelAnimationFrame: cancelRaf, addEventListener: () => {}, removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  Object.assign(g, {
-    window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniEl, requestAnimationFrame: raf, cancelAnimationFrame: cancelRaf, IS_REACT_ACT_ENVIRONMENT: true,
-  });
+  const { container, restore } = setupMiniDom();
 
   const managedUuid = "8f11b40e-90b5-4a7d-9b81-2f4c1a03f9b2";
   const deletedUuid = "11111111-2222-4333-8444-555555555555";
@@ -806,7 +554,7 @@ test("V18-33: NotificationCenterPanel renders managed account label from harness
     assert.doesNotMatch(text, new RegExp(deletedUuid, "i"));
   } finally {
     await act(async () => { root.unmount(); });
-    for (const k of keys) { if (saved.has(k)) g[k] = saved.get(k); else delete g[k]; }
+    restore();
   }
 });
 

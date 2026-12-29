@@ -96,30 +96,10 @@ function installShellDom(document: any, slotPageIds: readonly string[]) {
   const origCreate = document.createElement.bind(document);
   const patchEl = (el: FakeElement) => {
     const anyEl = el as unknown as Record<string, unknown>;
-    if (typeof anyEl.dataset !== "object") anyEl.dataset = {};
-    if (typeof anyEl.focus !== "function") anyEl.focus = () => undefined;
-    if (typeof anyEl.closest !== "function") anyEl.closest = () => null;
-    if (typeof anyEl.clientWidth !== "number") anyEl.clientWidth = 1280;
-    if (typeof anyEl.clientHeight !== "number") anyEl.clientHeight = 800;
     if (typeof anyEl.append !== "function") {
       anyEl.append = (...nodes: FakeElement[]) => {
         for (const n of nodes) el.appendChild(n);
       };
-    }
-    if (typeof anyEl.remove !== "function") {
-      anyEl.remove = () => {
-        if (el.parentNode) el.parentNode.removeChild(el);
-      };
-    }
-    if (typeof anyEl.getBoundingClientRect !== "function") {
-      anyEl.getBoundingClientRect = () => ({
-        left: 700,
-        top: 12,
-        right: 920,
-        bottom: 40,
-        width: 220,
-        height: 28,
-      });
     }
     return el;
   };

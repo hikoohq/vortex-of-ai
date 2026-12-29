@@ -8,6 +8,7 @@ import {
   type HarnessMessage,
   type HarnessMessagePart,
 } from "@hikoo-core/ai-law-contracts";
+import { FakeElement, FakeNode, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import {
   applyTurnEventToLiveTurn,
@@ -442,167 +443,27 @@ describe("Wave A part-level & liveTurn tool folding", () => {
   });
 });
 
-class MiniNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: MiniDoc | null;
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-  }
-  get firstChild() { return this.childNodes[0] ?? null; }
-  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
-  get nextSibling(): MiniNode | null {
-    if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-  }
-  appendChild<T extends MiniNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx >= 0) this.childNodes.splice(idx, 0, child);
-    else this.childNodes.push(child);
-    return child;
-  }
-  removeChild<T extends MiniNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class MiniText extends MiniNode {
-  nodeValue: string;
-  constructor(text: string, doc: MiniDoc) {
-    super(3, "#text", doc);
-    this.nodeValue = text;
-  }
-}
-
-class MiniEl extends MiniNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attrs = new Map<string, string>();
-  style: Record<string, string> = {};
-  constructor(tag: string, doc: MiniDoc) {
-    super(1, tag.toUpperCase(), doc);
-    this.tagName = tag.toUpperCase();
-  }
-  get className() { return this.attrs.get("class") ?? ""; }
-  set className(v: string) { this.attrs.set("class", v); }
-  setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-  removeAttribute(k: string) { this.attrs.delete(k); }
-  addEventListener() {}
-  removeEventListener() {}
-  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
-    const out: MiniEl[] = [];
-    const walk = (n: MiniNode) => {
-      if (n instanceof MiniEl && pred(n)) out.push(n);
-      for (const c of n.childNodes) walk(c);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class MiniDoc extends MiniNode {
-  defaultView: unknown = null;
-  body: MiniEl;
-  documentElement: MiniEl;
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new MiniEl("html", this);
-    this.body = new MiniEl("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createElement(tag: string) { return new MiniEl(tag, this); }
-  createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-  createTextNode(text: string) { return new MiniText(text, this); }
-  addEventListener() {}
-  removeEventListener() {}
-}
+type MiniNode = FakeNode;
+const MiniText = {
+  [Symbol.hasInstance]: (v: unknown) => v instanceof FakeNode && v.nodeType === 3,
+} as unknown as abstract new (...args: never[]) => FakeNode & { readonly __miniText: true };
 
 async function withMiniDom(
   fn: (ctx: {
-    container: MiniEl;
+    container: FakeElement;
     root: ReturnType<typeof createRoot>;
-    reactProps: (el: MiniEl) => Record<string, unknown>;
+    reactProps: (el: FakeElement) => Record<string, unknown>;
   }) => Promise<void>,
 ): Promise<void> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window",
-    "document",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "HTMLIFrameElement",
-    "SVGElement",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-    "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of keys) if (k in g) saved.set(k, g[k]);
-
-  class MiniIFrame extends MiniEl {}
-  const doc = new MiniDoc();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-  const win = {
-    document: doc,
-    Node: MiniNode,
-    Element: MiniEl,
-    HTMLElement: MiniEl,
-    HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniEl,
-    requestAnimationFrame: raf,
-    cancelAnimationFrame: cancelRaf,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  g.window = win;
-  g.document = doc;
-  g.Node = MiniNode;
-  g.Element = MiniEl;
-  g.HTMLElement = MiniEl;
-  g.HTMLIFrameElement = MiniIFrame;
-  g.SVGElement = MiniEl;
-  g.requestAnimationFrame = raf;
-  g.cancelAnimationFrame = cancelRaf;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-
-  const reactProps = (el: MiniEl) => {
-    const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-    return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
-  };
-  const root = createRoot(container as unknown as Element);
-  try {
-    await fn({ container, root, reactProps });
-  } finally {
-    await act(async () => { root.unmount(); });
-    for (const k of keys) {
-      if (saved.has(k)) g[k] = saved.get(k);
-      else delete g[k];
+  await withFakeDom(async ({ container }) => {
+    const reactProps = (el: FakeElement) => getReactProps(el) ?? {};
+    const root = createRoot(container as unknown as Element);
+    try {
+      await fn({ container, root, reactProps });
+    } finally {
+      await act(async () => { root.unmount(); });
     }
-  }
+  });
 }
 
 describe("Wave C2 Module 7 desktop approval-stall notice lifecycle and recovery card", () => {

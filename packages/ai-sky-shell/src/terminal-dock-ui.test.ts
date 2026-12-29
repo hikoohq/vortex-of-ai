@@ -14,6 +14,12 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  FakeElement,
+  getReactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 
 interface LoadedDockModule {
   TerminalDock: ComponentType<{
@@ -115,219 +121,11 @@ function loadDockModule(): Promise<LoadedDockModule> {
   return loadedPromise;
 }
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(val: string) { this._text = String(val ?? ""); }
-  get textContent(): string {
-    return this.nodeType === 3 || this.nodeType === 8
-      ? this._text
-      : this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-  remove(): void {
-    this.parentNode?.removeChild(this);
-  }
-}
-
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attrs = new Map<string, string>();
-  style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
-  dataset: Record<string, string> = {};
-  disabled = false;
-  title = "";
-
-  constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    if (namespaceURI) this.namespaceURI = namespaceURI;
-  }
-
-  get id(): string { return this.attrs.get("id") ?? ""; }
-  set id(val: string) { this.attrs.set("id", String(val ?? "")); }
-  get className(): string { return this.attrs.get("class") ?? ""; }
-  set className(val: string) { this.attrs.set("class", String(val ?? "")); }
-  get classList() {
-    const tokens = () => this.className.split(/\s+/).filter(Boolean);
-    return {
-      contains: (cls: string) => tokens().includes(cls),
-      add: (...cls: string[]) => {
-        const set = new Set(tokens());
-        for (const c of cls) set.add(c);
-        this.className = [...set].join(" ");
-      },
-      remove: (...cls: string[]) => {
-        const drop = new Set(cls);
-        this.className = tokens().filter((t) => !drop.has(t)).join(" ");
-      },
-      toggle: (cls: string, force?: boolean) => {
-        const has = tokens().includes(cls);
-        const want = force ?? !has;
-        if (want && !has) this.className = [...tokens(), cls].join(" ");
-        else if (!want && has) this.className = tokens().filter((t) => t !== cls).join(" ");
-        return want;
-      },
-    };
-  }
-  setAttribute(name: string, value: string): void {
-    this.attrs.set(name, String(value));
-    if (name === "disabled") this.disabled = true;
-  }
-  removeAttribute(name: string): void {
-    this.attrs.delete(name);
-    if (name === "disabled") this.disabled = false;
-  }
-  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-
-  findAll(predicate: (el: FakeElement) => boolean, out: FakeElement[] = []): FakeElement[] {
-    for (const child of this.childNodes) {
-      if (child instanceof FakeElement) {
-        if (predicate(child)) out.push(child);
-        child.findAll(predicate, out);
-      }
-    }
-    return out;
-  }
-}
-
-class FakeIFrameElement extends FakeElement {
-  constructor(ownerDocument: FakeDocument) {
-    super("iframe", ownerDocument);
-  }
-}
-
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  defaultView: unknown;
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-
-  createElement(tag: string): FakeElement {
-    return tag.toLowerCase() === "iframe" ? new FakeIFrameElement(this) : new FakeElement(tag, this);
-  }
-  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
-  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
-  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
-  getElementById(id: string): FakeElement | null {
-    return this.body.findAll((el) => el.id === id)[0] ?? null;
-  }
-  querySelector(): FakeElement | null { return null; }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-}
-
 async function withFakeDom<T>(fn: (ctx: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) {
-    if (key in g) saved.set(key, g[key]);
-  }
-  const document = new FakeDocument();
-  const fakeWindow = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    localStorage: { getItem: () => null, setItem: () => {} },
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }),
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-  };
-  document.defaultView = fakeWindow;
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
-  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+  return withSharedFakeDom(async ({ document, window, container }) => {
+    window.matchMedia = () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} });
     return await fn({ document, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
-}
-
-function getReactProps(el: FakeElement): Record<string, unknown> | undefined {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : undefined;
+  });
 }
 
 async function flushMicrotasks(rounds = 8): Promise<void> {

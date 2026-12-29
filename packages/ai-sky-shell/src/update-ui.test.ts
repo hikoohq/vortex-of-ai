@@ -14,7 +14,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
-import { FakeElement, flushMicrotasks, withFakeDom } from "./test/feedback-ui-fixture.js";
+import { FakeElement, flushMicrotasks, getReactProps, withFakeDom } from "./test/feedback-ui-fixture.js";
 
 interface LoadedUpdateUiModule {
   BookShellApp: ComponentType<{ views: ShellViewsBridge | null }>;
@@ -85,12 +85,9 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
 }
 
 function clickReactElement(el: FakeElement): void {
-  const reactPropsKey = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-  const props = reactPropsKey
-    ? (el as unknown as Record<string, { onClick?: (ev?: unknown) => void }>)[reactPropsKey]
-    : undefined;
-  assert.ok(props?.onClick, `Expected React onClick handler on ${el.tagName} (${el.className})`);
-  props.onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
+  const onClick = getReactProps(el)?.onClick as ((ev?: unknown) => void) | undefined;
+  assert.ok(onClick, `Expected React onClick handler on ${el.tagName} (${el.className})`);
+  onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
 }
 
 function installShellDomWithUpdateControls(
@@ -100,7 +97,6 @@ function installShellDomWithUpdateControls(
   assert.ok(document);
   const g = globalThis as Record<string, unknown>;
   const prevCss = g.CSS;
-  const prevMutationObserver = g.MutationObserver;
   const storage = new Map<string, string>();
   const win = g.window as Record<string, unknown>;
   const prevLocalStorage = win.localStorage;
@@ -110,38 +106,15 @@ function installShellDomWithUpdateControls(
     removeItem: (k: string) => { storage.delete(k); },
   };
   g.CSS = { escape: (val: string) => val, supports: () => false };
-  g.MutationObserver = class FakeMutationObserver {
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  };
 
-  const listenersByEl = new WeakMap<FakeElement, Map<string, Array<() => void>>>();
   const patchEl = (el: FakeElement) => {
     const anyEl = el as unknown as Record<string, unknown>;
     if (typeof anyEl.append !== "function") {
       anyEl.append = (...nodes: FakeElement[]) => { for (const n of nodes) el.appendChild(n); };
     }
-    if (typeof anyEl.remove !== "function") {
-      anyEl.remove = () => { if (el.parentNode) el.parentNode.removeChild(el); };
-    }
-    el.addEventListener = ((type: string, fn: () => void) => {
-      let map = listenersByEl.get(el);
-      if (!map) { map = new Map(); listenersByEl.set(el, map); }
-      const list = map.get(type) ?? [];
-      list.push(fn);
-      map.set(type, list);
-    }) as typeof el.addEventListener;
-    el.removeEventListener = ((type: string, fn: () => void) => {
-      const list = listenersByEl.get(el)?.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    }) as typeof el.removeEventListener;
   };
   const triggerDomClick = (el: FakeElement) => {
-    const list = [...(listenersByEl.get(el)?.get("click") ?? [])];
-    for (const fn of list) fn();
+    el.dispatchEvent({ type: "click" });
   };
 
   const origCreate = document.createElement.bind(document);
@@ -266,7 +239,6 @@ function installShellDomWithUpdateControls(
     triggerDomClick,
     cleanup: () => {
       g.CSS = prevCss;
-      g.MutationObserver = prevMutationObserver;
       win.localStorage = prevLocalStorage;
     },
   };
