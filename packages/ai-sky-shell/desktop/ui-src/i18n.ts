@@ -918,14 +918,6 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "新版本健康自检观察中（异常将自动回退）",
     en: "Observing startup health (auto-rollback if unhealthy)",
   },
-  "sky.hotUpdate.phaseIncompatibleMin": {
-    "zh-CN": "需要 Hikoo 桌面端 v{min} 及以上版本，请先通过上方应用更新升级整包。",
-    en: "Requires Hikoo v{min} or newer. Upgrade the desktop app above first.",
-  },
-  "sky.hotUpdate.phaseIncompatibleGeneric": {
-    "zh-CN": "当前桌面端底座版本不兼容该插件热更新，请先升级整包。",
-    en: "Incompatible with the current desktop base version. Upgrade the desktop app first.",
-  },
   "sky.hotUpdate.phaseQuarantined": {
     "zh-CN": "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。",
     en: "Quarantined after a failed startup check. Waiting for a fixed release.",

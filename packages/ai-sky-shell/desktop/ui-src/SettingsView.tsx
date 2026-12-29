@@ -1934,25 +1934,13 @@ function SystemUpdatesSettingsTab({
                                 ? tr("sky.hotUpdate.phaseApplying", "正在免重启切换版本…")
                                 : item.phase === "observing"
                                   ? tr("sky.hotUpdate.phaseObserving", "新版本健康自检观察中（异常将自动回退）")
-                                  : item.phase === "incompatible-base"
-                                    ? item.minAppVersion
-                                      ? tr(
-                                          "sky.hotUpdate.phaseIncompatibleMin",
-                                          "需要 Hikoo 桌面端 v{min} 及以上版本，请先通过上方应用更新升级整包。",
-                                          { min: item.minAppVersion.replace(/^v/i, "") },
-                                        )
-                                      : tr(
-                                          "sky.hotUpdate.phaseIncompatibleGeneric",
-                                          "当前桌面端底座版本不兼容该插件热更新，请先升级整包。",
-                                        )
-                                    : item.phase === "quarantined"
-                                      ? tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。")
-                                      : tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
+                                  : item.phase === "quarantined"
+                                    ? tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。")
+                                    : tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
                     const itemClass = [
                       "sky-hot-update-item",
                       item.phase === "ready" ? "is-ready" : "",
                       item.phase === "queued-apply" || item.phase === "applying" ? "is-queued" : "",
-                      item.phase === "incompatible-base" ? "is-incompatible" : "",
                       item.phase === "quarantined" ? "is-quarantined" : "",
                     ]
                       .filter(Boolean)

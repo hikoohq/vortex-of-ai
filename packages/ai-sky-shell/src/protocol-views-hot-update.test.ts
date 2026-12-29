@@ -126,14 +126,14 @@ describe("StaticProtocolRegistry hot-update remount, caching, and pruning", () =
 });
 
 describe("plugin hot-update UI helper derivations and bilingual copy", () => {
-  it("prioritizes applying > queued-apply > ready and ignores incompatible-base for top pill", async () => {
+  it("prioritizes applying > queued-apply > ready and preserves prerelease SemVer tags in summaries", async () => {
     const mod = await loadHelpers();
     const base = {
       channel: "stable",
       status: "ready",
       revision: 3,
       items: [
-        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.2.0", target: "any", phase: "incompatible-base", minAppVersion: "0.2.0" },
+        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.1", target: "any", phase: "observing" },
       ],
       recentRollbacks: [],
     };
@@ -143,27 +143,28 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
       ...base,
       items: [
         ...base.items,
-        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.13", target: "any", phase: "ready" },
+        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2", target: "any", phase: "ready" },
       ],
     };
     const readyChrome = mod.derivePluginHotUpdateChrome(readyState);
     assert.equal(readyChrome?.phase, "ready");
     assert.equal(readyChrome?.count, 1);
+    assert.match(readyChrome?.summary ?? "", /v0\.1\.12-rc\.2/);
 
     const queuedState = {
       ...readyState,
       items: [
         ...readyState.items,
-        { pluginId: "hikoo.as-ai-has-written", targetVersion: "0.1.13", target: "any", phase: "queued-apply", blockedReasons: ["active-turn", "dirty-view"] },
+        { pluginId: "hikoo.as-ai-has-written", targetVersion: "0.1.12-beta.1", target: "any", phase: "queued-apply", blockedReasons: ["active-turn", "dirty-view"] },
       ],
     };
-    assert.equal(mod.derivePluginHotUpdateChrome(queuedState)?.phase, "queued");
+    assert.equal(deriveChromePhase(mod, queuedState), "queued");
     assert.equal(
       mod.pluginHotUpdateSignature([
-        { pluginId: "hikoo.hand-of-ai", targetVersion: "0.1.2" },
-        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.3" },
+        { pluginId: "hikoo.hand-of-ai", targetVersion: "0.1.12-rc.1" },
+        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2" },
       ]),
-      "hikoo.gate-of-ai@0.1.3,hikoo.hand-of-ai@0.1.2",
+      "hikoo.gate-of-ai@0.1.12-rc.2,hikoo.hand-of-ai@0.1.12-rc.1",
     );
   });
 
@@ -176,12 +177,12 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
         id: "rb-1",
         pluginId: "hikoo.gate-of-ai",
         pluginTitle: "网关",
-        failedVersion: "0.1.13",
-        rollbackVersion: "0.1.12",
+        failedVersion: "0.1.12-rc.2",
+        rollbackVersion: "0.1.11",
         reason: "watchdog-exit",
         at: "2026-12-29T12:00:00.000Z",
       });
-      assert.equal(zhWatchdog, "「网关」新版本启动自检未通过，已自动回退至上一稳定版本（v0.1.12），当前工作不受影响。");
+      assert.equal(zhWatchdog, "「网关」新版本启动自检未通过，已自动回退至上一稳定版本（v0.1.11），当前工作不受影响。");
       assert.match(mod.formatHotUpdateBlockReasons(["active-turn", "dirty-view"]), /有进行中的对话回合.*页面存在未保存草稿/);
 
       i18n.set("en");
@@ -189,15 +190,19 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
         id: "rb-1",
         pluginId: "hikoo.gate-of-ai",
         pluginTitle: "Gateway",
-        failedVersion: "0.1.13",
-        rollbackVersion: "0.1.12",
+        failedVersion: "0.1.12-rc.2",
+        rollbackVersion: "0.1.11",
         reason: "watchdog-exit",
         at: "2026-12-29T12:00:00.000Z",
       });
-      assert.equal(enWatchdog, '"Gateway" failed its startup health check and was automatically rolled back to v0.1.12.');
+      assert.equal(enWatchdog, '"Gateway" failed its startup health check and was automatically rolled back to v0.1.11.');
       assert.match(mod.formatHotUpdateBlockReasons(["gateway-busy"]), /active gateway request or lease/);
     } finally {
       i18n.set(prev);
     }
   });
 });
+
+function deriveChromePhase(mod: HotUpdateHelpersModule, state: unknown): string | undefined {
+  return mod.derivePluginHotUpdateChrome(state)?.phase;
+}

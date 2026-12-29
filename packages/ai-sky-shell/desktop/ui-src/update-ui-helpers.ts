@@ -22,7 +22,6 @@ export type PluginHotUpdateItemPhase =
   | "queued-apply"
   | "applying"
   | "observing"
-  | "incompatible-base"
   | "quarantined"
   | "error";
 
@@ -35,8 +34,6 @@ export interface PluginHotUpdateItemStatus {
   phase: PluginHotUpdateItemPhase;
   userRequestedApply?: boolean;
   blockedReasons?: PluginHotUpdateBlockReason[];
-  minAppVersion?: string;
-  maxAppVersion?: string;
   observingDeadlineMs?: number;
   errorCode?: string;
 }

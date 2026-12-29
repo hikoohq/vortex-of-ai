@@ -1775,7 +1775,6 @@ body {
   border-color: var(--sp-tone-working-border);
   background: color-mix(in srgb, var(--sp-tone-working) 8%, var(--sp-paper-raised));
 }
-.sky-hot-update-item.is-incompatible,
 .sky-hot-update-item.is-quarantined {
   border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
   background: color-mix(in srgb, var(--sp-tone-waiting) 8%, var(--sp-paper-raised));
