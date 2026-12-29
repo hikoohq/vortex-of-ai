@@ -8,12 +8,23 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { findIsolatedBrowserPids, matchesIsolatedBrowserCommand, startIsolated } from "./launch-isolated.mjs";
+import { findIsolatedBrowserPids, isolatedSmokeUpdateEnv, matchesIsolatedBrowserCommand, startIsolated } from "./launch-isolated.mjs";
 
 const cli = fileURLToPath(new URL("./launch-isolated.mjs", import.meta.url));
 const command = (action, dir, ...args) => JSON.parse(execFileSync(process.execPath, [cli, action, "--dir", dir, ...args], { encoding: "utf8" }));
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
 const assertExited = pid => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+
+test("only an explicit smoke opt-in forwards the plugin update source and thin-shell settings", () => {
+  const allowed = {
+    HIKOO_ENABLE_SMOKE_UPDATES: "1", HIKOO_MARKET_ORIGIN: "http://127.0.0.1:2345",
+    HIKOO_RELEASE_PUBLIC_KEY_PEM: "test\nkey", HIKOO_PLUGIN_HOT_UPDATE_POLL_MS: "300",
+    HIKOO_THIN_SHELL_PORT: "2346", HIKOO_ENABLE_THIN_SHELL: "1",
+  };
+  assert.deepEqual(isolatedSmokeUpdateEnv({ ...allowed, HIKOO_ENABLE_SMOKE_UPDATES: undefined }), {});
+  assert.deepEqual(isolatedSmokeUpdateEnv({ ...allowed, HIKOO_ENABLE_SMOKE_UPDATES: "0" }), {});
+  assert.deepEqual(isolatedSmokeUpdateEnv({ ...allowed, HIKOO_HOME: "/somewhere", HIKOO_UNRELATED: "ignored" }), allowed);
+});
 
 test("isolates the desktop and bundled plugins, reports console failures, and stops the whole process group", {
   skip: process.platform === "win32",

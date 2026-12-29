@@ -135,13 +135,50 @@ const VALID_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export function isValidPluginId(value: unknown): value is string {
-  return typeof value === "string" && PLUGIN_ID_PATTERN.test(value);
+  return typeof value === "string" && PLUGIN_ID_PATTERN.exec(value)?.[0] === value;
 }
 
 const OFFICIAL_PLUGIN_ID_PATTERN = /^(hikoo|vortex)(\.|$)/;
 
 export function isOfficialPluginId(value: unknown): value is string {
   return isValidPluginId(value) && OFFICIAL_PLUGIN_ID_PATTERN.test(value);
+}
+
+export function isHotUpdatableOfficialPluginId(id: unknown): id is string {
+  return isOfficialPluginId(id) && id !== "vortex.core" && id !== "vortex.chase";
+}
+
+const numericId = "0|[1-9][0-9]*";
+const preId = "(?:" + numericId + "|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)";
+const strictSemver = new RegExp(
+  "^(" + numericId + ")\\.(" + numericId + ")\\.(" + numericId + ")" +
+  "(?:-(" + preId + "(?:\\." + preId + ")*))?(?:\\+[0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*)?(?![\\s\\S])",
+);
+const asciiCompare = (a: string, b: string) => a === b ? 0 : a < b ? -1 : 1;
+const compareNumericId = (a: string, b: string) => Math.sign(a.length - b.length) || asciiCompare(a, b);
+
+export function isValidStrictSemver(raw: string): boolean {
+  return typeof raw === "string" && strictSemver.test(raw);
+}
+
+export function compareStrictSemver(a: string, b: string): number {
+  const left = strictSemver.exec(a);
+  const right = strictSemver.exec(b);
+  if (!left || !right) throw invalidArgument("Expected strict Semantic Versions.");
+  const core = compareNumericId(left[1], right[1]) || compareNumericId(left[2], right[2]) ||
+    compareNumericId(left[3], right[3]);
+  if (core || left[4] === right[4]) return core;
+  if (!left[4] || !right[4]) return left[4] ? -1 : 1;
+  const first = left[4].split(".");
+  const second = right[4].split(".");
+  for (let i = 0; i < Math.min(first.length, second.length); i++) {
+    const x = first[i], y = second[i];
+    const xNumeric = /^[0-9]+$/.test(x), yNumeric = /^[0-9]+$/.test(y);
+    const difference = xNumeric && yNumeric ? compareNumericId(x, y)
+      : xNumeric !== yNumeric ? (xNumeric ? -1 : 1) : asciiCompare(x, y);
+    if (difference) return difference;
+  }
+  return Math.sign(first.length - second.length);
 }
 
 export function validatePluginManifest(input: unknown): PluginManifest {

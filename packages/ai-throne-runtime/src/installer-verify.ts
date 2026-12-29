@@ -1,11 +1,11 @@
-import { createHash, createPublicKey, verify } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { createHash, createPublicKey } from "node:crypto";
+import { lstat, readFile, readdir, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { Transform, Writable, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import semver from "semver";
-import { invalidArgument, isValidPluginId, releaseStatement, type ReleaseStatement } from "@hikoo-core/ai-law-contracts";
-import { readJsonFile } from "@hikoo-core/ai-tide-core";
+import { failedPrecondition, invalidArgument, isValidPluginId, releaseStatement, type ReleaseStatement } from "@hikoo-core/ai-law-contracts";
+import { readJsonFile, runProcess, verifyEd25519Statement } from "@hikoo-core/ai-tide-core";
 import { publicHttpsUrl } from "@hikoo-core/ai-scroll-spec";
 
 export interface ReleaseSignature extends ReleaseStatement { signature: string }
@@ -101,10 +101,39 @@ export function parseReleaseSignature(raw: unknown): ReleaseSignature | undefine
 }
 
 export function verifySignatureBytes(signed: ReleaseSignature, pem: string): boolean {
-  try {
-    return verify(null, Buffer.from(releaseStatement(signed)), publicPem(pem), Buffer.from(signed.signature, "base64"));
-  } catch {
-    return false;
+  return verifyEd25519Statement(releaseStatement(signed), signed.signature, pem);
+}
+
+async function nativeExecutables(root: string, prefix = ""): Promise<string[]> {
+  const dir = join(root, prefix);
+  const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const helpers: string[] = [];
+  for (const entry of entries) {
+    const name = join(prefix, entry.name);
+    if (entry.isDirectory()) helpers.push(...await nativeExecutables(root, name));
+    if (entry.isFile() && !/\.[cm]?js$/i.test(entry.name)) {
+      const stat = await lstat(join(root, name));
+      if (stat.isFile() && ((stat.mode & 0o111) !== 0 || /\.exe$/i.test(name))) helpers.push(name);
+    }
+  }
+  return helpers;
+}
+
+export async function requireHotUpdateNativeHelpers(candidate: string, target: string, active?: string, packagedMac = false) {
+  const current = active ? await nativeExecutables(join(active, "dist")) : [];
+  const next = await nativeExecutables(join(candidate, "dist"));
+  const fail = () => failedPrecondition("The hot-update archive has missing or invalid native helpers.",
+    { code: "PLUGIN_HOT_UPDATE_NATIVE_HELPER" });
+  if ((target === "any" && (current.length || next.length)) || current.some(name => !next.includes(name))) throw fail();
+  if (packagedMac) {
+    for (const name of next) {
+      const signed = await runProcess("/usr/bin/codesign", ["--verify", "--strict", join(candidate, "dist", name)],
+        { timeoutMs: 10_000 }).catch(() => undefined);
+      if (signed?.code !== 0) throw fail();
+    }
   }
 }
 

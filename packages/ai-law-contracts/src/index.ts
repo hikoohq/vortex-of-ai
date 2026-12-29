@@ -4,6 +4,7 @@ export * from "./ids.js";
 export * from "./rpc.js";
 export * from "./secrets.js";
 export * from "./plugin.js";
+export * from "./plugin-hot-update.js";
 export * from "./harness.js";
 export * from "./install-source.js";
 export * from "./usage.js";

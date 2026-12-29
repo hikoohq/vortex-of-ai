@@ -16,7 +16,13 @@ import {
   unavailable,
   type CapabilityDeclaration,
   type PluginManifest,
+  type OfficialPluginHotUpdateEntry,
+  type OfficialPluginHotUpdateManifest,
+  type PluginHotUpdateBlockReason,
+  type PluginHotUpdateChannel,
   type PluginStatus,
+  type PluginUiHealthReport,
+  type ThinShellServerInfo,
   type RpcCallContext,
   type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
@@ -27,7 +33,9 @@ import { checkId, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { servicePaths, type ServicePaths } from "./local-security.js";
 import { openDaemonStderrLog } from "./plugin-logger.js";
 import { hostCallTimeoutMs, sessionOpenRpcTimeoutMs } from "./turn-rpc.js";
-import type { InstalledRelease, PluginInventory, PluginVerifyParams, PluginVerifyResult, ReleaseSignature } from "./installer.js";
+import type { InstalledRelease, PluginCommitRequest, PluginDiscardRequest, PluginHotUpdateDaemonState, PluginInventory,
+  PluginSwitchRequest, PluginSwitchResult, PluginVerifyParams, PluginVerifyResult, PluginWithdrawnRollbackRequest,
+  ReleaseSignature } from "./installer.js";
 
 export type ClientRole = "shell" | "cli" | "control" | "member";
 
@@ -630,7 +638,7 @@ export class ThroneClient {
     return this.request<PluginManifest | undefined>("plugins.manifest", { id });
   }
   getPluginDescriptor(id: string) {
-    return this.request<{ manifest: PluginManifest; baseDir: string } | undefined>("plugins.describe", {
+    return this.request<{ manifest: PluginManifest; baseDir: string; releaseSha256?: string } | undefined>("plugins.describe", {
       id,
     });
   }
@@ -638,6 +646,31 @@ export class ThroneClient {
     return this.request<string | undefined>("plugins.directory", { id });
   }
   getPluginInventory(locale?: string) { return this.request<PluginInventory>("plugins.inventory", locale === undefined ? undefined : { locale }); }
+  syncPluginHotUpdateManifest(params: { channel: PluginHotUpdateChannel; manifest: OfficialPluginHotUpdateManifest }) {
+    return this.request<{ revision: number; payloadSha256: string }>("plugins.hotUpdate.syncManifest", params);
+  }
+  stagePluginHotUpdate(params: { entry: OfficialPluginHotUpdateEntry; source: string }) {
+    return this.request<InstalledRelease>("plugins.hotUpdate.stage", params);
+  }
+  discardStagedPluginHotUpdate(params: PluginDiscardRequest) {
+    return this.request<boolean>("plugins.hotUpdate.discardStaged", params);
+  }
+  checkPluginSwitchAdmission(params: PluginSwitchRequest) {
+    return this.request<{ idle: boolean; reasons: PluginHotUpdateBlockReason[] }>("plugins.hotUpdate.checkAdmission", params);
+  }
+  commitPluginHotUpdate(params: PluginCommitRequest) {
+    return this.request<PluginSwitchResult>("plugins.hotUpdate.commit", params);
+  }
+  applyWithdrawnPluginRollback(params: PluginWithdrawnRollbackRequest) {
+    return this.request<PluginSwitchResult>("plugins.hotUpdate.applyWithdrawnRollback", params);
+  }
+  reportPluginUiHealth(params: PluginUiHealthReport) {
+    return this.request<boolean>("plugins.reportUiHealth", { ...params });
+  }
+  getPluginHotUpdateDaemonState() {
+    return this.request<PluginHotUpdateDaemonState>("plugins.hotUpdate.state");
+  }
+  getThinShellInfo() { return this.request<ThinShellServerInfo>("thinShell.info"); }
   verifyPluginRelease(params: PluginVerifyParams) { return this.request<PluginVerifyResult>("plugins.verify", params); }
   installPlugin(params: { source: string; signature: ReleaseSignature; allowAdapter?: boolean }) { return this.request<InstalledRelease>("plugins.install", params); }
   setPluginEnabled(params: { id: string; enabled: boolean }) { return this.request<{ id: string; enabled: boolean }>("plugins.setEnabled", params); }
