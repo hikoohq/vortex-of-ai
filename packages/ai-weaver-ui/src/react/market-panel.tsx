@@ -30,26 +30,16 @@ const publishMetaByBookmark: Partial<Record<MarketBookmark, { mode: string; retu
   secretary: { mode: "secretary_template", returnPageId: "written-secretary" },
 };
 
-function revisionModeForTargetKind(kind: string): string | undefined {
-  switch (kind) {
-    case "skill": return "skillContribution";
-    case "mcp": return "mcpRevision";
-    case "identity": return "identityRevision";
-    case "group-template": return "group_templateRevision";
-    case "secretary": return "secretary_templateRevision";
-    case "gateway": return "provider_presetRevision";
-    default: return undefined;
-  }
-}
+const revisionModeByTargetKind: Record<string, string> = {
+  skill: "skillContribution", mcp: "mcpRevision", identity: "identityRevision",
+  "group-template": "group_templateRevision", secretary: "secretary_templateRevision", gateway: "provider_presetRevision",
+};
 
 const FOCUS_REFRESH_TTL_MS = 30_000;
 
 function catalogSignature(catalog?: BookmarkCatalog): string {
   if (!catalog) return "";
-  const rows = [...catalog.items]
-    .map(item => `${item.id}@${item.version}@${item.commit_sha}`)
-    .sort();
-  return `${catalog.catalog_revision}|${rows.join(",")}`;
+  return `${catalog.catalog_revision}|${catalog.items.map(i => `${i.id}@${i.version}@${i.commit_sha}`).sort().join(",")}`;
 }
 
 export function MarketPanel(props: Props) {
@@ -115,41 +105,29 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
         lastRefreshAtRef.current = Date.now();
         applyCatalog(next, true);
         if (isManual) {
-          const afterSig = catalogSignature(next);
+          const unchanged = Boolean(beforeSig && beforeSig === catalogSignature(next));
           const count = next.items.length;
-          if (beforeSig && beforeSig === afterSig) {
-            toast.push({
-              tone: "info",
-              title: en ? "Catalog is up to date" : "目录已是最新",
-              text: en ? `${count} resources available, no changes.` : `当前共 ${count} 项资源，暂无变更。`,
-            });
-          } else {
-            toast.push({
-              tone: "ok",
-              title: en ? "Catalog refreshed" : "目录已更新",
-              text: en ? `Synced latest catalog (${count} resources).` : `已同步最新目录（共 ${count} 项）。`,
-            });
-          }
+          toast.push({
+            tone: unchanged ? "info" : "ok",
+            title: unchanged ? (en ? "Catalog is up to date" : "目录已是最新") : (en ? "Catalog refreshed" : "目录已更新"),
+            text: unchanged
+              ? (en ? `${count} resources available, no changes.` : `当前共 ${count} 项资源，暂无变更。`)
+              : (en ? `Synced latest catalog (${count} resources).` : `已同步最新目录（共 ${count} 项）。`),
+          });
         }
       } catch (err) {
         if (!live) return;
         const message = formatVortexError(err);
         if (isManual && !catalogRef.current) {
-          try {
-            const cached = await client.list(false);
-            if (live && cached) applyCatalog(cached, false);
-          } catch {
-            // Keep the primary refresh error visible when no local cache is available.
-          }
+          const cached = await client.list(false).catch(() => undefined);
+          if (live && cached) applyCatalog(cached, false);
         }
         if (!catalogRef.current) setError(err);
         if (isManual) {
           toast.push({
             tone: catalogRef.current ? "warn" : "error",
             title: en ? "Refresh failed" : "目录刷新失败",
-            text: catalogRef.current
-              ? (en ? `${message} Showing cached catalog.` : `${message} 当前仍显示本地缓存。`)
-              : message,
+            text: catalogRef.current ? (en ? `${message} Showing cached catalog.` : `${message} 当前仍显示本地缓存。`) : message,
           });
         }
       } finally {
@@ -185,48 +163,32 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onFocus);
     };
   }, [active, client]);
+  const isPluginBookmark = bookmark === "channel" || bookmark === "harness";
   useUiEvent("shell.plugins.changed", () => {
-    if (bookmark === "channel" || bookmark === "harness") setRefresh(n => n + 1);
+    if (isPluginBookmark) setRefresh(n => n + 1);
   });
   const selectKey = selection && JSON.stringify([selection.id, selection.version, selection.commit]);
   const versions = catalog?.releases?.filter(r => r.id === selection?.id) ?? [];
   const selectedRelease = selection && (versions.find(r => sameMarketPin(marketPin(r), selection))
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
   const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];
-  const openMarketPublish = (actionMode: string, itemId?: string) => {
+  const openMarketPublish = (action: string, itemId?: string) => {
     if (!bridge || !publishMeta) return;
     void bridge.invoke("shell.navigate", {
-      pageId: "market",
-      tab: "publish",
-      action: actionMode,
-      ...(itemId ? { itemId } : {}),
-      returnPageId: publishMeta.returnPageId,
+      pageId: "market", tab: "publish", action, ...(itemId ? { itemId } : {}), returnPageId: publishMeta.returnPageId,
     }).catch(() => undefined);
   };
-  const defaultUninstallLocal = useCallback(async (target: MarketTarget, opts?: { removeBrowsers?: boolean }) => {
-    if (!bridge) return;
-    if (bookmark === "channel" || bookmark === "harness") {
+  const handleUninstallLocal = bridge ? async (target: MarketTarget, opts?: { removeBrowsers?: boolean }) => {
+    if (onUninstallLocal) {
+      await onUninstallLocal(target, opts);
+    } else if (isPluginBookmark) {
       if (target.kind !== "plugin") return;
-      await bridge.invoke("market.plugin.uninstall", {
-        pluginId: target.id,
-        expectedType: bookmark === "channel" ? "channel" : "harness_adapter",
-      });
-      return;
+      await bridge.invoke("market.plugin.uninstall", { pluginId: target.id, expectedType: scope.types[0] });
+    } else {
+      await bridge.invoke("market.uninstall", { type: scope.types[0], localId: target.id, ...(opts?.removeBrowsers ? { removeBrowsers: true } : {}) });
     }
-    await bridge.invoke("market.uninstall", {
-      type: scope.types[0],
-      localId: target.id,
-      ...(opts?.removeBrowsers ? { removeBrowsers: true } : {}),
-    });
-  }, [bookmark, bridge, scope.types]);
-  const handleTogglePluginEnabled = useMemo(() => {
-    if (!client?.setPluginEnabled) return undefined;
-    const toggle = client.setPluginEnabled;
-    return async (pluginId: string, enabled: boolean) => {
-      await toggle(pluginId, enabled);
-      setRefresh(n => n + 1);
-    };
-  }, [client]);
+    setRefresh(n => n + 1);
+  } : undefined;
   const handleDirtyChange = useCallback((nextDirty: boolean) => {
     dirtyRef.current = nextDirty;
     setDirty(nextDirty);
@@ -263,14 +225,10 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       onInstalled={async (result) => { await onInstalled(result); setRefresh(n => n + 1); }}
       onViewLocal={onViewLocal}
       getPluginState={client?.getPluginState}
-      onTogglePluginEnabled={handleTogglePluginEnabled}
-      onUninstallLocal={bridge ? async (target, opts) => {
-        if (onUninstallLocal) await onUninstallLocal(target, opts);
-        else await defaultUninstallLocal(target, opts);
-        setRefresh(n => n + 1);
-      } : undefined}
+      onTogglePluginEnabled={client?.setPluginEnabled ? async (pluginId, enabled) => { await client.setPluginEnabled!(pluginId, enabled); setRefresh(n => n + 1); } : undefined}
+      onUninstallLocal={handleUninstallLocal}
       renderInstalledActions={publishMeta && bridge ? ({ target }) => {
-        const revMode = revisionModeForTargetKind(target.kind);
+        const revMode = revisionModeByTargetKind[target.kind];
         if (!revMode) return null;
         return (
           <Button size="small" variant="quiet" onClick={() => openMarketPublish(revMode, target.id)}>
