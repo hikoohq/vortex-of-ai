@@ -158,6 +158,8 @@ export interface TerminalExitEvent {
 
 export interface TerminalStateEvent {
   terminalId: string;
+  /** Present when a running workbench launch acquires its native thread. */
+  nativeSessionId?: string;
   activity: TerminalActivityState;
   lastOutputAt?: string;
   workbench?: true;

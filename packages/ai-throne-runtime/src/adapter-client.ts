@@ -190,7 +190,7 @@ export async function remoteAdapter(
           lease.release();
         };
         try {
-          const { cleanupToken, ...prepared } = await lease.call<HarnessTuiPrepareResult>("adapter.tui.prepare", { ...options }, chase);
+          const { cleanupToken, canDiscoverNativeSession, ...prepared } = await lease.call<HarnessTuiPrepareResult>("adapter.tui.prepare", { ...options }, chase);
           if (cleanupToken === undefined) {
             finish();
             return prepared;
@@ -203,7 +203,13 @@ export async function remoteAdapter(
             throw unavailable("Adapter exited while preparing the TUI launch.");
           }
           let cleaned: Promise<void> | undefined;
-          return { ...prepared, cleanup: () => cleaned ??= (async () => {
+          const discover = canDiscoverNativeSession === true &&
+            resolvedManifest.capabilities?.some(cap => cap.methods?.includes("adapter.tui.discover"));
+          return { ...prepared, ...(discover && { discoverNativeSession: async () => {
+            if (finished || cleaned) return;
+            const result = await lease.call<{ nativeSessionId?: string }>("adapter.tui.discover", { token: cleanupToken }, chase);
+            return result.nativeSessionId;
+          } }), cleanup: () => cleaned ??= (async () => {
             try {
               if (!finished) await lease.call("adapter.tui.cleanup", { token: cleanupToken }, chase);
             } finally { finish(); }

@@ -310,14 +310,14 @@ export class TerminalService {
     }
   }
 
-  private async prepare(plan: SessionPlan, connection?: HarnessTuiConnection | null) {
+  private async prepare(plan: SessionPlan, connection?: HarnessTuiConnection | null, discoverNativeSession = false) {
     let adapter: HarnessAdapter;
     try { adapter = this.adapterFor(plan.targetId); }
     catch (error) {
       await Promise.resolve().then(() => plan.release?.()).catch(() => {});
       throw error;
     }
-    return prepareTuiLaunch(plan, adapter, connection);
+    return prepareTuiLaunch(plan, adapter, connection, discoverNativeSession);
   }
 
   private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string } &
@@ -346,15 +346,16 @@ export class TerminalService {
     };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
-    const prepared = await this.prepare(plan, live ? connection : null);
+    const prepared = await this.prepare(plan, live ? connection : null, workbench && !live && plan.options.action === "new");
     const nativeSessionId = prepared.launch.meta?.nativeSessionId;
     const pane = { ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }) };
     const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, ...pane, workbench: true as const } : { inline: true }), ...member,
       ...(relayThreadId && { workspaceId, relayThreadId }), ...(secretaryId && { secretaryId }) };
-    let releaseNative: (() => void) | undefined, offInvalidated: (() => void) | undefined, terminalId: string | undefined;
+    let releaseNative: (() => void) | undefined, stopDiscovery: (() => Promise<void>) | undefined;
+    let offInvalidated: (() => void) | undefined, terminalId: string | undefined;
     let released: Promise<void> | undefined;
     const lease: TerminalLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
-      .then(() => offInvalidated?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
+      .then(() => offInvalidated?.()).finally(() => stopDiscovery?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
     const complete = ({ terminalId, exitCode, signal }: TerminalExitEvent) => {
       this.releaseLease(terminalId, lease, () => {
         if (workbench) return this.finishResume(plan);
@@ -376,6 +377,8 @@ export class TerminalService {
       if (!lease.done) this.leases.set(terminalId, lease);
       if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       if (!live && nativeSessionId && (!recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
+      if (!lease.done && prepared.discoverNativeSession && plan.bindNative)
+        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);
       return { session, mode: prepared.mode, nativeSessionId: nativeSessionId ?? null,
         ...(plan.warnings?.length && { warnings: plan.warnings }) };
@@ -387,6 +390,42 @@ export class TerminalService {
       await lease.cleanup().catch(() => {});
       throw error;
     }
+  }
+
+  private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>) {
+    const { pty, chase } = this.services;
+    let timer: ReturnType<typeof setTimeout> | undefined, pending: Promise<void> | undefined;
+    let release: (() => void) | undefined, stopped = false;
+    const stop = () => { stopped = true; clearTimeout(timer); off(); };
+    const probe = async () => {
+      const id = await discover();
+      if (!id || stopped || pty.info(terminalId)?.status !== "running") return;
+      stop();
+      const reserved = chase.reserveTui(plan.targetId, id);
+      try { await plan.bindNative!(id); }
+      catch (error) { reserved(); throw error; }
+      release = reserved;
+      pty.bindNativeSession(terminalId, id);
+    };
+    // Coalesce activity transitions. A quiet terminal with no thread holds no outstanding RPC.
+    const schedule = (retry = false) => {
+      if (stopped || timer || pending) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        pending = probe().catch(error => {
+          defaultLogger("terminal").warn("Could not bind workbench session", { terminalId, message: String(error) });
+        }).finally(() => {
+          pending = undefined;
+          if (!retry && !stopped) schedule(true); // The rollout can be flushed after the output.
+        });
+      }, retry ? 1500 : 300);
+      timer.unref();
+    };
+    const off = pty.onState(event => {
+      if (event.terminalId === terminalId && event.activity !== "exited") schedule();
+    });
+    schedule();
+    return async () => { stop(); await pending; release?.(); };
   }
 
   private async finishResume(plan: SessionPlan) {
@@ -428,7 +467,7 @@ export class TerminalService {
     let cleanup: (() => Promise<void>) | undefined;
     let stop: (() => Promise<void>) | undefined;
     try {
-      const app = resolveTerminalApp(await discoverTerminalApps(), terminalApp);
+      const app = resolveTerminalApp(await this.discoverApps(), terminalApp);
       const plan = retryRecordId ? await this.planner.plan(target, caller, "workbenchResume", lease?.releasePlan)
         : await this.planner.plan(target, workbenchCaller, "workbenchOpen");
       const prepared = await this.prepare(plan);

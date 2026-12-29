@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo, TerminalStateEvent } from "@hikoo-core/ai-law-contracts";
 import { isProcessAlive, runProcess } from "@hikoo-core/ai-tide-core";
+import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
+import { bridgeAdapter, host, setupSessions } from "./session-fixture.js";
 import { isWindowsConPtySupported, PtyManager, resolveTerminalPtyHelper } from "../pty-manager.js";
 import { defaultTerminalShell, defaultTerminalShellArgs, PtySession } from "../pty-session.js";
 import { TerminalService } from "../terminal-service.js";
@@ -128,7 +130,10 @@ if (process.env.FIXTURE_CONPTY === "fail") {
   fs.writeSync(2, "!EXEC:2\n");
   process.exit(1);
 } else {
-  if (process.env.FIXTURE_CONPTY !== "waiting") fs.closeSync(2);
+  if (process.env.FIXTURE_CONPTY !== "waiting") {
+    fs.closeSync(2);
+    fs.openSync(require("node:os").devNull, "w"); // Keep libuv from reusing fd 2 after the ready signal.
+  }
   let data = Buffer.alloc(0);
   process.stdin.on("data", chunk => {
     data = Buffer.concat([data, chunk]);
@@ -168,6 +173,46 @@ if (process.env.FIXTURE_CONPTY === "fail") {
   });
   return { manager, cwd, spawnMock };
 }
+
+test("workbench binds a late adapter RPC thread and migrates the same record", { skip: process.platform === "win32", timeout: 12_000 }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "fake-cli"), executable = join(f.root, "terminal");
+  await writeFile(executable, '#!/bin/sh\nexec "$2"\n', { mode: 0o755 });
+  await writeFile(f.entryPath, `#!${process.execPath}\nsetTimeout(() => {}, 5000);\n`);
+  await f.confirm();
+  let thread: string | undefined, probes = 0, mismatch = true;
+  f.adapter.prepareTuiLaunch = async ({ options, discoverNativeSession }) => ({
+    args: [], env: { ...options.environment?.env }, mode: "resume",
+    nativeSessionId: options.nativeSessionId && mismatch ? "other" : options.nativeSessionId,
+    ...(discoverNativeSession && { discoverNativeSession: async () => { probes++; return thread; } }),
+  });
+  const adapter = await bridgeAdapter(f, "vortex.adapter.tui-fixture",
+    [...adapterMethods, "adapter.tui.prepare", "adapter.tui.discover", "adapter.tui.cleanup"]);
+  const { manager, spawnMock } = await windowsPipeManager(t);
+  const service = new TerminalService({ pty: manager, chase: f.chase, shellOnline: () => true, publish() {} },
+    f.resources["sessions"], f.privateRoot, () => adapter, () => true,
+    async () => [{ id: "terminal", name: "Terminal", launch: "linux", executable, execFlag: "-e", preferred: true }]);
+  t.after(() => service.dispose());
+  const methods = service.methods(), events: TerminalStateEvent[] = [];
+  manager.onState(event => events.push(event));
+  const { session: { terminalId, meta } } = await methods["sessions.openTui"]({
+    surface: "workbench", harness: "local", cwd: f.workspace, workspaceIsolation: false }, host);
+  spawnMock.mock.restore();
+  syncBuiltinESMExports();
+  const move = () => methods["sessions.openTuiExternal"]({ terminalId, terminalApp: "terminal", workspaceIsolation: false }, host);
+  await until(() => probes > 0);
+  await assert.rejects(move(), { code: "FAILED_PRECONDITION" });
+  thread = "late-thread";
+  await manager.write(terminalId, "turn");
+  await until(() => events.some(event => event.terminalId === terminalId && event.nativeSessionId === thread));
+  assert.equal(manager.list()[0].meta?.nativeSessionId, thread);
+  assert.equal(manager.attach(terminalId, { connectionId: "desktop" }).session.meta?.nativeSessionId, thread);
+  await assert.rejects(move(), { code: "FAILED_PRECONDITION" });
+  assert.equal(manager.info(terminalId)?.status, "running");
+  mismatch = false;
+  const moved = await move();
+  assert.deepEqual([moved.opened, moved.recordId, moved.nativeSessionId], [true, meta!.recordId, thread]);
+  await service.dispose();
+});
 
 test("Windows PTY ConPTY failure invalidates cached capability and retains the running terminal", { timeout: 8_000 }, async t => {
   const { manager, cwd, spawnMock } = await windowsPipeManager(t);
