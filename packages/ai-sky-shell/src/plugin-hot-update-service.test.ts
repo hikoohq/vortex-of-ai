@@ -37,6 +37,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   const requests: IncomingMessage[] = [];
   const updates: PluginHotUpdateState[] = [];
   const uiActivity: PluginSwitchRequest[] = [];
+  const dismissedReleases: typeof previous[] = [];
   let downloads = 0, stages = 0, commits = 0, discards = 0, rolledBack = 0;
   let revision = 1, recommend = true, allow = false;
   let withdrawals: OfficialPluginWithdrawnEntry[] = [];
@@ -84,7 +85,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async getPluginHotUpdateDaemonState() {
         return { platformTarget: "darwin-arm64", noAutoInstall: [], recentRollbacks: [], withdrawals,
-          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], versions: [previous] }] };
+          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], dismissedReleases, versions: [previous] }] };
       },
       async stagePluginHotUpdate({ entry: row, source }) {
         assert.equal(row.sha256, entry.sha256);
@@ -134,7 +135,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     await rm(dir, { recursive: true, force: true });
   });
   return {
-    service, requests, updates, uiActivity, waitFor, entry,
+    service, requests, updates, uiActivity, waitFor, entry, dismissedReleases,
     stats: () => ({ downloads, stages, commits, discards, rolledBack }),
     allow: (value: boolean) => { allow = value; },
     slow: (handler: typeof slowArchive) => { slowArchive = handler; },
@@ -178,6 +179,18 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     },
   };
 }
+
+test("checks skip the exact release dismissed by rollback before downloading", async t => {
+  const f = await fixture(t);
+  f.dismissedReleases.push(identity);
+  await f.service.checkForUpdates();
+  await f.service.checkForUpdates();
+  assert.deepEqual(f.service.getState().items, []);
+  assert.equal(f.stats().downloads, 0);
+  f.dismissedReleases[0] = { ...identity, version: "2.0.0-rc.0" };
+  await f.service.checkForUpdates();
+  await f.waitFor(() => f.stats().stages === 1);
+});
 
 test("304 is conditional and pre-commit no-cache invalidates a queued update after the user clicks", async t => {
   const f = await fixture(t);

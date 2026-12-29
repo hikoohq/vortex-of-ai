@@ -343,6 +343,7 @@ export class PluginHotUpdateService {
     const entries = new Map<string, OfficialPluginHotUpdateEntry[]>();
     for (const entry of manifest.entries) {
       if (entry.target !== "any" && entry.target !== daemon.platformTarget ||
+        installed.get(entry.pluginId)?.dismissedReleases?.some(row => sameIdentity(row, entry)) ||
         daemon.withdrawals.some(rule => matchesOfficialPluginWithdrawal(rule, entry))) continue;
       const versions = entries.get(entry.pluginId) ?? [];
       versions.push(entry);

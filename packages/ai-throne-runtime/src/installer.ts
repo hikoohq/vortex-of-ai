@@ -144,6 +144,7 @@ export interface PluginHotUpdateDaemonState {
   plugins: Array<{
     pluginId: string; title?: string; enabled: boolean; active?: ReleaseIdentity;
     versions: ReleaseIdentity[]; staged?: ReleaseIdentity; quarantinedReleases: ReleaseIdentity[];
+    dismissedReleases?: ReleaseIdentity[];
     observing?: { candidate: ReleaseIdentity; deadlineMs: number };
   }>;
 }
@@ -575,6 +576,7 @@ export class PluginInstaller {
           staged: record.staged && releaseIdentity(record.staged.entry),
           observing: record.observing && { candidate: record.observing.candidate, deadlineMs: record.observing.deadlineMs },
           quarantinedReleases: record.quarantinedReleases ?? [],
+          dismissedReleases: record.dismissedReleases,
         };
       }),
     };

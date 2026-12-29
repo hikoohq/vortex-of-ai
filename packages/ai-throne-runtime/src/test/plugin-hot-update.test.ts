@@ -242,6 +242,8 @@ test("ordinary plugin inventory and rollback exclude candidate-only releases unt
     { applied: true, blockedReasons: [], version: candidate.entry.version });
   assert.equal((await f.client.getPluginInventory()).plugins.find(row => row.id === id)?.activeVersion, candidate.entry.version);
   assert.equal((await f.client.rollbackPlugin({ id, version: history.entry.version, target: "any" })).version, history.entry.version);
+  const state = await f.client.getPluginHotUpdateDaemonState();
+  assert.equal(state.plugins.find(plugin => plugin.pluginId === id)?.dismissedReleases?.[0].sha256, candidate.entry.sha256);
 });
 
 test("control UI activity invalidates both kinds of in-progress switch even if the draft clears before publication",
