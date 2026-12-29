@@ -13,6 +13,8 @@ import {
   MARKET_PLUGIN_ID,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT,
+  THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
   forbidden,
   failedPrecondition,
   invalidArgument,
@@ -29,6 +31,8 @@ import {
   type HostMcpStaleStatus,
   type ExternalMcpStatusResult,
   type PluginManifest,
+  type OfficialPluginHotUpdateEntry,
+  type PluginHotUpdateBlockReason,
   type UnifiedQuotaSnapshot,
   TERMINAL_HOST_EVENTS,
   notSupported,
@@ -55,7 +59,8 @@ import { OpenResources } from "./resources.js";
 import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
 import { MemberKeys, type MemberBinding } from "./member-keys.js";
-import { PluginInstaller, type ReleaseSignature } from "./installer.js";
+import { PluginInstaller, type PluginSwitchRequest, type ReleaseSignature } from "./installer.js";
+import { ThinShellStaticServer } from "./thin-shell-static.js";
 import { marketPluginInstallation, useCommunityStage } from "./market-plugins.js";
 import { watchResources } from "./resource-watch.js";
 import { HostMcpState } from "./host-mcp-state.js";
@@ -157,12 +162,18 @@ export async function resolveDaemonVersion(entryUrl: string | URL, env = process
 export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
+    thinShellPort?: number; allowLoopbackPluginHotUpdate?: boolean;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
     idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; onStopping?: () => void } = {},
 ) {
   const rpcLogger = defaultLogger("daemon");
   const rawVersion = Object.hasOwn(options, "version") ? options.version : process.env.HIKOO_APP_VERSION;
   const version = semver.valid(rawVersion?.trim()) ?? undefined;
+  const smokeUpdates = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1" && !!process.env.HIKOO_SMOKE_READY_FILE;
+  const thinShellPort = options.thinShellPort ?? (process.env.HIKOO_THIN_SHELL_PORT
+    ? Number(process.env.HIKOO_THIN_SHELL_PORT) : process.env.HIKOO_ENABLE_THIN_SHELL === "1" ? 0 : undefined);
+  if (thinShellPort !== undefined && (!Number.isInteger(thinShellPort) || thinShellPort < 0 || thinShellPort > 65_535))
+    throw invalidArgument("Invalid thin-shell server port.");
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;
@@ -296,6 +307,7 @@ export async function startThroneDaemon(
   let unwatch: (() => void) | undefined;
   let memberKeys: MemberKeys | undefined;
   let hostMcp: HostMcpState | undefined;
+  let thinShell: ThinShellStaticServer | undefined;
   let acknowledgeStop!: () => void;
   const closed = new Promise<void>((done) => {
     acknowledgeStop = done;
@@ -315,6 +327,7 @@ export async function startThroneDaemon(
   const stop = () =>
     (stopping ??= (async () => {
       options.onStopping?.();
+      installerRef?.disposeHotUpdates();
       resources?.setQuotaAutoRefresh(false);
       unwatch?.();
       hostMcp?.dispose();
@@ -325,6 +338,7 @@ export async function startThroneDaemon(
       try {
         try {
           try {
+            await thinShell?.close();
             try { await cleanupOwnedArtifacts(); }
             finally { await chase.shutdown(); }
           } finally { await resources?.dispose(); }
@@ -341,7 +355,7 @@ export async function startThroneDaemon(
     const vault = await SecretVault.open(paths.privateRoot);
     const entryPath = fileURLToPath(import.meta.url);
     const bundled = bundledPluginsDirectory(entryPath);
-    let official = options.officialKey;
+    let official = options.officialKey ?? (smokeUpdates ? process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() : undefined);
     if (!official) {
       const resources = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
       const keys = [
@@ -372,7 +386,22 @@ export async function startThroneDaemon(
         }
         void hostMcp?.refresh().catch(error => console.error("[throne:daemon] Could not refresh host MCP:", error));
       },
-      vault, revocationAuthority);
+      vault, revocationAuthority, {
+        allowLoopbackHttp: options.allowLoopbackPluginHotUpdate ?? smokeUpdates,
+        packagedMac: process.platform === "darwin" && /[\\/]app\.asar(?:\.unpacked)?[\\/]/.test(entryPath),
+        checkActivity(id) {
+          const targets = new Set([...providers].filter(([, provider]) => provider === id).map(([target]) => target));
+          const activity = chase.getPluginSwitchActivity(id, targets);
+          const reasons: PluginHotUpdateBlockReason[] = [];
+          if (activity.activeTurn) reasons.push("active-turn");
+          if (activity.openingSession) reasons.push("opening-session");
+          if (activity.boundSession && (id === WRITTEN_PLUGIN_ID || id.startsWith("vortex.adapter."))) reasons.push("active-session");
+          if (pluginCalls.get(id)?.size) reasons.push("in-flight-rpc");
+          if (pty.list().some(terminal => terminal.status === "running" &&
+            (terminal.meta?.workbench || terminal.activity !== "idle"))) reasons.push("active-terminal");
+          return reasons;
+        },
+      });
     installerRef = installer;
     runtime.registerModule(marketPluginInstallation(paths.home, installer, (c) =>
       Boolean(c && c.callerKind === "plugin" && authorityRef?.hasPrivilege(c.callerId, "market"))));
@@ -611,6 +640,10 @@ export async function startThroneDaemon(
     );
     await installer.load(adapterLoadFailed);
     if (bundled) await installer.preinstall(bundled);
+    if (thinShellPort !== undefined) {
+      thinShell = new ThinShellStaticServer(runtime);
+      await thinShell.start(thinShellPort);
+    }
     for (const pkg of options.adapterPackages ?? []) {
       let manifest: Pick<PluginManifest, "id" | "kind"> | undefined;
       try {
@@ -670,6 +703,8 @@ export async function startThroneDaemon(
         void eagerReady.then(syncHostMcp);
       }
     });
+    for (const topic of [THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT, THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT])
+      runtime.onEvent(topic, raw => emit(topic, raw));
     const invalidateCatalog = (event: { kind: string; id?: string }) => openResources.invalidateCatalog(event.kind, event.id);
     unwatch = await watchResources(paths.home, (event) => {
       if (Object.hasOwn(directories, event.kind)) invalidateCatalog(event);
@@ -875,6 +910,45 @@ export async function startThroneDaemon(
         return resolved ? trackPluginCall(resolved, call) : call;
       });
       handle("plugins.inventory", pluginHost.inventory, true);
+      handle("plugins.hotUpdate.syncManifest", p => {
+        if (p.channel !== "stable" && p.channel !== "beta") throw invalidArgument("Unknown official update channel.");
+        return installer.syncPluginHotUpdateManifest(p.channel, p.manifest);
+      }, true);
+      handle("plugins.hotUpdate.stage", p => installer.stagePluginHotUpdate(
+        object(p.entry, "entry") as unknown as OfficialPluginHotUpdateEntry, nonEmptyString(p.source, "source")), true);
+      const optional = (p: Record<string, unknown>, key: string) =>
+        p[key] === undefined ? undefined : nonEmptyString(p[key], key);
+      const switchRequest = (p: Record<string, unknown>): PluginSwitchRequest => {
+        if (typeof p.uiIdle !== "boolean") throw invalidArgument("Missing shell switch admission state.");
+        const reasons: PluginHotUpdateBlockReason[] = [];
+        if (Array.isArray(p.uiBlockReasons)) {
+          for (const reason of p.uiBlockReasons) {
+            if (reason === "dirty-view" || reason === "modal-open" || reason === "page-turn") reasons.push(reason);
+          }
+        }
+        return { pluginId: nonEmptyString(p.pluginId, "pluginId"), uiIdle: p.uiIdle, uiBlockReasons: reasons };
+      };
+      handle("plugins.hotUpdate.discardStaged", p => installer.discardStagedPluginHotUpdate({
+        pluginId: nonEmptyString(p.pluginId, "pluginId"), version: optional(p, "version"),
+        target: optional(p, "target"), sha256: optional(p, "sha256"),
+      }), true);
+      handle("plugins.hotUpdate.checkAdmission", p => installer.checkPluginSwitchAdmission(switchRequest(p)), true);
+      handle("plugins.hotUpdate.commit", p => installer.commitPluginHotUpdate({
+        ...switchRequest(p), version: nonEmptyString(p.version, "version"), target: nonEmptyString(p.target, "target"),
+        sha256: nonEmptyString(p.sha256, "sha256"),
+      }), true);
+      handle("plugins.hotUpdate.applyWithdrawnRollback", p => installer.applyWithdrawnPluginRollback({
+        ...switchRequest(p), version: nonEmptyString(p.version, "version"), target: optional(p, "target"),
+        sha256: optional(p, "sha256"), rollbackToVersion: optional(p, "rollbackToVersion"),
+      }), true);
+      handle("plugins.reportUiHealth", p => {
+        if (typeof p.healthy !== "boolean") throw invalidArgument("Missing plugin UI health state.");
+        return installer.reportPluginUiHealth({
+          pluginId: nonEmptyString(p.pluginId, "pluginId"), mountKey: nonEmptyString(p.mountKey, "mountKey"), healthy: p.healthy,
+        });
+      }, true);
+      handle("plugins.hotUpdate.state", () => installer.getPluginHotUpdateDaemonState(), true);
+      handle("thinShell.info", () => thinShell?.info() ?? { enabled: false }, true);
       handle("plugins.verify", (p) => installer.verify({
         source: typeof p.source === "string" ? p.source : "",
         signature: p.signature,

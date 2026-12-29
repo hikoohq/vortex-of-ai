@@ -61,6 +61,42 @@ function desktopFixture(t: TestContext, options: { kind?: "cli" | "desktop"; dis
   };
 }
 
+test("plugin switch activity tracks a pending opening, a bound session and an in-flight turn separately", async t => {
+  const adapterTarget = "sample";
+  let finishOpen!: (session: HarnessSession) => void;
+  const opening = new Promise<HarnessSession>(resolve => { finishOpen = resolve; });
+  let finishTurn!: (result: HarnessTurnResult) => void;
+  const turn = new Promise<HarnessTurnResult>(resolve => { finishTurn = resolve; });
+  const adapter = {
+    targetId: adapterTarget, displayName: "Sample", kind: "cli", capabilities: {},
+    openSession: () => opening,
+  } as unknown as HarnessAdapter;
+  const chase = new ChaseRuntime({ adapters: [adapter] });
+  t.after(() => chase.shutdown());
+  const target = new Set([adapterTarget]);
+  const id = "vortex.adapter.sample";
+  const state = () => chase.getPluginSwitchActivity(id, target);
+  const pending = chase.openSession(adapterTarget, { action: "new", cwd: process.cwd(), entryPath: process.execPath },
+    { forCallerId: "plugin:hikoo.as-ai-has-written" });
+  assert.deepEqual(state(), { activeTurn: false, openingSession: true, boundSession: false });
+  finishOpen({
+    id: "plugin-switch", targetId: adapterTarget, nativeSessionId: "native-switch",
+    onEvent: () => () => {}, status: async () => ({ state: "idle", nativeSessionId: "native-switch" }),
+    send: () => turn, close: async () => {},
+  });
+  const session = await pending;
+  assert.deepEqual(state(), { activeTurn: false, openingSession: false, boundSession: true });
+  assert.equal(chase.getPluginSwitchActivity("hikoo.as-ai-has-written", new Set()).boundSession, true);
+  assert.equal(chase.getPluginSwitchActivity("vortex.adapter.other", new Set()).boundSession, false);
+  const sending = chase.send(session.id, "hello", { messageId: "switch-turn" }, "plugin:hikoo.as-ai-has-written");
+  assert.equal(state().activeTurn, true);
+  finishTurn({ accepted: true, complete: true, messageId: "switch-turn", nativeSessionId: "native-switch" });
+  await sending;
+  assert.equal(state().activeTurn, false);
+  await chase.closeSession(session.id, "plugin:hikoo.as-ai-has-written");
+  assert.equal(state().boundSession, false);
+});
+
 test("handoff watchdog follows matching stream activity and rolls back a silent handoff", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   // Map the old fixed deadline to virtual time as well so this test catches the original failure.

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   appendDesktopSoftConstraint,
   busy,
+  callerKey,
   conflict,
   DESKTOP_APPROVAL_STALL_CODE,
   DESKTOP_STALL_DEFAULT_MS,
@@ -305,6 +306,16 @@ export class ChaseRuntime {
   }
   listAdapters() {
     return this.adapters.summarize();
+  }
+  getPluginSwitchActivity(pluginId: string, adapterTargets: ReadonlySet<string>) {
+    const owner = callerKey({ callerKind: "plugin", callerId: pluginId });
+    let activeTurn = false;
+    let boundSession = false;
+    for (const session of this.sessions.values()) {
+      activeTurn ||= session.sending !== undefined;
+      boundSession ||= session.owner === owner || adapterTargets.has(session.session.targetId);
+    }
+    return { activeTurn, openingSession: this.opening.size > 0, boundSession };
   }
   async discoverInstallations(targetId?: string, { force = true }: { force?: boolean } = {}) {
     const adapters = targetId ? [this.adapters.require(targetId)] : this.adapters.list();
