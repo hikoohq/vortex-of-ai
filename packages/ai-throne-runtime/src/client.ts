@@ -658,6 +658,9 @@ export class ThroneClient {
   checkPluginSwitchAdmission(params: PluginSwitchRequest) {
     return this.request<{ idle: boolean; reasons: PluginHotUpdateBlockReason[] }>("plugins.hotUpdate.checkAdmission", params);
   }
+  async updatePluginHotUpdateUiActivity(params: PluginSwitchRequest): Promise<void> {
+    await this.request("plugins.hotUpdate.updateUiActivity", params);
+  }
   commitPluginHotUpdate(params: PluginCommitRequest) {
     return this.request<PluginSwitchResult>("plugins.hotUpdate.commit", params);
   }

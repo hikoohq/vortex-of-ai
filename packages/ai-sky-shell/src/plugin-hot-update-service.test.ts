@@ -8,10 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
+  THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
   hotUpdateManifestStatement, releaseStatement,
   type OfficialPluginHotUpdateEntry, type OfficialPluginHotUpdateManifest, type OfficialPluginWithdrawnEntry,
+  type PluginHotUpdateBlockReason, type PluginHotUpdateState,
 } from "@hikoo-core/ai-law-contracts";
-import type { PluginHotUpdateDaemonState } from "@hikoo-core/ai-throne-runtime";
+import type { PluginHotUpdateDaemonState, PluginSwitchRequest } from "@hikoo-core/ai-throne-runtime";
 import { PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS, PluginHotUpdatePoller, PluginHotUpdateService } from "./plugin-hot-update-service.js";
 
 const pluginId = "hikoo.service-test";
@@ -21,19 +23,31 @@ const digest = (value: Buffer) => createHash("sha256").update(value).digest("hex
 const previous = { version: "1.0.0", target: "any", sha256: "f".repeat(64) };
 const identity = { pluginId, version: "2.0.0-rc.1", target: "any", sha256: digest(fixtureBytes) };
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   const dir = await mkdtemp(join(tmpdir(), "plugin-update-service-"));
   const events = new EventEmitter();
   const keys = generateKeyPairSync("ed25519");
   const key = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
   const requests: IncomingMessage[] = [];
+  const updates: PluginHotUpdateState[] = [];
+  const uiActivity: PluginSwitchRequest[] = [];
   let downloads = 0, stages = 0, commits = 0, discards = 0, rolledBack = 0;
   let revision = 1, recommend = true, allow = false;
   let withdrawals: OfficialPluginWithdrawnEntry[] = [];
   let slowArchive: ((res: ServerResponse) => void) | undefined;
   let onFresh: ((res: ServerResponse) => boolean) | undefined;
+  let onAdmission: ((request: PluginSwitchRequest) => Promise<PluginHotUpdateBlockReason[]>) | undefined;
+  let onCommit: (() => Promise<PluginHotUpdateBlockReason[]>) | undefined;
   let active: PluginHotUpdateDaemonState["plugins"][number]["active"] = previous;
   let staged: OfficialPluginHotUpdateEntry | undefined;
+  let observing: PluginHotUpdateDaemonState["plugins"][number]["observing"];
+  let expectedWithdrawal = identity.version;
   const makeManifest = (): OfficialPluginHotUpdateManifest => {
     const manifest = { schemaVersion: 1 as const, channel: "stable" as const, revision, generatedAt: instant,
       repo: "hikoohq/market-of-ai" as const, entries: recommend ? [entry] : [], withdrawn: withdrawals };
@@ -63,14 +77,14 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   const service = new PluginHotUpdateService({
     origin, releasePublicKeyPem: key, downloadsDir: dir, allowLoopbackHttp: true, revalidateTimeoutMs,
     checkShellUiIdle: () => ({ idle: allow, reasons: allow ? [] : ["dirty-view"] }),
-    onChange: () => events.emit("change"),
+    onChange: state => { updates.push(state); events.emit("change"); },
     throne: {
       async syncPluginHotUpdateManifest({ manifest }) {
         return { revision: manifest.revision, payloadSha256: hotUpdateManifestStatement(manifest).payloadSha256 };
       },
       async getPluginHotUpdateDaemonState() {
         return { platformTarget: "darwin-arm64", noAutoInstall: [], recentRollbacks: [], withdrawals,
-          plugins: [{ pluginId, active, staged, enabled: true, quarantinedReleases: [], versions: [previous] }] };
+          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], versions: [previous] }] };
       },
       async stagePluginHotUpdate({ entry: row, source }) {
         assert.equal(row.sha256, entry.sha256);
@@ -85,18 +99,25 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
         events.emit("change");
         return true;
       },
-      async checkPluginSwitchAdmission({ uiIdle }) {
-        return { idle: uiIdle, reasons: uiIdle ? [] : ["dirty-view"] };
+      async checkPluginSwitchAdmission(request) {
+        const reasons = await onAdmission?.(request) ?? (request.uiIdle ? [] : ["dirty-view"]);
+        return { idle: !reasons.length, reasons };
+      },
+      async updatePluginHotUpdateUiActivity(request) {
+        uiActivity.push(request);
       },
       async commitPluginHotUpdate({ sha256 }) {
         assert.equal(sha256, staged?.sha256);
+        const reasons = await onCommit?.() ?? [];
+        if (reasons.length) return { applied: false, blockedReasons: reasons };
         commits++;
         active = staged;
         staged = undefined;
-        return { applied: true, blockedReasons: [], version: active?.version, observingDeadlineMs: Date.now() + 30_000 };
+        if (active) observing = { candidate: active, deadlineMs: Date.now() + 30_000 };
+        return { applied: true, blockedReasons: [], version: active?.version, observingDeadlineMs: observing?.deadlineMs };
       },
       async applyWithdrawnPluginRollback(request) {
-        assert.equal(request.version, "2.0.0-rc.1");
+        assert.equal(request.version, expectedWithdrawal);
         rolledBack++;
         active = previous;
         return { applied: true, blockedReasons: [], version: previous.version };
@@ -113,11 +134,27 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     await rm(dir, { recursive: true, force: true });
   });
   return {
-    service, requests, waitFor, entry,
+    service, requests, updates, uiActivity, waitFor, entry,
     stats: () => ({ downloads, stages, commits, discards, rolledBack }),
     allow: (value: boolean) => { allow = value; },
     slow: (handler: typeof slowArchive) => { slowArchive = handler; },
     fresh: (handler: typeof onFresh) => { onFresh = handler; },
+    admission: (handler: typeof onAdmission) => { onAdmission = handler; },
+    commit: (handler: typeof onCommit) => { onCommit = handler; },
+    settle(failed?: boolean) {
+      observing = undefined;
+      service.handleDaemonEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, {
+        pluginId, version: identity.version, failed,
+      });
+    },
+    rolledBack() {
+      observing = undefined;
+      active = previous;
+      service.handleDaemonEvent(THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT, {
+        id: "rollback-fixture", pluginId, pluginTitle: pluginId, failedVersion: identity.version,
+        rollbackVersion: previous.version, reason: "watchdog-exit", at: instant,
+      });
+    },
     withdraw(action: "stop-push" | "rollback" = "stop-push") {
       revision++;
       recommend = false;
@@ -130,6 +167,15 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       withdrawals = [{ pluginId, version: active.version, action: "stop-push", reason: "Fixture only", withdrawnAt: instant }];
     },
     useNewest: () => { active = identity; },
+    usePriorRc: () => { active = { ...previous, version: "2.0.0-rc.0" }; },
+    withdrawWhileStaged() {
+      expectedWithdrawal = "2.0.0-rc.0";
+      revision++;
+      recommend = false;
+      withdrawals = [{ pluginId, version: expectedWithdrawal, action: "rollback", rollbackToVersion: previous.version,
+        reason: "Fixture withdrawal", withdrawnAt: instant },
+      { pluginId, version: entry.version, action: "stop-push", reason: "Fixture withdrawal", withdrawnAt: instant }];
+    },
   };
 }
 
@@ -207,6 +253,103 @@ test("an installed version missing from entries is still queued for signed withd
   await f.service.requestApply();
   assert.equal(f.stats().rolledBack, 1);
   assert.equal(f.stats().downloads, 0);
+});
+
+test("the fresh revision discards a queued update and applies its active withdrawal in the same check", async t => {
+  const f = await fixture(t);
+  f.usePriorRc();
+  await f.service.checkForUpdates();
+  await f.waitFor(() => f.service.getState().items[0]?.phase === "ready");
+  assert.equal((await f.service.requestApply()).items[0]?.phase, "queued-apply");
+  f.withdrawWhileStaged();
+  f.allow(true);
+  f.service.notifyShellActivityChanged();
+  await f.waitFor(() => f.stats().rolledBack === 1 && f.stats().discards === 1 && f.updates.at(-1)?.items.length === 0);
+  assert.deepEqual(f.stats(), { downloads: 1, stages: 1, commits: 0, discards: 1, rolledBack: 1 });
+  assert.equal(f.updates.at(-1)?.revision, 2);
+  assert.equal(f.requests.filter(req => req.url !== "/archive").length, 2);
+});
+
+test("a draft opened while local withdrawal admission is awaiting a reply keeps the rollback queued", async t => {
+  const f = await fixture(t);
+  const { promise: started, resolve: start } = deferred();
+  const { promise: resume, resolve: finish } = deferred();
+  f.useNewest();
+  f.withdraw("rollback");
+  f.allow(true);
+  f.admission(async () => { start(); await resume; return []; });
+  await f.service.checkForUpdates();
+  await started;
+  f.allow(false);
+  finish();
+  await f.waitFor(() => f.service.getState().items[0]?.phase === "queued-apply");
+  assert.deepEqual(f.service.getState().items[0]?.blockedReasons, ["dirty-view"]);
+  assert.equal(f.stats().rolledBack, 0);
+});
+
+test("a draft opened during preparation is sent to the daemon before the switch reply", async t => {
+  const f = await fixture(t);
+  const { promise: started, resolve: start } = deferred();
+  const { promise: resume, resolve: finish } = deferred();
+  f.allow(true);
+  f.commit(async () => {
+    start();
+    await resume;
+    return f.uiActivity.length ? ["dirty-view"] : [];
+  });
+  await f.service.checkForUpdates();
+  await started;
+  f.allow(false);
+  f.service.notifyShellActivityChanged();
+  assert.deepEqual(f.uiActivity, [{ pluginId, uiIdle: false, uiBlockReasons: ["dirty-view"] }]);
+  finish();
+  await f.waitFor(() => f.service.getState().items[0]?.phase === "ready");
+  assert.equal(f.stats().commits, 0);
+  assert.equal(f.service.getState().items[0]?.silentAutoApply, undefined);
+});
+
+for (const reason of ["in-flight-rpc", "gateway-busy"] as const) {
+  test(`a cleared ${reason} blocker wakes the staged update without a focus event or network poll`, async t => {
+    const f = await fixture(t);
+    f.allow(true);
+    let busy = true;
+    f.admission(async () => busy ? [reason] : []);
+    await f.service.checkForUpdates();
+    await f.waitFor(() => f.service.getState().items[0]?.blockedReasons?.includes(reason) === true);
+    assert.equal(f.requests.filter(req => req.url !== "/archive").length, 1);
+    busy = false;
+    await f.waitFor(() => f.service.getState().items[0]?.phase === "observing");
+    assert.equal(f.stats().commits, 1);
+    assert.equal(f.service.getState().items[0]?.silentAutoApply, undefined);
+    const manifests = f.requests.filter(req => req.url !== "/archive");
+    assert.equal(manifests.length, 2);
+    assert.equal(manifests[1].headers["cache-control"], "no-cache");
+  });
+}
+
+test("a silent commit reports success only after a healthy observation, and a rollback clears it", async t => {
+  const f = await fixture(t);
+  f.allow(true);
+  await f.service.checkForUpdates();
+  await f.waitFor(() => f.service.getState().items[0]?.phase === "observing");
+  assert.equal(f.updates.find(state => state.items[0]?.phase === "applying")?.items[0].silentAutoApply, true);
+  assert.equal(f.service.getState().items[0]?.silentAutoApply, true);
+  await f.service.checkForUpdates();
+  assert.equal(f.service.getState().items[0]?.silentAutoApply, true);
+  assert.equal(f.service.getState().lastApplied, undefined);
+  f.settle();
+  assert.equal(f.service.getState().lastApplied?.version, identity.version);
+  f.rolledBack();
+  assert.equal(f.service.getState().lastApplied, undefined);
+});
+
+test("a watchdog failure before the commit reply never publishes a successful apply", async t => {
+  const f = await fixture(t);
+  f.allow(true);
+  f.commit(async () => { f.rolledBack(); return []; });
+  await f.service.checkForUpdates();
+  await f.waitFor(() => f.stats().commits === 1 && f.updates.at(-1)?.items.length === 0);
+  assert.equal(f.updates.some(state => state.lastApplied !== undefined), false);
 });
 
 test("a stop-push recommendation pointing at an older RC leaves the active newer RC alone", async t => {

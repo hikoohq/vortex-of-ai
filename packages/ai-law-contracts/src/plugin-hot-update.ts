@@ -72,6 +72,7 @@ export interface PluginHotUpdateItemStatus {
   target: string;
   phase: PluginHotUpdateItemPhase;
   userRequestedApply?: boolean;
+  readonly silentAutoApply?: boolean;
   blockedReasons?: PluginHotUpdateBlockReason[];
   observingDeadlineMs?: number;
   errorCode?: string;
@@ -109,6 +110,8 @@ export interface PluginUiHealthReport {
   pluginId: string;
   mountKey: string;
   healthy: boolean;
+  state?: "mounting" | "loaded" | "failed" | "cancelled";
+  viewId?: string;
   reason?: "loaded" | "load-failed" | "render-process-gone" | "unresponsive" | "mount-timeout";
 }
 
