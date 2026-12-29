@@ -29,6 +29,7 @@ if (process.argv.includes("--throne-service")) {
     VERSION_HANDOFF_FLAG,
     waitForDaemonRestartExit,
   } = await import("../dist/index.js");
+  const { createTrayBook, TRAY_BOOK_FRAMES } = await import("../dist/tray-book.js");
   const index = process.argv.indexOf("--hikoo-home"), privateArg = process.argv.indexOf("--hikoo-private-home");
   if (privateArg >= 0 && process.argv[privateArg + 1]) process.env.HIKOO_PRIVATE_HOME = process.argv[privateArg + 1];
   const root = resolveHikooHome(index < 0 ? undefined : process.argv[index + 1]);
@@ -107,7 +108,13 @@ if (process.argv.includes("--throne-service")) {
     const directory = await resolveLogDirectory();
     report(directory ? message + "\n\n启动日志目录\n" + directory : message);
   }
-  let client, tray;
+  let client, tray, trayBook;
+  function destroyTray() {
+    trayBook?.dispose();
+    trayBook = undefined;
+    tray?.destroy();
+    tray = undefined;
+  }
   let restarting = false;
   let quitting = false;
   let shuttingDownAll = false;
@@ -137,7 +144,7 @@ if (process.argv.includes("--throne-service")) {
       if (response === 0) void performFullShutdown();
       return;
     }
-    tray?.destroy();
+    destroyTray();
     app.quit();
   }
   async function stopDaemonForRestart() {
@@ -162,7 +169,7 @@ if (process.argv.includes("--throne-service")) {
       app.quit();
       return;
     }
-    tray?.destroy();
+    destroyTray();
     app.releaseSingleInstanceLock();
     app.relaunch({ args: process.argv.slice(1).filter((arg) => arg !== "--background" && arg !== VERSION_HANDOFF_FLAG) });
     app.exit(0);
@@ -178,6 +185,60 @@ if (process.argv.includes("--throne-service")) {
     }
     return undefined;
   };
+  function createBookTray() {
+    const { powerMonitor, systemPreferences } = electron;
+    const load = (name) => {
+      const image = loadDesktopIcon(name);
+      image?.setTemplateImage(process.platform === "darwin");
+      return image;
+    };
+    const frames = Object.fromEntries(TRAY_BOOK_FRAMES.map(key => [key, load(`tray-book-${key}.png`)]));
+    if (Object.values(frames).includes(undefined)) {
+      tray = new Tray(load("tray.png") ?? nativeImage.createEmpty());
+      return;
+    }
+    tray = new Tray(frames.closed);
+    let main;
+    const book = createTrayBook({
+      isFocused: () => !!main && !main.isDestroyed() && main.isVisible() && !main.isMinimized() && main.isFocused(),
+      prefersReducedMotion: () => systemPreferences.getAnimationSettings().prefersReducedMotion,
+      setImage: frame => tray.setImage(frames[frame]),
+    });
+    const events = ["focus", "blur", "show", "hide", "minimize", "restore"];
+    function detach() {
+      if (!main) return;
+      for (const event of events) main.off(event, book.sync);
+      main.off("closed", detach);
+      main = undefined;
+      book.sync();
+    }
+    const power = {
+      suspend: () => book.setPaused("suspend", true),
+      resume: () => book.setPaused("suspend", false),
+      "lock-screen": () => book.setPaused("lock-screen", true),
+      "unlock-screen": () => book.setPaused("lock-screen", false),
+    };
+    for (const [event, listener] of Object.entries(power)) powerMonitor.on(event, listener);
+    if (process.platform !== "linux" && powerMonitor.getSystemIdleState(1) === "locked") power["lock-screen"]();
+    const motion = process.platform === "darwin" && systemPreferences.subscribeWorkspaceNotification(
+      "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification", book.sync,
+    );
+    return {
+      observe(window) {
+        detach();
+        main = window;
+        for (const event of events) main.on(event, book.sync);
+        main.once("closed", detach);
+        book.sync();
+      },
+      dispose() {
+        book.dispose();
+        detach();
+        for (const [event, listener] of Object.entries(power)) powerMonitor.off(event, listener);
+        if (motion !== false) systemPreferences.unsubscribeWorkspaceNotification(motion);
+      },
+    };
+  }
   if (!standalonePlugin && process.platform === "darwin") {
     app.once("ready", () => {
       const openDockIcon = loadDesktopIcon("Hikoo-open.png");
@@ -324,7 +385,7 @@ if (process.argv.includes("--throne-service")) {
   });
   app.on("before-quit", () => {
     quitting = true;
-    tray?.destroy();
+    destroyTray();
     client?.close();
   });
   async function syncBundledPlugins(activeClient) {
@@ -603,15 +664,14 @@ if (process.argv.includes("--throne-service")) {
       return client;
     },
     ...(standalonePlugin ? {} : {
+      onMainWindow: window => trayBook?.observe(window),
       async onReady(instance) {
         desktop = instance;
-        const path = fileURLToPath(new URL("./tray.png", import.meta.url));
-        const icon = nativeImage.createFromPath(path);
-        icon.setTemplateImage(process.platform === "darwin");
-        tray = new Tray(icon);
+        trayBook = createBookTray();
         tray.setToolTip("如AI所书 · Hikoo");
         refreshMenu = async () => {
           const state = await autostart.get();
+          if (!tray) return;
           tray.setContextMenu(
             Menu.buildFromTemplate([
               { label: "打开 如AI所书 · Hikoo", click: () => void desktop.openMain().catch(report) },
@@ -631,12 +691,13 @@ if (process.argv.includes("--throne-service")) {
           );
         };
         await refreshMenu();
-        tray.on("double-click", () => void desktop.openMain().catch(report));
+        tray?.on("double-click", () => void desktop.openMain().catch(report));
       },
     }),
   }).then(async (desktop) => {
     if (isolated && desktop) await writeJsonAtomic(smokeReadyFile, { pid: process.pid }, { mode: 0o600 });
   }).catch(async (e) => {
+    destroyTray();
     if (quitting) {
       app.exit(0);
       return;

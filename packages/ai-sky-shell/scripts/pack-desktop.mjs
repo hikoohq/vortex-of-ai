@@ -7,6 +7,7 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, r
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { TRAY_BOOK_FRAMES } from "../dist/tray-book.js";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
 import { resolveLinuxPtyHelperArtifact, resolveWindowsPtyHelperArtifact } from "../../ai-throne-runtime/scripts/build-pty-helper.mjs";
@@ -185,6 +186,13 @@ try {
     ...(hasStandaloneRuntimeIcon ? { runtimeIcon: standaloneRuntimeIconFile } : {}),
   };
   await writeFile(join(stage, "desktop", "package.json"), JSON.stringify(stagedProduct) + "\n");
+  const trayFiles = ["tray", ...TRAY_BOOK_FRAMES.map(frame => `tray-book-${frame}`)]
+    .flatMap(name => [`desktop/${name}.png`, `desktop/${name}@2x.png`]);
+  if (!standalonePlugin) {
+    for (const file of trayFiles) {
+      if (!existsSync(join(stage, file))) throw Error(`Missing desktop tray image: ${file}`);
+    }
+  }
   for (const file of [
     "pnpm-lock.yaml",
     "node_modules/.modules.yaml",
@@ -196,7 +204,7 @@ try {
     "desktop/Hikoo.ico",
     "desktop/Hikoo.png",
     ...(standalonePlugin
-      ? ["desktop/Hikoo-open.png", "desktop/Hikoo-open.ico", "desktop/tray.png", "desktop/tray@2x.png"]
+      ? ["desktop/Hikoo-open.png", "desktop/Hikoo-open.ico", ...trayFiles]
       : platform === "win32"
         ? ["desktop/Hikoo-open.png"]
         : ["desktop/Hikoo-open.ico"]),

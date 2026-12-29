@@ -39,6 +39,7 @@ export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferen
   userDataDir?: string;
   argv?: readonly string[];
   onReady?: (desktop: SkyDesktop) => void | Promise<void>;
+  onMainWindow?: (window: SkyShellInstance["window"]) => void;
   throne: SkyThrone | (() => Promise<SkyThrone>);
   /** Set true/false to force or disable registering `hikoo://` as default protocol client (defaults to registering when packaged). */
   registerProtocol?: boolean;
@@ -557,7 +558,10 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       void pending.then(view => {
         if (view.window.isDestroyed()) forget();
         else {
-          if (id === "app" && windows.get(id) === pending) mainWindow = view;
+          if (id === "app" && windows.get(id) === pending) {
+            mainWindow = view;
+            options.onMainWindow?.(view.window);
+          }
           view.window.once("closed", forget);
         }
       }, forget);
