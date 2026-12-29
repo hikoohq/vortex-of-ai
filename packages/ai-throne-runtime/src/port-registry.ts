@@ -199,6 +199,7 @@ export class PortRegistry {
         : previousUrl ?? defaultUrl(protocol, input.port));
       const lease = { ...this.updatedLease(input, input.port, "external", protocol, url, reusable), urlIsDefault };
       if (host) lease.seenListeningAt = lease.updatedAt;
+      else if (lease.pid !== undefined && urlIsDefault) delete lease.seenListeningAt;
       await this.replaceLease(leases, key, lease);
       return { lease: toLease(lease), listening: host !== undefined };
     });
@@ -330,8 +331,10 @@ export class PortRegistry {
           (lease.pgid !== undefined && isProcessGroupAlive(lease.pgid));
         if (ownerAlive && await this.listening(lease.port)) kept.push(lease);
         else collected.push(lease);
-      } else if (lease.pid !== undefined) {
-        (this.alive(lease.pid) ? kept : collected).push(lease);
+      } else if (lease.pid !== undefined && !this.alive(lease.pid)) {
+        collected.push(lease);
+      } else if (lease.pid !== undefined && (!lease.urlIsDefault || lease.seenListeningAt)) {
+        kept.push(lease);
       } else {
         const host = await this.listening(lease.port);
         if (host) {
@@ -340,7 +343,8 @@ export class PortRegistry {
           kept.push({ ...lease, seenListeningAt, url });
           refreshed ||= seenListeningAt !== lease.seenListeningAt || url !== lease.url;
         } else {
-          (lease.seenListeningAt || now - Date.parse(lease.updatedAt) > this.unboundGraceMs ? collected : kept).push(lease);
+          const stale = lease.pid === undefined && (lease.seenListeningAt || now - Date.parse(lease.updatedAt) > this.unboundGraceMs);
+          (stale ? collected : kept).push(lease);
         }
       }
     }
