@@ -365,7 +365,7 @@ test("Wave C1 A9: localizes market group/tag/category labels and exposes hidden 
     assert.equal(formatMarketGroupLabel("extensions", true), "Extensions");
     assert.equal(formatMarketTagLabel("group:extensions", false), "扩展能力");
     assert.equal(formatMarketTagLabel("group:extensions", true), "Extensions");
-    assert.equal(formatMarketTagLabel("bundled", false), "随壳内置");
+    assert.equal(formatMarketTagLabel("bundled", false), "随应用提供");
     assert.equal(formatMarketTagLabel("bundled", true), "Bundled");
     assert.equal(formatMarketTagLabel("type:skill", true), "Skill");
     i18n.set("en");

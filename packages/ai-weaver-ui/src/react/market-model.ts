@@ -60,7 +60,7 @@ const MARKET_LABELS: Readonly<Record<string, readonly [string, string]>> = {
   not_installed: ["未安装", "Not installed"],
   official: ["官方", "Official"],
   community: ["社区", "Community"],
-  bundled: ["随壳内置", "Bundled"],
+  bundled: ["随应用提供", "Bundled"],
   available: ["待安装", "Available"],
   disabled: ["已停用", "Disabled"],
   error: ["加载异常", "Load error"],

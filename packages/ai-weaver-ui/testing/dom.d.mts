@@ -11,6 +11,7 @@ export class FakeNode extends FakeEventTarget {
   nodeName: string;
   ownerDocument: FakeDocument | null;
   parentNode: FakeNode | null;
+  readonly parentElement: FakeElement | null;
   childNodes: FakeNode[];
   readonly firstChild: FakeNode | null;
   readonly lastChild: FakeNode | null;

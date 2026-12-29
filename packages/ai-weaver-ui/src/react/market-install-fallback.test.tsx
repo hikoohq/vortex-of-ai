@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contracts";
-import { FakeElement, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { type FakeElement, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
@@ -336,10 +336,6 @@ describe("Market UI IA overhaul & catalog cleanup", () => {
     await withFakeDom(async ({ doc, window: win, container }) => {
       const patchEl = (el: FakeElement) => {
         el.offsetHeight = 120;
-        Object.defineProperty(el, "parentElement", {
-          get: () => (el.parentNode instanceof FakeElement ? el.parentNode : null),
-          configurable: true,
-        });
         return el;
       };
       const origCreate = doc.createElement.bind(doc);

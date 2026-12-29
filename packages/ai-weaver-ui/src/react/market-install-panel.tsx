@@ -985,12 +985,13 @@ export function MarketInstallPanel<P extends MarketPackage>({
     const removedBrowser = target.kind === "identity" && removeBrowsers;
     await onUninstallLocal(target, target.kind === "identity" ? { removeBrowsers } : undefined);
     setConfirmUninstall(null); setRemoveBrowsers(false); setReinstallExpanded(false);
-    const tail = en ? " Other user data in ~/.hikoo was preserved." : "，~/.hikoo 中其余用户数据已保留。";
+    const label = target.kind === "plugin" ? heroTitle : target.id;
+    const tail = en ? " Other local user data and settings were preserved." : "，其余本地用户数据与配置已保留。";
     const text = target.kind === "plugin"
-      ? (en ? `Uninstalled “${target.id}”. User data and settings in ~/.hikoo were preserved.` : `已卸载「${target.id}」，你在 ~/.hikoo 中的用户数据与配置已保留。`)
+      ? (en ? `Uninstalled “${label}”. Your local user data and settings were preserved.` : `已卸载「${label}」，本地用户数据与配置已保留。`)
       : removedBrowser
-        ? (en ? `Uninstalled “${target.id}” and deleted its isolated browser profile.${tail}` : `已卸载「${target.id}」并删除其独立浏览器资料${tail}`)
-        : (en ? `Uninstalled “${target.id}” and its own configuration.${tail}` : `已卸载「${target.id}」及其专属配置${tail}`);
+        ? (en ? `Uninstalled “${label}” and deleted its isolated browser profile.${tail}` : `已卸载「${label}」并删除其独立浏览器资料${tail}`)
+        : (en ? `Uninstalled “${label}” and its own configuration.${tail}` : `已卸载「${label}」及其专属配置${tail}`);
     toast.push({ id: "market-uninstall-ok", tone: "ok", text });
     setOptions({}); setAttempt((value) => value + 1);
   }, {
@@ -1063,7 +1064,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     return (
       <section className="market-inspector" aria-label={en ? "Install result" : "安装结果"}>
         <h2>{en ? "Installed " : installed.target.commit === "local" ? "已安装 " : "已下载并安装 "}{installed.target.name}</h2>
-        <p>{en ? `Installed ${installed.packages.length} item(s).` : `已落盘 ${installed.packages.length} 项资源。`}</p>
+        <p>{en ? `Installed ${installed.packages.length} item(s).` : `已安装 ${installed.packages.length} 项资源。`}</p>
         {restoredCombinations.length > 0 && (
           <div className="market-field-note market-diff-chips" role="status">
             <span className="market-chip is-ok">{en ? `Restored ${restoredCombinations.length} combination(s)` : `已恢复 ${restoredCombinations.length} 个组合引用`}</span>
@@ -1074,7 +1075,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
         <ul className="market-installed-result-list">
           {installed.packages.map((p) => (
             <li key={p.id}>
-              <span>{p.name} <code>{p.targets.map((t) => t.id).join("、")}</code></span>
+              <span title={p.targets.map((t) => t.id).join("、")}>{p.name}{p.targets.some((t) => t.kind !== "plugin") ? <> <code>{p.targets.filter((t) => t.kind !== "plugin").map((t) => t.id).join("、")}</code></> : null}</span>
               <span className="market-result-actions">{!readingBack && !readbackError && renderResultActions?.(p)}</span>
             </li>
           ))}
@@ -1415,7 +1416,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
               return (
                 <li key={`${copyTarget.kind}:${copyTarget.id}`} className="market-installed-row">
                   <span className="market-installed-meta">
-                    <code>{copyTarget.id}</code> <small className="market-num">v{version}</small>
+                    {copyTarget.kind === "plugin" ? <strong title={copyTarget.id}>{heroTitle}</strong> : <code>{copyTarget.id}</code>} <small className="market-num">v{version}</small>
                     {installedPlugin && (
                       <span className={`market-chip${installedPlugin.loadError ? " is-waiting" : pluginDisabled ? "" : " is-ok"}`}>
                         {installedPlugin.loadError ? (en ? "Load error" : "加载异常") : pluginDisabled ? (en ? "Disabled" : "已停用") : (en ? "Enabled" : "已启用")}
@@ -1516,7 +1517,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
       <details className="market-advanced-drawer" open={hasBlockingAdvancedAlert || undefined}>
         <summary>
           {en ? "Advanced options & verification" : "高级选项与版本校验"}
-          {preview ? <span className="market-advanced-meta market-num">{en ? `${preview.packages.length} item(s) · ${normalChanges.length} write(s)` : `${preview.packages.length} 项资源 · ${normalChanges.length} 项写入`}</span> : null}
+          {preview ? <span className="market-advanced-meta market-num">{en ? `${preview.packages.length} item(s) · ${normalChanges.length} change(s)` : `${preview.packages.length} 项资源 · ${normalChanges.length} 项变更`}</span> : null}
         </summary>
         <div className="market-advanced-body">
           <div className="market-advanced-block">
@@ -1558,8 +1559,8 @@ export function MarketInstallPanel<P extends MarketPackage>({
         title={en ? "Confirm uninstall" : "确认卸载"} confirmLabel={en ? "Confirm uninstall" : "确认卸载"} cancelLabel={en ? "Cancel" : "取消"}
         text={confirmUninstall ? (<>
           <span>{confirmUninstall.kind === "plugin"
-            ? (en ? `Uninstall “${confirmUninstall.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${confirmUninstall.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
-            : (en ? `Uninstall “${confirmUninstall.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${confirmUninstall.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
+            ? (en ? `Uninstall “${heroTitle}”? This removes the plugin while keeping your local user data and settings.` : `确定卸载「${heroTitle}」？将移除该插件，你的本地用户数据与配置会完整保留。`)
+            : (en ? `Uninstall “${confirmUninstall.id}”? This removes the local item definition and its own configuration; other local user data and files remain intact.` : `确定卸载「${confirmUninstall.id}」？将移除该本机条目定义及其专属配置，其余本地用户数据与文件会完整保留。`)}</span>
           {confirmUninstall.kind === "identity" && (
             <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={Boolean(uninstallingKey) || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
               <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>

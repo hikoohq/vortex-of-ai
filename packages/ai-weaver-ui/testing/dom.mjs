@@ -25,6 +25,7 @@ export class FakeNode extends FakeEventTarget {
     this.nodeValue = text;
   }
 
+  get parentElement() { return this.parentNode instanceof FakeElement ? this.parentNode : null; }
   get firstChild() { return this.childNodes[0] ?? null; }
   get lastChild() { return this.childNodes.at(-1) ?? null; }
   get previousSibling() {

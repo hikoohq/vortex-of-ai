@@ -16,8 +16,8 @@ import {
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  FakeElement as SharedFakeElement,
-  FakeNode,
+  type FakeElement as SharedFakeElement,
+  type FakeNode,
   getReactProps,
   withFakeDom as withSharedFakeDom,
   type FakeDocument as SharedFakeDocument,
@@ -116,7 +116,6 @@ type FakeElement = Omit<SharedFakeElement, "style"> & {
   style: Record<string, string>;
   rect: { top: number; bottom: number; left: number; right: number; width: number; height: number };
   scrollWidth: number;
-  readonly parentElement: FakeElement | null;
   append(...items: Array<FakeNode | string>): void;
 };
 
@@ -136,10 +135,6 @@ function patchWave0El(el: SharedFakeElement): FakeElement {
   rec.clientWidth = 0;
   rec.offsetWidth = 200;
   rec.offsetHeight = 160;
-  Object.defineProperty(rec, "parentElement", {
-    get: () => (rec.parentNode instanceof SharedFakeElement ? (rec.parentNode as unknown as FakeElement) : null),
-    configurable: true,
-  });
   rec.getBoundingClientRect = () => ({ ...rec.rect });
   rec.append = (...items: Array<FakeNode | string>) => {
     for (const item of items) {

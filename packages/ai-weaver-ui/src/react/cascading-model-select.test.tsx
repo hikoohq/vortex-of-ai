@@ -18,7 +18,7 @@ import {
   type CascadingModelOption,
 } from "./cascading-model-select.js";
 import {
-  FakeElement as SharedFakeElement,
+  type FakeElement as SharedFakeElement,
   getReactProps,
   withFakeDom as withSharedFakeDom,
   type FakeDocument as SharedFakeDocument,
@@ -534,7 +534,7 @@ describe("CascadingModelSelect static CSS craft gates", () => {
 
 /* ---- Interactive DOM Harness for B1 / B4 / B10 Real Event Regressions ---- */
 
-type CModelFakeElement = Omit<SharedFakeElement, "findAll" | "querySelector" | "querySelectorAll" | "closest"> & {
+type CModelFakeElement = Omit<SharedFakeElement, "parentElement" | "findAll" | "querySelector" | "querySelectorAll" | "closest"> & {
   selectionStart: number;
   selectionEnd: number;
   readonly parentElement: CModelFakeElement | null;
@@ -565,10 +565,6 @@ function patchCModelEl(el: SharedFakeElement, doc: CModelFakeDocument): CModelFa
   rec.selectionEnd = 0;
   rec.offsetWidth = 360;
   rec.offsetHeight = 280;
-  Object.defineProperty(rec, "parentElement", {
-    get: () => (rec.parentNode instanceof SharedFakeElement ? (rec.parentNode as CModelFakeElement) : null),
-    configurable: true,
-  });
   const origSetAttr = rec.setAttribute.bind(rec);
   const origRemoveAttr = rec.removeAttribute.bind(rec);
   rec.setAttribute = (name: string, val: string) => {

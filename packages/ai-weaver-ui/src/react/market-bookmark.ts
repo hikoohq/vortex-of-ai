@@ -1,4 +1,5 @@
 import type { UiBridge } from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
 import type { MarketCatalogRow, MarketRows } from "./market-model.js";
 import type { MarketInstaller, MarketInstallResult, MarketPreview, MarketRelease } from "./market-preview-model.js";
 
@@ -33,8 +34,10 @@ export interface LocalPluginInventoryRow {
 const nativePluginIdForRow = (item: MarketCatalogRow, expectedType: "channel" | "harness_adapter") =>
   `${expectedType === "channel" ? "hikoo.channel-" : "vortex.adapter."}${item.id.replace(/^(?:channels|harness-adapters)\//, "")}`;
 
-const localPluginSummary = (plugin: LocalPluginInventoryRow) =>
-  [plugin.description?.trim(), plugin.loadError || (plugin.source !== "available" && plugin.enabled === false ? "已停用 / Disabled" : "")].filter(Boolean).join(" · ") || (plugin.source === "available" ? "随壳内置 · 待安装 / Bundled · Available" : plugin.id);
+const localPluginSummary = (plugin: LocalPluginInventoryRow) => {
+  const en = i18n.get().startsWith("en");
+  return [plugin.description?.trim(), plugin.loadError || (plugin.source !== "available" && plugin.enabled === false ? (en ? "Disabled" : "已停用") : "")].filter(Boolean).join(" · ") || (plugin.source === "available" ? (en ? "Built-in (install on demand)" : "内置（按需安装）") : "");
+};
 
 const pluginVersion = (plugin: LocalPluginInventoryRow, fallback = "0.0.0") =>
   plugin.activeVersion || plugin.installedVersions?.[0]?.version || fallback;

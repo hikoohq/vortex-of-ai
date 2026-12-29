@@ -1103,7 +1103,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { root.render(renderPanel(true)); });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(previewCount, 2);
-      assert.doesNotMatch(document.body.textContent, /已落盘 1 项资源/);
+      assert.doesNotMatch(document.body.textContent, /已安装 1 项资源/);
 
       // If editing options causes preview to fail, the error banner clearly flags the stale preview below.
       failNextPreview = true;
@@ -1852,13 +1852,13 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
 
-      // Installed adapter plugin shows View Local + Uninstall (with ~/.hikoo data-preservation confirmation)
+      // Installed adapter plugin shows View Local + Uninstall (with local user data-preservation confirmation)
       const viewLocalBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("去本地查看"))[0];
       assert.ok(viewLocalBtn, "expected View Local button for installed plugin adapter");
       const adapterUninstallBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "卸载")[0];
       assert.ok(adapterUninstallBtn, "expected Uninstall button for installed harness_adapter plugin");
       await clickButton(adapterUninstallBtn);
-      assert.match(document.body.textContent, /~\/\.hikoo/);
+      assert.match(document.body.textContent, /本地用户数据与配置/);
       const adapterCancelBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0];
       assert.ok(adapterCancelBtn);
       await clickButton(adapterCancelBtn);

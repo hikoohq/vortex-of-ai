@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { getReactProps, withFakeDom, type FakeElement } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
@@ -16,238 +17,8 @@ import {
   syncMediaPlaybackOnActiveChange,
 } from "./local-media-player.js";
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null {
-    return this.childNodes[0] ?? null;
-  }
-  get lastChild(): FakeNode | null {
-    return this.childNodes[this.childNodes.length - 1] ?? null;
-  }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get previousSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
-  }
-  get nodeValue(): string {
-    return this._text;
-  }
-  set nodeValue(val: string) {
-    this._text = String(val ?? "");
-  }
-  get textContent(): string {
-    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) {
-      this._text = String(val ?? "");
-      return;
-    }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-  contains(other: FakeNode | null): boolean {
-    let cur: FakeNode | null = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-}
-
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attributes = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  disabled = false;
-  controls = false;
-  playsInline = false;
-  preload = "";
-  src = "";
-  videoWidth = 0;
-  videoHeight = 0;
-  duration = Number.NaN;
-  style: Record<string, unknown> = {
-    setProperty() {},
-    removeProperty() {},
-    getPropertyValue() {
-      return "";
-    },
-  };
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    if (namespaceURI) this.namespaceURI = namespaceURI;
-  }
-
-  get children(): FakeElement[] {
-    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
-  }
-  get className(): string {
-    return this.attributes.get("class") ?? "";
-  }
-  set className(val: string) {
-    this.attributes.set("class", val);
-  }
-  setAttribute(name: string, val: string): void {
-    const str = String(val);
-    this.attributes.set(name, str);
-    if (name === "disabled") this.disabled = true;
-    if (name === "src") this.src = str;
-    if (name === "controls") this.controls = true;
-    if (name === "preload") this.preload = str;
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name === "disabled") this.disabled = false;
-    if (name === "src") this.src = "";
-  }
-  getAttribute(name: string): string | null {
-    return this.attributes.get(name) ?? null;
-  }
-  hasAttribute(name: string): boolean {
-    return this.attributes.has(name);
-  }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchEvent(event: Record<string, unknown>): boolean {
-    const type = String(event.type ?? "");
-    const target = event.target ?? this;
-    const enriched = {
-      bubbles: true,
-      cancelable: true,
-      defaultPrevented: false,
-      preventDefault() {
-        this.defaultPrevented = true;
-      },
-      stopPropagation() {},
-      ...event,
-      target,
-      currentTarget: this,
-    };
-    for (const listener of this.listeners.get(type) ?? []) listener(enriched);
-    if (enriched.bubbles && this.parentNode instanceof FakeElement) {
-      this.parentNode.dispatchEvent({ ...enriched, currentTarget: this.parentNode });
-    } else if (enriched.bubbles && this.parentNode instanceof FakeDocument) {
-      this.parentNode.dispatchEvent({ ...enriched, currentTarget: this.parentNode });
-    }
-    return !enriched.defaultPrevented;
-  }
-  focus(): void {}
-  blur(): void {}
-}
-
-class FakeDocument extends FakeNode {
-  defaultView: Record<string, unknown> = {};
-  documentElement: FakeElement;
-  body: FakeElement;
-  activeElement: FakeElement | null = null;
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-    this.activeElement = this.body;
-  }
-
-  createElement(tag: string): FakeElement {
-    return new FakeElement(tag, this);
-  }
-  createElementNS(ns: string, tag: string): FakeElement {
-    return new FakeElement(tag, this, ns);
-  }
-  createTextNode(text: string): FakeNode {
-    return new FakeNode(3, "#text", this, text);
-  }
-  createComment(text: string): FakeNode {
-    return new FakeNode(8, "#comment", this, text);
-  }
-  querySelectorAll(): FakeElement[] {
-    return [];
-  }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchEvent(event: Record<string, unknown>): boolean {
-    const type = String(event.type ?? "");
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-    return true;
-  }
-}
-
-function findElements(root: FakeNode, pred: (el: FakeElement) => boolean): FakeElement[] {
-  const out: FakeElement[] = [];
-  const walk = (node: FakeNode) => {
-    if (node instanceof FakeElement && pred(node)) out.push(node);
-    for (const child of node.childNodes) walk(child);
-  };
-  walk(root);
-  return out;
+function findElements(root: FakeElement, pred: (el: FakeElement) => boolean): FakeElement[] {
+  return pred(root) ? [root, ...root.findAll(pred)] : root.findAll(pred);
 }
 
 function makeMockBridge(platform: string, nodeId = "local"): UiBridge {
@@ -266,13 +37,8 @@ function makeMockBridge(platform: string, nodeId = "local"): UiBridge {
   };
 }
 
-function reactProps(el: FakeElement): Record<string, unknown> {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? (((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {}) : {};
-}
-
 function triggerReactHandler(el: FakeElement, prop: string, event: Record<string, unknown> = {}): void {
-  const fn = reactProps(el)[prop];
+  const fn = getReactProps(el)?.[prop];
   if (typeof fn === "function") {
     (fn as (ev: unknown) => void)({
       target: el,
@@ -284,63 +50,6 @@ function triggerReactHandler(el: FakeElement, prop: string, event: Record<string
     return;
   }
   el.dispatchEvent({ type: prop.replace(/^on/, "").toLowerCase(), target: el, ...event });
-}
-
-async function withFakeDom<T>(fn: (doc: FakeDocument, host: FakeElement) => Promise<T>): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window",
-    "document",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "HTMLIFrameElement",
-    "SVGElement",
-    "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) {
-    if (key in g) saved.set(key, g[key]);
-  }
-  class FakeIFrameElement extends FakeElement {}
-  const doc = new FakeDocument();
-  const win: Record<string, unknown> = {
-    document: doc,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    setTimeout,
-    clearTimeout,
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
-    cancelAnimationFrame: (id: number) => clearTimeout(id),
-    innerWidth: 1280,
-    innerHeight: 800,
-    location: { href: "http://localhost/", pathname: "/", search: "", hash: "" },
-  };
-  doc.defaultView = win;
-  g.window = win;
-  g.document = doc;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-
-  const host = doc.createElement("div");
-  doc.body.appendChild(host);
-  try {
-    return await fn(doc, host);
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
 }
 
 describe("LocalMediaPlayer guards & errors", () => {
@@ -442,7 +151,7 @@ describe("LocalMediaPlayer guards & errors", () => {
 describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
   it("renders video with bordered default action, updates resolution, and unmounts on decode error with zh-CN/en fallback & busy guard", async () => {
     const prevLocale = i18n.get();
-    await withFakeDom(async (_doc, host) => {
+    await withFakeDom(async ({ container: host }) => {
       i18n.set("zh-CN");
       let openCalls = 0;
       let revealCalls = 0;
@@ -488,9 +197,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
       assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "reveal").length, 1);
 
       // Simulate loadedmetadata -> renders resolution without duplicate duration pill
-      videos[0]!.videoWidth = 1280;
-      videos[0]!.videoHeight = 720;
-      videos[0]!.duration = 75;
+      Object.assign(videos[0]!, { videoWidth: 1280, videoHeight: 720, duration: 75 });
       await act(async () => {
         triggerReactHandler(videos[0]!, "onLoadedMetadata");
       });
@@ -565,7 +272,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
 
   it("renders audio without duplicate filename header, uses File Manager on Linux, and degrades honestly on remote", async () => {
     const prevLocale = i18n.get();
-    await withFakeDom(async (_doc, host) => {
+    await withFakeDom(async ({ container: host }) => {
       i18n.set("en");
       const root = createRoot(host as unknown as Element);
       const linuxBridge = makeMockBridge("linux");
@@ -629,7 +336,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
 
   it("LocalFileFallbackActions hides Open for unsafe suffixes and renders parent-folder copy for symlinks", async () => {
     const prevLocale = i18n.get();
-    await withFakeDom(async (_doc, host) => {
+    await withFakeDom(async ({ container: host }) => {
       i18n.set("zh-CN");
       const root = createRoot(host as unknown as Element);
       const macBridge = makeMockBridge("darwin");
@@ -723,7 +430,7 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
 
     // Reuses existing FakeDom: continuous read failure after loadedmetadata lands on manual retry (no infinite loop),
     // empty refresh retains stream-error + manual reload CTA, and code===1 abort triggers 0 refresh calls.
-    await withFakeDom(async (_doc, host) => {
+    await withFakeDom(async ({ container: host }) => {
       const root = createRoot(host as unknown as Element);
       const bridge = makeMockBridge("darwin");
       let refreshCalls = 0;
