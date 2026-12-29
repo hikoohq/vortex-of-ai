@@ -604,9 +604,14 @@ describe("Wave 0 shared UI regressions", () => {
     }
   });
 
-  it("handles uninstalled bundled plugins without disabled badge and routes CTA to Discover", async () => {
-    const bridge = createBridge(async (method) => {
+  it("handles uninstalled bundled plugins without disabled badge and installs bundled plugins in place", async () => {
+    const installBundledCalls: Array<Record<string, unknown> | undefined> = [];
+    const bridge = createBridge(async (method, params) => {
       if (method === "market.list") return { catalog_revision: 1, items: [], releases: [] };
+      if (method === "market.plugin.installBundled") {
+        installBundledCalls.push(params);
+        return { id: params?.pluginId, installed: true };
+      }
       if (method === "market.plugin.inventory") {
         return {
           plugins: [
@@ -646,7 +651,6 @@ describe("Wave 0 shared UI regressions", () => {
 
     await withFakeDom(async ({ container }) => {
       const manageCalls: Array<{ itemId?: string; tab?: string }> = [];
-      const preview = await client.preview({ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit: "local" });
       const root = createRoot(container as unknown as Element);
       await act(async () => {
         root.render(
@@ -656,10 +660,7 @@ describe("Wave 0 shared UI regressions", () => {
                 pin={{ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit: "local" }}
                 versions={[{ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit_sha: "local", content_sha256: "" }]}
                 expectedDigest=""
-                installer={{
-                  preview: async () => preview as MarketPreview,
-                  install: async () => ({ ok: false as const, error: { code: "NOT_SUPPORTED", message: "" } }),
-                }}
+                installer={client}
                 active
                 onSelect={() => {}}
                 onCancel={() => {}}
@@ -673,12 +674,14 @@ describe("Wave 0 shared UI regressions", () => {
       });
       await new Promise((r) => setTimeout(r, 20));
       await act(async () => {});
-      const discoverBtn = container.findAll((el) => el.getAttribute("data-action") === "market-goto-discover")[0];
-      assert.ok(discoverBtn, "uninstalled bundled plugin must render Discover button");
-      const btnText = discoverBtn.textContent;
-      assert.match(btnText, /发现|Discover/);
-      await clickButton(discoverBtn);
-      assert.deepEqual(manageCalls, [{ itemId: "hikoo.channel-lark", tab: "market" }]);
+      assert.equal(container.findAll((el) => el.getAttribute("data-action") === "market-goto-discover").length, 0, "must NOT kick out to Plugins & Market → Discover");
+      const installBtn = container.findAll((el) => el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(installBtn, "uninstalled bundled plugin must render in-place primary install button");
+      await clickButton(installBtn);
+      await new Promise((r) => setTimeout(r, 20));
+      await act(async () => {});
+      assert.deepEqual(installBundledCalls, [{ pluginId: "hikoo.channel-lark", expectedType: "channel" }]);
+      assert.deepEqual(manageCalls, []);
       await act(async () => { root.unmount(); });
     });
   });

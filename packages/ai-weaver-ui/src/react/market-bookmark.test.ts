@@ -253,8 +253,10 @@ test("nextSelectionAfterCatalogRefresh advances latest selections while preservi
 });
 
 test("channel and harness bookmarks merge local plugin inventory and preview bundled items", async () => {
+  const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const bridge = {
     invoke: async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params });
       if (method === "market.list") return { catalog_revision: 1, items: [], releases: [], taxonomy: {} };
       if (method === "market.plugin.inventory" && params?.expectedType === "channel") {
         return {
@@ -264,6 +266,8 @@ test("channel and harness bookmarks merge local plugin inventory and preview bun
           ],
         };
       }
+      if (method === "market.plugin.installBundled") return { id: params?.pluginId, installed: true };
+      if (method === "market.plugin.setEnabled") return { id: params?.pluginId, enabled: params?.enabled };
       return {};
     },
   } as UiBridge;
@@ -280,7 +284,23 @@ test("channel and harness bookmarks merge local plugin inventory and preview bun
   assert.equal(tgPreview.issues.length, 0);
   const waPreview = await client.preview({ id: "plugin:hikoo.channel-whatsapp", version: "1.0.0", commit: "local" });
   assert.equal(waPreview.target.pluginRelease?.activeVersion, undefined);
-  assert.equal(waPreview.issues[0]?.code, "BUNDLED_AVAILABLE");
+  assert.equal(waPreview.ready, true);
+  assert.equal(waPreview.issues.some((i) => i.code === "BUNDLED_AVAILABLE"), false);
+  assert.deepEqual(waPreview.issues, []);
+  const waInstalled = await client.install({ id: "plugin:hikoo.channel-whatsapp", version: "1.0.0", commit: "local", previewId: waPreview.previewId });
+  assert.equal(waInstalled.ok, true);
+  assert.deepEqual(calls.find(c => c.method === "market.plugin.installBundled")?.params, {
+    pluginId: "hikoo.channel-whatsapp",
+    expectedType: "channel",
+  });
+  assert.equal(client.getPluginState?.("hikoo.channel-whatsapp")?.source, "installed");
+  await client.setPluginEnabled?.("hikoo.channel-telegram", false);
+  assert.deepEqual(calls.find(c => c.method === "market.plugin.setEnabled")?.params, {
+    pluginId: "hikoo.channel-telegram",
+    expectedType: "channel",
+    enabled: false,
+  });
+  assert.equal(client.getPluginState?.("hikoo.channel-telegram")?.enabled, false);
 });
 
 test("GATEWAY_IN_USE lists referencing model groups in zh and en, and notification action localizes in en", () => {

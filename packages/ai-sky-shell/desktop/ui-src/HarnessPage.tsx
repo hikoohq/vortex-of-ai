@@ -6,6 +6,7 @@ import {
   PaperTabs,
   StandaloneSettingsPanel,
   useUiBridge,
+  useUiEvent,
   useUiLocale,
   type HostSurface,
   type PaperTabItem,
@@ -24,6 +25,11 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
   const bridge = useUiBridge();
   const [activeTab, setActiveTab] = useState("installed");
   const [refreshKey, setRefreshKey] = useState(0);
+
+  useUiEvent("shell.plugins.changed", () => {
+    setRefreshKey(n => n + 1);
+    onChanged?.();
+  });
 
   const tabs: PaperTabItem[] = [
     {
@@ -63,8 +69,10 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
           const release = result.target.pluginRelease;
           const inventory = await bridge?.invoke<PluginInventory>("throne.plugins.inventory");
           const installed = inventory?.plugins.find(p => p.id === release?.pluginId && p.source !== "available");
-          if (!release || !installed || installed.activeVersion !== release.version || installed.activeTarget !== release.target ||
-            installed.activeSha256 !== release.archiveSha256) {
+          const isLocalBundled = result.target.commit === "local";
+          const versionMismatch = Boolean(installed?.activeVersion && release?.version && installed.activeVersion !== release.version);
+          const remoteMismatch = !isLocalBundled && (installed?.activeTarget !== release?.target || installed?.activeSha256 !== release?.archiveSha256);
+          if (!release || !installed || versionMismatch || remoteMismatch) {
             throw new Error(tr("sky.harness.adapterReceiptMismatch", "宿主活动适配器与采用回执不符。"));
           }
           setRefreshKey(n => n + 1);

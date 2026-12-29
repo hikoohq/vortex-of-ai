@@ -61,6 +61,9 @@ const MARKET_LABELS: Readonly<Record<string, readonly [string, string]>> = {
   official: ["官方", "Official"],
   community: ["社区", "Community"],
   bundled: ["随壳内置", "Bundled"],
+  available: ["待安装", "Available"],
+  disabled: ["已停用", "Disabled"],
+  error: ["加载异常", "Load error"],
 };
 
 export function marketTypeName(type: string, english = false): string {
