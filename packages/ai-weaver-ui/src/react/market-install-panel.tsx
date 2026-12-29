@@ -828,6 +828,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const savingRef = useRef(false); const wasActiveRef = useRef(active);
   const request = useMemo<MarketPreviewRequest>(() => Object.keys(options).length ? { ...pin, options } : { ...pin }, [pin, options, active, installer, expectedDigest]);
   const preview = reply && sameMarketPin(reply.request, pin) ? reply.preview : undefined;
+  const heroTitle = pickReadableLabel([preview?.target.name, fallbackName], en ? "Unnamed resource" : "未命名资源");
   const current = reply?.request === request && reply.attempt === attempt && reply.refreshKey === refreshKey;
   const stalePreviewOnError = Boolean(error && preview && !current);
   const pinnedRelease = versions.find((release) => sameMarketPin(marketPin(release), pin));
@@ -975,7 +976,8 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const runTogglePluginEnabled = (pluginId: string, nextEnabled: boolean) =>
     onTogglePluginEnabled && runBusyAction(async () => {
       await onTogglePluginEnabled(pluginId, nextEnabled);
-      toast.push({ id: "market-toggle-plugin-ok", tone: "ok", text: nextEnabled ? (en ? `Enabled “${pluginId}”.` : `已启用「${pluginId}」。`) : (en ? `Disabled “${pluginId}”.` : `已停用「${pluginId}」。`) });
+      const label = preview?.target.name || heroTitle;
+      toast.push({ id: "market-toggle-plugin-ok", tone: "ok", text: nextEnabled ? (en ? `Enabled “${label}”.` : `已启用「${label}」。`) : (en ? `Disabled “${label}”.` : `已停用「${label}」。`) });
       setAttempt((value) => value + 1);
     }, { setBusy: (busy) => setTogglingPluginId(busy ? pluginId : null) });
 
@@ -1356,7 +1358,6 @@ export function MarketInstallPanel<P extends MarketPackage>({
       onSaveAsNewCopy={c.suggestedLocalId ? () => updateKept(c.packageId, false, c.suggestedLocalId!) : undefined} en={en} />
   );
 
-  const heroTitle = pickReadableLabel([target?.name, fallbackName], en ? "Unnamed resource" : "未命名资源");
   return (
     <section className="market-inspector" aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
       <header className="market-hero">
@@ -1508,7 +1509,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
         ) : showSetupForm ? (
           <>{primaryButton}{(alreadyInstalledUpToDate || (reinstallExpanded && installedCopies.length > 0 && !hasPendingUpgrade)) && <Button variant="quiet" disabled={saving} onClick={() => { setReinstallExpanded(false); setOptions({}); }}>{en ? "Collapse options" : "收起选项"}</Button>}</>
         ) : <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>}
-        {!isLocalPlugin && (error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
+        {(error || actionFailed || (!isLocalPlugin && (blockingIssues.length > 0 || invalidRelease))) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>
 
