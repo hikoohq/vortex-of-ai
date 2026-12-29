@@ -12,6 +12,7 @@ import {
   parseReleaseNotesBlocks,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
+  type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
   type UpdateCenterMarketBatchResult,
@@ -25,6 +26,7 @@ export interface UpdateCenterPopoverProps {
   containerRef: RefObject<HTMLDivElement | null>;
   checking: boolean;
   desktopUpdate: UpdateCenterDesktopState | null;
+  desktopCheckError?: DesktopUpdateCheckError | null;
   pluginHotUpdate: PluginHotUpdateState | null;
   marketUpdates: UpdateCenterMarketSnapshot | null;
   marketBusyLocalId: string | null;
@@ -47,6 +49,7 @@ export function UpdateCenterPopover({
   containerRef,
   checking,
   desktopUpdate,
+  desktopCheckError = null,
   pluginHotUpdate,
   marketUpdates,
   marketBusyLocalId,
@@ -77,8 +80,56 @@ export function UpdateCenterPopover({
 
   const renderDesktopBlock = () => {
     if (!desktopUpdate) {
+      if (desktopCheckError) {
+        return (
+          <div className="sky-uc-card sky-uc-card-desktop is-error" data-update-center-desktop="error">
+            <div className="sky-uc-card-head">
+              <span className="sky-uc-card-title">{tr("sky.updateCenter.desktopHeading", "Hikoo 桌面端")}</span>
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="update-open-settings"
+                onClick={() => {
+                  onClose();
+                  onOpenSettingsUpdates();
+                }}
+              >
+                {tr("sky.updateCenter.openSettingsBtn", "前往设置详情")}
+              </Button>
+            </div>
+            <Notice tone="error" text={formatUpdateFailureReason("check", desktopCheckError.error)} />
+            <div className="sky-uc-actions">
+              <Button
+                size="small"
+                variant="primary"
+                data-action="update-center-retry-check"
+                busy={checking}
+                disabled={checking}
+                onClick={onCheckAll}
+              >
+                {checking
+                  ? tr("sky.updateCenter.checkingBtn", "检查中…")
+                  : tr("sky.updateCenter.retryCheckBtn", "重试检查")}
+              </Button>
+              {desktopCheckError.downloadPageUrl && isSafeHttpsUrl(desktopCheckError.downloadPageUrl) && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  data-action="update-open-download-page"
+                  onClick={() => onOpenExternal(desktopCheckError.downloadPageUrl!)}
+                >
+                  {tr("sky.update.bannerDownloadPage", "下载页")}
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      }
       return (
-        <div className="sky-uc-card sky-uc-card-quiet" data-update-center-desktop="up-to-date">
+        <div
+          className="sky-uc-card sky-uc-card-quiet"
+          data-update-center-desktop={checking ? "checking" : "up-to-date"}
+        >
           <div className="sky-uc-card-head">
             <span className="sky-uc-card-title">{tr("sky.updateCenter.desktopHeading", "Hikoo 桌面端")}</span>
             <Button
@@ -93,7 +144,11 @@ export function UpdateCenterPopover({
               {tr("sky.updateCenter.openSettingsBtn", "前往设置详情")}
             </Button>
           </div>
-          <p className="sky-uc-muted">{tr("sky.updateCenter.desktopUpToDate", "桌面端本体当前已是最新版本。")}</p>
+          <p className="sky-uc-muted">
+            {checking
+              ? tr("sky.updateCenter.desktopChecking", "正在检查桌面端更新…")
+              : tr("sky.updateCenter.desktopUpToDate", "桌面端本体当前已是最新版本。")}
+          </p>
         </div>
       );
     }

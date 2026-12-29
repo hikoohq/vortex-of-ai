@@ -3,6 +3,7 @@ export {
   type CliWorkbenchProps,
 } from "./CliWorkbench.js";
 export {
+  applyWorkbenchSessionState,
   countRunningWorkbenchSessions,
   extractLoginRequiredTarget,
   formatWorkbenchCapsuleLabel,
@@ -23,6 +24,7 @@ export {
   type CliWorkbenchLaunchPlan,
   type WorkbenchTerminalMeta,
   type WorkbenchTerminalSession,
+  type WorkbenchTerminalStateEvent,
 } from "./cli-workbench-model.js";
 export {
   EmbeddedTerminalView,

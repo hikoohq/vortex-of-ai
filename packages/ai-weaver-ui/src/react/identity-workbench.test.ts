@@ -55,6 +55,7 @@ import {
 } from "./identity-workbench/model.js";
 import { resolveDraftAfterConfirmedDiscard } from "./identity-workbench/use-identity-workbench.js";
 import {
+  applyWorkbenchSessionState,
   buildMigrationRecoveryRequest,
   classifyTerminalSeq,
   countRunningWorkbenchSessions,
@@ -750,6 +751,29 @@ describe("CliWorkbench pure session state", () => {
       method: "sessions.openTuiExternal",
       params: { terminalApp: "iterm2", recordId: "rec-orig" },
     });
+
+    // F-08: terminal.state backfills nativeSessionId onto running session; later events omitting it never unbind.
+    const codexUnbound: WorkbenchTerminalSession = {
+      ...s2,
+      terminalId: "term-codex",
+      meta: { workbench: true, harnessId: "codex-cli", recordId: "rec-codex" },
+    };
+    const afterBind = applyWorkbenchSessionState([codexUnbound], {
+      terminalId: "term-codex",
+      workbench: true,
+      activity: "active",
+      nativeSessionId: "codex-native-1",
+    });
+    assert.equal(afterBind[0]?.meta?.nativeSessionId, "codex-native-1");
+    const afterIdle = applyWorkbenchSessionState(afterBind, {
+      terminalId: "term-codex",
+      workbench: true,
+      activity: "idle",
+    });
+    assert.equal(afterIdle[0]?.meta?.nativeSessionId, "codex-native-1");
+    // Slow in-flight terminal.list missing nativeSessionId does not regress already-bound running session.
+    const afterSlowList = mergeWorkbenchSessionList(afterIdle, [codexUnbound], new Set());
+    assert.equal(afterSlowList[0]?.meta?.nativeSessionId, "codex-native-1");
   });
 
   it("tracks anchored overlay count without pushing modals (P0-5) and resolves EN strings (P2-2/P2-3)", () => {

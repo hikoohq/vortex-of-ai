@@ -49,6 +49,7 @@ import {
   type TerminalSurfaceMode,
 } from "./terminal-themes.js";
 import {
+  applyWorkbenchSessionState,
   buildMigrationRecoveryRequest,
   buildWorkbenchDirectLaunchRequest,
   buildWorkbenchRelaunchRequest,
@@ -69,6 +70,7 @@ import {
   type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
   type WorkbenchTerminalSession,
+  type WorkbenchTerminalStateEvent,
 } from "./cli-workbench-model.js";
 
 const KEY_FONT_SIZE = "hikoo.terminal.fontSize";
@@ -264,6 +266,11 @@ export function CliWorkbench({
     if (!sess || !isWorkbenchTerminalSession(sess)) return;
     dismissedIdsRef.current.delete(sess.terminalId);
     setSessions((prev) => upsertWorkbenchSession(prev, sess));
+  });
+
+  useUiEvent<WorkbenchTerminalStateEvent>("terminal.state", (ev) => {
+    if (!ev?.terminalId || ev.workbench !== true) return;
+    setSessions((prev) => applyWorkbenchSessionState(prev, ev));
   });
 
   useUiEvent<TerminalExitEvent & { workbench?: true; removed?: true }>("terminal.exit", (ev) => {
