@@ -391,8 +391,6 @@ export class SessionPlanner {
       throw error;
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
-    const loginId = accountId ?? (currentRoute.mode === "native" && targetAdapter.capabilities.identityLogin
-      ? nativeHarnessAccountId(harness.targetId) : undefined);
     const locate = async () => {
       const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool);
       releaseAccountSession = location.releaseAccountSession;
@@ -400,14 +398,19 @@ export class SessionPlanner {
         const { adapter, installation, environment } = location;
         const status = await adapter.loginStatus({ installation, environment, model: resolved.options.model });
         if (location.account) await accounts.recordLoginStatus(location.account.id, status);
-        else if (loginId && !location.isolatedNative && status.state !== "unknown" && (await accounts.findRecord(loginId))?.isNative)
-          await accounts.recordLoginStatus(loginId, status);
+        else if (currentRoute.mode === "native" && !location.isolatedNative && adapter.capabilities.identityLogin && status.state !== "unknown") {
+          // Unbound native sessions can probe in parallel. Only the shared slot write needs a lock.
+          const id = nativeHarnessAccountId(harness.targetId);
+          await accounts.withAccountLock(id, async () => {
+            if ((await accounts.findRecord(id))?.isNative) await accounts.recordLoginStatus(id, status);
+          });
+        }
         if (status.state === "logged-out") throw accountLoginRequired(location.account);
       }
       return location;
     };
-    const location = await (loginId
-      ? accounts.withAccountLock(loginId, locate) : locate()).catch(releaseOnError);
+    const location = await (accountId
+      ? accounts.withAccountLock(accountId, locate) : locate()).catch(releaseOnError);
     const { installation, environment, harnessDir } = location;
     const skippedSkills = targetAdapter.capabilities.skills === true ? [] :
       resolved.tools.flatMap(({ tool }) => tool.kind === "skill" ? [tool.targetId] : []);
