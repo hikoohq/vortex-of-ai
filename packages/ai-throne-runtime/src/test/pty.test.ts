@@ -180,10 +180,18 @@ test("workbench binds a late adapter RPC thread and migrates the same record", {
   await writeFile(f.entryPath, `#!${process.execPath}\nsetTimeout(() => {}, 5000);\n`);
   await f.confirm();
   let thread: string | undefined, probes = 0, mismatch = true;
+  const releaseBusy = f.chase.reserveTui(f.adapter.targetId, "late-thread");
   f.adapter.prepareTuiLaunch = async ({ options, discoverNativeSession }) => ({
     args: [], env: { ...options.environment?.env }, mode: "resume",
     nativeSessionId: options.nativeSessionId && mismatch ? "other" : options.nativeSessionId,
-    ...(discoverNativeSession && { discoverNativeSession: async () => { probes++; return thread; } }),
+    ...(discoverNativeSession && { discoverNativeSession: async () => {
+      if (++probes === 2) { // Activity arrives while the final empty reply is in flight.
+        for (const notify of manager["state"]) notify({ terminalId, activity: "active", workbench: true });
+        return;
+      }
+      if (probes === 4) releaseBusy();
+      return thread;
+    } }),
   });
   const adapter = await bridgeAdapter(f, "vortex.adapter.tui-fixture",
     [...adapterMethods, "adapter.tui.prepare", "adapter.tui.discover", "adapter.tui.cleanup"]);

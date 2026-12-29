@@ -395,28 +395,30 @@ export class TerminalService {
   private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>) {
     const { pty, chase } = this.services;
     let timer: ReturnType<typeof setTimeout> | undefined, pending: Promise<void> | undefined;
-    let release: (() => void) | undefined, stopped = false;
+    let release: (() => void) | undefined, stopped = false, dirty = false;
     const stop = () => { stopped = true; clearTimeout(timer); off(); };
     const probe = async () => {
       const id = await discover();
       if (!id || stopped || pty.info(terminalId)?.status !== "running") return;
-      stop();
       const reserved = chase.reserveTui(plan.targetId, id);
       try { await plan.bindNative!(id); }
       catch (error) { reserved(); throw error; }
       release = reserved;
+      stop();
       pty.bindNativeSession(terminalId, id);
     };
     // Coalesce activity transitions. A quiet terminal with no thread holds no outstanding RPC.
     const schedule = (retry = false) => {
-      if (stopped || timer || pending) return;
+      if (stopped || timer) return;
+      if (pending) { dirty = true; return; }
       timer = setTimeout(() => {
         timer = undefined;
         pending = probe().catch(error => {
           defaultLogger("terminal").warn("Could not bind workbench session", { terminalId, message: String(error) });
         }).finally(() => {
           pending = undefined;
-          if (!retry && !stopped) schedule(true); // The rollout can be flushed after the output.
+          if (dirty) { dirty = false; schedule(); }
+          else if (!retry) schedule(true); // The rollout can be flushed after the output.
         });
       }, retry ? 1500 : 300);
       timer.unref();
