@@ -21,6 +21,7 @@ import { useUiLocale } from "../bridge.js";
 import { PopoverPortal, useAnchoredPopover } from "../popover.js";
 import { SubscriptionExpiryBadge } from "../quota-components/SubscriptionExpiryControl.js";
 import {
+  formatSubscriptionExpiryDateText,
   formatUrgentSubscriptionBadgeText,
   selectUrgentSubscriptionSubjects,
   type SubscriptionExpirySubject,
@@ -614,7 +615,7 @@ export function QuotaForecastCapsule({
                       <span className="sp-qf-sub-row-name">{sub.name}</span>
                     </span>
                     <span className="sp-qf-sub-row-meta">
-                      {[sub.scopeLabel, sub.planLabel, sub.expiry.date].filter(Boolean).join(" · ")}
+                      {[sub.scopeLabel, sub.planLabel, formatSubscriptionExpiryDateText(sub.expiry)].filter(Boolean).join(" · ")}
                     </span>
                   </span>
                   <span className="sp-qf-sub-row-end">

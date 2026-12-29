@@ -11,8 +11,10 @@ import {
   QUOTA_BALANCE_SERIES_KEY,
   QUOTA_FORECAST_LOOKBACKS,
   quotaWindowSeriesKey,
+  resolveSubscriptionExpiry,
   UNOBSERVED_QUOTA_AT,
   type QuotaForecastLookback,
+  type SubscriptionExpiry,
   type UiPreferences,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -26,6 +28,9 @@ import {
 } from "./quota-display.js";
 import {
   buildSubscriptionExpirySubjects,
+  formatSubscriptionExpiryDateText,
+  formatSubscriptionExpiryLabel,
+  formatSubscriptionExpiryTooltip,
   formatUrgentSubscriptionBadgeText,
   hasSubscriptionMetadataChanged,
   isUnobservedQuotaTimestamp,
@@ -904,6 +909,79 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       const subCss = readFileSync(join(pkgRoot, "styles", "quota-subscription.css"), "utf8");
       assert.doesNotMatch(subCss, /#[0-9a-fA-F]{3,8}\b/, "0 hardcoded hex colors in quota-subscription.css");
       assert.doesNotMatch(subCss, /transition\s*:\s*all\b/i, "0 transition:all in quota-subscription.css");
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("formats automatic subscription expiry by real elapsed time with precise local tooltips, keeping manual dates calendar-based", () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const localExpiry = new Date(2026, 11, 28, 15, 40, 47);
+      const expiresAt = localExpiry.toISOString();
+      const at = (month: number, day: number, hour: number, minute: number, second = 0) =>
+        new Date(2026, month - 1, day, hour, minute, second).getTime();
+      // 32.8h after expiry: overdue 1 day, not 2.
+      const overdue = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, at(12, 30, 0, 26, 57))!;
+      assert.equal(overdue.status, "expired");
+      assert.equal(formatSubscriptionExpiryLabel(overdue, { variant: "full" }), "已过期 1 天");
+      assert.equal(formatSubscriptionExpiryLabel(overdue, { variant: "compact" }), "过期 1 天");
+      assert.equal(formatSubscriptionExpiryLabel(overdue, { variant: "capsule" }), "已过期1天");
+      // Before the exact cutoff on expiry day: expiring with hours left, not expired.
+      const before = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, at(12, 28, 10, 0))!;
+      assert.equal(before.status, "expiring");
+      assert.equal(formatSubscriptionExpiryLabel(before, { variant: "full" }), "剩余 5 小时到期");
+      assert.equal(formatSubscriptionExpiryLabel(before, { variant: "capsule" }), "5小时后到期");
+      // Just expired under 24h: elapsed hours, not days or "today".
+      const justExpired = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, at(12, 28, 19, 0))!;
+      assert.equal(justExpired.status, "expired");
+      assert.equal(formatSubscriptionExpiryLabel(justExpired, { variant: "full" }), "已过期 3 小时");
+      assert.equal(formatSubscriptionExpiryLabel(justExpired, { variant: "capsule" }), "已过期3小时");
+      // Minutes and just-now granularity.
+      const minutes = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, localExpiry.getTime() + 15 * MIN + 20_000)!;
+      assert.equal(formatSubscriptionExpiryLabel(minutes, { variant: "full" }), "已过期 15 分钟");
+      assert.equal(formatSubscriptionExpiryLabel(minutes, { variant: "capsule" }), "已过期15分钟");
+      const justNow = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, localExpiry.getTime() + 20_000)!;
+      assert.equal(formatSubscriptionExpiryLabel(justNow, { variant: "full" }), "刚刚过期");
+      // >24h remaining rounds down to whole real days (26h -> 1 day).
+      const nextDay = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, localExpiry.getTime() - 26 * HOUR)!;
+      assert.equal(nextDay.status, "expiring");
+      assert.equal(formatSubscriptionExpiryLabel(nextDay, { variant: "full" }), "剩余 1 天到期");
+      assert.equal(formatSubscriptionExpiryLabel(nextDay, { variant: "capsule" }), "1天后到期");
+      // Precise local timestamp in tooltips/date text; manual dates never fabricate 00:00.
+      assert.equal(formatSubscriptionExpiryDateText(overdue), "2026-12-28 15:40:47");
+      assert.equal(formatSubscriptionExpiryTooltip(overdue), "到期时间：2026-12-28 15:40:47 · 自动读取");
+      const manual = resolveSubscriptionExpiry({ subscriptionOverride: { date: "2026-12-28", renewalMode: "once" } }, at(12, 30, 0, 26, 57))!;
+      assert.equal(formatSubscriptionExpiryDateText(manual), "2026-12-28");
+      assert.equal(formatSubscriptionExpiryTooltip(manual), "到期日：2026-12-28 · 手动设置");
+      assert.doesNotMatch(formatSubscriptionExpiryTooltip(manual), /00:00|\d{2}:\d{2}/);
+      const monthly = resolveSubscriptionExpiry(
+        { subscriptionOverride: { date: "2026-12-28", renewalMode: "monthly" } },
+        at(12, 20, 12, 0),
+      )!;
+      assert.equal(formatSubscriptionExpiryTooltip(monthly), "到期日：2026-12-28 · 手动设置 · 按月续期");
+      // Urgent subjects sort by exact remaining time and keep the urgent badge concise.
+      const subject = (id: string, expiry: SubscriptionExpiry) => ({
+        id, scope: "harness" as const, scopeId: id, name: id, scopeLabel: "引擎", expiry,
+      });
+      const urgent = selectUrgentSubscriptionSubjects([subject("b", before), subject("c", justExpired), subject("a", overdue)]);
+      assert.deepEqual(urgent.map((s) => s.id), ["a", "c", "b"]);
+      assert.equal(formatUrgentSubscriptionBadgeText(urgent), "已过期1天 +2");
+      // English labels stay localized with no CJK leakage or raw keys.
+      i18n.set("en");
+      assert.equal(formatSubscriptionExpiryLabel(overdue, { variant: "capsule" }), "Expired 1d");
+      assert.equal(formatSubscriptionExpiryLabel(before, { variant: "capsule" }), "Due in 5h");
+      assert.equal(formatSubscriptionExpiryLabel(justExpired, { variant: "full" }), "Expired 3 hours ago");
+      assert.equal(formatSubscriptionExpiryLabel(justExpired, { variant: "compact" }), "Expired 3h");
+      assert.equal(formatSubscriptionExpiryTooltip(overdue), "Expires 2026-12-28 15:40:47 · Auto");
+      for (const expiry of [overdue, before, justExpired, minutes, justNow, nextDay, manual, monthly]) {
+        for (const variant of ["full", "compact", "capsule"] as const) {
+          const text = formatSubscriptionExpiryLabel(expiry, { variant });
+          assert.doesNotMatch(text, /[一-鿿]/, text);
+          assert.doesNotMatch(text, /shared\.quotaSub\./, text);
+        }
+      }
     } finally {
       i18n.set(prevLocale);
     }
