@@ -19,6 +19,73 @@ export const MOBILE_SESSION_ID = /^[0-9a-f]{32}$/;
 
 export type ConnectionTier = "lan" | "private" | "relay";
 export const REMOTE_NODES_CHANGED_EVENT = "core.remoteNodes.changed";
+export const REMOTE_ENV_TASKS_CHANGED_EVENT = "core.remoteEnv.changed";
+export const REMOTE_TARGETS_CHANGED_EVENT = "core.remoteTargets.changed";
+export const REMOTE_EXECUTION_PHASE_EVENT = "core.remoteExecution.phase";
+export const REMOTE_SUPPORTED_FEATURES = ["lanes-v1", "env-borrow-v1", "target-probes-v1", "device-lease-v1"] as const;
+export type RemoteFeature = (typeof REMOTE_SUPPORTED_FEATURES)[number];
+
+export type MountedTargetKind = "android-device" | "android-avd" | "ios-simulator" | "ios-device" | "docker" | "wsl";
+export interface MountedTargetLeaseInfo {
+  holderKey: string;
+  hubHostId: string;
+  workspaceId: string;
+  memberId: string;
+  mode: "task" | "seat";
+  summary?: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface RemoteLeaseForceReleaseInput {
+  deviceId: string;
+  expectedHolderKey?: string;
+  expectedAcquiredAt?: string;
+}
+
+export interface RemoteLeaseForceReleaseResult { released: boolean; stale?: boolean }
+
+export interface MountedTargetEnvironment {
+  id: string;
+  kind: MountedTargetKind;
+  name: string;
+  state: "online" | "booted" | "available" | "offline" | "unauthorized";
+  exclusive: boolean;
+  details?: Record<string, string>;
+  redlineNote?: string;
+  lease?: MountedTargetLeaseInfo;
+}
+
+export type RemoteExecutionPhase = "syncing-code" | "preparing-env" | "waiting-device-lease" | "executing" | "collecting-output";
+export interface RemoteEnvTaskSummary {
+  runId: string;
+  hubHostId: string;
+  hubAlias?: string;
+  workspaceId: string;
+  workspaceName?: string;
+  memberId: string;
+  memberName?: string;
+  command: string;
+  startedAt: string;
+  deviceIds?: string[];
+}
+
+export interface RemoteEnvCommandResult {
+  runId: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  interrupted: boolean;
+  targets: MountedTargetEnvironment[];
+}
+
+export interface RemoteSandboxStatus { supported: boolean; backend?: string; reason?: string }
+export interface RemoteTargetsListResult {
+  targets: MountedTargetEnvironment[];
+  probedAt: string;
+  sandbox: RemoteSandboxStatus;
+}
 
 export interface RemoteNodeHarnessSummary {
   id: string;
@@ -45,6 +112,12 @@ export interface NodeCapabilitiesProfile {
   identities: RemoteNodeIdentitySummary[];
   toolTags: string[];
   customTags?: string[];
+  targets?: MountedTargetEnvironment[];
+  sandbox?: RemoteSandboxStatus;
+  envBorrow?: { enabled: boolean; activeCount?: number };
+  remoteFeatures?: string[];
+  daemonVersion?: string;
+  probedAt?: string;
 }
 
 export interface PairedRemoteNodeSnapshot {
@@ -55,6 +128,9 @@ export interface PairedRemoteNodeSnapshot {
   capabilities?: NodeCapabilitiesProfile;
   pairedAt: string;
   lastOnlineAt?: string;
+  errorCode?: string;
+  remoteVersion?: string;
+  localVersion?: string;
 }
 
 export interface RepoBaselinePin {
@@ -64,6 +140,9 @@ export interface RepoBaselinePin {
   hubHeadOid: string;
   dispatchBaseOid: string;
   isDirtySnapshot: boolean;
+  hubDiverged?: boolean;
+  deliveredHubOid?: string;
+  integratedHubOid?: string;
 }
 
 export interface DispatchBaselineManifest {
@@ -75,11 +154,19 @@ export interface DispatchBaselineManifest {
 
 type RemoteToolSelection = { id: string; kind: "skill" | "mcp" | "combination"; version?: string };
 
+export interface RemoteLaneMount {
+  id: string;
+  branch: string;
+  mode: "lane-writer" | "lane-mirror" | "legacy-seat";
+  targetEnvIds?: string[];
+}
+
 export interface RemoteExecutionContext {
   workspaceId: string;
   workspaceName: string;
   leaseId: string;
   adoptLease?: boolean;
+  lane?: RemoteLaneMount;
   member: {
     id: string;
     name: string;
@@ -182,11 +269,16 @@ export interface RemoteGatewayConfig {
   relayUrl?: string;
   allowSecretReveal: boolean;
   customTags?: string[];
+  allowEnvBorrow?: boolean;
+  storageRoot?: string;
+  deviceNotes?: Record<string, string>;
 }
 
-export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl">> & {
+export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl" | "storageRoot" | "deviceNotes">> & {
   port?: number | null;
   relayUrl?: string | null;
+  storageRoot?: string | null;
+  deviceNotes?: Record<string, string | null>;
 };
 
 export interface RemoteGatewayStatus extends RemoteGatewayConfig {
@@ -195,6 +287,9 @@ export interface RemoteGatewayStatus extends RemoteGatewayConfig {
   endpoints: HostEndpointCandidates;
   relayState: "unconfigured" | "disabled" | "reconnecting" | "connected";
   mdnsActive: boolean;
+  readonly osSandboxSupported: boolean;
+  readonly osSandboxReason?: string;
+  readonly resolvedStorageRoot?: string;
 }
 
 export interface RemoteDeviceRecord {
@@ -266,6 +361,7 @@ export interface RemoteSessionInfo {
   eventSeq: number;
   serverTime: string;
   shellUiMountKey: string | null;
+  remoteFeatures?: string[];
 }
 
 export interface RemoteEvent {

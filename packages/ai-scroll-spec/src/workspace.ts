@@ -3,13 +3,13 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, posix, win32 } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
+  failedPrecondition, invalidArgument, isExecutionPermissionMode, isReservedGroupLaneId, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
   SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
   validateWorkspaceRelativeMemberCwd,
   type ExecutionPermissionMode, type SandboxPolicy, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
   type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
-import { checkId, object, parseSelections, string, versioned, type Document, type Selection } from "./model.js";
+import { checkId, object, parseSelections, resolveEffectivePermissionMode, string, versioned, type Document, type Selection } from "./model.js";
 import { shortLine, validateAvatarUri } from "./primitives.js";
 import { validateDomainPatterns } from "./network-patterns.js";
 import { workspaceRelativePath } from "./workspace-path.js";
@@ -74,13 +74,66 @@ export function resolveWorkspaceArchived(
 export interface GroupMember extends Document {
   id: string; name: string; identity?: string; harness?: string; role: string; cwd?: string;
   nodeId?: string;
+  laneId?: string;
   instructions?: string; tools?: Selection[];
   permissionMode?: ExecutionPermissionMode;
   overrideName?: string; overrideAvatar?: string;
 }
+export interface GroupLane {
+  id: string;
+  name: string;
+  executionNodeId?: string;
+  branch?: string;
+  targetEnvIds?: string[];
+}
 export interface Group extends Document {
   specVersion: string; name: string; leadMemberId: string; members: GroupMember[]; sharedTools?: Selection[]; rules: string;
   avatar?: string;
+  lanes?: GroupLane[];
+}
+
+export const groupLaneBranch = (lane: Pick<GroupLane, "id" | "branch">): string => lane.branch ?? "lane/" + lane.id;
+
+export type MemberExecutionScope =
+  | { kind: "root-local" }
+  | { kind: "legacy-seat"; nodeId: string; laneId: string; branch: string }
+  | { kind: "lane-writer" | "lane-mirror"; nodeId?: string; laneId: string; branch: string; lane: GroupLane };
+
+export function resolveMemberExecutionScope(group: Pick<Group, "lanes">, member: Pick<GroupMember, "id" | "nodeId" | "laneId">): MemberExecutionScope {
+  if (!member.laneId) return member.nodeId
+    ? { kind: "legacy-seat", nodeId: member.nodeId, laneId: "seat-" + member.id, branch: "seat/" + member.id }
+    : { kind: "root-local" };
+  const lane = group.lanes?.find(row => row.id === member.laneId);
+  if (!lane) throw invalidArgument("member.laneId must reference a group lane.");
+  return {
+    kind: lane.executionNodeId === member.nodeId ? "lane-writer" : "lane-mirror",
+    nodeId: member.nodeId, laneId: lane.id, branch: groupLaneBranch(lane), lane,
+  };
+}
+
+export function memberWorkspaceRoot(root: string, member: Pick<GroupMember, "nodeId" | "laneId">): string {
+  return member.laneId && !member.nodeId ? join(root, "lanes", checkId(member.laneId)) : root;
+}
+
+export function validateGroupLane(value: unknown): GroupLane {
+  const lane = object(value, "lane"), id = checkId(lane.id);
+  if (isReservedGroupLaneId(id)) throw invalidArgument("Reserved lane ID: " + id);
+  shortLine(lane.name, "lane.name", 60);
+  if (lane.executionNodeId !== undefined &&
+      (typeof lane.executionNodeId !== "string" || !MOBILE_HOST_ID.test(lane.executionNodeId)))
+    throw invalidArgument("Invalid lane.executionNodeId.");
+  if (lane.branch !== undefined) {
+    const branch = string(lane.branch, "lane.branch");
+    if (branch === "HEAD" || branch.startsWith("-") || branch.endsWith(".") || branch.includes("..") || branch.includes("@{") ||
+        /[\s\x00-\x20\x7f~^:?*\[\\]/.test(branch) ||
+        branch.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock")))
+      throw invalidArgument("Invalid lane branch: " + branch);
+  }
+  if (lane.targetEnvIds !== undefined) {
+    const ids = array(lane.targetEnvIds, "lane.targetEnvIds");
+    for (const target of ids) shortLine(target, "lane.targetEnvIds item", 256);
+  }
+  return lane as unknown as GroupLane;
 }
 export interface SessionRecord extends Document {
   id: string; identity?: string; harness?: string; harnessId: string; targetId: string;
@@ -384,6 +437,13 @@ export function validateGroup(value: unknown): Group {
   string(doc.name, "name"); checkId(doc.leadMemberId);
   if (doc.avatar !== undefined) validateAvatarUri(doc.avatar, "avatar");
   if (typeof doc.rules !== "string") throw invalidArgument("rules must be a string");
+  const lanes = doc.lanes === undefined ? [] : array(doc.lanes, "lanes").map(validateGroupLane);
+  if (lanes.length > 32) throw invalidArgument("A group can contain at most 32 lanes.");
+  const lanesById = new Map(lanes.map(lane => [lane.id, lane]));
+  if (lanesById.size !== lanes.length || new Set(lanes.map(lane => lane.id.toLowerCase())).size !== lanes.length)
+    throw invalidArgument("Lane IDs must be unique.");
+  if (new Set(lanes.map(lane => groupLaneBranch(lane).toLowerCase())).size !== lanes.length)
+    throw invalidArgument("Lane branches must be unique.");
   const members = array(doc.members, "members").map((value) => {
     const row = object(value, "member"); checkId(row.id); string(row.name, "member.name");
     reference(row);
@@ -394,6 +454,16 @@ export function validateGroup(value: unknown): Group {
       throw invalidArgument("member.instructions must be a string");
     if (row.permissionMode !== undefined && !isExecutionPermissionMode(row.permissionMode))
       throw invalidArgument("Invalid member.permissionMode.");
+    if (row.laneId !== undefined) {
+      const lane = lanesById.get(checkId(row.laneId));
+      if (!lane) throw invalidArgument("member.laneId must reference a group lane.");
+      if (row.nodeId !== lane.executionNodeId &&
+          resolveEffectivePermissionMode(row.permissionMode as ExecutionPermissionMode | undefined) !== "read-only") {
+        throw invalidArgument("A member on another node must be read-only. Move the member to the lane's execution node, set read-only permission, or use a local lane with remote environment borrowing.", {
+          code: "LANE_NODE_REQUIRES_READ_ONLY", memberId: row.id, laneId: lane.id,
+        });
+      }
+    }
     if (row.overrideName !== undefined) shortLine(row.overrideName, "member.overrideName", 80);
     if (row.overrideAvatar !== undefined) validateAvatarUri(row.overrideAvatar, "member.overrideAvatar");
     parseSelections(row.tools, "member.tools");

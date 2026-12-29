@@ -10,7 +10,7 @@ import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden,
   type SessionSandboxSpec, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
 import { acquireWorkspaceArtifactLock, canonicalSandboxPath, collectProviderModels, configDigest, freezeTools,
   getGatewayIngressProtocols, getProviderNativeProtocols, harnessPath, isExternalGateway, isGatewayGroup, isLiteralLoopbackHost, isProviderGateway,
-  legacyPermissionIdentity, object, readCatalog, readGroup, readResource,
+  legacyPermissionIdentity, memberWorkspaceRoot, object, readCatalog, readGroup, readResource,
   resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, resolveTools, workspacePaths,
   type GatewayProtocol, type GroupMember, type IdentityExtra, type Issue, type ProviderGateway, type Resource,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
@@ -810,7 +810,8 @@ export class SessionPlanner {
     const savedPermissionMode = saved?.permissionMode;
     const relayThreadId = isValidHikooId(saved?.relayThreadId) ? saved.relayThreadId : undefined;
     if (saved?.extra !== undefined) extra = object(saved.extra, "record extra") as IdentityExtra;
-    const cwd = member ? resolve(member.root, saved?.cwd === undefined ? member.member.cwd ?? "." : string(saved.cwd, "record cwd")) : string(record?.cwd, "record cwd");
+    const cwd = member ? (saved?.cwd === undefined ? resolve(memberWorkspaceRoot(member.root, member.member), member.member.cwd ?? ".")
+      : resolve(member.root, string(saved.cwd, "record cwd"))) : string(record?.cwd, "record cwd");
     if (member && !isPathWithin(member.root, cwd)) throw invalidArgument("Member cwd must stay inside its workspace.");
     const hostMcp = mode === "resume"
       ? parseSavedHostMcp(saved?.hostMcp)

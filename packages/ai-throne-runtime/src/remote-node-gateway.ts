@@ -1,14 +1,14 @@
 import { createHash, randomBytes, randomUUID, type KeyObject } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { lstat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   busy, failedPrecondition, forbidden, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod, isPlaintextSecretReadMethod, isValidPluginId,
   MOBILE_DEVICE_ID, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_DIRECT_PATH, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, MOBILE_PAIRING_TTL_MS,
-  MAX_PEER_INFLIGHT_RPCS, MOBILE_SESSION_ID, PUSH_EVENT_KINDS, REMOTE_MAX_FRAME_BYTES, REMOTE_PROTOCOL_VERSION,
+  MAX_PEER_INFLIGHT_RPCS, MOBILE_SESSION_ID, PUSH_EVENT_KINDS, REMOTE_MAX_FRAME_BYTES, REMOTE_PROTOCOL_VERSION, REMOTE_SUPPORTED_FEATURES,
   toJsonRpcError, unavailable, mobileClientTranscript, type ConnectionTier, type MobileClientHello,
   type RemoteDeviceStatus, type MobileEncryptedFrame, type RemoteEvent, type RemoteGatewayConfig, type RemoteGatewayStatus,
   type BoundHostProfile, type MobilePairingPayloadV1, type MutualPairingAccept, type MutualPairingOffer,
@@ -19,9 +19,10 @@ import {
   isMobileLanAddress, mobileBytes, mobileEndpoints, mobileIdentityId, mobilePairingProofMatches, mobilePublicKey,
   mobileMutualAcceptTranscript, mobileMutualOfferTranscript, mobileRelayRegisterTranscript, mobileRelayRevokeTranscript,
   mobileSessionCipher, mobileSign, mobileVerify,
-  parseWithSchema, readJsonFile, renderMobileQr, SerialQueue, signMobileServerHello, writeJsonAtomic, z,
+  isPathWithin, parseWithSchema, readJsonFile, renderMobileQr, SerialQueue, signMobileServerHello, writeJsonAtomic, z,
   type MobileFrameCipher, type MobileWebSocket,
 } from "@hikoo-core/ai-tide-core";
+import { canonicalSandboxPath, isWorkspaceVolumeRoot, probeWorkspaceSandbox } from "@hikoo-core/ai-scroll-spec";
 import { type RemoteAssetStore } from "./remote-assets.js";
 import { remoteEndpoint } from "./remote-node-transport.js";
 import type { TerminalPeer } from "./pty-session.js";
@@ -57,10 +58,15 @@ const configSchema = z.strictObject({
   relayUrl: urlInput(true).optional(),
   allowSecretReveal: z.boolean(),
   customTags: z.array(z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)).max(32).optional(),
+  allowEnvBorrow: z.boolean().optional(),
+  storageRoot: z.string().min(1).optional(),
+  deviceNotes: z.record(z.string().min(1).max(256), z.string().max(280)).optional(),
 });
 const configPatch = configSchema.partial().extend({
   port: configSchema.shape.port.nullable(),
   relayUrl: configSchema.shape.relayUrl.nullable(),
+  storageRoot: configSchema.shape.storageRoot.nullable(),
+  deviceNotes: z.record(z.string().min(1).max(256), z.string().max(280).nullable()).optional(),
 });
 const pushRegistration = z.strictObject({
   platform: z.enum(["ios", "android", "web"]),
@@ -163,6 +169,10 @@ export interface RemoteNodeGatewayOptions {
   version?: string;
   invoke(method: string, params: Record<string, unknown>, connectionId: string, deviceId: string): Promise<unknown>;
   detachPeer?(peer: TerminalPeer): void;
+  detachRemote?(connectionId: string, deviceId: string, stillDuplex: boolean): void;
+  hasActiveRemoteWork?(): boolean;
+  storageChanged?(): void | Promise<void>;
+  borrowDisabled?(): void;
   now?: () => number;
   warn?(message: string, error: unknown): void;
 }
@@ -172,6 +182,7 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: string, params: Record<string, unknown>) {
+  const delegated = method === "throne.call" || method === "throne.callCapability" || method === "secretary.delegate";
   if (method === "throne.call" || method === "throne.callCapability") {
     method = typeof params.method === "string" ? params.method : "";
     params = object(params.params);
@@ -187,9 +198,14 @@ export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: st
   if (!allowSecretReveal && isPlaintextSecretReadMethod(method)) {
     throw forbidden("Plaintext secret reveal is disabled for remote clients.", { code: "REMOTE_SECRET_REVEAL_DISABLED" });
   }
-  if (method === "remote.config.update" && (params.allowSecretReveal === true || params.enabled === false)) {
+  if (method === "remote.config.update" && (params.allowSecretReveal === true || params.enabled === false ||
+      Object.hasOwn(params, "allowEnvBorrow") || Object.hasOwn(params, "storageRoot") || Object.hasOwn(params, "deviceNotes"))) {
     throw forbidden("Change these remote access settings on the runtime node.");
   }
+  if (method === "remote.leases.forceRelease" || method === "remote.env.interrupt" || method === "remote.env.listActive")
+    throw forbidden("Manage active environment tasks on their runtime node.");
+  if (delegated && (method === "remote.env.run" || method === "remote.leases.manage" || method === "remote.workspace.prepareLocal"))
+    throw forbidden("Use an authenticated group member to invoke this operation.");
   if (method === "preferences.update" && Object.hasOwn(params, "externalMcpEnabled")) {
     throw forbidden("Change external MCP access on the runtime node.");
   }
@@ -240,6 +256,7 @@ export class RemoteNodeGateway {
   private link?: RelayLink;
   private pairing?: Pairing;
   private stopped = false;
+  private changingStorage = false;
 
   private constructor(private readonly options: RemoteNodeGatewayOptions, private state: GatewayState) {
     this.file = join(options.privateRoot, "remote-gateway.json");
@@ -289,12 +306,13 @@ export class RemoteNodeGateway {
   }
 
   async configGet(): Promise<RemoteGatewayStatus> {
-    const { hostId, hostSigningPublicKey } = await this.identity();
+    const [{ hostId, hostSigningPublicKey }, sandbox] = await Promise.all([this.identity(), probeWorkspaceSandbox()]);
     const { config } = this.state;
     return {
-      ...config, hostId, hostSigningPublicKey, endpoints: this.endpoints(),
+      ...config, allowEnvBorrow: config.allowEnvBorrow === true, hostId, hostSigningPublicKey, endpoints: this.endpoints(),
       relayState: !config.relayUrl ? "unconfigured" : !config.enabled ? "disabled" : this.link?.ready ? "connected" : "reconnecting",
       mdnsActive: this.discovery?.active ?? false,
+      osSandboxSupported: sandbox.supported, osSandboxReason: sandbox.reason, resolvedStorageRoot: this.storageRoot,
     };
   }
 
@@ -303,8 +321,36 @@ export class RemoteNodeGateway {
     return this.queue.run(async () => {
       if (this.stopped) throw unavailable("Remote gateway is stopping.");
       const old = this.state.config;
-      const next = { ...old, ...patch, port: patch.port === null ? undefined : patch.port ?? old.port,
-        relayUrl: patch.relayUrl === null ? undefined : patch.relayUrl ?? old.relayUrl };
+      const changingStorage = patch.storageRoot !== undefined && (patch.storageRoot ?? undefined) !== old.storageRoot;
+      if (changingStorage && this.options.hasActiveRemoteWork?.()) throw busy("Wait for remote turns and borrowed commands to finish before moving storage.");
+      this.changingStorage = changingStorage;
+      try { return await this.applyConfigPatch(old, patch, changingStorage); }
+      finally { this.changingStorage = false; }
+    });
+  }
+
+  private async storageDirectory(path: string) {
+    if (!isAbsolute(path)) throw invalidArgument("Remote storage requires an existing absolute directory.");
+    const entry = await lstat(path).catch(() => undefined);
+    if (!entry?.isDirectory()) throw invalidArgument("Remote storage must be an existing directory.");
+    const actual = await realpath(path);
+    const protectedPaths = await Promise.all([this.options.hikooHome, ...[".hikoo", ".ssh", ".aws"].map(dir => join(homedir(), dir))]
+      .map(canonicalSandboxPath));
+    if (isWorkspaceVolumeRoot(actual) || protectedPaths.some(root => isPathWithin(root, actual) || isPathWithin(actual, root)))
+      throw invalidArgument("Remote storage cannot overlap protected directories or use the volume root.");
+    return actual;
+  }
+
+  private async applyConfigPatch(old: RemoteGatewayConfig, patch: z.infer<typeof configPatch>, changingStorage: boolean) {
+      const notes = patch.deviceNotes && new Map(Object.entries(old.deviceNotes ?? {}));
+      if (notes) for (const [id, note] of Object.entries(patch.deviceNotes!)) {
+        if (note === null) notes.delete(id);
+        else notes.set(id, note);
+      }
+      const next: RemoteGatewayConfig = { ...old, ...patch, port: patch.port === null ? undefined : patch.port ?? old.port,
+        relayUrl: patch.relayUrl === null ? undefined : patch.relayUrl ?? old.relayUrl,
+        storageRoot: patch.storageRoot === null ? undefined : patch.storageRoot ? await this.storageDirectory(patch.storageRoot) : old.storageRoot,
+        deviceNotes: notes ? Object.fromEntries(notes) : old.deviceNotes };
       const { hostId } = await this.identity();
       const previous = this.listener;
       const replace = next.enabled && (!previous || next.listenHost !== old.listenHost || next.port !== previous.port);
@@ -314,6 +360,7 @@ export class RemoteNodeGateway {
         if (samePort) previous.server.close();
         if (replace) staged = await this.listen(next);
         if (staged) next.port = staged.port;
+        if (changingStorage) await this.options.storageChanged?.();
         if (JSON.stringify(next) !== JSON.stringify(old)) await this.save({ ...this.state, config: next });
       } catch (error) {
         if (staged) await closeListener(staged);
@@ -325,6 +372,7 @@ export class RemoteNodeGateway {
         }
         throw error;
       }
+      if (old.allowEnvBorrow && !next.allowEnvBorrow) this.options.borrowDisabled?.();
       if (staged || !next.enabled) {
         this.discovery?.stop();
         this.listener = staged;
@@ -337,7 +385,6 @@ export class RemoteNodeGateway {
       if (!next.enabled) this.mutualOffers.clear();
       this.syncRelay();
       return this.configGet();
-    });
   }
 
   createPairing(params: Record<string, unknown> = {}): Promise<RemotePairingResult> {
@@ -485,6 +532,17 @@ export class RemoteNodeGateway {
   }
 
   get customTags(): string[] { return this.state.config.customTags ?? []; }
+  get config(): Readonly<RemoteGatewayConfig> { return this.state.config; }
+  get storageRoot(): string { return this.state.config.storageRoot ?? this.options.hikooHome; }
+  async assertStorageReady() {
+    const root = this.state.config.storageRoot;
+    if (root && (!await lstat(root).then(entry => entry.isDirectory(), () => false) || await realpath(root) !== root))
+      throw failedPrecondition("The remote storage directory was moved or replaced.");
+    if (this.changingStorage) throw busy("Remote storage is being changed.");
+  }
+  isDuplex(connectionId: string): boolean {
+    return [...this.peers].some(peer => peer.connectionId === connectionId && peer.cipher && peer.reverseReady);
+  }
 
   async callPeer<T>(id: string, method: string, params: Record<string, unknown>): Promise<T> {
     const request = { ...params, requestId: randomUUID() };
@@ -493,7 +551,10 @@ export class RemoteNodeGateway {
       if (this.stopped || !this.state.devices.some(device => device.deviceId === id)) throw revoked();
       const peer = [...this.peers].reverse().find(candidate => candidate.deviceId === id && candidate.reverseReady);
       if (peer) {
-        try { return await peer.reverse.call<T>(method, request); }
+        try {
+          const pending = params.params as { tool?: unknown } | undefined;
+          return await peer.reverse.call<T>(method, request, pending?.tool === "run_remote_command" ? 1_050_000 : undefined);
+        }
         catch (error) {
           if (!peer.reverse.isClosed) throw error;
           deadline ??= Date.now() + 15_000;
@@ -650,6 +711,8 @@ export class RemoteNodeGateway {
     peer.cipher?.destroy();
     peer.cipher = undefined;
     this.options.detachPeer?.({ connectionId: peer.connectionId });
+    if (peer.deviceId) this.options.detachRemote?.(peer.connectionId, peer.deviceId,
+      [...this.peers].some(other => other.deviceId === peer.deviceId && other.reverseReady && other.cipher));
     if (code !== undefined) peer.close(code);
   }
 
@@ -770,7 +833,7 @@ export class RemoteNodeGateway {
           version: this.options.version ?? "0", platform: process.platform, arch: process.arch, duplex: true, homeDir: homedir(),
           hikooHome: this.options.hikooHome, tier: peer.tier, endpoints: this.endpoints(),
           allowSecretReveal: this.state.config.allowSecretReveal, eventSeq: this.eventSeq,
-          serverTime: new Date(this.now()).toISOString(), shellUiMountKey } satisfies RemoteSessionInfo;
+          serverTime: new Date(this.now()).toISOString(), shellUiMountKey, remoteFeatures: [...REMOTE_SUPPORTED_FEATURES] } satisfies RemoteSessionInfo;
       }
       case "remote.events.subscribe": {
         const { afterEventSeq, duplex } = parseWithSchema(z.strictObject({ afterEventSeq: z.number().int().nonnegative().safe().optional(), duplex: z.literal(true).optional() }), params);

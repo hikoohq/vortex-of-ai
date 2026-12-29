@@ -23,6 +23,7 @@ export interface RemoteThroneClientOptions {
   identity: KeyObject;
   cacheRoot: string;
   deviceName?: string;
+  localVersion?: string;
   signal?: AbortSignal;
   registrationDeadline?: number;
   onHostMcp?(params: Record<string, unknown>): Promise<unknown>;
@@ -238,7 +239,10 @@ export class RemoteThroneClient {
       signal.throwIfAborted();
       const info = await link.peer.call<RemoteSessionInfo>("remote.session.info", {}, 10_000);
       if (info.hostId !== this.profile.hostId || info.protocolVersion !== REMOTE_PROTOCOL_VERSION) {
-        throw failedPrecondition("Incompatible remote runtime node.", { code: "PROTOCOL_INCOMPATIBLE" });
+        throw failedPrecondition("Incompatible remote runtime. Upgrade both computers to a compatible Hikoo version.", {
+          code: "PROTOCOL_INCOMPATIBLE", remoteVersion: info.version ?? String(info.protocolVersion),
+          localVersion: this.options.localVersion ?? String(REMOTE_PROTOCOL_VERSION), remoteProtocolVersion: info.protocolVersion,
+        });
       }
       const previousCursor = this.eventSeq;
       const { eventSeq } = await link.peer.call<{ eventSeq: number }>(
@@ -255,7 +259,8 @@ export class RemoteThroneClient {
       this.profileValue = { ...this.profile, hostAlias: info.hostAlias, endpoints: info.endpoints,
         lastActiveTier: link.tier, lastOnlineAt };
       this.update({ kind: "remote", status: "connected", hostId: info.hostId, hostAlias: info.hostAlias,
-        platform: info.platform, homeDir: info.homeDir, hikooHome: info.hikooHome, tier: link.tier, lastOnlineAt });
+        platform: info.platform, homeDir: info.homeDir, hikooHome: info.hikooHome, tier: link.tier, lastOnlineAt,
+        remoteVersion: info.version, remoteFeatures: info.remoteFeatures });
       let refreshed = false;
       for (const event of staged) {
         if (event.topic === "throne.reconnected") refreshed = true;
@@ -298,11 +303,14 @@ export class RemoteThroneClient {
 
   private disconnected(error?: unknown): void {
     clearTimeout(this.preferTimer);
-    const errorCode = (error as { details?: { code?: string } } | undefined)?.details?.code;
+    const details = (error as { details?: { code?: string; remoteVersion?: string; localVersion?: string } } | undefined)?.details;
+    const errorCode = details?.code ?? (this.snapshot.errorCode === "PROTOCOL_INCOMPATIBLE" ? this.snapshot.errorCode : undefined);
     // The initiating daemon registers the reciprocal device after receiving the mutual pairing response.
     const awaitingRegistration = this.eventSeq === undefined && Date.now() < (this.options.registrationDeadline ?? 0);
     const revoked = errorCode === "MOBILE_DEVICE_REVOKED" && !awaitingRegistration;
     this.update({ ...this.snapshot, status: revoked ? "revoked" : "offline",
+      ...(details?.remoteVersion && { remoteVersion: details.remoteVersion }),
+      ...(details?.localVersion && { localVersion: details.localVersion }),
       errorCode: awaitingRegistration && errorCode === "MOBILE_DEVICE_REVOKED" ? undefined : errorCode });
   }
 

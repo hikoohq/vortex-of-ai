@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   failedPrecondition, forbidden, invalidArgument, isValidHikooId, MOBILE_DEVICE_ID, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, notFound, unavailable,
-  type BoundHostProfile, type NodeCapabilitiesProfile, type PairedRemoteNodeSnapshot,
+  type BoundHostProfile, type NodeCapabilitiesProfile, type PairedRemoteNodeSnapshot, type RemoteFeature,
 } from "@hikoo-core/ai-law-contracts";
 import { generateMobileSigningKey, KeyedSerialQueue, mobileIdentityId, mobilePublicKey, parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import { RemoteThroneClient } from "./remote-throne-client.js";
@@ -25,6 +25,18 @@ const capabilitiesSchema = z.object({
   })) })),
   identities: z.array(z.object({ id: z.string(), name: z.string(), harnessId: z.string().optional(), targetId: z.string().optional(),
     avatar: z.string().optional(), available: z.boolean(), default: z.boolean().optional() })),
+  targets: z.array(z.object({
+    id: z.string(), kind: z.enum(["android-device", "android-avd", "ios-simulator", "ios-device", "docker", "wsl"]),
+    name: z.string(), state: z.enum(["online", "booted", "available", "offline", "unauthorized"]),
+    exclusive: z.boolean(), details: z.record(z.string(), z.string()).optional(), redlineNote: z.string().optional(),
+    lease: z.object({ holderKey: z.string(), hubHostId: z.string(), workspaceId: z.string(), memberId: z.string(),
+      mode: z.enum(["task", "seat"]), summary: z.string().optional(), acquiredAt: z.string(), expiresAt: z.string() }).optional(),
+  })).optional(),
+  sandbox: z.object({ supported: z.boolean(), backend: z.string().optional(), reason: z.string().optional() }).optional(),
+  envBorrow: z.object({ enabled: z.boolean(), activeCount: z.number().int().nonnegative().optional() }).optional(),
+  remoteFeatures: z.array(z.string()).optional(),
+  daemonVersion: z.string().optional(),
+  probedAt: z.string().optional(),
 });
 const storeSchema = z.object({
   nodes: z.array(z.object({ binding: bindingSchema, capabilities: capabilitiesSchema.optional(), revoked: z.boolean().optional(),
@@ -74,6 +86,7 @@ export async function readRemoteClientKey(root: string, id: string): Promise<Key
 
 interface PoolOptions {
   privateRoot: string;
+  version?: string;
   localHostId(): Promise<string>;
   clientSigningKey?(): Promise<KeyObject>;
   local(force?: boolean): Promise<NodeCapabilitiesProfile>;
@@ -87,6 +100,7 @@ export class RemoteNodePool {
   private readonly queue = new SerialQueue();
   private readonly workspaces = new KeyedSerialQueue();
   private readonly clients = new Map<string, RemoteThroneClient>();
+  private readonly missingFeatures = new Map<string, Set<RemoteFeature>>();
   private stopped = false;
 
   private constructor(private readonly options: PoolOptions, private state: State, private keys?: KeyFile) {}
@@ -121,7 +135,7 @@ export class RemoteNodePool {
 
   private clientOptions(id: string, identity: KeyObject) {
     return {
-      identity, cacheRoot: join(this.options.privateRoot, "remote-asset-cache"), deviceName: "Hikoo Hub",
+      identity, cacheRoot: join(this.options.privateRoot, "remote-asset-cache"), deviceName: "Hikoo Hub", localVersion: this.options.version,
       onHostMcp: (input: Record<string, unknown>) => {
         if (!this.state.nodes.some(node => node.binding.hostId === id) || this.stopped) throw forbidden("Remote node binding is no longer active.");
         return this.options.hostMcp(id, input);
@@ -145,6 +159,7 @@ export class RemoteNodePool {
     this.clients.set(id, tracked);
     tracked.onStateChanged(target => {
       if (this.clients.get(id) !== tracked || this.stopped) return;
+      if (target.status === "connected") this.missingFeatures.delete(id);
       this.options.changed(id);
       if (target.status === "connected" || target.status === "revoked")
         void this.update(id, tracked).catch(error => this.options.warn("Could not update remote node profile.", error));
@@ -181,9 +196,13 @@ export class RemoteNodePool {
   private snapshot(row: StoredNode): PairedRemoteNodeSnapshot {
     const client = this.clients.get(row.binding.hostId);
     const { hostId: id, hostAlias, pairedAt, lastOnlineAt } = this.binding(row);
+    const errorCode = client?.target.errorCode ?? (this.missingFeatures.get(id)?.size ? "REMOTE_FEATURE_UNSUPPORTED" : undefined);
+    const remoteVersion = client?.target.remoteVersion ?? row.capabilities?.daemonVersion;
+    const localVersion = this.options.version ?? client?.target.localVersion;
     return { hostId: id, hostAlias, pairedAt, lastOnlineAt,
       connectionStatus: row.revoked ? "revoked" : client?.target.status ?? "offline", tier: client?.target.tier ?? row.binding.lastActiveTier,
-      capabilities: row.capabilities };
+      capabilities: row.capabilities, ...(errorCode && { errorCode }), ...(remoteVersion && { remoteVersion }),
+      ...(localVersion && { localVersion }) };
   }
 
   async list(params: Record<string, unknown> = {}) {
@@ -310,11 +329,19 @@ export class RemoteNodePool {
   }
 
   async request<TResult>(id: string, method: string, params: Record<string, unknown>): Promise<TResult> {
-    const needsCleanWorkspace = method === "remote.workspace.prepareContext" || method === "remote.workspace.applyBaseline" ||
+    const needsCleanWorkspace = method === "remote.env.prepare" || method === "remote.workspace.prepareContext" || method === "remote.workspace.applyBaseline" ||
       method === "remote.member.call" && (params.method === "sessions.openMember" || params.method === "sessions.resume" ||
         params.method === "harness.listSessions");
     if (needsCleanWorkspace) {
       const entry = { hostId: id, workspaceId: workspaceId.parse(params.workspaceId) };
+      if (method === "remote.env.prepare") {
+        // Preparation can wait for a prior command's directory. Hold the pool queue only for cleanup.
+        const { receipt } = await this.workspaces.run(workspaceKey(entry), async () => {
+          if ((await this.finishCleanup(entry)).pending) throw this.connectionError();
+          return { receipt: this.requestConnected<TResult>(id, method, params) };
+        });
+        return receipt;
+      }
       return this.workspaces.run(workspaceKey(entry), async () => {
         if ((await this.finishCleanup(entry)).pending) throw unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
         return this.requestConnected<TResult>(id, method, params);
@@ -323,9 +350,32 @@ export class RemoteNodePool {
     return this.requestConnected<TResult>(id, method, params);
   }
 
+  supports(id: string, feature: RemoteFeature) { return this.clients.get(id)?.target.remoteFeatures?.includes(feature) === true; }
+
+  requireFeature(id: string, feature: RemoteFeature) {
+    const client = this.clients.get(id);
+    if (!client || client.target.status !== "connected") throw this.connectionError(client);
+    if (this.supports(id, feature)) return;
+    const missing = this.missingFeatures.get(id) ?? new Set<RemoteFeature>();
+    if (!missing.has(feature)) {
+      missing.add(feature);
+      this.missingFeatures.set(id, missing);
+      this.options.changed(id);
+    }
+    throw failedPrecondition("The remote Hikoo version does not support " + feature + ". Upgrade that computer.",
+      { code: "REMOTE_FEATURE_UNSUPPORTED", feature, remoteVersion: client.target.remoteVersion, localVersion: this.options.version });
+  }
+
+  private connectionError(client?: RemoteThroneClient) {
+    if (client?.target.errorCode === "PROTOCOL_INCOMPATIBLE") return failedPrecondition(
+      "Incompatible remote runtime. Upgrade both computers to a compatible Hikoo version.", { code: "PROTOCOL_INCOMPATIBLE",
+        remoteVersion: client.target.remoteVersion, localVersion: this.options.version ?? client.target.localVersion });
+    return unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
+  }
+
   private async requestConnected<TResult>(id: string, method: string, params: Record<string, unknown>): Promise<TResult> {
     const client = this.clients.get(id);
-    if (client?.target.status !== "connected") throw unavailable("Remote node is offline.", { code: "NODE_OFFLINE" });
+    if (client?.target.status !== "connected") throw this.connectionError(client);
     try { return await client.request<TResult>(method, params, hostCallTimeoutMs(method, params)); }
     catch (error) {
       if (client.target.status !== "connected" || this.clients.get(id) !== client)

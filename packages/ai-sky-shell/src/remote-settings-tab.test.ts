@@ -5,11 +5,15 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_UI_PREFERENCES,
+  REMOTE_ENV_TASKS_CHANGED_EVENT,
+  REMOTE_TARGETS_CHANGED_EVENT,
   RUNTIME_ACTIVITY_CHANGED_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
   type RemoteDeviceStatus,
+  type RemoteEnvTaskSummary,
   type RemoteGatewayStatus,
   type RemotePairingResult,
+  type RemoteTargetsListResult,
   type RuntimeActivityStatus,
   type ShellCapabilities,
   type ShellRuntimeChanged,
@@ -84,6 +88,8 @@ function makeRemoteBridge(options: {
   capabilities?: Partial<ShellCapabilities>;
   status?: Partial<RemoteGatewayStatus>;
   devices?: RemoteDeviceStatus[];
+  envTasks?: RemoteEnvTaskSummary[];
+  targetsResult?: RemoteTargetsListResult;
   runtimeState?: ShellRuntimeState;
   onRuntimeSwitch?: (target: string) => Promise<unknown> | unknown;
   onRuntimeCancelSwitch?: () => Promise<unknown> | unknown;
@@ -91,6 +97,8 @@ function makeRemoteBridge(options: {
   onRuntimeOpenWindow?: (target: string) => Promise<unknown> | unknown;
   onConfigGet?: () => Promise<RemoteGatewayStatus> | RemoteGatewayStatus;
   onConfigUpdate?: (patch: Record<string, unknown>) => Promise<RemoteGatewayStatus> | RemoteGatewayStatus;
+  onEnvInterrupt?: (runId: string) => Promise<unknown> | unknown;
+  onForceReleaseLease?: (deviceId: string) => Promise<unknown> | unknown;
 } = {}) {
   const caps: ShellCapabilities = {
     container: "electron",
@@ -105,6 +113,7 @@ function makeRemoteBridge(options: {
   let status: RemoteGatewayStatus = {
     enabled: false,
     allowSecretReveal: false,
+    osSandboxSupported: true,
     hostId: "hk_host_0000000000000000000000000000000a",
     hostSigningPublicKey: "ed25519-pub-a",
     hostAlias: "Studio Mac",
@@ -117,6 +126,12 @@ function makeRemoteBridge(options: {
     ...options.status,
   };
   let devices: RemoteDeviceStatus[] = options.devices ?? [];
+  let envTasks: RemoteEnvTaskSummary[] = options.envTasks ?? [];
+  let targetsResult: RemoteTargetsListResult = options.targetsResult ?? {
+    targets: [],
+    probedAt: "2026-12-25T10:00:00.000Z",
+    sandbox: { supported: status.osSandboxSupported },
+  };
   const activity: RuntimeActivityStatus = {
     hasActiveWork: false,
     activeSessions: 0,
@@ -271,8 +286,41 @@ function makeRemoteBridge(options: {
         }
         if (inner === "remote.config.update") {
           if (options.onConfigUpdate) return (await options.onConfigUpdate(innerParams)) as T;
-          status = { ...status, ...(innerParams as Partial<RemoteGatewayStatus>) };
+          const nextNotes =
+            innerParams.deviceNotes && typeof innerParams.deviceNotes === "object"
+              ? { ...(status.deviceNotes ?? {}) }
+              : status.deviceNotes;
+          if (innerParams.deviceNotes && typeof innerParams.deviceNotes === "object" && nextNotes) {
+            for (const [k, v] of Object.entries(innerParams.deviceNotes as Record<string, string | null>)) {
+              if (v === null) delete nextNotes[k];
+              else nextNotes[k] = v;
+            }
+          }
+          const { deviceNotes: _dn, storageRoot: rawRoot, ...restPatch } = innerParams;
+          status = {
+            ...status,
+            ...(restPatch as Partial<RemoteGatewayStatus>),
+            ...(rawRoot === null ? { storageRoot: undefined } : typeof rawRoot === "string" ? { storageRoot: rawRoot } : {}),
+            ...(nextNotes ? { deviceNotes: nextNotes } : {}),
+          };
           return status as T;
+        }
+        if (inner === "remote.env.listActive") return envTasks as T;
+        if (inner === "remote.env.interrupt") {
+          const runId = String(innerParams.runId ?? "");
+          if (options.onEnvInterrupt) return (await options.onEnvInterrupt(runId)) as T;
+          envTasks = envTasks.filter((t) => t.runId !== runId);
+          return { interrupted: true } as T;
+        }
+        if (inner === "remote.targets.list") return targetsResult as T;
+        if (inner === "remote.leases.forceRelease") {
+          const deviceId = String(innerParams.deviceId ?? "");
+          if (options.onForceReleaseLease) return (await options.onForceReleaseLease(deviceId)) as T;
+          targetsResult = {
+            ...targetsResult,
+            targets: targetsResult.targets.map((t) => (t.id === deviceId ? { ...t, lease: undefined } : t)),
+          };
+          return { released: true } as T;
         }
         if (inner === "remote.devices.list") return devices as T;
         if (inner === "remote.devices.revoke") {
@@ -537,6 +585,7 @@ describe("RemoteSettingsTab unified remote gateway & security policy UI", () => 
         const statusA: RemoteGatewayStatus = {
           enabled: true,
           allowSecretReveal: false,
+          osSandboxSupported: true,
           hostId: "hk_host_0000000000000000000000000000000a",
           hostSigningPublicKey: "pub-a",
           hostAlias: "Node A Studio",
@@ -550,6 +599,7 @@ describe("RemoteSettingsTab unified remote gateway & security policy UI", () => 
         const statusB: RemoteGatewayStatus = {
           enabled: true,
           allowSecretReveal: false,
+          osSandboxSupported: true,
           hostId: "hk_host_0000000000000000000000000000000b",
           hostSigningPublicKey: "pub-b",
           hostAlias: "Node B Cloud",
@@ -1617,6 +1667,569 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
             "W3-B05: switching config node must close editor and discard previous node draft",
           );
           assert.equal(savedCalls.length, 0);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("UX Addendum #2: local pairing card enables allowEnvBorrow locally before pairing.create, warns when OS sandbox unsupported, and aborts pairing on update failure", async () => {
+    const { RemoteSettingsTab } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const callOrder: string[] = [];
+        const { bridge, calls } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: {
+            enabled: true,
+            allowEnvBorrow: false,
+            osSandboxSupported: false,
+            osSandboxReason: "Windows has no OS file-write sandbox",
+            resolvedStorageRoot: "D:\\hikoo-remote",
+          },
+          onConfigUpdate: (patch) => {
+            callOrder.push(`config.update:${JSON.stringify(patch)}`);
+            return {
+              enabled: true,
+              allowSecretReveal: false,
+              allowEnvBorrow: Boolean(patch.allowEnvBorrow),
+              osSandboxSupported: false,
+              osSandboxReason: "Windows has no OS file-write sandbox",
+              resolvedStorageRoot: "D:\\hikoo-remote",
+              hostId: "hk_host_0000000000000000000000000000000a",
+              hostSigningPublicKey: "ed25519-pub-a",
+              hostAlias: "Win11 Host",
+              listenHost: "0.0.0.0",
+              port: 19730,
+              privateNet: [],
+              relayState: "unconfigured",
+              mdnsActive: false,
+              endpoints: { lan: ["ws://192.168.1.20:19730/hikoo/v1"], privateNet: [] },
+            };
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                UiBridgeProvider,
+                {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(
+                    PaperToastProvider,
+                    null,
+                    createElement(RemoteSettingsTab, { active: true }),
+                  ),
+                },
+              ),
+            );
+            await flushMicrotasks(8);
+          });
+
+          // Checkbox defaults to unchecked and honest Windows sandbox warning appears once checked
+          const borrowOpt = container.findAll(
+            (el) => el.getAttribute("data-action") === "remote-pairing-allow-env-borrow",
+          )[0]!;
+          assert.ok(borrowOpt, "pairing card must show local allowEnvBorrow checkbox");
+          assert.equal(getReactProps(borrowOpt)?.checked, false);
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-pairing-sandbox-warning") === "true").length,
+            0,
+          );
+
+          await act(async () => {
+            (getReactProps(borrowOpt)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+              target: { checked: true },
+            });
+            await flushMicrotasks(4);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-pairing-sandbox-warning") === "true").length,
+            1,
+            "Windows / !osSandboxSupported must display honest no-sandbox warning under pairing option",
+          );
+
+          const createBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-create")[0]!;
+          await act(async () => {
+            (getReactProps(createBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+
+          const throneCalls = calls
+            .filter((c) => c.method === "throne.call")
+            .map((c) => ({ method: String(c.params.method), params: c.params.params as Record<string, unknown> }));
+          const updateIdx = throneCalls.findIndex(
+            (c) => c.method === "remote.config.update" && c.params?.allowEnvBorrow === true,
+          );
+          const pairIdx = throneCalls.findIndex((c) => c.method === "remote.pairing.create");
+          assert.ok(updateIdx >= 0, "must call local-only remote.config.update({ allowEnvBorrow: true })");
+          assert.ok(pairIdx > updateIdx, "remote.config.update must complete before remote.pairing.create");
+          assert.deepEqual(
+            throneCalls[pairIdx].params,
+            {},
+            "remote.pairing.create must NOT alter MobilePairingPayloadV1 parameters",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // Counterexample: update failure aborts pairing creation, and remote viewing hides checkbox + locks switches
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: false, osSandboxSupported: true },
+          onConfigUpdate: async () => {
+            throw new Error("FORBIDDEN_TEST");
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                UiBridgeProvider,
+                {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(
+                    PaperToastProvider,
+                    null,
+                    createElement(RemoteSettingsTab, { active: true }),
+                  ),
+                },
+              ),
+            );
+            await flushMicrotasks(8);
+          });
+          const borrowOpt = container.findAll(
+            (el) => el.getAttribute("data-action") === "remote-pairing-allow-env-borrow",
+          )[0]!;
+          await act(async () => {
+            (getReactProps(borrowOpt)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+              target: { checked: true },
+            });
+            await flushMicrotasks(2);
+          });
+          const createBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-create")[0]!;
+          await act(async () => {
+            (getReactProps(createBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          const pairCalls = calls.filter(
+            (c) => c.method === "throne.call" && c.params.method === "remote.pairing.create",
+          );
+          assert.equal(pairCalls.length, 0, "failed allowEnvBorrow update must abort pairing code creation");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "remote" },
+          status: { enabled: true, allowEnvBorrow: false, osSandboxSupported: false },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                UiBridgeProvider,
+                {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(
+                    PaperToastProvider,
+                    null,
+                    createElement(RemoteSettingsTab, { active: true }),
+                  ),
+                },
+              ),
+            );
+            await flushMicrotasks(8);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-allow-env-borrow").length,
+            0,
+            "remote viewing must hide pairing allowEnvBorrow checkbox",
+          );
+          const borrowToggle = container.findAll((el) => el.getAttribute("data-action") === "remote-allow-env-borrow")[0]!;
+          assert.equal(getReactProps(borrowToggle)?.disabled, true, "remote viewing must lock allowEnvBorrow toggle");
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-remote-local-only") === "envBorrow").length,
+            1,
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-remote-local-only") === "storageRoot").length,
+            1,
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("renders active env borrow tasks with interrupt, on-demand mounted targets with redline note & lease release, and protocol mismatch badge", async () => {
+    const { RemoteSettingsTab, RuntimeSwitcherControl } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const interrupted: string[] = [];
+        const released: string[] = [];
+        const incompatHost = "hk_host_0000000000000000000000000000000b";
+        const { bridge, calls, emit } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: {
+            enabled: true,
+            allowEnvBorrow: true,
+            osSandboxSupported: true,
+            resolvedStorageRoot: "/Users/test/.hikoo/remote-workspaces",
+            deviceNotes: { "adb:PIXEL9": "仅测 debug 包" },
+          },
+          envTasks: [
+            {
+              runId: "run-42",
+              hubHostId: "hk_host_11111111111111111111111111111111",
+              hubAlias: "Mac Studio",
+              workspaceId: "ws-mobile",
+              workspaceName: "Mobile App",
+              memberId: "backend",
+              memberName: "纯后端",
+              command: "pnpm test",
+              startedAt: "2026-12-29T16:00:00.000Z",
+              deviceIds: ["adb:PIXEL9"],
+            },
+          ],
+          targetsResult: {
+            probedAt: "2026-12-29T16:01:00.000Z",
+            sandbox: { supported: true, backend: "seatbelt" },
+            targets: [
+              {
+                id: "adb:PIXEL9",
+                kind: "android-device",
+                name: "Pixel 9 Pro",
+                state: "online",
+                exclusive: true,
+                details: { serial: "PIXEL9", api: "35" },
+                redlineNote: "仅测 debug 包",
+                lease: {
+                  holderKey: "task:hub:ws-mobile:backend:run-42",
+                  hubHostId: "hk_host_11111111111111111111111111111111",
+                  workspaceId: "ws-mobile",
+                  memberId: "backend",
+                  mode: "task",
+                  summary: "pnpm test",
+                  acquiredAt: "2026-12-29T16:00:00.000Z",
+                  expiresAt: "2026-12-29T16:05:00.000Z",
+                },
+              },
+            ],
+          },
+          runtimeState: {
+            activeTarget: { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+            capabilities: {
+              container: "electron",
+              runtimeLocation: "local",
+              nativeWindowControls: true,
+              nativeFileDialog: true,
+              nativeDirectoryTarget: true,
+              nativePreviewView: true,
+              powerSaveBlocker: true,
+            },
+            selectedNodeIds: ["local", incompatHost],
+            selectedTargets: [
+              { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+              {
+                kind: "remote",
+                hostId: incompatHost,
+                hostAlias: "Old Win Node",
+                platform: "win32",
+                status: "offline",
+                errorCode: "PROTOCOL_INCOMPATIBLE",
+              },
+            ],
+            multiViewMode: "merged",
+            boundNodes: [
+              {
+                hostId: incompatHost,
+                hostAlias: "Old Win Node",
+                hostSigningPublicKey: "ed25519-pub-b",
+                deviceId: "hk_dev_00000000000000000000000000000001",
+                endpoints: { lan: [], privateNet: [] },
+                pairedAt: "2026-12-25T09:10:00.000Z",
+              },
+            ],
+          },
+          onEnvInterrupt: (runId) => {
+            interrupted.push(runId);
+            return { interrupted: true };
+          },
+          onForceReleaseLease: (deviceId) => {
+            released.push(deviceId);
+            return { released: true };
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(
+                  PaperToastProvider,
+                  null,
+                  createElement(RemoteSettingsTab, { active: true }),
+                  createElement(RuntimeSwitcherControl, { onOpenRemoteSettings: () => undefined }),
+                ),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          const text = container.textContent;
+          assert.match(text, /当前正在借用本机环境（1 个任务）/);
+          assert.match(text, /Pixel 9 Pro/);
+          assert.match(text, /Android 真机/);
+          assert.match(text, /版本不兼容 · 请升级旧端/);
+          assert.match(text, /通信协议版本不兼容/);
+
+          // Interrupt active borrow task
+          const interruptBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-env-interrupt")[0]!;
+          await act(async () => {
+            (getReactProps(interruptBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.deepEqual(interrupted, ["run-42"]);
+
+          // Live event clears banner
+          await act(async () => {
+            emit(REMOTE_ENV_TASKS_CHANGED_EVENT, []);
+            await flushMicrotasks(4);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-remote-env-active-banner") !== null).length, 0);
+
+          // Force release device lease sends expectedHolderKey + expectedAcquiredAt (BULL-12)
+          const releaseBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-lease-force-release")[0]!;
+          await act(async () => {
+            (getReactProps(releaseBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.deepEqual(released, ["adb:PIXEL9"]);
+          const releaseCall = calls.find(
+            (c) => c.method === "throne.call" && c.params.method === "remote.leases.forceRelease",
+          );
+          assert.equal((releaseCall?.params.params as Record<string, unknown>)?.expectedHolderKey, "task:hub:ws-mobile:backend:run-42");
+          assert.equal((releaseCall?.params.params as Record<string, unknown>)?.expectedAcquiredAt, "2026-12-29T16:00:00.000Z");
+
+          // On-demand targets refresh passes force: true
+          const refreshBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-targets-refresh")[0]!;
+          await act(async () => {
+            (getReactProps(refreshBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.ok(
+            calls.some(
+              (c) =>
+                c.method === "throne.call" &&
+                c.params.method === "remote.targets.list" &&
+                (c.params.params as { force?: boolean })?.force === true,
+            ),
+            "manual refresh must call remote.targets.list({ force: true })",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("Stage 5 rework: BEAR-05 remote gating & friendly details, BULL-12 target refresh event & stale lease guard, UX-P1-1 plain English sandbox copy, and secondary simulator collapse", async () => {
+    const { RemoteSettingsTab } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    try {
+      // 1. Remote view (English): must NOT call remote.env.listActive, must hide forceRelease & interrupt,
+      // must NOT leak Chinese or Seatbelt/stripped env vars/process-tree kill, must suppress duplicate serial,
+      // and must tuck idle simulators into secondary <details>.
+      i18n.set("en");
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls, emit } = makeRemoteBridge({
+          locale: "en",
+          capabilities: { container: "web", runtimeLocation: "remote" },
+          status: {
+            enabled: true,
+            allowEnvBorrow: true,
+            osSandboxSupported: false,
+            osSandboxReason: "当前进程已在 Seatbelt 内，无法叠加工作区沙箱。",
+            resolvedStorageRoot: "/tmp/cache/root",
+            deviceNotes: { "adb:pixel9": "Debug builds only" },
+          },
+          targetsResult: {
+            probedAt: "2026-12-29T17:00:00.000Z",
+            sandbox: { supported: false, reason: "当前进程已在 Seatbelt 内" },
+            targets: [
+              {
+                id: "adb:galaxy-s24",
+                kind: "android-device",
+                name: "galaxy-s24",
+                state: "unauthorized",
+                exclusive: true,
+                details: { serial: "galaxy-s24" },
+                lease: {
+                  holderKey: "task:hub:ws:backend:run-1",
+                  hubHostId: "hk_host_11111111111111111111111111111111",
+                  workspaceId: "ws-secret-id",
+                  memberId: "backend",
+                  mode: "task",
+                  summary: "adb test",
+                  acquiredAt: "2026-12-29T17:00:00.000Z",
+                  expiresAt: "2026-12-29T17:05:00.000Z",
+                },
+              },
+              {
+                id: "sim:iphone-16",
+                kind: "ios-simulator",
+                name: "iPhone 16 Standby",
+                state: "available",
+                exclusive: false,
+              },
+            ],
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                UiBridgeProvider,
+                {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(
+                    PaperToastProvider,
+                    null,
+                    createElement(RemoteSettingsTab, { active: true }),
+                  ),
+                },
+              ),
+            );
+            await flushMicrotasks(8);
+          });
+
+          assert.equal(
+            calls.some((c) => c.method === "throne.call" && c.params.method === "remote.env.listActive"),
+            false,
+            "BEAR-05: remote view must NOT invoke local-only remote.env.listActive",
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "remote-lease-force-release").length,
+            0,
+            "BEAR-05: remote view must hide Force Release button",
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-remote-local-only") === "forceRelease").length,
+            1,
+            "BEAR-05: remote view must show Host only lock badge beside active lease",
+          );
+          const text = container.textContent;
+          assert.doesNotMatch(text, /[\u4e00-\u9fff]/, "UX-P1-1: English Remote Access must have 0 CJK leakage");
+          assert.doesNotMatch(text, /Seatbelt|stripped env vars|process-tree kill/i, "UX-P1-1: no internal jargon in sandbox notice");
+          assert.doesNotMatch(text, /Serial:\s*galaxy-s24/i, "UX-P3-5: duplicate serial matching target name must be omitted");
+          assert.doesNotMatch(text, /ws-secret-id/, "BEAR-05: lease bar must not leak raw workspaceId");
+          assert.match(text, /Read-only remotely/, "UX-P2-3: remote mounted targets copy must honestly explain read-only");
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-remote-targets-secondary") !== null).length,
+            1,
+            "BEAR-05: standby simulators without notes/leases must collapse into secondary <details>",
+          );
+
+          // BULL-12: REMOTE_TARGETS_CHANGED_EVENT triggers fresh remote.targets.list
+          const targetsBefore = calls.filter(
+            (c) => c.method === "throne.call" && c.params.method === "remote.targets.list",
+          ).length;
+          await act(async () => {
+            emit(REMOTE_TARGETS_CHANGED_EVENT, {});
+            await flushMicrotasks(6);
+          });
+          const targetsAfter = calls.filter(
+            (c) => c.method === "throne.call" && c.params.method === "remote.targets.list",
+          ).length;
+          assert.ok(targetsAfter > targetsBefore, "BULL-12: core.remoteTargets.changed must refresh targets list");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // 2. Local view: BEAR-05④ no-sandbox notice stays hidden while allowEnvBorrow is OFF (no duplicate warning stack),
+      // and task.deviceIds displays friendly target name instead of raw adb:PIXEL9
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: false, osSandboxSupported: false },
+          targetsResult: {
+            probedAt: "2026-12-29T17:00:00.000Z",
+            sandbox: { supported: false },
+            targets: [
+              { id: "adb:PIXEL9", kind: "android-device", name: "Pixel 9 Pro", state: "online", exclusive: true },
+            ],
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                UiBridgeProvider,
+                {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(
+                    PaperToastProvider,
+                    null,
+                    createElement(RemoteSettingsTab, { active: true }),
+                  ),
+                },
+              ),
+            );
+            await flushMicrotasks(8);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-env-sandbox-notice") === "true").length,
+            0,
+            "BEAR-05④: no-sandbox warning in section 3.5 stays hidden while allowEnvBorrow is off",
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "remote-device-note-expand").length,
+            1,
+            "BEAR-05③: un-noted target collapses redline input behind Add Redline Note button",
+          );
         } finally {
           await act(async () => {
             root.unmount();

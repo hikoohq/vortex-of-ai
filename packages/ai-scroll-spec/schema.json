@@ -894,6 +894,21 @@
         "leadMemberId": {
           "$ref": "#/$defs/id"
         },
+        "lanes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "executionNodeId": { "type": "string", "pattern": "^hk_host_[0-9a-f]{32}$" },
+              "branch": { "type": "string", "minLength": 1 },
+              "targetEnvIds": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 256 } }
+            }
+          }
+        },
         "members": {
           "type": "array",
           "items": {
@@ -917,6 +932,8 @@
               "harness": {
                 "$ref": "#/$defs/id"
               },
+              "laneId": { "$ref": "#/$defs/id" },
+              "nodeId": { "type": "string", "pattern": "^hk_host_[0-9a-f]{32}$" },
               "role": {
                 "type": "string"
               },

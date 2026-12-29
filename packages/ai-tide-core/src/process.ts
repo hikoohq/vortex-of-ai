@@ -24,6 +24,8 @@ export interface RunProcessOptions {
   stdin?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
+  headAndTail?: boolean;
+  stopTreeOnExit?: boolean;
   signal?: AbortSignal;
   onOutput?: (chunk: Buffer) => void;
 }
@@ -204,7 +206,23 @@ export async function runProcess(
     let stdoutTruncated = false;
     const collect = (chunks: Buffer[]) => {
       let size = 0;
-      return (chunk: Buffer) => {
+      let omitted = 0;
+      let tail = Buffer.alloc(0);
+      const headLimit = options.headAndTail ? Math.min(16 * 1024, Math.floor(max / 4)) : max;
+      const tailLimit = options.headAndTail ? max - headLimit : 0;
+      const push = (chunk: Buffer) => {
+        if (tailLimit) {
+          const head = chunk.subarray(0, Math.max(0, headLimit - size));
+          const rest = chunk.subarray(head.length);
+          size += head.length;
+          if (head.length) chunks.push(head);
+          if (rest.length) {
+            const combined = Buffer.concat([tail, rest]);
+            omitted += Math.max(0, combined.length - tailLimit);
+            tail = combined.subarray(Math.max(0, combined.length - tailLimit));
+          }
+          return;
+        }
         if (chunks === stdout && chunk.length > max - size) stdoutTruncated = true;
         if (size >= max) return;
         const slice = chunk.subarray(0, max - size);
@@ -212,14 +230,18 @@ export async function runProcess(
         chunks.push(slice);
         size += slice.length;
       };
+      const output = () => Buffer.concat([...chunks, ...(omitted ? [Buffer.from("\n[... " + omitted + " bytes omitted ...]\n")] : []), tail]).toString();
+      return { push, output, truncated: () => omitted > 0 };
     };
+    const capturedOut = collect(stdout);
+    const capturedErr = collect(stderr);
     let stopping = false;
     const finish = (partial: Partial<ProcessResult>) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
       resolveResult({ ...base, code: child.exitCode, signal: child.signalCode,
-        stdout: Buffer.concat(stdout).toString(), ...(stdoutTruncated ? { stdoutTruncated } : {}),
-        stderr: Buffer.concat(stderr).toString(), ...partial });
+        stdout: capturedOut.output(), ...(stdoutTruncated || capturedOut.truncated() ? { stdoutTruncated } : {}),
+        stderr: capturedErr.output(), ...partial });
     };
     const stop = async (timedOut: boolean) => {
       if (stopping) return;
@@ -229,10 +251,15 @@ export async function runProcess(
     };
     const abort = () => { void stop(false); };
     const timer = setTimeout(() => { void stop(true); }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    child.stdout?.on("data", collect(stdout));
-    child.stderr?.on("data", collect(stderr));
+    child.stdout?.on("data", capturedOut.push);
+    child.stderr?.on("data", capturedErr.push);
     child.once("error", (error) => { if (!stopping) finish({ error: error.message }); });
-    child.once("close", () => { if (!stopping) finish({}); });
+    child.once("close", () => {
+      if (stopping) return;
+      if (!options.stopTreeOnExit) { finish({}); return; }
+      stopping = true;
+      void stopOwned(child).then(terminationConfirmed => finish({ terminationConfirmed }));
+    });
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(options.stdin);
     if (options.signal?.aborted) abort();

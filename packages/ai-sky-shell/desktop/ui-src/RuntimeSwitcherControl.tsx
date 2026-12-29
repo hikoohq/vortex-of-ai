@@ -94,6 +94,7 @@ function targetDisplayName(target: { kind?: string; hostId: string; hostAlias?: 
 
 function statusTone(target: RuntimeTargetSnapshot | null): StatusTone {
   if (!target) return "ok";
+  if (target.errorCode === "PROTOCOL_INCOMPATIBLE") return "error";
   if (target.status === "connected") return target.kind === "remote" ? "info" : "ok";
   if (target.status === "probing") return "waiting";
   if (target.status === "revoked") return "error";
@@ -102,6 +103,18 @@ function statusTone(target: RuntimeTargetSnapshot | null): StatusTone {
 
 function nodeStatusText(target?: RuntimeTargetSnapshot): { label: string; tone?: "waiting" | "error" } {
   if (!target) return { label: "" };
+  if (target.errorCode === "PROTOCOL_INCOMPATIBLE") {
+    return {
+      label: tr("sky.runtime.statusProtocolIncompatible", "版本不兼容 · 请升级旧端"),
+      tone: "error",
+    };
+  }
+  if (target.errorCode === "REMOTE_FEATURE_UNSUPPORTED") {
+    return {
+      label: tr("sky.runtime.statusFeatureUnsupported", "部分新能力需升级对端"),
+      tone: "waiting",
+    };
+  }
   if (target.status === "connected") {
     const tier = target.kind === "remote" ? tierShortLabel(target.tier) : "";
     return {

@@ -45,6 +45,9 @@ export interface RuntimeTargetSnapshot {
   readonly tier?: ConnectionTier;
   readonly lastOnlineAt?: string;
   readonly errorCode?: string;
+  readonly remoteVersion?: string;
+  readonly localVersion?: string;
+  readonly remoteFeatures?: string[];
 }
 
 export interface ShellCapabilities {

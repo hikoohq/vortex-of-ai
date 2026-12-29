@@ -3768,10 +3768,56 @@ body {
   color: var(--sp-ink-2);
 }
 
+.sky-mobile-pairing-opt-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sky-mobile-env-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--sp-radius-m);
+  border: 1px solid var(--sp-tone-working-border, var(--sp-line-strong));
+  background: var(--sp-tone-working-soft, var(--sp-paper-sunken));
+}
+
+.sky-mobile-lease-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--sp-radius-s);
+  border: 1px solid var(--sp-tone-error-border, var(--sp-line-strong));
+  background: var(--sp-tone-error-soft, var(--sp-paper-sunken));
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink);
+}
+
+.sky-mobile-note-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sky-mobile-note-row .sky-mobile-input {
+  flex: 1 1 220px;
+}
+
 @media (max-width: 540px) {
   .sky-mobile-qr-img {
     width: 196px;
     height: 196px;
+  }
+
+  .sky-mobile-note-row {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .sky-mobile-root .sp-button,

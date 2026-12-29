@@ -1,6 +1,12 @@
 import { invalidArgument } from "./errors.js";
 
 export const RESERVED_GROUP_MEMBER_IDS = ["user", "system", "secretary", "all"] as const;
+export const RESERVED_GROUP_LANE_IDS = ["local", "root", "cache", "lanes", "mirrors", "envs", ...RESERVED_GROUP_MEMBER_IDS] as const;
+
+export function isReservedGroupLaneId(id: string): boolean {
+  const normalized = id.toLowerCase();
+  return normalized.startsWith("seat-") || RESERVED_GROUP_LANE_IDS.some(reserved => reserved === normalized);
+}
 
 export function validateWorkspaceRelativeMemberCwd(cwd: string): void {
   const outsideWorkspace = () => invalidArgument("Member cwd must stay inside the workspace and outside .hikoo.", {

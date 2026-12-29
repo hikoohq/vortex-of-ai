@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  REMOTE_ENV_TASKS_CHANGED_EVENT,
+  REMOTE_NODES_CHANGED_EVENT,
+  REMOTE_TARGETS_CHANGED_EVENT,
   RUNTIME_ACTIVITY_CHANGED_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
   type BoundHostProfile,
   type ConnectionTier,
+  type MountedTargetEnvironment,
   type RemoteDeviceStatus,
+  type RemoteEnvTaskSummary,
   type RemoteGatewayConfigPatch,
   type RemoteGatewayStatus,
   type RemotePairingResult,
+  type RemoteTargetsListResult,
   type RuntimeActivityStatus,
   type ShellRuntimePairResult,
   type ShellRuntimeState,
@@ -118,6 +124,87 @@ function relayStateBadge(state?: RemoteGatewayStatus["relayState"]): { tone: Sta
   }
 }
 
+function targetKindLabel(kind: MountedTargetEnvironment["kind"]): string {
+  switch (kind) {
+    case "android-device":
+      return tr("sky.settings.remoteTargetKindAndroidDevice", "Android 真机");
+    case "android-avd":
+      return tr("sky.settings.remoteTargetKindAndroidAvd", "Android 模拟器");
+    case "ios-simulator":
+      return tr("sky.settings.remoteTargetKindIosSimulator", "iOS 模拟器");
+    case "ios-device":
+      return tr("sky.settings.remoteTargetKindIosDevice", "iOS 真机");
+    case "docker":
+      return tr("sky.settings.remoteTargetKindDocker", "Docker 容器");
+    case "wsl":
+      return tr("sky.settings.remoteTargetKindWsl", "WSL 子系统");
+    default:
+      return kind;
+  }
+}
+
+function targetStateBadge(state: MountedTargetEnvironment["state"]): { tone: StatusTone; label: string } {
+  switch (state) {
+    case "online":
+      return { tone: "ok", label: tr("sky.settings.remoteTargetStateOnline", "在线") };
+    case "booted":
+      return { tone: "ok", label: tr("sky.settings.remoteTargetStateBooted", "运行中") };
+    case "available":
+      return { tone: "info", label: tr("sky.settings.remoteTargetStateAvailable", "可用") };
+    case "unauthorized":
+      return { tone: "waiting", label: tr("sky.settings.remoteTargetStateUnauthorized", "待设备授权") };
+    case "offline":
+    default:
+      return { tone: "idle", label: tr("sky.settings.remoteTargetStateOffline", "离线") };
+  }
+}
+
+function formatTargetDetailLabel(key: string): string {
+  switch (key.toLowerCase()) {
+    case "serial":
+      return tr("sky.settings.remoteTargetDetailSerial", "序列号");
+    case "model":
+      return tr("sky.settings.remoteTargetDetailModel", "型号");
+    case "version":
+    case "osversion":
+    case "runtime":
+      return tr("sky.settings.remoteTargetDetailVersion", "系统版本");
+    case "udid":
+      return tr("sky.settings.remoteTargetDetailUdid", "设备标识");
+    case "distro":
+      return tr("sky.settings.remoteTargetDetailDistro", "发行版");
+    case "product":
+      return tr("sky.settings.remoteTargetDetailProduct", "设备型号");
+    default:
+      return key;
+  }
+}
+
+function formatDeviceDisplayName(
+  deviceId: string,
+  targets: readonly MountedTargetEnvironment[],
+): string {
+  const matched = targets.find((t) => t.id === deviceId);
+  if (matched?.name) return matched.name;
+  const colonIdx = deviceId.indexOf(":");
+  return colonIdx > 0 && colonIdx < deviceId.length - 1 ? deviceId.slice(colonIdx + 1) : deviceId;
+}
+
+function isPrimaryTarget(target: MountedTargetEnvironment, hasSavedNote: boolean): boolean {
+  if (hasSavedNote || Boolean(target.redlineNote?.trim()) || Boolean(target.lease)) return true;
+  return target.state === "online" || target.state === "booted" || target.state === "unauthorized";
+}
+
+function formatElapsedDuration(startedAt: string, nowMs: number): string {
+  const start = Date.parse(startedAt);
+  if (Number.isNaN(start)) return "—";
+  const sec = Math.max(0, Math.floor((nowMs - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
 export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -131,6 +218,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const [pairing, setPairing] = useState<RemotePairingResult | null>(null);
   const [allowMutual, setAllowMutual] = useState(false);
   const [pairingAllowMutual, setPairingAllowMutual] = useState(false);
+  const [pairingAllowEnvBorrow, setPairingAllowEnvBorrow] = useState(false);
   const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -138,6 +226,15 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const [portInput, setPortInput] = useState("");
   const [privateNetInput, setPrivateNetInput] = useState("");
   const [relayUrlInput, setRelayUrlInput] = useState("");
+  const [storageRootInput, setStorageRootInput] = useState("");
+  const [envTasks, setEnvTasks] = useState<RemoteEnvTaskSummary[]>([]);
+  const [interruptingRunId, setInterruptingRunId] = useState<string | null>(null);
+  const [targetsResult, setTargetsResult] = useState<RemoteTargetsListResult | null>(null);
+  const [targetsLoading, setTargetsLoading] = useState(false);
+  const [deviceNoteDrafts, setDeviceNoteDrafts] = useState<Record<string, string>>({});
+  const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
   const [bindBoxOpen, setBindBoxOpen] = useState(false);
   const [bindCodeInput, setBindCodeInput] = useState("");
   const [bindMutual, setBindMutual] = useState(false);
@@ -183,6 +280,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setPairing(null);
     setAllowMutual(false);
     setPairingAllowMutual(false);
+    setPairingAllowEnvBorrow(false);
     setBindMutual(false);
     setConfirmRevokeId(null);
     setLoadError("");
@@ -191,6 +289,15 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setPortInput("");
     setPrivateNetInput("");
     setRelayUrlInput("");
+    setStorageRootInput("");
+    setEnvTasks([]);
+    setInterruptingRunId(null);
+    setTargetsResult(null);
+    setTargetsLoading(false);
+    setDeviceNoteDrafts({});
+    setExpandedNoteIds({});
+    setSavingNoteId(null);
+    setReleasingLeaseId(null);
   }, []);
 
   useEffect(() => {
@@ -209,7 +316,44 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setPortInput(next.port ? String(next.port) : "");
     setPrivateNetInput((next.privateNet ?? []).join("\n"));
     setRelayUrlInput(next.relayUrl ?? "");
+    setStorageRootInput(next.storageRoot ?? "");
+    setDeviceNoteDrafts(next.deviceNotes ? { ...next.deviceNotes } : {});
   }, []);
+
+  const refreshTargets = useCallback(
+    async (force = false) => {
+      if (!bridge) return;
+      const expectedNodeId = bridge.nodeId ?? "local";
+      setTargetsLoading(true);
+      try {
+        const res = await coreCall<RemoteTargetsListResult>(bridge, "remote.targets.list", { force });
+        if (!mountedRef.current || lastNodeIdRef.current !== expectedNodeId) return;
+        setTargetsResult(res);
+      } catch {
+        // Older daemon or unsupported environment: keep empty gracefully.
+      } finally {
+        if (mountedRef.current && lastNodeIdRef.current === expectedNodeId) {
+          setTargetsLoading(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const refreshEnvTasks = useCallback(async () => {
+    if (!bridge || isViewingRemote) {
+      setEnvTasks([]);
+      return;
+    }
+    const expectedNodeId = bridge.nodeId ?? "local";
+    try {
+      const list = await coreCall<RemoteEnvTaskSummary[]>(bridge, "remote.env.listActive", {});
+      if (!mountedRef.current || lastNodeIdRef.current !== expectedNodeId) return;
+      setEnvTasks(Array.isArray(list) ? list : []);
+    } catch {
+      // Ignore if older daemon lacks remote.env.listActive.
+    }
+  }, [bridge, isViewingRemote]);
 
   const refreshAll = useCallback(
     async (syncInputs = false) => {
@@ -217,11 +361,15 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
       const seq = ++reqSeqRef.current;
       const expectedNodeId = bridge.nodeId ?? "local";
       try {
-        const [cfg, devList, act, rtState] = await Promise.all([
+        const [cfg, devList, act, rtState, activeEnvList, probedTargets] = await Promise.all([
           coreCall<RemoteGatewayStatus>(bridge, "remote.config.get", {}),
           coreCall<RemoteDeviceStatus[]>(bridge, "remote.devices.list", {}),
           coreCall<RuntimeActivityStatus>(bridge, "activity.status", {}).catch(() => null),
           bridge.invoke<ShellRuntimeState>("shell.runtime.getState", {}).catch(() => null),
+          isViewingRemote
+            ? Promise.resolve<RemoteEnvTaskSummary[]>([])
+            : coreCall<RemoteEnvTaskSummary[]>(bridge, "remote.env.listActive", {}).catch(() => null),
+          coreCall<RemoteTargetsListResult>(bridge, "remote.targets.list", { force: false }).catch(() => null),
         ]);
         if (!mountedRef.current || seq !== reqSeqRef.current || lastNodeIdRef.current !== expectedNodeId) {
           return;
@@ -231,6 +379,8 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
         setDevices(nextDevices);
         if (act) setActivity(act);
         if (rtState) setRuntimeState(rtState);
+        if (Array.isArray(activeEnvList)) setEnvTasks(activeEnvList);
+        if (probedTargets && Array.isArray(probedTargets.targets)) setTargetsResult(probedTargets);
         if (syncInputs || !hydratedRef.current) {
           hydratedRef.current = true;
           syncFormFields(cfg);
@@ -306,21 +456,46 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     void refreshAll(false);
   });
 
+  useUiEvent(REMOTE_ENV_TASKS_CHANGED_EVENT, (payload) => {
+    if (!mountedRef.current || !active) return;
+    if (!isViewingRemote) {
+      if (Array.isArray(payload)) {
+        setEnvTasks(payload as RemoteEnvTaskSummary[]);
+      } else if (payload && typeof payload === "object" && Array.isArray((payload as { tasks?: unknown }).tasks)) {
+        setEnvTasks((payload as { tasks: RemoteEnvTaskSummary[] }).tasks);
+      } else {
+        void refreshEnvTasks();
+      }
+    }
+    void refreshTargets(false);
+  });
+
+  useUiEvent(REMOTE_TARGETS_CHANGED_EVENT, () => {
+    if (!mountedRef.current || !active) return;
+    void refreshTargets(false);
+  });
+
+  useUiEvent(REMOTE_NODES_CHANGED_EVENT, () => {
+    if (!mountedRef.current || !active) return;
+    void refreshTargets(false);
+  });
+
   useUiEvent("throne.reconnected", () => {
     if (!mountedRef.current || !active) return;
     void refreshAll(false);
   });
 
   useEffect(() => {
-    if (!pairing) return;
+    if (!pairing && envTasks.length === 0) return;
     setNowMs(Date.now());
     const timer = setInterval(() => {
       const now = Date.now();
       setNowMs(now);
-      if (now >= pairing.expiresAt) clearInterval(timer);
+      if (!pairing && envTasks.length === 0) clearInterval(timer);
+      if (pairing && now >= pairing.expiresAt && envTasks.length === 0) clearInterval(timer);
     }, 1000);
     return () => clearInterval(timer);
-  }, [pairing]);
+  }, [pairing, envTasks.length]);
 
   const needsLivePoll = Boolean(
     active &&
@@ -353,6 +528,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
           return;
         }
         setStatus(next);
+        if (patch.allowEnvBorrow === false) setPairingAllowEnvBorrow(false);
         if (syncInputs) syncFormFields(next);
         if (!next.enabled || patchInvalidatesPairing(patch)) {
           setPairing(null);
@@ -425,26 +601,136 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
 
   const handleCreatePairing = async () => {
     if (!bridge || pairingBusy) return;
+    const isLocalHost = capabilities.runtimeLocation === "local";
     const requestAllowMutual =
-      capabilities.container === "electron" && capabilities.runtimeLocation === "local" && allowMutual;
+      capabilities.container === "electron" && isLocalHost && allowMutual;
+    const shouldEnableEnvBorrow = isLocalHost && pairingAllowEnvBorrow && status?.allowEnvBorrow !== true;
+    const epoch = saveEpochRef.current;
+    const expectedNodeId = lastNodeIdRef.current;
     setPairingBusy(true);
     try {
+      if (shouldEnableEnvBorrow) {
+        const updated = await coreCall<RemoteGatewayStatus>(bridge, "remote.config.update", {
+          allowEnvBorrow: true,
+        });
+        if (!mountedRef.current || epoch !== saveEpochRef.current || lastNodeIdRef.current !== expectedNodeId) {
+          return;
+        }
+        setStatus(updated);
+      }
       const res = await coreCall<RemotePairingResult>(
         bridge,
         "remote.pairing.create",
         requestAllowMutual ? { allowMutual: true } : {},
       );
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epoch !== saveEpochRef.current || lastNodeIdRef.current !== expectedNodeId) {
+        return;
+      }
       pairingBaselineDeviceIdsRef.current = new Set(devices.map((d) => d.deviceId));
       setPairing(res);
       setPairingAllowMutual(requestAllowMutual);
       setCopiedCode(false);
       setNowMs(Date.now());
+      if (shouldEnableEnvBorrow) {
+        toast.push({
+          tone: "ok",
+          text: tr("sky.settings.remotePairingEnvBorrowEnabledToast", "已同步开启本机环境借用并生成配对码。"),
+        });
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       if (mountedRef.current) setPairingBusy(false);
+    }
+  };
+
+  const handleSaveStorageRoot = async (resetToDefault = false) => {
+    if (isViewingRemote || nodeHydrating || !status) return;
+    const nextVal = resetToDefault ? null : storageRootInput.trim() || null;
+    await applyConfigPatch(
+      { storageRoot: nextVal },
+      resetToDefault
+        ? tr("sky.settings.remoteStorageRootResetToast", "已恢复默认远端工作区缓存目录。")
+        : tr("sky.settings.remoteStorageRootSavedToast", "远端工作区缓存目录已更新。"),
+      true,
+    );
+  };
+
+  const handleInterruptEnvTask = async (runId: string) => {
+    if (!bridge || isViewingRemote || interruptingRunId) return;
+    setInterruptingRunId(runId);
+    try {
+      await coreCall(bridge, "remote.env.interrupt", { runId });
+      if (!mountedRef.current) return;
+      toast.push({ tone: "ok", text: tr("sky.settings.remoteEnvInterruptedToast", "已中止该远端借用任务。") });
+      await refreshEnvTasks();
+      await refreshTargets(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.push({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      if (mountedRef.current) setInterruptingRunId(null);
+    }
+  };
+
+  const handleSaveDeviceNote = async (deviceId: string) => {
+    if (!bridge || isViewingRemote || savingNoteId || nodeHydrating || !status) return;
+    const raw = (deviceNoteDrafts[deviceId] ?? "").trim();
+    if (Array.from(raw).length > 280) {
+      toast.push({ tone: "error", text: tr("sky.settings.remoteDeviceNoteTooLong", "设备红线备注需在 280 字以内。") });
+      return;
+    }
+    setSavingNoteId(deviceId);
+    try {
+      const next = await coreCall<RemoteGatewayStatus>(bridge, "remote.config.update", {
+        deviceNotes: { [deviceId]: raw ? raw : null },
+      });
+      if (!mountedRef.current) return;
+      setStatus(next);
+      setDeviceNoteDrafts((prev) => ({ ...prev, [deviceId]: next.deviceNotes?.[deviceId] ?? "" }));
+      toast.push({ tone: "ok", text: tr("sky.settings.remoteDeviceNoteSavedToast", "已保存该设备的常驻红线备注。") });
+      await refreshTargets(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.push({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      if (mountedRef.current) setSavingNoteId(null);
+    }
+  };
+
+  const handleForceReleaseLease = async (target: MountedTargetEnvironment) => {
+    if (!bridge || isViewingRemote || releasingLeaseId) return;
+    setReleasingLeaseId(target.id);
+    try {
+      const payload: Record<string, unknown> = {
+        deviceId: target.id,
+        ...(target.lease?.holderKey ? { expectedHolderKey: target.lease.holderKey } : {}),
+        ...(target.lease?.acquiredAt ? { expectedAcquiredAt: target.lease.acquiredAt } : {}),
+      };
+      const result = await coreCall<{ released?: boolean; stale?: boolean }>(
+        bridge,
+        "remote.leases.forceRelease",
+        payload,
+      );
+      if (!mountedRef.current) return;
+      if (result?.stale || result?.released === false) {
+        toast.push({
+          tone: "info",
+          text: tr(
+            "sky.settings.remoteLeaseStaleToast",
+            "该设备占用状态已变化，已为你刷新最新占用信息，未中断接手任务。",
+          ),
+        });
+      } else {
+        toast.push({ tone: "ok", text: tr("sky.settings.remoteLeaseReleasedToast", "已强制释放该设备的独占租约。") });
+      }
+      await refreshTargets(true);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.push({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      if (mountedRef.current) setReleasingLeaseId(null);
     }
   };
 
@@ -585,6 +871,10 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const preventSleepEnabled = preferences.preventSleepWhileRunning === true;
   const sleepActiveNow = preventSleepEnabled && Boolean(activity?.hasActiveWork);
   const boundNodes: BoundHostProfile[] = runtimeState?.boundNodes ?? [];
+  const runtimeTargetById = new Map((runtimeState?.selectedTargets ?? []).map((item) => [item.hostId, item]));
+  if (runtimeState?.activeTarget) runtimeTargetById.set(runtimeState.activeTarget.hostId, runtimeState.activeTarget);
+  const osSandboxSupported = status?.osSandboxSupported !== false;
+  const targets = targetsResult?.targets ?? [];
 
   return (
     <div className="paper-scroll-body sky-settings-scroll-body">
@@ -751,6 +1041,49 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                         "默认关闭（严格单向）。仅两端均为自带运行环境的个人桌面端时可选，互连后各自独立管门锁，随时可单方踢下线。",
                       )}
                     </p>
+                  </div>
+                ) : null}
+                {capabilities.runtimeLocation === "local" ? (
+                  <div className="sky-mobile-pairing-opt-block" data-pairing-env-borrow-option="">
+                    <label className="sky-runtime-mutual-opt">
+                      <input
+                        type="checkbox"
+                        data-action="remote-pairing-allow-env-borrow"
+                        checked={status.allowEnvBorrow === true || pairingAllowEnvBorrow}
+                        disabled={pairingBusy || status.allowEnvBorrow === true}
+                        onChange={(e) => setPairingAllowEnvBorrow(e.target.checked)}
+                      />
+                      <span>
+                        <strong>
+                          {tr(
+                            "sky.settings.remotePairingAllowEnvBorrow",
+                            "允许对方直接借用本机环境运行构建与真机命令（纯工具机模式）",
+                          )}
+                        </strong>
+                      </span>
+                    </label>
+                    <p className="sky-ext-mcp-desc">
+                      {status.allowEnvBorrow === true
+                        ? tr(
+                            "sky.settings.remotePairingAllowEnvBorrowAlreadyOn",
+                            "本机已开启环境借用，已配对电脑可直接借用本机运行构建与真机命令；随时可在下方一键关闭。",
+                          )
+                        : tr(
+                            "sky.settings.remotePairingAllowEnvBorrowDesc",
+                            "默认关闭且仅本机可改。勾选后生成配对码时将同步在本机开启环境借用（不写入二维码），免去目标机未配 AI 账号时的反复切换。",
+                          )}
+                    </p>
+                    {pairingAllowEnvBorrow && status.allowEnvBorrow !== true && !osSandboxSupported ? (
+                      <div data-pairing-sandbox-warning="true">
+                        <Notice
+                          tone="warn"
+                          text={tr(
+                            "sky.settings.remoteEnvNoSandboxHint",
+                            "当前系统暂不支持文件写沙箱隔离。借用命令将在独立工作目录中运行，受限时中止与自动清理约束，但仍拥有当前登录账户的文件访问权限；请仅对信任的自有设备开启。",
+                          )}
+                        />
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 <div className="sky-mobile-toolbar">
@@ -997,6 +1330,387 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
           </fieldset>
         </div>
 
+        {/* 3.5 Pure Environment Borrowing & Custom Remote Cache Root */}
+        <div className="paper-settings-row" data-setting-row="remoteEnvBorrow">
+          <h2>{tr("sky.settings.remoteEnvBorrowTitle", "临时借用本机环境与工作区缓存")}</h2>
+          <fieldset className="sky-mobile-form-stack">
+            <div className="sky-ext-mcp-toggle-row">
+              <label className="sky-ext-mcp-toggle">
+                <input
+                  type="checkbox"
+                  data-action="remote-allow-env-borrow"
+                  checked={status?.allowEnvBorrow === true}
+                  disabled={loading || nodeHydrating || saving || !status || isViewingRemote}
+                  onChange={(e) =>
+                    void applyConfigPatch(
+                      { allowEnvBorrow: e.target.checked },
+                      e.target.checked
+                        ? tr("sky.settings.remoteEnvBorrowOnToast", "已开启临时环境借用，已配对主控可借用本机运行构建与真机命令。")
+                        : tr("sky.settings.remoteEnvBorrowOffToast", "已关闭临时环境借用。"),
+                      false,
+                    )
+                  }
+                />
+                <span>
+                  <strong>
+                    {tr("sky.settings.remoteEnvBorrowToggle", "允许已配对电脑临时借用本机环境（无需在本机配 AI 账号）")}
+                  </strong>
+                </span>
+              </label>
+              <div className="sky-mobile-badge-group">
+                {isViewingRemote ? (
+                  <span className="sky-lock-pill" data-remote-local-only="envBorrow">
+                    {LOCK_ICON}
+                    <span>{tr("sky.settings.remoteLockedLocal", "仅本机可改")}</span>
+                  </span>
+                ) : null}
+                <StatusBadge tone={status?.allowEnvBorrow ? "ok" : "idle"}>
+                  {status?.allowEnvBorrow
+                    ? tr("sky.settings.remoteEnvBorrowOn", "已开启")
+                    : tr("sky.settings.remoteEnvBorrowOff", "默认关闭")}
+                </StatusBadge>
+              </div>
+            </div>
+            <p className="sky-ext-mcp-desc">
+              {tr(
+                "sky.settings.remoteEnvBorrowDesc",
+                "开启后对所有已配对主控下的非只读研发席位生效，在独立缓存目录运行构建、单测或真机命令；仅本机可开启或关闭，远程端不可代开。",
+              )}
+            </p>
+            {status && status.allowEnvBorrow === true && !osSandboxSupported ? (
+              <div data-env-sandbox-notice="true">
+                <Notice
+                  tone="warn"
+                  text={tr(
+                    "sky.settings.remoteEnvNoSandboxHint",
+                    "当前系统暂不支持文件写沙箱隔离。借用命令将在独立工作目录中运行，受限时中止与自动清理约束，但仍拥有当前登录账户的文件访问权限；请仅对信任的自有设备开启。",
+                  )}
+                />
+              </div>
+            ) : null}
+
+            {!isViewingRemote && envTasks.length > 0 ? (
+              <div className="sky-mobile-env-banner" role="status" data-remote-env-active-banner="">
+                <div className="sky-mobile-tier-head">
+                  <strong>
+                    {tr("sky.settings.remoteEnvActiveTitle", "当前正在借用本机环境（{count} 个任务）", {
+                      count: envTasks.length,
+                    })}
+                  </strong>
+                  {status?.allowEnvBorrow ? (
+                    <Button
+                      size="small"
+                      variant="danger"
+                      disabled={saving}
+                      data-action="remote-env-killswitch"
+                      onClick={() =>
+                        void applyConfigPatch(
+                          { allowEnvBorrow: false },
+                          tr("sky.settings.remoteEnvBorrowOffToast", "已关闭临时环境借用。"),
+                          false,
+                        )
+                      }
+                    >
+                      {tr("sky.settings.remoteEnvCloseAllBtn", "关闭环境借用")}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="sky-mobile-device-list">
+                  {envTasks.map((task) => (
+                    <div key={task.runId} className="sky-mobile-device-card" data-env-task-id={task.runId}>
+                      <div className="sky-mobile-tier-head">
+                        <span>
+                          <strong>{task.hubAlias || shortFingerprint(task.hubHostId)}</strong>
+                          {" · "}
+                          {task.workspaceName || task.workspaceId}
+                          {" · "}
+                          {task.memberName || task.memberId}
+                        </span>
+                        <StatusBadge tone="working">{formatElapsedDuration(task.startedAt, nowMs)}</StatusBadge>
+                      </div>
+                      <code className="sky-mobile-code">{task.command}</code>
+                      {task.deviceIds && task.deviceIds.length > 0 ? (
+                        <div className="sky-mobile-device-meta">
+                          <span>
+                            {tr("sky.settings.remoteEnvTaskDevices", "占用设备：{devices}", {
+                              devices: task.deviceIds
+                                .map((id) => formatDeviceDisplayName(id, targets))
+                                .join(i18n.get() === "en" ? ", " : "、"),
+                            })}
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="sky-mobile-toolbar">
+                        <Button
+                          size="small"
+                          variant="danger"
+                          busy={interruptingRunId === task.runId}
+                          disabled={interruptingRunId !== null}
+                          data-action="remote-env-interrupt"
+                          onClick={() => void handleInterruptEnvTask(task.runId)}
+                        >
+                          {tr("sky.settings.remoteEnvInterruptBtn", "立即中断任务")}
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="sky-mobile-tier-card" data-storage-root-section="">
+              <div className="sky-mobile-tier-head">
+                <strong>{tr("sky.settings.remoteStorageRootTitle", "远端工作区缓存目录")}</strong>
+                {isViewingRemote ? (
+                  <span className="sky-lock-pill" data-remote-local-only="storageRoot">
+                    {LOCK_ICON}
+                    <span>{tr("sky.settings.remoteLockedLocal", "仅本机可改")}</span>
+                  </span>
+                ) : null}
+              </div>
+              <label className="sky-mobile-field">
+                <span>
+                  {tr(
+                    "sky.settings.remoteStorageRootLabel",
+                    "自定义绝对路径（留空使用默认目录；例如 Windows 可改放数据盘防系统盘膨胀）",
+                  )}
+                </span>
+                <input
+                  type="text"
+                  className="sky-mobile-input sky-mobile-code"
+                  data-field="remote-storage-root"
+                  disabled={loading || nodeHydrating || saving || !status || isViewingRemote}
+                  value={storageRootInput}
+                  onChange={(e) => setStorageRootInput(e.target.value)}
+                  placeholder={tr("sky.settings.remoteStorageRootPh", "留空使用默认工作区缓存目录")}
+                />
+              </label>
+              {status?.resolvedStorageRoot && status.resolvedStorageRoot !== storageRootInput.trim() ? (
+                <div className="sky-mobile-device-meta">
+                  <span>
+                    {tr("sky.settings.remoteStorageRootEffective", "当前生效目录：")}
+                    <code className="sky-mobile-code">{status.resolvedStorageRoot}</code>
+                  </span>
+                </div>
+              ) : null}
+              {!isViewingRemote ? (
+                <div className="sky-mobile-toolbar">
+                  <Button
+                    size="small"
+                    variant="default"
+                    busy={saving}
+                    disabled={saving || loading || nodeHydrating || !status}
+                    data-action="remote-storage-root-save"
+                    onClick={() => void handleSaveStorageRoot(false)}
+                  >
+                    {tr("sky.settings.remoteStorageRootSaveBtn", "保存缓存目录")}
+                  </Button>
+                  {status?.storageRoot ? (
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      disabled={saving || loading || nodeHydrating}
+                      data-action="remote-storage-root-reset"
+                      onClick={() => void handleSaveStorageRoot(true)}
+                    >
+                      {tr("sky.settings.remoteStorageRootResetBtn", "恢复默认目录")}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </fieldset>
+        </div>
+
+        {/* 3.6 Mounted Target Environments, Redline Notes & Exclusive Device Leases */}
+        <div className="paper-settings-row" data-setting-row="remoteTargets">
+          <h2>
+            {tr("sky.settings.remoteTargetsTitle", "本机挂载设备与运行目标（{count}）", {
+              count: targets.length,
+            })}
+          </h2>
+          <fieldset className="sky-mobile-form-stack">
+            <div className="sky-mobile-tier-head">
+              <p className="sky-ext-mcp-desc">
+                {isViewingRemote
+                  ? tr(
+                      "sky.settings.remoteTargetsDescRemote",
+                      "按需查看该电脑连接的手机、模拟器、Docker 与 WSL（无后台轮询耗电）。当前为只读查看；修改红线备注或释放独占占用请在该电脑本机操作。",
+                    )
+                  : tr(
+                      "sky.settings.remoteTargetsDesc",
+                      "按需探测本机连接的手机、模拟器、Docker 与 WSL（无后台轮询耗电），可为设备设置常驻红线备注或释放独占占用。",
+                    )}
+              </p>
+              <Button
+                size="small"
+                variant="default"
+                busy={targetsLoading}
+                disabled={targetsLoading || loading}
+                data-action="remote-targets-refresh"
+                onClick={() => void refreshTargets(true)}
+              >
+                {tr("sky.settings.remoteTargetsRefreshBtn", "刷新挂载设备")}
+              </Button>
+            </div>
+
+            {targets.length === 0 ? (
+              <p className="sky-ext-mcp-desc" data-remote-targets-empty="">
+                {tr("sky.settings.remoteTargetsEmpty", "暂未检测到在线手机、模拟器、Docker 或 WSL 目标；插入设备或启动模拟器后点「刷新挂载设备」即可发现。")}
+              </p>
+            ) : (() => {
+              const primaryTargets = targets.filter((t) =>
+                isPrimaryTarget(t, Boolean((deviceNoteDrafts[t.id] ?? "").trim())),
+              );
+              const secondaryTargets = targets.filter((t) =>
+                !isPrimaryTarget(t, Boolean((deviceNoteDrafts[t.id] ?? "").trim())),
+              );
+              const renderTargetCard = (target: MountedTargetEnvironment) => {
+                const stBadge = targetStateBadge(target.state);
+                const savedNote = (target.redlineNote ?? status?.deviceNotes?.[target.id] ?? "").trim();
+                const noteDraft = deviceNoteDrafts[target.id] ?? savedNote;
+                const noteExpanded = Boolean(savedNote || noteDraft.trim() || expandedNoteIds[target.id]);
+                const detailItems = target.details
+                  ? Object.entries(target.details).filter(
+                      ([k, v]) =>
+                        Boolean(v) &&
+                        !(k.toLowerCase() === "serial" && v.trim().toLowerCase() === target.name.trim().toLowerCase()),
+                    )
+                  : [];
+                return (
+                  <div key={target.id} className="sky-mobile-device-card" data-target-env-id={target.id}>
+                    <div className="sky-mobile-tier-head">
+                      <div className="sky-mobile-badge-group">
+                        <strong>{target.name}</strong>
+                        <StatusBadge tone="idle">{targetKindLabel(target.kind)}</StatusBadge>
+                        {target.exclusive ? (
+                          <StatusBadge tone="info">{tr("sky.settings.remoteTargetExclusive", "独占设备")}</StatusBadge>
+                        ) : null}
+                      </div>
+                      <StatusBadge tone={stBadge.tone}>{stBadge.label}</StatusBadge>
+                    </div>
+                    {detailItems.length > 0 ? (
+                      <div className="sky-mobile-device-meta">
+                        {detailItems.map(([k, v]) => (
+                          <span key={k}>
+                            {tr("sky.settings.remoteTargetDetailPair", "{label}：{value}", {
+                              label: formatTargetDetailLabel(k),
+                              value: v,
+                            })}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    {target.lease ? (
+                      <div className="sky-mobile-lease-bar" data-target-lease={target.id}>
+                        <span>
+                          {target.lease.summary?.trim()
+                            ? tr("sky.settings.remoteTargetLeaseHeldSummary", "正在运行：{summary}（@{member}）", {
+                                summary: target.lease.summary.trim(),
+                                member: target.lease.memberId,
+                              })
+                            : tr("sky.settings.remoteTargetLeaseHeld", "当前被 @{member} 占用中", {
+                                member: target.lease.memberId,
+                              })}
+                        </span>
+                        {isViewingRemote ? (
+                          <span className="sky-lock-pill" data-remote-local-only="forceRelease">
+                            {LOCK_ICON}
+                            <span>{tr("sky.settings.remoteLockedLocal", "仅本机可改")}</span>
+                          </span>
+                        ) : (
+                          <Button
+                            size="small"
+                            variant="danger"
+                            busy={releasingLeaseId === target.id}
+                            disabled={releasingLeaseId !== null}
+                            data-action="remote-lease-force-release"
+                            onClick={() => void handleForceReleaseLease(target)}
+                          >
+                            {tr("sky.settings.remoteLeaseForceReleaseBtn", "强制释放占用")}
+                          </Button>
+                        )}
+                      </div>
+                    ) : null}
+                    {isViewingRemote ? (
+                      savedNote ? (
+                        <div className="sky-mobile-device-meta" data-device-note-readonly={target.id}>
+                          <span>
+                            {tr("sky.settings.remoteDeviceNoteReadonlyLabel", "常驻红线备注：{note}", {
+                              note: savedNote,
+                            })}
+                          </span>
+                        </div>
+                      ) : null
+                    ) : noteExpanded ? (
+                      <div className="sky-mobile-note-row">
+                        <input
+                          type="text"
+                          maxLength={280}
+                          className="sky-mobile-input"
+                          data-field="remote-device-note"
+                          data-device-note-id={target.id}
+                          disabled={savingNoteId !== null || !status}
+                          value={noteDraft}
+                          onChange={(e) =>
+                            setDeviceNoteDrafts((prev) => ({ ...prev, [target.id]: e.target.value }))
+                          }
+                          placeholder={tr(
+                            "sky.settings.remoteDeviceNotePh",
+                            "常驻红线备注（如：仅测 debug 包、禁止清空个人微信数据，最多 280 字）",
+                          )}
+                        />
+                        <Button
+                          size="small"
+                          variant="default"
+                          busy={savingNoteId === target.id}
+                          disabled={savingNoteId !== null || !status}
+                          data-action="remote-device-note-save"
+                          onClick={() => void handleSaveDeviceNote(target.id)}
+                        >
+                          {tr("sky.settings.remoteDeviceNoteSaveBtn", "保存备注")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="sky-mobile-toolbar">
+                        <Button
+                          size="small"
+                          variant="quiet"
+                          data-action="remote-device-note-expand"
+                          onClick={() =>
+                            setExpandedNoteIds((prev) => ({ ...prev, [target.id]: true }))
+                          }
+                        >
+                          {tr("sky.settings.remoteDeviceNoteAddBtn", "+ 添加常驻红线备注")}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              };
+              return (
+                <div className="sky-mobile-device-list" data-remote-targets-list="">
+                  {primaryTargets.map(renderTargetCard)}
+                  {secondaryTargets.length > 0 ? (
+                    <details className="sky-mobile-advanced" data-remote-targets-secondary="">
+                      <summary className="sky-mobile-advanced-summary">
+                        <span>
+                          {tr("sky.settings.remoteTargetsSecondarySummary", "查看其余 {count} 台待机/离线目标", {
+                            count: secondaryTargets.length,
+                          })}
+                        </span>
+                      </summary>
+                      <div className="sky-mobile-device-list">
+                        {secondaryTargets.map(renderTargetCard)}
+                      </div>
+                    </details>
+                  ) : null}
+                </div>
+              );
+            })()}
+          </fieldset>
+        </div>
+
         {/* 4. Paired Remote Clients & Instant Revoke */}
         <div className="paper-settings-row" data-setting-row="remoteDevices">
           <h2>{tr("sky.settings.remoteDevicesTitle", "已配对设备（{count}）", { count: devices.length })}</h2>
@@ -1198,18 +1912,52 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                   const isActive =
                     runtimeState?.activeTarget.kind === "remote" &&
                     runtimeState.activeTarget.hostId === node.hostId;
+                  const targetSnap = runtimeTargetById.get(node.hostId);
+                  const isProtocolIncompatible = targetSnap?.errorCode === "PROTOCOL_INCOMPATIBLE";
+                  const isFeatureUnsupported = targetSnap?.errorCode === "REMOTE_FEATURE_UNSUPPORTED";
                   return (
                     <div key={node.hostId} className="sky-mobile-device-card" data-bound-host-id={node.hostId}>
                       <div className="sky-mobile-tier-head">
                         <div>
                           <strong>{node.hostAlias || shortFingerprint(node.hostId)}</strong>
                         </div>
-                        <StatusBadge tone={isActive ? "ok" : "idle"}>
-                          {isActive
-                            ? tr("sky.runtime.currentBadge", "当前")
-                            : tr("sky.settings.remoteBoundIdle", "已绑定")}
+                        <StatusBadge
+                          tone={
+                            isProtocolIncompatible
+                              ? "error"
+                              : isFeatureUnsupported
+                                ? "waiting"
+                                : isActive
+                                  ? "ok"
+                                  : "idle"
+                          }
+                        >
+                          {isProtocolIncompatible
+                            ? tr("sky.runtime.statusProtocolIncompatible", "版本不兼容 · 请升级旧端")
+                            : isFeatureUnsupported
+                              ? tr("sky.runtime.statusFeatureUnsupported", "部分新能力需升级对端")
+                              : isActive
+                                ? tr("sky.runtime.currentBadge", "当前")
+                                : tr("sky.settings.remoteBoundIdle", "已绑定")}
                         </StatusBadge>
                       </div>
+                      {isProtocolIncompatible ? (
+                        <Notice
+                          tone="error"
+                          text={tr(
+                            "sky.settings.remoteProtocolIncompatibleHint",
+                            "与该电脑的通信协议版本不兼容，请将两端 Hikoo 升级到同一主版本后再连接。",
+                          )}
+                        />
+                      ) : isFeatureUnsupported ? (
+                        <Notice
+                          tone="warn"
+                          text={tr(
+                            "sky.settings.remoteFeatureUnsupportedHint",
+                            "对端 Hikoo 版本较旧，暂不支持平台泳道或临时环境借用，请升级对端版本以获得完整体验。",
+                          )}
+                        />
+                      ) : null}
                       <details className="sky-mobile-id-details">
                         <summary>{tr("sky.settings.remoteDiagnosticsSummary", "查看运行环境诊断标识")}</summary>
                         <code className="sky-mobile-code">{node.hostId}</code>

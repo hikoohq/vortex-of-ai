@@ -1614,6 +1614,12 @@ export class OpenResources {
     const baseHandlers = {
       "remote.config.get": () => gateway().configGet(),
       "remote.config.update": p => gateway().configUpdate(p),
+      "remote.targets.list": p => remoteCall("remote.targets.list", p),
+      "remote.leases.forceRelease": p => remoteCall("remote.leases.forceRelease", p),
+      "remote.env.listActive": p => remoteCall("remote.env.listActive", p),
+      "remote.env.interrupt": p => remoteCall("remote.env.interrupt", p),
+      "remote.env.run": p => remoteCall("remote.env.run", p),
+      "remote.leases.manage": p => remoteCall("remote.leases.manage", p),
       "remote.pairing.create": (p, c) => {
         if (p.allowMutual === true && (c?.windowKind === "standalone" ||
             (c?.callerId !== "host" && c?.callerId !== "cli-control")))
@@ -1647,6 +1653,8 @@ export class OpenResources {
       "remote.workspace.prepareContext": p => remoteCall("remote.workspace.prepareContext", p),
       "remote.workspace.sync": p => remoteCall("remote.workspace.sync", p),
       "remote.workspace.collect": p => remoteCall("remote.workspace.collect", p),
+      "remote.workspace.prepareLocal": p => remoteCall("remote.workspace.prepareLocal", p),
+      "remote.workspace.laneTargets": p => remoteCall("remote.workspace.laneTargets", p),
       "remote.workspace.cleanup": p => pool().cleanup(p),
       "remote.member.call": p => remoteCall("remote.member.call", p),
       "activity.status": () => activity?.status() ?? { hasActiveWork: false, activeSessions: 0, updatedAt: new Date().toISOString() },

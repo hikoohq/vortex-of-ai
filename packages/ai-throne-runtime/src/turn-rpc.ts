@@ -20,7 +20,7 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
       method === "adapter.session.send" || method === "adapter.session.command") return true;
   if (typeof params !== "object" || params === null) return false;
   const input = params as Record<string, unknown>;
-  if (method === "hostMcp.call") return input.tool === "ask_user";
+  if (method === "hostMcp.call") return input.tool === "ask_user" || input.tool === "run_remote_command";
   if (method === "sessions.open" || method === "sessions.openMember") return input.handoff !== undefined;
   return typeof method === "string" && privateSendMethods.has(method) && input.commandMode !== "text" &&
     typeof input.text === "string" && /^\/[^\s/]+(?=\s|$)/.test(input.text.trimStart());
@@ -49,6 +49,8 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 }
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
+  if (method === "remote.env.run") return 915_000;
+  if (method === "remote.env.prepare") return 130_000;
   if (method === "remote.member.call" && typeof params === "object" && params !== null) {
     const inner = params as Record<string, unknown>;
     method = inner.method;

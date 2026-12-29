@@ -24,6 +24,99 @@ test("remote paths preserve Windows and macOS repository topology", () => {
     assert.throws(() => remoteRepoRelativePath(root, path, "win32"), { code: "INVALID_ARGUMENT" });
 });
 
+test("a shared lane preserves S3 across unchanged dispatches and fast-forwards acknowledged dirty work", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Persistent Lane "));
+  const hub = join(root, "Hub"), lane = join(root, "Storage", "lanes", "platform"), cache = join(root, "Storage", "cache");
+  const source = join(hub, "repo"), worker = join(lane, "repo");
+  await Promise.all([source, lane, cache].map(path => mkdir(path, { recursive: true })));
+  await git(source, "init", "-b", "work");
+  await writeFile(join(source, ".gitignore"), "node_modules/\n.env\n");
+  await writeFile(join(source, "code.txt"), "base\n");
+  const commit = async (repo: string, file: string, message: string) => {
+    await git(repo, "add", "--", file);
+    await git(repo, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", message);
+  };
+  await commit(source, ".", "base");
+  const outgoing = new RemoteWorkspaceSync(), incoming = new RemoteWorkspaceSync();
+  const workspace = { id: "project", name: "Project", specVersion: "1", repos: [{ id: "repo", path: source }] };
+  const mount = { id: "platform", branch: "lane/platform", mode: "lane-writer" } as const;
+  let previous: DispatchBaselineManifest | undefined;
+  let transfers = 0;
+  const call = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "remote.workspace.applyBaseline") {
+      previous = await incoming.checkoutLane(cache, lane, params as unknown as DispatchBaselineManifest, mount, previous);
+      return previous as T;
+    }
+    if (method === "remote.workspace.bundle.begin") transfers++;
+    return await incoming.bundle(cache, lane, method.slice("remote.workspace.bundle.".length), params, previous, mount) as T;
+  };
+  const sync = (dispatch: string) => outgoing.sync(hub, workspace, "seat-one", dispatch, call);
+  const collect = () => outgoing.collect(hub, workspace, "seat-two", call, mount);
+  const initial = (await sync("initial")).repos[0];
+  assert.equal(initial.integratedHubOid, initial.deliveredHubOid);
+  await mkdir(join(worker, "node_modules"));
+  await writeFile(join(worker, "node_modules", "marker"), "retained");
+  await writeFile(join(worker, ".env"), "retained");
+
+  await writeFile(join(worker, "code.txt"), "staged only\n");
+  await git(worker, "add", "code.txt");
+  await writeFile(join(worker, "code.txt"), "acknowledged change\n");
+  const [dirty] = await collect();
+  await git(source, "merge", "--ff-only", dirty.workerResultOid);
+  await writeFile(join(source, "code.txt"), "hub continued in the same file\n");
+  await commit(source, "code.txt", "after acknowledgement");
+  const workerHead = await git(worker, "rev-parse", "HEAD");
+  const index = await git(worker, "rev-parse", "--path-format=absolute", "--git-path", "index");
+  const staged = await readFile(index);
+  await assert.rejects(sync("staged-guard"), /尚未合入的暂存内容/);
+  assert.equal(await git(worker, "rev-parse", "HEAD"), workerHead);
+  assert.equal(await git(worker, "show", ":code.txt"), "staged only");
+  assert.equal(await readFile(join(worker, "code.txt"), "utf8"), "acknowledged change\n");
+  assert.deepEqual(await readFile(index), staged);
+  await git(worker, "reset", "HEAD", "--", "code.txt");
+  const advanced = (await sync("fast-forward")).repos[0];
+  assert.equal(advanced.hubDiverged, false);
+  assert.equal(advanced.integratedHubOid, advanced.deliveredHubOid);
+  assert.equal(await readFile(join(worker, "code.txt"), "utf8"), "hub continued in the same file\n");
+  assert.equal(await git(worker, "status", "--porcelain"), "");
+
+  await writeFile(join(worker, "code.txt"), "worker commitment\n");
+  await commit(worker, "code.txt", "worker commit");
+  const head = await git(worker, "rev-parse", "HEAD");
+  await writeFile(join(worker, "working.txt"), "uncommitted worker data\n");
+  await writeFile(join(source, "code.txt"), "independent hub change\n");
+  await commit(source, "code.txt", "independent hub commit");
+  const hubTip = await git(source, "rev-parse", "HEAD");
+  const first = (await sync("first-s3")).repos[0];
+  const sent = transfers;
+  const again = (await sync("second-s3")).repos[0];
+  assert.equal(transfers, sent, "Repeated baseline must use the object already on the worker");
+  assert.equal(first.hubDiverged, true);
+  assert.equal(again.hubDiverged, true);
+  assert.equal(again.deliveredHubOid, hubTip);
+  assert.equal(again.integratedHubOid, advanced.integratedHubOid);
+  assert.equal(await git(worker, "rev-parse", "HEAD"), head);
+  assert.equal(await readFile(join(worker, "node_modules", "marker"), "utf8"), "retained");
+  assert.equal(await readFile(join(worker, ".env"), "utf8"), "retained");
+  const [firstReturn] = await collect();
+  assert.equal(await git(source, "rev-parse", firstReturn.workerResultOid + "^"), head);
+  await writeFile(join(worker, "working.txt"), "rewritten worker data\n");
+  const [nextReturn] = await collect();
+  assert.equal(nextReturn.archivedPreviousOid, firstReturn.workerResultOid);
+  assert.equal(await git(source, "for-each-ref", "--format=%(objectname)", "refs/hikoo/archive/lane/platform"), firstReturn.workerResultOid);
+  assert.ok(previous);
+  await incoming.checkoutLane(cache, lane, previous, { ...mount, branch: "lane/alternate" }, previous);
+  assert.equal(await git(worker, "branch", "--show-current"), "lane/alternate");
+  await incoming.checkoutLane(cache, lane, previous, mount, previous);
+  assert.equal(await git(worker, "branch", "--show-current"), mount.branch);
+  assert.equal(await readFile(join(worker, "working.txt"), "utf8"), "rewritten worker data\n");
+
+  await outgoing.prepareLocalLane(hub, workspace, { ...mount, branch: "local/first" });
+  await outgoing.prepareLocalLane(hub, workspace, { ...mount, branch: "local/second" });
+  await outgoing.prepareLocalLane(hub, workspace, { ...mount, branch: "local/first" });
+  assert.equal(await git(join(hub, "lanes", mount.id, "repo"), "branch", "--show-current"), "local/first");
+});
+
 test("bundle snapshots preserve the live index and send back only changes relative to the dispatch", async t => {
   const root = await temporaryDirectory(t, "Bundle Paths ");
   const hub = join(root, "Hub"), worker = join(root, "Worker"), cache = join(root, "Git Objects");
@@ -73,6 +166,14 @@ test("bundle snapshots preserve the live index and send back only changes relati
   await sync.sync(hub, workspace, "qa", "dispatch-two", call);
   assert.equal(bytes, 0);
   assert.equal(await readFile(marker, "utf8"), "retained");
+  const unchanged = await incoming.snapshot(hub, workspace, worker);
+  let requests = 0;
+  const cached = await sync.snapshotOnHub(hub, workspace, "qa", unchanged.map(row => row.pin), (...args) => {
+    requests++;
+    return call(...args);
+  });
+  assert.equal(requests, 0);
+  assert.deepEqual(cached.map(row => row.pin), unchanged.map(row => row.pin));
   await writeFile(join(worker, "repo-lib", "code.txt"), "base\nworker fix\n");
   const returned = await sync.collect(hub, workspace, "qa", call);
   assert.deepEqual(returned.map(({ repoId, trackingRef, changedFiles }) => ({ repoId, trackingRef, changedFiles })), [
