@@ -7,6 +7,12 @@ import { resolveEgressRoute, resolveEgressNode, isLiteralLoopbackHost, matchesDo
 import { resolveSandboxPolicy } from "./workspace-sandbox.js";
 import { validateWorkspaceSandboxPolicy } from "./workspace.js";
 
+test("workspaces default to loopback access without widening file scope", () => {
+  const { fileScope, localPortMode } = resolveSandboxPolicy();
+  assert.deepEqual([fileScope, localPortMode], ["workspace", "all-local"]);
+  assert.equal(resolveSandboxPolicy({ localPortMode: "restricted" }).localPortMode, "restricted");
+});
+
 test("legacy sandbox settings retain full-machine and extra paths with explicit scope taking precedence", () => {
   const dir = join(tmpdir(), "extra");
   const legacy = validateWorkspaceSandboxPolicy({ enabled: false, extraWritePaths: [dir] });

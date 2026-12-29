@@ -489,6 +489,7 @@
 }
 
 .sp-qf-config-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -504,9 +505,15 @@
 }
 
 .sp-qf-config-section {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.sp-qf-config-section--items {
+  flex: 0 1 auto;
+  min-height: 0;
 }
 
 .sp-qf-config-label-row {
@@ -572,7 +579,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: min(360px, 44vh);
+  flex: 0 1 auto;
+  min-height: 72px;
+  max-height: min(300px, 34dvh);
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
@@ -673,6 +682,7 @@
 }
 
 .sp-qf-config-foot {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 4px;

@@ -811,6 +811,19 @@ test("file actions in Electron recheck the daemon's identity before invoking the
   assert.deepEqual(await invoke("revealLocalFile", { ...local, suppressOpen: true }), { revealed: true });
   assert.equal(open.mock.callCount(), 3);
   assert.equal(reveal.mock.callCount(), 1);
+  const choose = { ...local, chooseApp: true, suppressOpen: true };
+  if (process.platform === "darwin") {
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: false, canceled: true });
+    let rewrite = false;
+    t.mock.method(f.electron.dialog, "showOpenDialog", async () => {
+      if (rewrite) await writeFile(path, "#!/bin/sh\n");
+      return { canceled: false, filePaths: ["/Applications/Preview.app"] };
+    });
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: true });
+    rewrite = true;
+    await assert.rejects(async () => invoke("openWorkspaceFile", { ...workspace, ...choose }),
+      { code: "FORBIDDEN", details: { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED } });
+  } else await assert.rejects(async () => invoke("openLocalFile", choose), { code: "NOT_SUPPORTED" });
   await t.test("rejects executable content rewritten in place before desktop dispatch", async () => {
     const cases = [
       Buffer.from("#!/bin/sh\n"),
@@ -1130,6 +1143,14 @@ test("adopted copies are delegated using the visible single-type bookmark", asyn
   shell.views.hide(official);
   await assert.rejects(path.invoke("market.adopted.list", {}), { code: "FORBIDDEN" });
   assert.equal(call.mock.callCount(), 4);
+  const hand = await f.mount(shell, "hikoo.hand-of-ai");
+  await host.invoke("shell.setBookmarkPage", { pageId: "plugin-hikoo-hand-of-ai" });
+  for (const type of ["skill", "mcp"]) {
+    assert.deepEqual(await hand.invoke("market.adopted.list", { type, refresh: true }), {
+      id: MARKET_PLUGIN_ID, method: "market.adopted.list", params: { refresh: true }, page: type,
+    });
+  }
+  await assert.rejects(hand.invoke("market.adopted.list", { type: "group_template" }), { code: "FORBIDDEN" });
   await host.invoke("shell.setBookmarkPage", { pageId: "market" });
   assert.deepEqual(await market.invoke("market.adopted.list"), {
     id: MARKET_PLUGIN_ID, method: "market.adopted.list", params: {}, page: undefined,
@@ -1279,6 +1300,15 @@ test("business inventory projects one plugin type and rechecks the bookmark afte
   await assert.rejects(list(written, "harness_adapter"), { code: "FORBIDDEN" });
   await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
   await assert.rejects(written.invoke("market.plugin.uninstall", { pluginId: shipped, expectedType: "channel" }), { code: "NOT_FOUND" });
+  const calls: unknown[] = [];
+  Object.assign(f.throne, {
+    installBundledPlugin: async (params: unknown) => calls.push(params),
+    setPluginEnabled: async (params: unknown) => calls.push(params),
+  });
+  const pending = { pluginId: shipped, expectedType: "channel" };
+  await assert.rejects(written.invoke("market.plugin.setEnabled", { ...pending, enabled: true }), { code: "NOT_FOUND" });
+  assert.deepEqual(await written.invoke("market.plugin.installBundled", { ...pending, allowRecoveryDowngrade: true }),
+    { id: shipped, installed: true });
 
   await select("plugin-hikoo-path-of-ai");
   assert.deepEqual((await list(path, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
@@ -1291,6 +1321,9 @@ test("business inventory projects one plugin type and rechecks the bookmark afte
   const harness = f.bridge(f.asWindow(harnessShell.window));
   assert.deepEqual((await list(harness, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
   await assert.rejects(list(harness, "channel"), { code: "FORBIDDEN" });
+  assert.deepEqual(await harness.invoke("market.plugin.setEnabled", { pluginId: adapter, expectedType: "harness_adapter", enabled: false }),
+    { id: adapter, enabled: false });
+  assert.deepEqual(calls, [{ id: shipped }, { id: adapter, enabled: false }]);
 
   await select("written-secretary");
   let entered!: () => void, release!: () => void;

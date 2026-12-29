@@ -791,7 +791,7 @@ export interface HarnessSession {
   steer?(text: string, options?: HarnessSteerOptions): Promise<HarnessSteerResult>;
   interrupt?(): Promise<void>;
   history?(options?: HarnessHistoryOptions): Promise<HarnessHistoryResult>;
-  readQuota?(): Promise<HarnessQuotaUpdate | null>;
+  readQuota?(options?: Pick<HarnessReadQuotaOptions, "manual">): Promise<HarnessQuotaUpdate | null>;
   onQuota?(listener: (quota: HarnessQuotaUpdate) => void): () => void;
   onNativeSession?(listener: (nativeSessionId: string) => void): () => void;
   onEvent(listener: (event: HarnessTurnEvent) => void): () => void;

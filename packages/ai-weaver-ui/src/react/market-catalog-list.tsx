@@ -113,23 +113,14 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
     [catalog, selectedId],
   );
 
-  const handleSaveSelectedBookmarks = useCallback(
-    (nextTags: string[]) => {
-      if (!selectedRow) return;
-      const updated = saveMarketItemBookmarks(selectedRow.id, nextTags);
-      setBookmarks(updated);
-    },
-    [selectedRow],
-  );
-
   const currentBookmarkTarget = useMemo(() => {
     if (!selectedRow) return null;
     return {
       name: selectedRow.name,
       tags: bookmarks[selectedRow.id] ?? [],
-      onSave: handleSaveSelectedBookmarks,
+      onSave: (nextTags: string[]) => setBookmarks(saveMarketItemBookmarks(selectedRow.id, nextTags)),
     };
-  }, [bookmarks, handleSaveSelectedBookmarks, selectedRow]);
+  }, [bookmarks, selectedRow]);
 
   const bookmarkScopedItems = useMemo(
     () => (catalog ? filterMarketItemsByBookmarks(catalog.items, bookmarks, activeBookmarkTags) : []),

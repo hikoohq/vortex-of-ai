@@ -14,7 +14,7 @@ export const workspaceTmpLinkBase = "/tmp/sk";
 const execute = promisify(execFile);
 
 export function resolveSandboxPolicy(raw?: SandboxPolicy,
-  defaults: Pick<ResolvedSandboxPolicy, "fileScope" | "localPortMode"> = { fileScope: "workspace", localPortMode: "restricted" },
+  defaults: Pick<ResolvedSandboxPolicy, "fileScope" | "localPortMode"> = { fileScope: "workspace", localPortMode: "all-local" },
 ): ResolvedSandboxPolicy {
   const fileScope = raw?.fileScope ?? (raw?.enabled === false ? "full-machine"
     : raw?.extraWritePaths?.length ? "workspace-plus" : defaults.fileScope);

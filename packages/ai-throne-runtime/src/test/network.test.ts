@@ -76,7 +76,7 @@ test("a resumed workspace scope uses live port approvals and shares the proxy de
     host: "127.0.0.1", port: Number(port) }], rules: [], defaultNodeId: "fixture", allowedDomains: ["global.invalid"],
     blockedDomains: ["blocked.invalid"] };
   const savePolicy = (patch: NonNullable<typeof workspace.sandbox>) =>
-    writeWorkspaceFile(f.workspace, { ...workspace, sandbox: { allowedDomains: ["workspace.invalid", "blocked.invalid"], ...patch } });
+    writeWorkspaceFile(f.workspace, { ...workspace, sandbox: { localPortMode: "restricted", allowedDomains: ["workspace.invalid", "blocked.invalid"], ...patch } });
   await f.confirm();
   await writeNetworkRoutingConfig(f.home, config);
   await savePolicy({});

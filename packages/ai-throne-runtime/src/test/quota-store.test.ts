@@ -818,9 +818,14 @@ test("quota RPC reads active native sessions and stays cold without a profile", 
   assert.deepEqual([offline.mock.callCount(), f.adapter.opened.length], [0, 0]);
   await f.confirm();
   const { id } = await f.call<{ id: string }>("sessions.open", { harness: "local", cwd: f.workspace }, host);
-  f.chase.getSession(id, callerKey(host))!.readQuota = async () => ({ state: "exhausted", source: "harness-event",
-    checkedAt: new Date().toISOString(), remaining: 20, resetsAt: new Date(0).toISOString(), message: "cooldown\nnext" });
+  let manual: boolean | undefined;
+  f.chase.getSession(id, callerKey(host))!.readQuota = async options => {
+    manual = options?.manual;
+    return { state: "exhausted", source: "harness-event",
+      checkedAt: new Date().toISOString(), remaining: 20, resetsAt: new Date(0).toISOString(), message: "cooldown\nnext" };
+  };
   const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(manual, true);
   assert.deepEqual([snapshot?.scope, snapshot?.scopeId, snapshot?.remaining, snapshot?.state, snapshot?.message, offline.mock.callCount()], ["harness", "local", 20, "ok", "cooldown next", 0]);
   assert.deepEqual(await f.core<QuotaListResult>("quota.list", { scope: "harness" }, owner), { items: [snapshot] });
   assert.deepEqual(await f.core("quota.get", ref), { snapshot });
@@ -903,6 +908,26 @@ test("automatic manual-online quota authorizes a probe without forcing it", asyn
   assert.equal(read.mock.callCount(), 1);
   assert.equal(read.mock.calls[0].arguments[0].manual, false);
   assert.equal(read.mock.calls[0].arguments[0].allowOnline, true);
+});
+
+test("a fresh offline sample falls back online within 24 hours of subscription expiry", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  f.adapter.capabilities.quotaMode = "offline";
+  const calls: boolean[] = [];
+  Object.assign(f.adapter, { readQuotaOffline: async ({ allowOnline }: HarnessReadQuotaOptions) => {
+    calls.push(!!allowOnline);
+    return { checkedAt: new Date().toISOString(), state: "ok", source: "adapter-query", remaining: 75,
+      subscriptionExpiresAt: new Date(now + 86_400_000 + QUOTA_AUTO_REFRESH_OFFLINE_MS).toISOString() };
+  } });
+  const refresh = () => f.core("quota.refresh", { scope: "harness", scopeId: "local", auto: true });
+  for (let i = 0; i < 3; i++) {
+    await refresh();
+    t.mock.timers.tick(QUOTA_AUTO_REFRESH_OFFLINE_MS);
+  }
+  assert.deepEqual(calls, [false, false, true, false]);
 });
 
 test("automatic offline quota probes only at reset or age threshold when idle and outside cooldown", async t => {

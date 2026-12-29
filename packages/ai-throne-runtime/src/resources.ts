@@ -14,6 +14,7 @@ import {
   isRuntimeQuotaCooldown,
   isVortexError,
   nativeHarnessAccountId,
+  needsSubscriptionRecheck,
   normalizeModelFamilyBucket,
   normalizeQuotaBuckets,
   notFound,
@@ -1572,7 +1573,7 @@ export class OpenResources {
         if (!current() || !update || !this.quota.isAfterInvalidation(scope, scopeId, update)) return null;
         return !bucketed || (update.bucket ?? normalizeModelFamilyBucket(update.servedModel)) === bucket ? update : null;
       };
-      const activeQuota = () => this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint ?? undefined);
+      const activeQuota = () => this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint ?? undefined, !auto);
       const active = expectedFingerprint === null ? null : await activeQuota();
       if (active) return verified(active);
       if (!current() || !adapter?.readQuotaOffline) return null;
@@ -1650,6 +1651,7 @@ export class OpenResources {
         now < (this.quotaAutoBackoff.get(quotaScopeKey({ scope, id: scopeId, bucket }))?.untilMs ?? -Infinity)) return false;
     if (local?.state === "unsupported" || local?.errorKind === "auth" || local?.errorKind === "retired") return false;
     const observed = this.quota.getObservation(scope, scopeId, bucket);
+    if ([local, observed].some(sample => needsSubscriptionRecheck(sample?.subscriptionExpiresAt, now))) return true;
     return ![local, observed].some(sample => sample && isSuccessfulQuotaRead(sample) &&
       now - Date.parse(sample.checkedAt) < QUOTA_OFFLINE_FALLBACK_AGE_MS && !quotaCrossedReset(sample, now, false));
   }

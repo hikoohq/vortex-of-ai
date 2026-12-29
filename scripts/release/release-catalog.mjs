@@ -3,6 +3,8 @@ import { join } from "node:path";
 
 export const DEFAULT_RELEASE_REPO = "hikoohq/hikoo";
 export const MAIN_REPO = "vortex-of-ai";
+export const isMainBundledPlugin = id =>
+  !id.startsWith("hikoo.channel-") || id === "hikoo.channel-wechat" || id === "hikoo.channel-lark";
 export const CORE_PLUGIN_REPOS = Object.freeze([
   "as-ai-has-written", "gate-of-ai", "hand-of-ai", "path-of-ai", "library-of-ai", "echoes-of-ai",
 ]);

@@ -509,7 +509,7 @@ export class PluginInstaller {
           : "invalid";
       const display = this.isOfficial(id) ? bundledPluginDisplay(id, locale) : undefined;
       return {
-        id, name: (onRequestOnly(id) ? display?.name : undefined) ?? manifest?.name ?? display?.name ?? id, kind: manifest?.kind,
+        id, name: (id.startsWith("hikoo.channel-") ? display?.name : undefined) ?? manifest?.name ?? display?.name ?? id, kind: manifest?.kind,
         description: display?.description ?? manifest?.description,
         capabilities: manifest?.capabilities?.map((capability) => capability.name),
         source: installed ? "installed" : "bundled",

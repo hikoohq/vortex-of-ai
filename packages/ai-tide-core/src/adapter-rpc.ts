@@ -284,7 +284,7 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
       },
       "adapter.session.status": (p) => session(p.id).status(),
       "adapter.session.fileSize": (p) => session(p.id).fileSize?.() ?? null,
-      "adapter.session.quota.read": (p) => session(p.id).readQuota?.() ?? null,
+      "adapter.session.quota.read": (p) => session(p.id).readQuota?.({ manual: p.manual === true }) ?? null,
       "adapter.session.tuiConnection": (p, caller) => {
         if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.chase")
           throw forbidden("Only the Harness runtime may read a TUI connection.");

@@ -47,6 +47,7 @@ interface DelegateServices {
   plugins: {
     inventory(): unknown;
     list(): unknown;
+    installBundled(params: Record<string, unknown>): unknown;
     setEnabled(params: Record<string, unknown>): unknown;
     rollback(params: Record<string, unknown>): unknown;
   };
@@ -80,6 +81,10 @@ export function createSecretaryDelegate(services: DelegateServices) {
   const hostMethods: Readonly<Record<string, RpcHandler>> = Object.freeze({
     "plugins.inventory": () => plugins.inventory(),
     "plugins.list": () => plugins.list(),
+    "plugins.installBundled": p => {
+      if (p.id === secretaryPluginId) throw forbidden("The secretary plugin cannot install itself through delegation.");
+      return plugins.installBundled({ id: p.id });
+    },
     "plugins.setEnabled": p => {
       if (p.id === secretaryPluginId) throw forbidden("The secretary plugin cannot be enabled or disabled through delegation.");
       return plugins.setEnabled(p);

@@ -53,8 +53,8 @@ const bundledPluginMeta: Record<string, readonly [name: string, description: str
   "vortex.adapter.zed-desktop": ["Zed Desktop Adapter", "接入 Zed 编辑器。", "Connects to the Zed editor"],
 };
 
-/** Channels connect to third-party services and install on request. */
-export const onRequestOnly = (id: string) => id.startsWith("hikoo.channel-");
+export const onRequestOnly = (id: string) =>
+  id.startsWith("hikoo.channel-") && id !== "hikoo.channel-wechat" && id !== "hikoo.channel-lark";
 
 export function bundledPluginDisplay(id: string, locale?: string): PluginMeta | undefined {
   if (!Object.hasOwn(bundledPluginMeta, id)) return;
@@ -65,6 +65,7 @@ export function bundledPluginDisplay(id: string, locale?: string): PluginMeta | 
 export function availableBundledPlugin({ pluginId: id, version, target }: ReleaseSignature, locale?: string): PluginInventoryItem {
   return {
     id, ...(bundledPluginDisplay(id, locale) ?? { name: id }), source: "available", publisher: "official",
+    ...(id.startsWith("vortex.adapter.") && { kind: "harness-adapter" as const }),
     activeVersion: version, activeTarget: target, signatureStatus: "bundled",
     enabled: false, state: "available", versions: [],
   };

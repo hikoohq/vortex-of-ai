@@ -625,7 +625,9 @@ test("OPS-01 localizes all nine bundled channels through daemon inventory", asyn
   const available = await english();
   for (const [channel, name] of Object.entries(channels)) {
     const row = available.plugins.find(plugin => plugin.id === `hikoo.channel-${channel}`)!;
-    assert.deepEqual([row.name, row.source, row.publisher, row.signatureStatus], [name, "available", "official", "bundled"]);
+    const preinstalled = channel === "wechat" || channel === "lark";
+    assert.deepEqual([row.name, row.source, row.publisher, row.signatureStatus],
+      [name, preinstalled ? "installed" : "available", "official", preinstalled ? "verified" : "bundled"]);
     assert.match(row.description!, /^[\x20-\x7e]+$/);
   }
   assert.deepEqual(labels(whatsapp(available)), [channels.whatsapp, "Unofficial WhatsApp Web messaging", "official", "bundled"]);

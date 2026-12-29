@@ -349,6 +349,15 @@ test("system open guards run before desktop dispatch and reject high-risk files"
   assert.deepEqual(await core("locations.openLocalFile", { path: join(ancestor, name) }), { opened: true });
   assert.deepEqual(await core("locations.openWorkspaceFile", workspaceInput), { opened: true });
   assert.deepEqual(await core("locations.revealLocalFile", { path }), { revealed: true });
+  const canceled = { opened: false, canceled: true };
+  const call = async <T>(_method: string, params?: Record<string, unknown>): Promise<T> => {
+    assert.equal(params?.chooseApp, true);
+    return canceled as T;
+  };
+  const locations = new WorkspaceLocations(f.home, { shellPeers: () => [{ call }] }, f.privateRoot);
+  assert.deepEqual(await locations.openWorkspace({ ...workspaceInput, chooseApp: true }), canceled);
+  assert.deepEqual(await locations.openLocal({ path, chooseApp: true }), canceled);
+  await assert.rejects(locations.openLocal({ path, chooseApp: "yes" }), { code: "INVALID_ARGUMENT" });
   delete process.env.HIKOO_DISABLE_EXTERNAL_OPEN;
   await assert.rejects(core("locations.openWorkspaceFile", workspaceInput), openUnavailable);
   await assert.rejects(core("locations.openLocalFile", { path }), openUnavailable);

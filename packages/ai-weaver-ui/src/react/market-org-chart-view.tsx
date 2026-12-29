@@ -139,6 +139,22 @@ export function MarketOrgChartView({
     return rows;
   }, [focusDetailId, chart.relations, memberById, en]);
 
+  const isPatrolMember = (id: string) => Boolean(group.patrol?.enabled && group.patrol.memberId === id);
+  const togglePin = (id: string) => setPinnedId((prev) => (prev === id ? null : id));
+  const renderTierChips = (isLead: boolean, isStaff: boolean, isPatrol: boolean, detailedPatrol = false) => (
+    <>
+      {isLead && <span className="moc-tier-chip is-lead">{en ? "Lead" : "统筹"}</span>}
+      {isStaff && <span className="moc-tier-chip is-staff">{en ? "Advisor" : "旁挂"}</span>}
+      {isPatrol && (
+        <span className="moc-tier-chip is-patrol">
+          {detailedPatrol
+            ? (en ? `Patrol ${group.patrol?.intervalMinutes ?? 10}m` : `每 ${group.patrol?.intervalMinutes ?? 10} 分钟巡检`)
+            : (en ? "Patrol" : "巡检")}
+        </span>
+      )}
+    </>
+  );
+
   if (group.members.length === 0) return null;
 
   const renderCanvas = (targetWidth: number) => {
@@ -247,7 +263,6 @@ export function MarketOrgChartView({
             const meta = chart.nodes[member.id];
             const role = meta?.roleId ? roleById.get(meta.roleId) : undefined;
             const duty = meta?.duty || member.role || (en ? "Team member" : "协同成员");
-            const isPatrol = Boolean(group.patrol?.enabled && group.patrol.memberId === member.id);
             const identMeta = resolveIdentity?.(member);
             const selected = activePinnedId === member.id;
             const related = Boolean(focusId && relatedSet.has(member.id));
@@ -274,29 +289,13 @@ export function MarketOrgChartView({
                 style={{ left: node.rect.x, top: node.rect.y, width: node.rect.w, height: node.rect.h }}
                 onMouseEnter={() => setHoverId(member.id)}
                 onMouseLeave={() => setHoverId(null)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPinnedId((prev) => (prev === member.id ? null : member.id));
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    setPinnedId((prev) => (prev === member.id ? null : member.id));
-                  }
-                }}
+                onClick={(e) => { e.stopPropagation(); togglePin(member.id); }}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); togglePin(member.id); } }}
               >
                 <div className="moc-card-head">
                   <AvatarBadge name={member.name} size="s" />
                   <span className="moc-card-name" title={member.name}>{member.name}</span>
-                  {node.tier === "lead" && (
-                    <span className="moc-tier-chip is-lead">{en ? "Lead" : "统筹"}</span>
-                  )}
-                  {node.tier === "staff" && (
-                    <span className="moc-tier-chip is-staff">{en ? "Advisor" : "旁挂"}</span>
-                  )}
-                  {isPatrol && (
-                    <span className="moc-tier-chip is-patrol">{en ? "Patrol" : "巡检"}</span>
-                  )}
+                  {renderTierChips(node.tier === "lead", node.tier === "staff", isPatrolMember(member.id))}
                   {identMeta?.fallbackCount ? (
                     <span className="moc-tier-chip is-backup" title={identMeta.chainLabel ?? identMeta.label}>
                       {en ? `+${identMeta.fallbackCount}` : `+${identMeta.fallbackCount} 替补`}
@@ -343,23 +342,11 @@ export function MarketOrgChartView({
       );
     }
 
-    const isLead = focusMember.id === chart.top.leadId;
-    const isStaff = chart.top.staffIds.includes(focusMember.id);
-    const isPatrol = Boolean(group.patrol?.enabled && group.patrol.memberId === focusMember.id);
-
     return (
       <div className="moc-focus-bar">
         <div className="moc-focus-head">
           <strong>{focusMember.name}</strong>
-          {isLead && <span className="moc-tier-chip is-lead">{en ? "Lead" : "统筹"}</span>}
-          {isStaff && <span className="moc-tier-chip is-staff">{en ? "Advisor" : "旁挂"}</span>}
-          {isPatrol && (
-            <span className="moc-tier-chip is-patrol">
-              {en
-                ? `Patrol ${group.patrol?.intervalMinutes ?? 10}m`
-                : `每 ${group.patrol?.intervalMinutes ?? 10} 分钟巡检`}
-            </span>
-          )}
+          {renderTierChips(focusMember.id === chart.top.leadId, chart.top.staffIds.includes(focusMember.id), isPatrolMember(focusMember.id), true)}
           {focusIdentity && (
             focusIdentity.href && onIdentityClick ? (
               <button

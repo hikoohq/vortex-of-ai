@@ -46,6 +46,9 @@ test("unsigned stage signs each plugin and injects the same verified bytes into 
   await writeFile(join(market, "fixture-shared-core", "package.json"), "{}");
   const adapter = "vortex.adapter.release-fixture";
   const dirs = [await makePlugin(join(market, "fixture-adapter"), adapter, { adapter: true })];
+  for (const name of ["wechat", "lark", "dingtalk", "discord", "line", "slack", "telegram", "wecom", "whatsapp"]) {
+    dirs.push(await makePlugin(join(root, name), "hikoo.channel-" + name));
+  }
   for (const app of APPS.filter(app => app.pluginId)) {
     const dir = await makePlugin(join(root, app.appCode), app.pluginId, { harness: ["sub-gateway", "sub-session"].includes(app.appCode) });
     const manifest = await readJson(join(dir, "plugin.json"));
@@ -126,6 +129,8 @@ syncBuiltinESMExports();
   assert.equal(built.status, 0, built.stderr);
   assert.equal((await readFile(builds, "utf8")).split(/\r?\n/)[0], "fixture-shared-core");
   const unsigned = await readJson(join(stage, "unsigned-stage.json"));
+  assert.deepEqual(unsigned.apps[0].pluginIds.filter(id => id.startsWith("hikoo.channel-")).sort(),
+    ["hikoo.channel-lark", "hikoo.channel-wechat"]);
   for (const { archive } of unsigned.plugins) assert.deepEqual(await readdir(dirname(join(stage, archive))), [basename(archive)]);
 
   const transfer = join(root, "unsigned-stage.tar");
@@ -171,6 +176,11 @@ syncBuiltinESMExports();
     assert.equal(await readFile(join(resources, "app.asar"), "utf8"), "original ASAR\n");
     assert.equal(await readFile(join(resources, "app.asar.unpacked", "daemon-entry.mjs"), "utf8"), "original daemon bytes\n");
     const bundled = join(resources, "bundled-plugins");
+    if (!app.pluginId) for (const { archive, pluginId } of unsigned.plugins) {
+      if (unsigned.apps[0].pluginIds.includes(pluginId)) continue;
+      await assert.rejects(stat(join(bundled, basename(archive))), { code: "ENOENT" });
+      for (const suffix of ["", ".signature.json", ".sha256"]) await stat(join(release, archive + suffix));
+    }
     assert.deepEqual((await readJson(join(bundled, "manifest.json"))).releases,
       manifest.plugins.map(({ archive }) => basename(archive)).sort());
     for (const plugin of manifest.plugins) {

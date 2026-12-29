@@ -379,6 +379,7 @@ export async function startThroneDaemon(
     const pluginHost = {
       inventory: ({ locale }: Record<string, unknown> = {}) => installer.inventory(typeof locale === "string" ? locale : undefined),
       list: () => runtime.listPlugins(),
+      installBundled: (p: Record<string, unknown>) => installer.installBundled(nonEmptyString(p.id, "id"), false),
       setEnabled: (p: Record<string, unknown>) => {
         if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
         return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);

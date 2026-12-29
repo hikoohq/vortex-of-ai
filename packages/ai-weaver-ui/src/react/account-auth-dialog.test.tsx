@@ -2402,12 +2402,12 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.ok(backBtn);
       await clickButton(backBtn);
       assert.equal(backed, 1);
-      const manageBtnStandalone = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-manage-installed")[0];
-      assert.ok(manageBtnStandalone);
-      await clickButton(manageBtnStandalone);
-      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-      assert.deepEqual(navCalls, [{ pageId: "market", tab: "installed" }]);
-      assert.ok(document.body.textContent.includes("当前为独立应用窗口"));
+      assert.equal(
+        document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-manage-installed").length,
+        0,
+        "standalone MarketPanel must NOT render kick-out Manage installed button",
+      );
+      assert.deepEqual(navCalls, []);
 
       navCalls.length = 0;
       rejectStandaloneNav = false;
@@ -2421,10 +2421,12 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         );
       });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
-      const manageBtnEmbedded = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-manage-installed")[0];
-      assert.ok(manageBtnEmbedded);
-      await clickButton(manageBtnEmbedded);
-      assert.deepEqual(navCalls, [{ pageId: "market", tab: "installed" }]);
+      assert.equal(
+        document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-manage-installed").length,
+        0,
+        "embedded MarketPanel must NOT render kick-out Manage installed button",
+      );
+      assert.deepEqual(navCalls, []);
 
       // Re-render adapter panel to test T2-R10 security confirmation dialog
       await act(async () => {
