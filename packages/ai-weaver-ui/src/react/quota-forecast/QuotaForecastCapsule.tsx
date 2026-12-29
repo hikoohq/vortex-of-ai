@@ -821,7 +821,7 @@ export function QuotaForecastCapsule({
               </div>
             </div>
 
-            <div className="sp-qf-config-section">
+            <div className="sp-qf-config-section sp-qf-config-section--items">
               <div className="sp-qf-config-label-row">
                 <span className="sp-qf-config-label">
                   {tr("shared.quotaForecast.itemsLabel", "监控项与轮播勾选")}

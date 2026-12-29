@@ -87,12 +87,10 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
           pluginsByNativeId.set(plugin.id, plugin);
           const matched = byNative.get(plugin.id);
           const installed = plugin.source !== "available";
-          if (matched) {
-            if (installed) {
-              if (!matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; }
-              const extraTags = pluginStateTags(plugin, true).filter(tag => !matched.tags?.includes(tag));
-              if (extraTags.length > 0) matched.tags = [...(matched.tags ?? []), ...extraTags];
-            }
+          if (matched && installed) {
+            if (!matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; }
+            const extraTags = pluginStateTags(plugin, true).filter(tag => !matched.tags?.includes(tag));
+            if (extraTags.length > 0) matched.tags = [...(matched.tags ?? []), ...extraTags];
             continue;
           }
           const id = `plugin:${plugin.id}`, version = pluginVersion(plugin);
@@ -109,8 +107,11 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
       return { ...catalog, items, releases };
     },
     preview: async (request) => {
-      const plugin = localPluginFor(request.id);
+      let plugin = localPluginFor(request.id);
       if (!plugin || !localType) return call<MarketPreview>("market.preview", { ...request });
+      const inv = await bridge.invoke<{ plugins?: readonly LocalPluginInventoryRow[] }>("market.plugin.inventory", { expectedType: localType }).catch(() => undefined);
+      const fresh = inv?.plugins?.find(p => p.id === plugin!.id);
+      if (fresh) { plugin = fresh; pluginsByNativeId.set(plugin.id, fresh); }
       const version = pluginVersion(plugin, request.version);
       const target = buildLocalPluginPackage(plugin, localType, version);
       return {
@@ -122,9 +123,6 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
     install: async (request) => {
       const plugin = localPluginFor(request.id);
       if (!plugin || !localType) return call<MarketInstallResult>("market.install", { ...request });
-      if (plugin.source !== "available") {
-        return { ok: false, error: { code: "ALREADY_INSTALLED", message: "该随壳内置插件已安装在本机。" } };
-      }
       await bridge.invoke<{ id: string; installed: true }>("market.plugin.installBundled", { pluginId: plugin.id, expectedType: localType });
       const version = pluginVersion(plugin, request.version);
       const updated: LocalPluginInventoryRow = { ...plugin, source: "installed", enabled: true, activeVersion: version };

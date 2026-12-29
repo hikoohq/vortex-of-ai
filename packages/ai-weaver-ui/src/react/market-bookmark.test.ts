@@ -303,6 +303,36 @@ test("channel and harness bookmarks merge local plugin inventory and preview bun
   assert.equal(client.getPluginState?.("hikoo.channel-telegram")?.enabled, false);
 });
 
+test("coexisting catalog row and available bundled plugin preserve both remote preview and local bundled install", async () => {
+  const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const remoteRow = {
+    id: "channels/whatsapp", name: "WhatsApp", type: "channel", summary: "Remote",
+    version: "1.0.0", commit_sha: commit, content_sha256: "b".repeat(64), source: "official",
+  };
+  const bridge = {
+    invoke: async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params });
+      if (method === "market.list") return { catalog_revision: 2, items: [remoteRow], releases: [remoteRow], taxonomy: {} };
+      if (method === "market.plugin.inventory") {
+        return { plugins: [{ id: "hikoo.channel-whatsapp", name: "WhatsApp", source: "available", activeVersion: "1.0.0", publisher: "official" }] };
+      }
+      if (method === "market.plugin.installBundled") return { id: params?.pluginId, installed: true };
+      return { ok: true };
+    },
+  } as UiBridge;
+  const client = bookmarkMarketClient(bridge, "channel");
+  const list = await client.list(false);
+  assert.ok(list.items.some(i => i.id === "channels/whatsapp"));
+  assert.ok(list.items.some(i => i.id === "plugin:hikoo.channel-whatsapp"));
+  await client.preview({ id: "channels/whatsapp", version: "1.0.0", commit });
+  assert.ok(calls.some(c => c.method === "market.preview" && c.params?.id === "channels/whatsapp"));
+  const bundledPreview = await client.preview({ id: "plugin:hikoo.channel-whatsapp", version: "1.0.0", commit: "local" });
+  assert.equal(bundledPreview.ready, true);
+  const bundledRes = await client.install({ id: "plugin:hikoo.channel-whatsapp", version: "1.0.0", commit: "local", previewId: bundledPreview.previewId });
+  assert.equal(bundledRes.ok, true);
+  assert.ok(calls.some(c => c.method === "market.plugin.installBundled" && c.params?.pluginId === "hikoo.channel-whatsapp"));
+});
+
 test("GATEWAY_IN_USE lists referencing model groups in zh and en, and notification action localizes in en", () => {
   const prevLocale = i18n.get();
   try {
