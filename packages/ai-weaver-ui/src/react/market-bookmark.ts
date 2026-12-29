@@ -17,8 +17,10 @@ export interface BookmarkCatalog extends MarketRows<MarketCatalogRow & { content
   catalog_revision: number;
   releases: MarketRelease[];
 }
-interface BookmarkClient extends MarketInstaller {
+export interface BookmarkClient extends MarketInstaller {
   list(refresh: boolean): Promise<BookmarkCatalog>;
+  getPluginState?(pluginId: string): LocalPluginInventoryRow | undefined;
+  setPluginEnabled?(pluginId: string, enabled: boolean): Promise<{ id: string; enabled: boolean }>;
 }
 
 export interface LocalPluginInventoryRow {
@@ -34,11 +36,32 @@ const nativePluginIdForRow = (item: MarketCatalogRow, expectedType: "channel" | 
 const localPluginSummary = (plugin: LocalPluginInventoryRow) =>
   [plugin.description?.trim(), plugin.loadError || (plugin.source !== "available" && plugin.enabled === false ? "已停用 / Disabled" : "")].filter(Boolean).join(" · ") || (plugin.source === "available" ? "随壳内置 · 待安装 / Bundled · Available" : plugin.id);
 
+function buildLocalPluginPackage(
+  id: string,
+  version: string,
+  localType: "channel" | "harness_adapter",
+  plugin: LocalPluginInventoryRow,
+  installed: boolean,
+) {
+  return {
+    id, version, commit: "local", name: plugin.name || plugin.id, type: localType,
+    content_sha256: "", dependency_lock: [], publishedPurpose: localPluginSummary(plugin),
+    source: (plugin.publisher === "official" ? "official" : "community") as "official" | "community",
+    targets: [{ kind: "plugin", id: plugin.id }],
+    pluginRelease: {
+      pluginId: plugin.id, version, target: "any", archiveSha256: "",
+      ...(installed ? { activeVersion: version } : { action: "install" as const }),
+      signatureValid: true, targetCompatible: true,
+    },
+  };
+}
+
 /** Type filters narrow the display. The shell and Market authenticate and authorize each request. */
 export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark): BookmarkClient {
   const types: readonly string[] = bookmarkMarkets[bookmark].types;
   const localType = bookmark === "channel" ? "channel" : bookmark === "harness" ? "harness_adapter" : undefined;
   const localPlugins = new Map<string, LocalPluginInventoryRow>();
+  const pluginsByNativeId = new Map<string, LocalPluginInventoryRow>();
   const call = <T,>(method: "market.list" | "market.preview" | "market.install", params: Record<string, unknown>): Promise<T> =>
     bridge.invoke<T>(method, params);
   return {
@@ -54,11 +77,23 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
       const ids = new Set(items.map(item => item.id));
       const releases = catalog.releases.filter(release => ids.has(release.id));
       localPlugins.clear();
+      pluginsByNativeId.clear();
       if (localType && plugins.length > 0) {
         const byNative = new Map(items.map(item => [nativePluginIdForRow(item, localType), item]));
         for (const plugin of plugins) {
+          pluginsByNativeId.set(plugin.id, plugin);
           const matched = byNative.get(plugin.id);
-          if (matched) { if (plugin.source !== "available" && !matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; } continue; }
+          if (matched) {
+            if (plugin.source !== "available") {
+              if (!matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; }
+              const extraTags = [
+                ...(plugin.enabled === false && !matched.tags?.includes("disabled") ? ["disabled"] : []),
+                ...(plugin.loadError && !matched.tags?.includes("error") ? ["error"] : []),
+              ];
+              if (extraTags.length > 0) matched.tags = [...(matched.tags ?? []), ...extraTags];
+            }
+            continue;
+          }
           const id = `plugin:${plugin.id}`, installed = plugin.source !== "available", version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || "0.0.0";
           const tags = [installed ? "bundled" : "available", ...(installed && plugin.enabled === false ? ["disabled"] : []), ...(plugin.loadError ? ["error"] : [])];
           localPlugins.set(id, plugin);
@@ -77,22 +112,47 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
       if (!plugin || !localType) return call<MarketPreview>("market.preview", { ...request });
       const version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || request.version;
       const installed = plugin.source !== "available";
-      const target = {
-        id: request.id, version, commit: "local", name: plugin.name || plugin.id, type: localType,
-        content_sha256: "", dependency_lock: [], publishedPurpose: localPluginSummary(plugin),
-        source: (plugin.publisher === "official" ? "official" : "community") as "official" | "community",
-        targets: [{ kind: "plugin", id: plugin.id }],
-        pluginRelease: {
-          pluginId: plugin.id, version, target: "any", archiveSha256: "",
-          ...(installed ? { activeVersion: version } : {}), signatureValid: true, targetCompatible: true,
-        },
-      };
+      const target = buildLocalPluginPackage(request.id, version, localType, plugin, installed);
       return {
         pin: { id: request.id, version, commit: "local" }, catalog_revision: 0, previewId: `local:${plugin.id}`,
-        ready: false, packages: [target], target, gateways: [], changes: [], harnesses: [], reviews: [],
-        issues: installed ? [] : [{ code: "BUNDLED_AVAILABLE", message: "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。" }],
+        ready: true, packages: [target], target, gateways: [], harnesses: [], reviews: [], issues: [],
+        changes: installed ? [] : [{ packageId: request.id, target: { kind: "plugin", id: plugin.id }, action: "create", fields: [], confirmed: true }],
       };
     },
-    install: request => call<MarketInstallResult>("market.install", { ...request }),
+    install: async (request) => {
+      const plugin = localType ? localPlugins.get(request.id) : undefined;
+      if (!plugin || !localType) return call<MarketInstallResult>("market.install", { ...request });
+      if (plugin.source !== "available") {
+        return { ok: false, error: { code: "ALREADY_INSTALLED", message: "该随壳内置插件已安装在本机。" } };
+      }
+      await bridge.invoke<{ id: string; installed: true }>("market.plugin.installBundled", {
+        pluginId: plugin.id,
+        expectedType: localType,
+      });
+      const version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || request.version;
+      const updated: LocalPluginInventoryRow = { ...plugin, source: "installed", enabled: true, activeVersion: version };
+      localPlugins.set(request.id, updated);
+      pluginsByNativeId.set(plugin.id, updated);
+      const target = buildLocalPluginPackage(request.id, version, localType, updated, true);
+      return { ok: true, target, packages: [target] };
+    },
+    ...(localType ? {
+      getPluginState: (pluginId: string) => pluginsByNativeId.get(pluginId),
+      setPluginEnabled: async (pluginId: string, enabled: boolean) => {
+        const res = await bridge.invoke<{ id: string; enabled: boolean }>("market.plugin.setEnabled", {
+          pluginId,
+          expectedType: localType,
+          enabled,
+        });
+        const existing = pluginsByNativeId.get(pluginId);
+        if (existing) {
+          const updated: LocalPluginInventoryRow = { ...existing, enabled: res.enabled };
+          pluginsByNativeId.set(pluginId, updated);
+          const localKey = `plugin:${pluginId}`;
+          if (localPlugins.has(localKey)) localPlugins.set(localKey, updated);
+        }
+        return res;
+      },
+    } : {}),
   };
 }

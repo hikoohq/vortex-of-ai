@@ -18,7 +18,6 @@ interface Props {
   onBack?: () => void;
   backLabel?: string;
   surface?: "embedded" | "standalone";
-  onManageInstalledFallback?: (itemId?: string) => void;
   renderPostInstallActions?: (pkg: MarketPackage) => ReactNode;
 }
 
@@ -61,7 +60,7 @@ export function MarketPanel(props: Props) {
   return <BookmarkPanel key={props.bookmark} {...props} active={props.active && visible}/>;
 }
 
-function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstallLocal, onBack, backLabel, surface: surfaceProp, onManageInstalledFallback, renderPostInstallActions }: Props) {
+function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstallLocal, onBack, backLabel, surface: surfaceProp, renderPostInstallActions }: Props) {
   const bridge = useUiBridge();
   const surface = useHostSurface(surfaceProp);
   const en = useUiLocale().startsWith("en");
@@ -194,21 +193,6 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
   const selectedRelease = selection && (versions.find(r => sameMarketPin(marketPin(r), selection))
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
   const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];
-  const notifyStandaloneManage = useCallback((itemId?: string, tab: "installed" | "market" = "installed") => {
-    if (onManageInstalledFallback) { onManageInstalledFallback(itemId); return; }
-    toast.push({
-      id: "market-standalone-manage",
-      tone: "info",
-      text: en
-        ? `Standalone window: open Plugins & Market → ${tab === "market" ? "Discover" : "Installed"} in the main Hikoo app to manage plugins.`
-        : `当前为独立应用窗口，请在 Hikoo 主应用的「插件与市场 → ${tab === "market" ? "发现" : "已安装"}」中统一管理。`,
-    });
-  }, [en, onManageInstalledFallback, toast]);
-  const openManageInstalled = useCallback((itemId?: string, tab: "installed" | "market" = "installed") => {
-    if (!bridge) { notifyStandaloneManage(itemId, tab); return; }
-    void bridge.invoke("shell.navigate", { pageId: "market", tab, ...(itemId ? { itemId } : {}) })
-      .catch(() => notifyStandaloneManage(itemId, tab));
-  }, [bridge, notifyStandaloneManage]);
   const openMarketPublish = (actionMode: string, itemId?: string) => {
     if (!bridge || !publishMeta) return;
     void bridge.invoke("shell.navigate", {
@@ -219,6 +203,30 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       returnPageId: publishMeta.returnPageId,
     }).catch(() => undefined);
   };
+  const defaultUninstallLocal = useCallback(async (target: MarketTarget, opts?: { removeBrowsers?: boolean }) => {
+    if (!bridge) return;
+    if (bookmark === "channel" || bookmark === "harness") {
+      if (target.kind !== "plugin") return;
+      await bridge.invoke("market.plugin.uninstall", {
+        pluginId: target.id,
+        expectedType: bookmark === "channel" ? "channel" : "harness_adapter",
+      });
+      return;
+    }
+    await bridge.invoke("market.uninstall", {
+      type: scope.types[0],
+      localId: target.id,
+      ...(opts?.removeBrowsers ? { removeBrowsers: true } : {}),
+    });
+  }, [bookmark, bridge, scope.types]);
+  const handleTogglePluginEnabled = useMemo(() => {
+    if (!client?.setPluginEnabled) return undefined;
+    const toggle = client.setPluginEnabled;
+    return async (pluginId: string, enabled: boolean) => {
+      await toggle(pluginId, enabled);
+      setRefresh(n => n + 1);
+    };
+  }, [client]);
   const handleDirtyChange = useCallback((nextDirty: boolean) => {
     dirtyRef.current = nextDirty;
     setDirty(nextDirty);
@@ -242,9 +250,6 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     loading={loading} busy={busy} error={unavailable} selectionKey={selectKey} selectedId={selection?.id}
     actions={<>
       {onBack && <Button size="small" variant="quiet" data-action="market-back" disabled={busy} onClick={onBack}>{backLabel ?? (en ? "← Back" : "← 返回")}</Button>}
-      <Button size="small" variant="quiet" data-action="market-manage-installed" disabled={busy} onClick={() => openManageInstalled()}>
-        {en ? "Manage installed ↗" : "管理已安装 ↗"}
-      </Button>
       {publishMeta && bridge && (
         <Button size="small" disabled={busy} onClick={() => openMarketPublish(publishMeta.mode)}>
           {en ? "Publish / Update" : "发布 / 更新"}
@@ -257,8 +262,13 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       onBusy={setBusy} onDirtyChange={handleDirtyChange} onCancel={handleClearSelection}
       onInstalled={async (result) => { await onInstalled(result); setRefresh(n => n + 1); }}
       onViewLocal={onViewLocal}
-      onManageInstalled={openManageInstalled}
-      onUninstallLocal={onUninstallLocal ? async (target, opts) => { await onUninstallLocal(target, opts); setRefresh(n => n + 1); } : undefined}
+      getPluginState={client?.getPluginState}
+      onTogglePluginEnabled={handleTogglePluginEnabled}
+      onUninstallLocal={bridge ? async (target, opts) => {
+        if (onUninstallLocal) await onUninstallLocal(target, opts);
+        else await defaultUninstallLocal(target, opts);
+        setRefresh(n => n + 1);
+      } : undefined}
       renderInstalledActions={publishMeta && bridge ? ({ target }) => {
         const revMode = revisionModeForTargetKind(target.kind);
         if (!revMode) return null;

@@ -775,7 +775,6 @@ function formatMarketIssueMessage(issue: { code: string; message: string }, en: 
     case "COMMUNITY_SANDBOX_UNSUPPORTED": return en ? "This host does not support sandbox isolation required by this community plugin." : "当前运行环境不支持该社区插件所需的隔离沙箱，无法安装。";
     case "MARKET_COPY_REQUIRED": return en ? "Multiple local copies exist. Enter a new local ID or choose an existing copy above." : "本机已有多个同源副本，请在上方选择要操作的副本或输入新的本机 ID。";
     case "LOCAL_ID_BROWSER_PROFILE_EXISTS": return en ? "That local ID already has an isolated browser profile from another identity. Choose a new local ID." : "该本机 ID 已有其他身份遗留的独立浏览器资料，请改用新的本机 ID。";
-    case "BUNDLED_AVAILABLE": return en ? "This bundled plugin is not installed yet. Open Plugins & Market → Discover to install it." : "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。";
     case "SEAT_IDENTITY_REQUIRED": return issue.message || (en ? "Each role must keep at least 1 identity." : "每个岗位至少需保留 1 个身份。");
     case "TOOL_DANGLING_COMBINATIONS": return en ? "This local ID would restore missing references in tool combinations. Refresh preview to confirm or install as a new copy." : "该本机 ID 会恢复工具组合中的缺失引用，请点击「重新预览」核对受影响组合并确认，或另装为新副本。";
     default: return issue.message;
@@ -802,6 +801,8 @@ interface Props<P extends MarketPackage> {
   renderResultActions?: (pkg: P) => ReactNode;
   onViewLocal?: (target: MarketTarget, pkg?: P) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
+  getPluginState?: (pluginId: string) => { enabled?: boolean; source?: "installed" | "bundled" | "available"; loadError?: string } | undefined;
+  onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => Promise<void>;
   onManageInstalled?: (itemId?: string, tab?: "installed" | "market") => void;
   formatError?: (error: unknown) => string; refreshKey?: number;
 }
@@ -809,7 +810,7 @@ interface Props<P extends MarketPackage> {
 export function MarketInstallPanel<P extends MarketPackage>({
   pin, versions, expectedDigest, fallbackName, installer, onSelect, active, onCancel, onInstalled, onBusy, onDirtyChange,
   renderTargetOverview, renderInstalledActions, renderInstalledFooter, renderPackageControls, renderResultActions,
-  onViewLocal, onUninstallLocal, onManageInstalled, formatError = formatVortexError, refreshKey = 0,
+  onViewLocal, onUninstallLocal, getPluginState, onTogglePluginEnabled, onManageInstalled, formatError = formatVortexError, refreshKey = 0,
 }: Props<P>) {
   const en = useUiLocale().startsWith("en");
   const bridge = useUiBridge();
@@ -822,6 +823,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const [restoredCombinations, setRestoredCombinations] = useState<Array<{ id: string; name: string }>>([]);
   const [readbackError, setReadbackError] = useState(""); const [readingBack, setReadingBack] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null); const [removeBrowsers, setRemoveBrowsers] = useState(false); const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
+  const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
   const [reinstallExpanded, setReinstallExpanded] = useState(false); const [securityConfirmOpen, setSecurityConfirmOpen] = useState(false);
   const savingRef = useRef(false); const wasActiveRef = useRef(active);
   const request = useMemo<MarketPreviewRequest>(() => Object.keys(options).length ? { ...pin, options } : { ...pin }, [pin, options, active, installer, expectedDigest]);
@@ -951,6 +953,26 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const showSetupForm = !alreadyInstalledUpToDate || reinstallExpanded;
   const pushActionError = (message: string) => { setActionFailed(true); toast.push({ id: "market-install-action-error", tone: "error", text: message }); };
 
+  async function runTogglePluginEnabled(pluginId: string, nextEnabled: boolean) {
+    if (!onTogglePluginEnabled || savingRef.current) return;
+    savingRef.current = true; setTogglingPluginId(pluginId); setActionFailed(false); onBusy(true);
+    try {
+      await onTogglePluginEnabled(pluginId, nextEnabled);
+      toast.push({
+        id: "market-toggle-plugin-ok",
+        tone: "ok",
+        text: nextEnabled
+          ? (en ? `Enabled “${pluginId}”.` : `已启用「${pluginId}」。`)
+          : (en ? `Disabled “${pluginId}”.` : `已停用「${pluginId}」。`),
+      });
+      setAttempt((value) => value + 1);
+    } catch (failure) {
+      pushActionError(formatError(failure));
+    } finally {
+      savingRef.current = false; setTogglingPluginId(null); onBusy(false);
+    }
+  }
+
   async function runUninstall(target: MarketTarget) {
     if (!onUninstallLocal || savingRef.current) return;
     const key = `${target.kind}:${target.id}`;
@@ -1038,7 +1060,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     const needsLocalConfigHint = installed.packages.some((p) => p.type === "identity_template" || p.type === "group_template" || p.type === "secretary_template" || p.type === "provider_preset");
     return (
       <section className="market-inspector" aria-label={en ? "Install result" : "安装结果"}>
-        <h2>{en ? "Installed " : "已下载并安装 "}{installed.target.name}</h2>
+        <h2>{installed.target.commit === "local" ? (en ? "Installed " : "已安装 ") : (en ? "Installed " : "已下载并安装 ")}{installed.target.name}</h2>
         <p>{en ? `Installed ${installed.packages.length} item(s).` : `已落盘 ${installed.packages.length} 项资源。`}</p>
         {restoredCombinations.length > 0 && (
           <div className="market-field-note market-diff-chips" role="status">
@@ -1144,14 +1166,15 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   const securityPackages = preview ? [...new Set(unconfirmedSecurityReviews.map((r) => r.packageId))].map((id) => preview.packages.find((p) => p.id === id)).filter((p): p is P => Boolean(p)) : [];
   const extraSecurityReviews = unconfirmedSecurityReviews.filter((r) => !securityPackages.some((p) => p.id === r.packageId));
+  const isLocalPlugin = pin.commit === "local";
   const primaryButtonLabel = alreadyInstalledUpToDate && !hasWriteChanges ? (en ? "No changes to apply" : "当前配置无改动")
     : hasPendingUpgrade ? (en ? `Update to v${pin.version}` : `更新到 v${pin.version}`)
       : installedCopies.length > 0 && hasWriteChanges ? (en ? "Apply changes" : "应用配置并安装")
-        : (en ? "Download & install" : "下载并安装");
+        : isLocalPlugin ? (en ? "Install bundled" : "一键安装")
+          : (en ? "Download & install" : "下载并安装");
   const primaryButton = (
     <Button variant="primary" data-action="market-install-primary" disabled={!canSubmit || (alreadyInstalledUpToDate && !hasWriteChanges)} busy={saving} onClick={handlePrimaryInstallClick}>{primaryButtonLabel}</Button>
   );
-  const isLocalPlugin = pin.commit === "local";
   const pkgNameById = new Map((preview?.packages ?? []).map((p) => [p.id, p.name]));
   const keptIds = options.keepExisting ?? [];
   const normalChanges = (preview?.changes ?? []).filter((c) => !c.collision && !(c.action === "replace" && !c.confirmed));
@@ -1375,13 +1398,31 @@ export function MarketInstallPanel<P extends MarketPackage>({
             {installedCopies.map((copy) => {
               const { target: copyTarget, version } = copy;
               const key = `${copyTarget.kind}:${copyTarget.id}`;
+              const pluginState = copyTarget.kind === "plugin" ? getPluginState?.(copyTarget.id) : undefined;
+              const canTogglePlugin = Boolean(
+                onTogglePluginEnabled && copyTarget.kind === "plugin" && copyTarget.id !== "hikoo.market" && pluginState && pluginState.source !== "available",
+              );
+              const pluginDisabled = pluginState?.enabled === false;
+              const actionBusy = saving || Boolean(uninstallingKey) || Boolean(togglingPluginId);
               return (
                 <li key={key} className="market-installed-row">
-                  <span className="market-installed-meta"><code>{copyTarget.id}</code> <small className="market-num">v{version}</small></span>
+                  <span className="market-installed-meta">
+                    <code>{copyTarget.id}</code> <small className="market-num">v{version}</small>
+                    {pluginState && pluginState.source !== "available" && (
+                      <span className={`market-chip${pluginState.loadError ? " is-waiting" : pluginDisabled ? "" : " is-ok"}`}>
+                        {pluginState.loadError ? (en ? "Load error" : "加载异常") : pluginDisabled ? (en ? "Disabled" : "已停用") : (en ? "Enabled" : "已启用")}
+                      </span>
+                    )}
+                  </span>
                   <span className="market-installed-actions">
-                    {onViewLocal && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
+                    {onViewLocal && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
+                    {canTogglePlugin && (
+                      <Button size="small" variant="quiet" data-action="market-toggle-plugin" busy={togglingPluginId === copyTarget.id} disabled={actionBusy} onClick={() => void runTogglePluginEnabled(copyTarget.id, pluginDisabled)}>
+                        {pluginDisabled ? (en ? "Enable" : "启用") : (en ? "Disable" : "停用")}
+                      </Button>
+                    )}
                     {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
-                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
+                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
                   </span>
                 </li>
               );
@@ -1470,10 +1511,11 @@ export function MarketInstallPanel<P extends MarketPackage>({
       {invalidRelease && !preview?.issues.length && <p className="market-issue" role="alert">{en ? "This plugin release cannot be installed. Refresh its verification details." : "当前插件发行未通过采用检查，请重新预览。"}</p>}
 
       <div className="market-actions">
-        {!isLocalPlugin && (showSetupForm ? (
+        {isLocalPlugin ? (
+          installedCopies.length === 0 ? primaryButton : null
+        ) : showSetupForm ? (
           <>{primaryButton}{(alreadyInstalledUpToDate || (reinstallExpanded && installedCopies.length > 0 && !hasPendingUpgrade)) && <Button variant="quiet" disabled={saving} onClick={() => { setReinstallExpanded(false); setOptions({}); }}>{en ? "Collapse options" : "收起选项"}</Button>}</>
-        ) : <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>)}
-        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && <Button size="small" variant="primary" data-action="market-goto-discover" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId, "market")}>{en ? "Plugins & Market → Discover ↗" : "前往插件与市场 → 发现 ↗"}</Button>}
+        ) : <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>}
         {!isLocalPlugin && (error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>
