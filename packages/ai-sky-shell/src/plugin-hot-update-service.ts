@@ -357,14 +357,18 @@ export class PluginHotUpdateService {
         matchesOfficialPluginWithdrawal(row, { pluginId: plugin.pluginId, ...active }));
       if (!rule) continue;
       const candidates = entries.get(plugin.pluginId)?.sort(compareEntries) ?? [];
-      const entry = plugin.enabled ? candidates.find(row => row.version === rule.rollbackToVersion) : undefined;
-      const fallback = entry ?? plugin.versions.filter(row => compareStrictSemver(row.version, active.version) < 0)
+      const usable = (row: ReleaseIdentity) => !plugin.quarantinedReleases.some(item => sameIdentity(item, row)) &&
+        !plugin.dismissedReleases?.some(item => sameIdentity(item, row)) &&
+        !daemon.withdrawals.some(item => matchesOfficialPluginWithdrawal(item, { pluginId: plugin.pluginId, ...row }));
+      const entry = plugin.enabled ? candidates.find(row => row.version === rule.rollbackToVersion && usable(row)) : undefined;
+      const fallback = entry ?? plugin.versions.filter(row => compareStrictSemver(row.version, active.version) < 0 && usable(row))
         .sort((a, b) => compareStrictSemver(b.version, a.version))[0];
+      if (!fallback) continue;
       const rollback = { rule, active };
       next.set(plugin.pluginId, { rollback, entry, key: canonicalHotUpdateJson({ rollback, entry }),
         staged: entry && sameIdentity(entry, plugin.staged), status: {
           pluginId: plugin.pluginId, title: plugin.title, currentVersion: active.version,
-          targetVersion: fallback?.version ?? rule.rollbackToVersion ?? active.version, target: fallback?.target ?? active.target,
+          targetVersion: fallback.version, target: fallback.target,
           phase: "ready",
         } });
     }

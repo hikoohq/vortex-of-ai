@@ -49,6 +49,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   let staged: OfficialPluginHotUpdateEntry | undefined;
   let observing: PluginHotUpdateDaemonState["plugins"][number]["observing"];
   let expectedWithdrawal = identity.version;
+  let versions = [previous];
   const makeManifest = (): OfficialPluginHotUpdateManifest => {
     const manifest = { schemaVersion: 1 as const, channel: "stable" as const, revision, generatedAt: instant,
       repo: "hikoohq/market-of-ai" as const, entries: recommend ? [entry] : [], withdrawn: withdrawals };
@@ -85,7 +86,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async getPluginHotUpdateDaemonState() {
         return { platformTarget: "darwin-arm64", noAutoInstall: [], recentRollbacks: [], withdrawals,
-          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], dismissedReleases, versions: [previous] }] };
+          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], dismissedReleases, versions }] };
       },
       async stagePluginHotUpdate({ entry: row, source }) {
         assert.equal(row.sha256, entry.sha256);
@@ -119,6 +120,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async applyWithdrawnPluginRollback(request) {
         assert.equal(request.version, expectedWithdrawal);
+        if (versions[0]?.version !== previous.version) return { applied: false, blockedReasons: [] };
         rolledBack++;
         active = previous;
         return { applied: true, blockedReasons: [], version: previous.version };
@@ -169,6 +171,15 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     },
     useNewest: () => { active = identity; },
     usePriorRc: () => { active = { ...previous, version: "2.0.0-rc.0" }; },
+    withdrawPair(repair: boolean) {
+      active = { ...identity, version: "2.0.0-rc.0" };
+      expectedWithdrawal = active.version;
+      versions = [{ ...previous, version: "1.1.0-rc.1" }];
+      withdrawals = [...versions, active].map(({ version }) =>
+        ({ pluginId, version, action: "rollback", reason: "Withdrawn", withdrawnAt: instant }));
+      revision++;
+      recommend = repair;
+    },
     withdrawWhileStaged() {
       expectedWithdrawal = "2.0.0-rc.0";
       revision++;
@@ -190,6 +201,17 @@ test("checks skip the exact release dismissed by rollback before downloading", a
   f.dismissedReleases[0] = { ...identity, version: "2.0.0-rc.0" };
   await f.service.checkForUpdates();
   await f.waitFor(() => f.stats().stages === 1);
+});
+
+test("a repair replaces an unfulfillable rollback even with a withdrawn local version", async t => {
+  const f = await fixture(t);
+  f.allow(true);
+  f.withdrawPair(false);
+  await f.service.checkForUpdates();
+  f.withdrawPair(true);
+  await f.service.checkForUpdates();
+  assert.equal(f.service.getState().items[0]?.targetVersion, identity.version);
+  await f.waitFor(() => f.stats().commits === 1);
 });
 
 test("304 is conditional and pre-commit no-cache invalidates a queued update after the user clicks", async t => {
