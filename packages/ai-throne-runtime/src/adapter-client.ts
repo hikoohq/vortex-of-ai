@@ -321,7 +321,8 @@ export async function remoteAdapter(
             fileSize: async () => closed ? null : request<number | null>("fileSize"),
           }),
           ...(resolvedManifest?.capabilities?.some(cap => cap.methods?.includes("adapter.session.quota.read")) && {
-            readQuota: async () => closed ? null : request<HarnessQuotaUpdate | null>("quota.read"),
+            readQuota: async (options?: Pick<HarnessReadQuotaOptions, "manual">) =>
+              closed ? null : request<HarnessQuotaUpdate | null>("quota.read", options?.manual ? { manual: true } : {}),
           }),
           onQuota: (fn) => {
             if (!closed) quotaListeners.add(fn);

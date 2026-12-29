@@ -364,7 +364,7 @@ export class ChaseRuntime {
   }
 
   async readActiveSessionQuota(scope: "account" | "harness", scopeId: string, bucket?: string,
-    expectedFingerprint?: string): Promise<HarnessQuotaUpdate | null> {
+    expectedFingerprint?: string, manual = false): Promise<HarnessQuotaUpdate | null> {
     for (const [id, entry] of this.sessions) {
       const quotaScope = entry.quotaScope;
       if (quotaScope?.scope !== scope || quotaScope.scopeId !== scopeId || !entry.session.readQuota) continue;
@@ -374,7 +374,7 @@ export class ChaseRuntime {
       const activeBucket = bucketed ? normalizeModelFamilyBucket(this.sessionModel(id)) ?? quotaScope.bucket : undefined;
       if (activeBucket !== bucket) continue;
       try {
-        const quota = await entry.session.readQuota();
+        const quota = await entry.session.readQuota({ manual });
         const fingerprint = quotaScope.accountFingerprint ?? expectedFingerprint;
         if (!quota || this.sessions.get(id) !== entry || entry.quotaScope !== quotaScope ||
             (fingerprint !== undefined && quota.accountFingerprint !== fingerprint)) continue;

@@ -136,6 +136,10 @@ export function isSubscriptionTimestamp(value: unknown): value is string {
     validCalendarDate(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
 }
 
+export function needsSubscriptionRecheck(expiresAt: unknown, nowMs = Date.now()): boolean {
+  return isSubscriptionTimestamp(expiresAt) && Date.parse(expiresAt) <= nowMs + 86_400_000;
+}
+
 function localDay(date: Date): string {
   return [String(date.getFullYear()).padStart(4, "0"), String(date.getMonth() + 1).padStart(2, "0"),
     String(date.getDate()).padStart(2, "0")].join("-");
