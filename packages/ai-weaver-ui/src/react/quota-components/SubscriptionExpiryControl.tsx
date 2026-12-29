@@ -22,6 +22,7 @@ import { Button } from "../controls.js";
 import { formatVortexError } from "../errors.js";
 import { usePaperToast } from "../paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "../popover.js";
+import { useQuotaLocalClock } from "./hooks.js";
 import {
   formatSubscriptionExpiryDateText,
   formatSubscriptionExpiryLabel,
@@ -134,7 +135,17 @@ export function SubscriptionExpiryControl({
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const idPrefix = useId();
-  const effectiveNowMs = nowMs ?? Date.now();
+  const provisionalExpiry = resolveSubscriptionExpiry(
+    { subscriptionExpiresAt, subscriptionOverride },
+    nowMs ?? Date.now(),
+  );
+  const needsLiveClock =
+    nowMs === undefined &&
+    provisionalExpiry?.source === "auto" &&
+    provisionalExpiry.remainingMs !== undefined &&
+    Math.abs(provisionalExpiry.remainingMs) <= 86_400_000;
+  const localNowMs = useQuotaLocalClock(needsLiveClock);
+  const effectiveNowMs = nowMs ?? localNowMs;
 
   const expiry = resolveSubscriptionExpiry(
     { subscriptionExpiresAt, subscriptionOverride },

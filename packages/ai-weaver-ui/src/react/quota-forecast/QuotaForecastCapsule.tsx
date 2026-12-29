@@ -161,7 +161,7 @@ export function QuotaForecastCapsule({
       offset: 8,
       matchWidth: false,
       minWidth: 300,
-      maxWidth: 360,
+      maxWidth: 420,
     },
   );
 
@@ -614,8 +614,11 @@ export function QuotaForecastCapsule({
                       />
                       <span className="sp-qf-sub-row-name">{sub.name}</span>
                     </span>
-                    <span className="sp-qf-sub-row-meta">
-                      {[sub.scopeLabel, sub.planLabel, formatSubscriptionExpiryDateText(sub.expiry)].filter(Boolean).join(" · ")}
+                    <span
+                      className="sp-qf-sub-row-meta"
+                      title={[sub.scopeLabel, sub.planLabel, formatSubscriptionExpiryDateText(sub.expiry)].filter(Boolean).join(" · ")}
+                    >
+                      {[sub.scopeLabel, sub.planLabel, formatSubscriptionExpiryDateText(sub.expiry, { seconds: false })].filter(Boolean).join(" · ")}
                     </span>
                   </span>
                   <span className="sp-qf-sub-row-end">

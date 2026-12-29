@@ -951,6 +951,7 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       assert.equal(formatSubscriptionExpiryLabel(nextDay, { variant: "capsule" }), "1天后到期");
       // Precise local timestamp in tooltips/date text; manual dates never fabricate 00:00.
       assert.equal(formatSubscriptionExpiryDateText(overdue), "2026-12-28 15:40:47");
+      assert.equal(formatSubscriptionExpiryDateText(overdue, { seconds: false }), "2026-12-28 15:40");
       assert.equal(formatSubscriptionExpiryTooltip(overdue), "到期时间：2026-12-28 15:40:47 · 自动读取");
       const manual = resolveSubscriptionExpiry({ subscriptionOverride: { date: "2026-12-28", renewalMode: "once" } }, at(12, 30, 0, 26, 57))!;
       assert.equal(formatSubscriptionExpiryDateText(manual), "2026-12-28");
@@ -968,6 +969,16 @@ describe("quota-forecast model, components, redlines, and CSS contract", () => {
       const urgent = selectUrgentSubscriptionSubjects([subject("b", before), subject("c", justExpired), subject("a", overdue)]);
       assert.deepEqual(urgent.map((s) => s.id), ["a", "c", "b"]);
       assert.equal(formatUrgentSubscriptionBadgeText(urgent), "已过期1天 +2");
+      // A zero-remaining auto expiry stays ahead of a manual due-today subject regardless of name.
+      const zeroRemaining = resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, localExpiry.getTime())!;
+      const manualToday = resolveSubscriptionExpiry(
+        { subscriptionOverride: { date: "2026-12-28", renewalMode: "once" } },
+        at(12, 28, 12, 0),
+      )!;
+      assert.equal(zeroRemaining.status, "expired");
+      assert.equal(manualToday.status, "expiring");
+      const tie = selectUrgentSubscriptionSubjects([subject("a", manualToday), subject("z", zeroRemaining)]);
+      assert.deepEqual(tie.map((s) => s.id), ["z", "a"]);
       // English labels stay localized with no CJK leakage or raw keys.
       i18n.set("en");
       assert.equal(formatSubscriptionExpiryLabel(overdue, { variant: "capsule" }), "Expired 1d");

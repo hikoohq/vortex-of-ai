@@ -73,13 +73,20 @@ export function QuotaMetricGrid({
   const bridge = useUiBridge();
   const [expandedPools, setExpandedPools] = useState<Record<string, boolean>>({});
 
+  const autoExpiryClockNeeded = (() => {
+    const expiresAt = snapshot?.subscriptionExpiresAt;
+    if (!expiresAt) return false;
+    const remainingMs = Date.parse(expiresAt) - Date.now();
+    return Number.isFinite(remainingMs) && Math.abs(remainingMs) <= 86_400_000;
+  })();
   const hasTimed = Boolean(
     snapshot &&
       snapshot.state !== "unsupported" &&
       (snapshot.resetsAt ||
         effectiveRateLimitCooldownUntil(snapshot) ||
         snapshot.burnRate?.projectedExhaustedAt ||
-        snapshot.windows?.some((w) => Boolean(w.resetsAt))),
+        snapshot.windows?.some((w) => Boolean(w.resetsAt)) ||
+        autoExpiryClockNeeded),
   );
   const nowMs = useQuotaLocalClock(hasTimed);
   const projected = projectDisplayQuota(snapshot, nowMs);

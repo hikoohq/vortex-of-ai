@@ -114,19 +114,26 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
 /** Formats an automatic ISO expiry timestamp as local `YYYY-MM-DD HH:mm[:ss]`. */
-export function formatSubscriptionExpiryLocalTime(expiresAt: string): string {
+export function formatSubscriptionExpiryLocalTime(
+  expiresAt: string,
+  options?: { seconds?: boolean },
+): string {
   const date = new Date(expiresAt);
   if (!Number.isFinite(date.getTime())) return expiresAt;
   const pad = (value: number) => String(value).padStart(2, "0");
   const day = `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  return /\d{2}:\d{2}:\d{2}/.test(expiresAt) ? `${day} ${time}:${pad(date.getSeconds())}` : `${day} ${time}`;
+  const includeSeconds = options?.seconds ?? /\d{2}:\d{2}:\d{2}/.test(expiresAt);
+  return includeSeconds ? `${day} ${time}:${pad(date.getSeconds())}` : `${day} ${time}`;
 }
 
 /** Precise local timestamp for automatic expiries; date-only (no fabricated time) for manual overrides. */
-export function formatSubscriptionExpiryDateText(expiry: SubscriptionExpiry): string {
+export function formatSubscriptionExpiryDateText(
+  expiry: SubscriptionExpiry,
+  options?: { seconds?: boolean },
+): string {
   return expiry.source === "auto" && expiry.expiresAt
-    ? formatSubscriptionExpiryLocalTime(expiry.expiresAt)
+    ? formatSubscriptionExpiryLocalTime(expiry.expiresAt, options)
     : expiry.date;
 }
 
@@ -580,10 +587,12 @@ export function selectUrgentSubscriptionSubjects(
 ): SubscriptionExpirySubject[] {
   const remainingMs = (expiry: SubscriptionExpiry) =>
     expiry.remainingMs ?? expiry.daysRemaining * DAY_MS;
+  const statusRank = (expiry: SubscriptionExpiry) => (expiry.status === "expired" ? 0 : 1);
   return subjects
     .filter((s) => s.expiry.status === "expired" || s.expiry.status === "expiring")
     .sort(
       (a, b) =>
+        statusRank(a.expiry) - statusRank(b.expiry) ||
         remainingMs(a.expiry) - remainingMs(b.expiry) ||
         a.name.localeCompare(b.name) ||
         a.id.localeCompare(b.id),
