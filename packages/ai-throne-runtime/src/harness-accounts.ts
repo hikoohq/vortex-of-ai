@@ -679,10 +679,14 @@ export class HarnessAccountManager {
         }
         const before = flow.terminalStart;
         if (before) {
-          const changed = before.state === "logged-out" || (isValidAccountFingerprint(before.accountFingerprint) &&
-            isValidAccountFingerprint(status.accountFingerprint) && before.accountFingerprint !== status.accountFingerprint);
-          if (status.state !== "logged-in" || !changed) {
-            reason = status.state === "unknown" || before.state === "unknown" ? "STATUS_READ_FAILED" : "LOGIN_FAILED";
+          const previous = before.accountFingerprint ?? (before.state === "unknown" ? account.accountFingerprint : undefined);
+          if (status.state === "unknown" || (status.state === "logged-in" && !isValidAccountFingerprint(status.accountFingerprint)) ||
+              (before.state !== "logged-out" && !isValidAccountFingerprint(previous))) {
+            reason = "STATUS_READ_FAILED";
+            return;
+          }
+          if (status.state !== "logged-in" || status.accountFingerprint === previous) {
+            reason = "LOGIN_FAILED";
             return;
           }
         }

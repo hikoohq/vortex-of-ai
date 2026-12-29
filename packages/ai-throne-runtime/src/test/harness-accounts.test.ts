@@ -56,11 +56,18 @@ test("terminal re-login survives background refresh and requires a new OpenCode 
   assert.equal((await refresh()).pendingFlow?.flowId, "login");
   assert.equal(kill.mock.callCount(), 0);
   assert.equal((await finish()).reason, "LOGIN_FAILED");
+  status = { state: "logged-in" };
   await start();
+  status = { state: "logged-in", accountFingerprint: "b".repeat(16) };
+  assert.equal((await finish()).reason, "STATUS_READ_FAILED");
   status = { state: "unknown" };
+  await start();
   assert.equal((await refresh()).state, "logged-in");
   status = { state: "logged-in", accountFingerprint: "b".repeat(16) };
-  assert.equal((await finish()).state, "logged-in");
+  const event = await finish();
+  assert.equal(event.state, "logged-in");
+  assert.equal(event.reason, undefined);
+  assert.equal((await f.core<HarnessAccountAuthStatusResult>(method("auth.status"), account)).accountFingerprint, status.accountFingerprint);
 });
 
 async function setupPool(t: TestContext, member = false) {
