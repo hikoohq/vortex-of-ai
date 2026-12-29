@@ -1,5 +1,174 @@
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
+import { SHELL_SLOTS, slotTitle } from "./types.js";
+
+// Synced with docs/005; re-exported from @hikoo-core/ai-law-contracts after backend merge.
+export type PluginHotUpdateBlockReason =
+  | "active-turn"
+  | "opening-session"
+  | "active-session"
+  | "in-flight-rpc"
+  | "gateway-busy"
+  | "active-terminal"
+  | "dirty-view"
+  | "modal-open"
+  | "page-turn"
+  | "switching";
+
+export type PluginHotUpdateItemPhase =
+  | "downloading"
+  | "staged"
+  | "ready"
+  | "queued-apply"
+  | "applying"
+  | "observing"
+  | "incompatible-base"
+  | "quarantined"
+  | "error";
+
+export interface PluginHotUpdateItemStatus {
+  pluginId: string;
+  title?: string;
+  currentVersion?: string;
+  targetVersion: string;
+  target: string;
+  phase: PluginHotUpdateItemPhase;
+  userRequestedApply?: boolean;
+  blockedReasons?: PluginHotUpdateBlockReason[];
+  minAppVersion?: string;
+  maxAppVersion?: string;
+  observingDeadlineMs?: number;
+  errorCode?: string;
+}
+
+export type PluginHotUpdateRollbackReason =
+  | "watchdog-exit"
+  | "watchdog-error"
+  | "watchdog-ui-unhealthy"
+  | "watchdog-restart-recovery"
+  | "withdrawn-rollback";
+
+export interface PluginHotUpdateRollbackNotice {
+  id: string;
+  pluginId: string;
+  pluginTitle: string;
+  failedVersion: string;
+  rollbackVersion: string;
+  reason: PluginHotUpdateRollbackReason;
+  at: string;
+}
+
+export interface PluginHotUpdateState {
+  channel: "stable" | "beta";
+  status: "idle" | "checking" | "ready" | "applying" | "error";
+  revision: number;
+  checkedAt?: string;
+  errorCode?: string;
+  items: PluginHotUpdateItemStatus[];
+  recentRollbacks: PluginHotUpdateRollbackNotice[];
+  lastApplied?: { pluginId: string; pluginTitle?: string; version: string; at: string };
+}
+
+export interface PluginHotUpdateChromeModel {
+  phase: "ready" | "queued" | "applying";
+  count: number;
+  summary: string;
+}
+
+export function resolveHotUpdatePluginTitle(pluginId: string, providedTitle?: string): string {
+  const slot = SHELL_SLOTS.find(
+    (entry) => entry.pluginId === pluginId && (!entry.section || entry.section === "chat"),
+  );
+  if (slot) return slotTitle(slot);
+  if (pluginId === "hikoo.evaluation") return tr("sky.slot.evaluation.title", "评测");
+  const trimmed = providedTitle?.trim();
+  return trimmed || pluginId;
+}
+
+export function formatHotUpdateBlockReason(reason: PluginHotUpdateBlockReason): string {
+  switch (reason) {
+    case "active-turn": return tr("sky.hotUpdate.blockActiveTurn", "有进行中的对话回合");
+    case "opening-session": return tr("sky.hotUpdate.blockOpeningSession", "会话正在启动");
+    case "active-session": return tr("sky.hotUpdate.blockActiveSession", "存在活跃会话");
+    case "in-flight-rpc": return tr("sky.hotUpdate.blockInFlightRpc", "有进行中的插件调用");
+    case "gateway-busy": return tr("sky.hotUpdate.blockGatewayBusy", "网关有在途请求或活跃租约");
+    case "active-terminal": return tr("sky.hotUpdate.blockActiveTerminal", "有运行中的终端任务");
+    case "dirty-view": return tr("sky.hotUpdate.blockDirtyView", "页面存在未保存草稿");
+    case "modal-open": return tr("sky.hotUpdate.blockModalOpen", "有打开的弹窗或抽屉");
+    case "page-turn": return tr("sky.hotUpdate.blockPageTurn", "正在切换页面");
+    case "switching": return tr("sky.hotUpdate.blockSwitching", "插件正在切换中");
+  }
+}
+
+export function formatHotUpdateBlockReasons(reasons?: readonly PluginHotUpdateBlockReason[]): string {
+  if (!reasons || reasons.length === 0) return "";
+  const labels: string[] = [];
+  for (const reason of reasons) {
+    const label = formatHotUpdateBlockReason(reason);
+    if (label && !labels.includes(label)) labels.push(label);
+  }
+  return labels.join(" / ");
+}
+
+export function formatHotUpdateRollbackCopy(notice: PluginHotUpdateRollbackNotice): string {
+  const pluginTitle = resolveHotUpdatePluginTitle(notice.pluginId, notice.pluginTitle);
+  const rollbackVersion = notice.rollbackVersion.replace(/^v/i, "");
+  const failedVersion = notice.failedVersion.replace(/^v/i, "");
+  if (notice.reason === "withdrawn-rollback") {
+    return tr(
+      "sky.hotUpdate.rollbackWithdrawn",
+      "官方已撤回「{pluginTitle}」v{failedVersion}，已自动安全回退至 v{rollbackVersion}，当前工作不受影响。",
+      { pluginTitle, failedVersion, rollbackVersion },
+    );
+  }
+  return tr(
+    "sky.hotUpdate.rollbackWatchdog",
+    "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",
+    { pluginTitle, rollbackVersion },
+  );
+}
+
+export function summarizeHotUpdateItems(items: readonly PluginHotUpdateItemStatus[]): string {
+  const labels = items.map((item) => {
+    const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
+    const ver = item.targetVersion.replace(/^v/i, "");
+    return `${title} v${ver}`;
+  });
+  if (labels.length <= 2) return labels.join("、");
+  return `${labels.slice(0, 2).join("、")} +${labels.length - 2}`;
+}
+
+export function normalizePluginHotUpdateState(raw: unknown): PluginHotUpdateState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<PluginHotUpdateState>;
+  if (!Array.isArray(candidate.items) || !Array.isArray(candidate.recentRollbacks)) return null;
+  if (candidate.channel !== "stable" && candidate.channel !== "beta") return null;
+  return candidate as PluginHotUpdateState;
+}
+
+export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null): PluginHotUpdateChromeModel | null {
+  if (!state || !Array.isArray(state.items) || state.items.length === 0) return null;
+  const applying = state.items.filter((item) => item.phase === "applying");
+  if (applying.length > 0) {
+    return { phase: "applying", count: applying.length, summary: summarizeHotUpdateItems(applying) };
+  }
+  const queued = state.items.filter((item) => item.phase === "queued-apply");
+  if (queued.length > 0) {
+    return { phase: "queued", count: queued.length, summary: summarizeHotUpdateItems(queued) };
+  }
+  const ready = state.items.filter((item) => item.phase === "ready");
+  if (ready.length > 0) {
+    return { phase: "ready", count: ready.length, summary: summarizeHotUpdateItems(ready) };
+  }
+  return null;
+}
+
+export function pluginHotUpdateSignature(items: readonly PluginHotUpdateItemStatus[]): string {
+  return items
+    .map((item) => `${item.pluginId}@${item.targetVersion}`)
+    .sort()
+    .join(",");
+}
 
 export type ReleaseNoteBlock =
   | { kind: "heading"; text: string }

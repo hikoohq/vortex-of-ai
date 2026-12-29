@@ -57,10 +57,16 @@ import {
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import {
+  formatHotUpdateBlockReasons,
+  formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
+  normalizePluginHotUpdateState,
   parseReleaseNotesBlocks,
+  resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
+  type PluginHotUpdateItemStatus,
+  type PluginHotUpdateState,
 } from "./update-ui-helpers.js";
 
 export type { CredentialsFocusRequest, ExternalMcpFocusRequest };
@@ -1071,6 +1077,8 @@ function SystemUpdatesSettingsTab({
   }, [bridge, toast]);
 
   const [updateInfo, setUpdateInfo] = useState<DesktopUpdateStatus | null>(null);
+  const [pluginHotUpdate, setPluginHotUpdate] = useState<PluginHotUpdateState | null>(null);
+  const [pluginHotUpdateApplying, setPluginHotUpdateApplying] = useState<string | "all" | null>(null);
   const setUpdateActionError = useCallback(
     (msg: string) => {
       if (msg) toast.push({ tone: "error", text: msg });
@@ -1083,6 +1091,10 @@ function SystemUpdatesSettingsTab({
       setUpdateInfo(payload as DesktopUpdateStatus);
     }
   });
+  useUiEvent("shell.pluginHotUpdate.changed", (payload) => {
+    const normalized = normalizePluginHotUpdateState(payload);
+    if (normalized) setPluginHotUpdate(normalized);
+  });
 
   useEffect(() => {
     if (!bridge) return;
@@ -1091,6 +1103,13 @@ function SystemUpdatesSettingsTab({
       .invoke<DesktopUpdateStatus>("shell.update.status", {})
       .then((res) => {
         if (alive && res) setUpdateInfo(res);
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {})
+      .then((res) => {
+        const normalized = normalizePluginHotUpdateState(res);
+        if (alive && normalized) setPluginHotUpdate(normalized);
       })
       .catch(() => {});
     void bridge
@@ -1114,6 +1133,13 @@ function SystemUpdatesSettingsTab({
       .invoke<DesktopUpdateStatus>("shell.update.status", {})
       .then((res) => {
         if (alive && res) setUpdateInfo(res);
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {})
+      .then((res) => {
+        const normalized = normalizePluginHotUpdateState(res);
+        if (alive && normalized) setPluginHotUpdate(normalized);
       })
       .catch(() => {});
     return () => {
@@ -1262,7 +1288,52 @@ function SystemUpdatesSettingsTab({
     } catch (err) {
       setUpdateActionError(formatVortexError(err));
     }
-  }, [bridge]);
+  }, [bridge, setUpdateActionError]);
+
+  const handleCheckPluginHotUpdates = useCallback(async () => {
+    if (!bridge) return;
+    try {
+      const res = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.check", {});
+      const normalized = normalizePluginHotUpdateState(res);
+      if (normalized) setPluginHotUpdate(normalized);
+    } catch (err) {
+      setUpdateActionError(formatVortexError(err));
+    }
+  }, [bridge, setUpdateActionError]);
+
+  const handleApplyPluginHotUpdates = useCallback(
+    async (pluginId?: string) => {
+      if (!bridge) return;
+      setPluginHotUpdateApplying(pluginId ?? "all");
+      try {
+        const res = await bridge.invoke<PluginHotUpdateState>(
+          "shell.pluginHotUpdate.apply",
+          pluginId ? { pluginId } : {},
+        );
+        const normalized = normalizePluginHotUpdateState(res);
+        if (normalized) setPluginHotUpdate(normalized);
+      } catch (err) {
+        setUpdateActionError(formatVortexError(err));
+      } finally {
+        setPluginHotUpdateApplying(null);
+      }
+    },
+    [bridge, setUpdateActionError],
+  );
+
+  const handleDismissPluginRollback = useCallback(
+    async (noticeId: string) => {
+      if (!bridge) return;
+      try {
+        const res = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.dismissNotice", { noticeId });
+        const normalized = normalizePluginHotUpdateState(res);
+        if (normalized) setPluginHotUpdate(normalized);
+      } catch (err) {
+        setUpdateActionError(formatVortexError(err));
+      }
+    },
+    [bridge, setUpdateActionError],
+  );
 
   const handleToggleAutostart = async (next: boolean) => {
     if (!bridge || autostartBusy || !autostart?.supported) return;
@@ -1782,6 +1853,164 @@ function SystemUpdatesSettingsTab({
                 </>
                 );
               })()}
+
+            <div className="sky-hot-update-section" data-update-section="pluginHotUpdates">
+              <h3 className="sky-hot-update-heading">{tr("sky.hotUpdate.settingsTitle", "官方插件热更新")}</h3>
+              <p className="paper-settings-note">
+                {tr(
+                  "sky.hotUpdate.settingsDesc",
+                  "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+                )}
+              </p>
+              <div className="sky-update-toolbar">
+                <Button
+                  size="small"
+                  variant="default"
+                  data-action="plugin-hot-update-check"
+                  busy={pluginHotUpdate?.status === "checking"}
+                  disabled={!bridge || pluginHotUpdate?.status === "checking"}
+                  onClick={() => void handleCheckPluginHotUpdates()}
+                >
+                  {pluginHotUpdate?.status === "checking"
+                    ? tr("sky.hotUpdate.checkingBtn", "检查中…")
+                    : tr("sky.hotUpdate.checkBtn", "检查插件更新")}
+                </Button>
+                {pluginHotUpdate && pluginHotUpdate.items.some((item) => item.phase === "ready") && (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="plugin-hot-update-apply-all"
+                    busy={pluginHotUpdateApplying === "all" || pluginHotUpdate.status === "applying"}
+                    disabled={!bridge || pluginHotUpdateApplying !== null || pluginHotUpdate.status === "applying"}
+                    onClick={() => void handleApplyPluginHotUpdates()}
+                  >
+                    {tr("sky.hotUpdate.applyAllBtn", "应用全部就绪更新")}
+                  </Button>
+                )}
+              </div>
+
+              {pluginHotUpdate?.status === "error" && (
+                <Notice
+                  tone="error"
+                  text={tr("sky.hotUpdate.checkError", "检查官方插件热更新失败，请检查网络连接或代理设置后重试。")}
+                  actions={
+                    <Button size="small" variant="default" onClick={() => void handleCheckPluginHotUpdates()}>
+                      {tr("sky.hotUpdate.checkBtn", "检查插件更新")}
+                    </Button>
+                  }
+                />
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.items.length === 0 && pluginHotUpdate.status !== "checking" && pluginHotUpdate.status !== "error" && (
+                <p className="paper-settings-status">
+                  {tr("sky.hotUpdate.upToDate", "所有已安装的官方插件均为最新版本。")}
+                  {pluginHotUpdate.checkedAt
+                    ? ` · ${tr("sky.hotUpdate.lastChecked", "最近检查：{time}", {
+                        time: new Date(pluginHotUpdate.checkedAt).toLocaleTimeString(),
+                      })}`
+                    : ""}
+                </p>
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.items.length > 0 && (
+                <ul className="sky-hot-update-list" data-plugin-hot-update-list="true">
+                  {pluginHotUpdate.items.map((item: PluginHotUpdateItemStatus) => {
+                    const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
+                    const curVer = item.currentVersion?.replace(/^v/i, "");
+                    const nextVer = item.targetVersion.replace(/^v/i, "");
+                    const blockText = formatHotUpdateBlockReasons(item.blockedReasons);
+                    const phaseCopy =
+                      item.phase === "downloading"
+                        ? tr("sky.hotUpdate.phaseDownloading", "正在静默下载并校验…")
+                        : item.phase === "staged"
+                          ? tr("sky.hotUpdate.phaseStaged", "已验签暂存，等待准入检查")
+                          : item.phase === "ready"
+                            ? tr("sky.hotUpdate.phaseReady", "已校验就绪 · 可免重启应用")
+                            : item.phase === "queued-apply"
+                              ? blockText
+                                ? tr("sky.hotUpdate.phaseQueued", "已排队 · 等待空闲自动生效（{reasons}）", { reasons: blockText })
+                                : tr("sky.hotUpdate.phaseQueuedGeneric", "已排队 · 待当前任务或草稿完成后自动生效")
+                              : item.phase === "applying"
+                                ? tr("sky.hotUpdate.phaseApplying", "正在免重启切换版本…")
+                                : item.phase === "observing"
+                                  ? tr("sky.hotUpdate.phaseObserving", "新版本健康自检观察中（异常将自动回退）")
+                                  : item.phase === "incompatible-base"
+                                    ? item.minAppVersion
+                                      ? tr(
+                                          "sky.hotUpdate.phaseIncompatibleMin",
+                                          "需要 Hikoo 桌面端 v{min} 及以上版本，请先通过上方应用更新升级整包。",
+                                          { min: item.minAppVersion.replace(/^v/i, "") },
+                                        )
+                                      : tr(
+                                          "sky.hotUpdate.phaseIncompatibleGeneric",
+                                          "当前桌面端底座版本不兼容该插件热更新，请先升级整包。",
+                                        )
+                                    : item.phase === "quarantined"
+                                      ? tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。")
+                                      : tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
+                    const itemClass = [
+                      "sky-hot-update-item",
+                      item.phase === "ready" ? "is-ready" : "",
+                      item.phase === "queued-apply" || item.phase === "applying" ? "is-queued" : "",
+                      item.phase === "incompatible-base" ? "is-incompatible" : "",
+                      item.phase === "quarantined" ? "is-quarantined" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <li className={itemClass} key={`${item.pluginId}@${item.targetVersion}`} data-plugin-id={item.pluginId} data-phase={item.phase}>
+                        <div className="sky-hot-update-item-info">
+                          <div className="sky-hot-update-item-head">
+                            <span className="sky-hot-update-item-name">{title}</span>
+                            <span className="sky-hot-update-item-ver">
+                              {curVer ? `v${curVer} → v${nextVer}` : `v${nextVer}`}
+                            </span>
+                          </div>
+                          <p className="sky-hot-update-item-phase">{phaseCopy}</p>
+                        </div>
+                        {item.phase === "ready" && (
+                          <Button
+                            size="small"
+                            variant="primary"
+                            data-action="plugin-hot-update-apply-one"
+                            busy={pluginHotUpdateApplying === item.pluginId}
+                            disabled={!bridge || pluginHotUpdateApplying !== null}
+                            onClick={() => void handleApplyPluginHotUpdates(item.pluginId)}
+                          >
+                            {tr("sky.hotUpdate.applyOneBtn", "点击应用")}
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.recentRollbacks.length > 0 && (
+                <div className="sky-hot-update-rollbacks" data-plugin-hot-update-rollbacks="true">
+                  <p className="sky-hot-update-rollbacks-title">
+                    {tr("sky.hotUpdate.recentRollbacksTitle", "最近自动回退记录")}
+                  </p>
+                  {pluginHotUpdate.recentRollbacks.map((notice) => (
+                    <Notice
+                      key={notice.id}
+                      tone="warn"
+                      text={formatHotUpdateRollbackCopy(notice)}
+                      actions={
+                        <Button
+                          size="small"
+                          variant="quiet"
+                          data-action="plugin-hot-update-dismiss-rollback"
+                          onClick={() => void handleDismissPluginRollback(notice.id)}
+                        >
+                          {tr("sky.hotUpdate.bannerDismissBtn", "知道了")}
+                        </Button>
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
           </fieldset>
         </div>
       </div>

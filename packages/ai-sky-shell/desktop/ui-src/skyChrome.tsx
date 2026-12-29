@@ -26,17 +26,25 @@ import {
 
 const SKELETON_LINES = ["title", "", "mid", "", "short"];
 
-export interface SkyUpdateChromeSummary {
-  status: "update-available" | "update-required";
-  version: string;
-  downloadState: "idle" | "downloading" | "verified" | "error";
-  downloadedBytes: number;
-  totalBytes: number;
-  installState: "idle" | "installing" | "error";
-  canAutoInstall?: boolean;
-  installFormat?: string;
-  manualChannelUpgradeOnly?: boolean;
-}
+export type SkyUpdateChromeSummary =
+  | {
+      kind?: "desktop";
+      status: "update-available" | "update-required";
+      version: string;
+      downloadState: "idle" | "downloading" | "verified" | "error";
+      downloadedBytes: number;
+      totalBytes: number;
+      installState: "idle" | "installing" | "error";
+      canAutoInstall?: boolean;
+      installFormat?: string;
+      manualChannelUpgradeOnly?: boolean;
+    }
+  | {
+      kind: "plugin-hot-update";
+      phase: "ready" | "queued" | "applying";
+      count: number;
+      summary: string;
+    };
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
   if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
@@ -144,9 +152,60 @@ export function useSkyChrome({
         updateBtn.disabled = false;
         updateBtn.removeAttribute("disabled");
         updateBtn.removeAttribute("data-update-phase");
+        updateBtn.removeAttribute("data-update-kind");
         updateBtn.setAttribute("aria-busy", "false");
         updateBtn.classList.remove("is-available", "is-required", "is-downloading", "is-ready", "is-installing", "is-error");
+      } else if (updateSummary.kind === "plugin-hot-update") {
+        let phase: "ready" | "downloading" | "installing";
+        let fullText: string;
+        let shortText: string;
+        let titleText: string;
+        if (updateSummary.phase === "applying") {
+          phase = "installing";
+          fullText = tr("sky.hotUpdate.pillApplying", "正在应用插件热更新…");
+          shortText = tr("sky.hotUpdate.pillApplyingShort", "应用中…");
+          titleText = fullText;
+        } else if (updateSummary.phase === "queued") {
+          phase = "downloading";
+          fullText = tr("sky.hotUpdate.pillQueued", "热更新已排队 · 空闲后生效");
+          shortText = tr("sky.hotUpdate.pillQueuedShort", "等待生效");
+          titleText = tr(
+            "sky.hotUpdate.pillQueuedTitle",
+            "已准备应用插件热更新，待当前回合结束或保存草稿后自动生效（点击查看详情）",
+          );
+        } else {
+          phase = "ready";
+          fullText = updateSummary.count > 1
+            ? tr("sky.hotUpdate.pillReadyCount", "{count} 项插件热更新就绪 · 点击应用", { count: updateSummary.count })
+            : tr("sky.hotUpdate.pillReady", "有插件热更新就绪 · 点击应用");
+          shortText = tr("sky.hotUpdate.pillReadyShort", "应用热更新");
+          titleText = tr(
+            "sky.hotUpdate.pillReadyTitle",
+            "官方插件热更新已校验就绪（{summary}），点击应用，无需重启应用",
+            { summary: updateSummary.summary },
+          );
+        }
+        const busy = updateSummary.phase === "applying";
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = busy;
+        if (busy) updateBtn.setAttribute("disabled", "");
+        else updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "plugin-hot-update");
+        updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-busy", String(busy));
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", phase === "downloading");
+        updateBtn.classList.toggle("is-ready", phase === "ready");
+        updateBtn.classList.toggle("is-installing", phase === "installing");
+        updateBtn.classList.toggle("is-error", false);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else {
+        updateBtn.setAttribute("data-update-kind", "desktop");
         const ver = updateSummary.version.replace(/^v/i, "");
         const isRequired = updateSummary.status === "update-required";
         const isManualChannel = Boolean(updateSummary.manualChannelUpgradeOnly);

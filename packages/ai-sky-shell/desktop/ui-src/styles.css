@@ -1703,6 +1703,94 @@ body {
   flex: none;
 }
 
+/* Official Plugin Hot Updates card (Settings → System & Updates; Paper & Ink tokens only, 0 Hex) */
+.sky-hot-update-section {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--sp-line);
+}
+.sky-hot-update-heading {
+  margin: 0;
+  color: var(--sp-ink);
+  font-size: var(--sp-text-control, 0.875rem);
+  font-weight: 600;
+}
+.sky-hot-update-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.sky-hot-update-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-sunken);
+  min-width: 0;
+}
+.sky-hot-update-item-info {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 14rem;
+}
+.sky-hot-update-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.sky-hot-update-item-name {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-control, 0.875rem);
+  font-weight: 600;
+}
+.sky-hot-update-item-ver {
+  color: var(--sp-ink-3);
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  font-variant-numeric: tabular-nums;
+}
+.sky-hot-update-item-phase {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.sky-hot-update-item.is-ready {
+  border-color: var(--sp-tone-ok-border);
+  background: color-mix(in srgb, var(--sp-tone-ok) 8%, var(--sp-paper-raised));
+}
+.sky-hot-update-item.is-queued {
+  border-color: var(--sp-tone-working-border);
+  background: color-mix(in srgb, var(--sp-tone-working) 8%, var(--sp-paper-raised));
+}
+.sky-hot-update-item.is-incompatible,
+.sky-hot-update-item.is-quarantined {
+  border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 8%, var(--sp-paper-raised));
+}
+.sky-hot-update-rollbacks {
+  display: grid;
+  gap: 8px;
+}
+.sky-hot-update-rollbacks-title {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+}
+
 /* Non-Electron browser fallback popover for Notification Center (0 Hex, 0 transition: all) */
 .sky-nc-fallback-popover {
   position: fixed;

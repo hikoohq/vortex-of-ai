@@ -781,6 +781,203 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）",
     en: "Open Settings → System & Updates for original-channel upgrade instructions (v{version})",
   },
+  // Official Plugin Hot Updates
+  "sky.hotUpdate.pillReady": {
+    "zh-CN": "有插件热更新就绪 · 点击应用",
+    en: "Plugin update ready · Apply",
+  },
+  "sky.hotUpdate.pillReadyCount": {
+    "zh-CN": "{count} 项插件热更新就绪 · 点击应用",
+    en: "{count} plugin updates ready · Apply",
+  },
+  "sky.hotUpdate.pillReadyShort": {
+    "zh-CN": "应用热更新",
+    en: "Apply update",
+  },
+  "sky.hotUpdate.pillReadyTitle": {
+    "zh-CN": "官方插件热更新已校验就绪（{summary}），点击应用，无需重启应用",
+    en: "Official plugin hot updates verified ({summary}). Click to apply without restarting.",
+  },
+  "sky.hotUpdate.pillQueued": {
+    "zh-CN": "热更新已排队 · 空闲后生效",
+    en: "Update queued · Auto-apply",
+  },
+  "sky.hotUpdate.pillQueuedShort": {
+    "zh-CN": "等待生效",
+    en: "Queued",
+  },
+  "sky.hotUpdate.pillQueuedTitle": {
+    "zh-CN": "已准备应用插件热更新，待当前回合结束或保存草稿后自动生效（点击查看详情）",
+    en: "Plugin hot update queued; will apply automatically once the active task or draft finishes.",
+  },
+  "sky.hotUpdate.pillApplying": {
+    "zh-CN": "正在应用插件热更新…",
+    en: "Applying plugin update…",
+  },
+  "sky.hotUpdate.pillApplyingShort": {
+    "zh-CN": "应用中…",
+    en: "Applying…",
+  },
+  "sky.hotUpdate.bannerQueued": {
+    "zh-CN": "已准备应用热更新，待当前回合结束或保存草稿后自动生效。",
+    en: "Update queued · Will apply once active task or draft finishes.",
+  },
+  "sky.hotUpdate.bannerReady": {
+    "zh-CN": "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。",
+    en: "Plugin hot update ready ({summary}). Click Apply to update without restarting.",
+  },
+  "sky.hotUpdate.bannerApplyBtn": {
+    "zh-CN": "点击应用",
+    en: "Apply Now",
+  },
+  "sky.hotUpdate.bannerDetailsBtn": {
+    "zh-CN": "查看详情",
+    en: "Details",
+  },
+  "sky.hotUpdate.bannerDismissBtn": {
+    "zh-CN": "知道了",
+    en: "Got it",
+  },
+  "sky.hotUpdate.bannerLaterAria": {
+    "zh-CN": "稍后应用插件热更新（顶栏入口仍保留）",
+    en: "Remind later about plugin hot updates (top bar button stays available)",
+  },
+  "sky.hotUpdate.rollbackWatchdog": {
+    "zh-CN": "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",
+    en: "\"{pluginTitle}\" failed its startup health check and was automatically rolled back to v{rollbackVersion}.",
+  },
+  "sky.hotUpdate.rollbackWithdrawn": {
+    "zh-CN": "官方已撤回「{pluginTitle}」v{failedVersion}，已自动安全回退至 v{rollbackVersion}，当前工作不受影响。",
+    en: "Official release \"{pluginTitle}\" v{failedVersion} was withdrawn and safely rolled back to v{rollbackVersion}.",
+  },
+  "sky.hotUpdate.appliedToast": {
+    "zh-CN": "「{pluginTitle}」已热更新至 v{version}。",
+    en: "\"{pluginTitle}\" hot-updated to v{version}.",
+  },
+  "sky.hotUpdate.settingsTitle": {
+    "zh-CN": "官方插件热更新",
+    en: "Official Plugin Hot Updates",
+  },
+  "sky.hotUpdate.settingsDesc": {
+    "zh-CN": "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+    en: "Official plugins download and verify signatures in the background and update without restarting. Updates wait automatically while a task or unsaved draft is active.",
+  },
+  "sky.hotUpdate.checkBtn": {
+    "zh-CN": "检查插件更新",
+    en: "Check Plugin Updates",
+  },
+  "sky.hotUpdate.checkingBtn": {
+    "zh-CN": "检查中…",
+    en: "Checking…",
+  },
+  "sky.hotUpdate.applyAllBtn": {
+    "zh-CN": "应用全部就绪更新",
+    en: "Apply All Ready",
+  },
+  "sky.hotUpdate.applyOneBtn": {
+    "zh-CN": "点击应用",
+    en: "Apply",
+  },
+  "sky.hotUpdate.upToDate": {
+    "zh-CN": "所有已安装的官方插件均为最新版本。",
+    en: "All installed official plugins are up to date.",
+  },
+  "sky.hotUpdate.lastChecked": {
+    "zh-CN": "最近检查：{time}",
+    en: "Last checked: {time}",
+  },
+  "sky.hotUpdate.checkError": {
+    "zh-CN": "检查官方插件热更新失败，请检查网络连接或代理设置后重试。",
+    en: "Failed to check official plugin hot updates. Check your network or proxy settings and try again.",
+  },
+  "sky.hotUpdate.phaseDownloading": {
+    "zh-CN": "正在静默下载并校验…",
+    en: "Downloading & verifying…",
+  },
+  "sky.hotUpdate.phaseStaged": {
+    "zh-CN": "已验签暂存，等待准入检查",
+    en: "Verified & staged",
+  },
+  "sky.hotUpdate.phaseReady": {
+    "zh-CN": "已校验就绪 · 可免重启应用",
+    en: "Verified & ready to apply",
+  },
+  "sky.hotUpdate.phaseQueued": {
+    "zh-CN": "已排队 · 等待空闲自动生效（{reasons}）",
+    en: "Queued · Will auto-apply when idle ({reasons})",
+  },
+  "sky.hotUpdate.phaseQueuedGeneric": {
+    "zh-CN": "已排队 · 待当前任务或草稿完成后自动生效",
+    en: "Queued · Will apply once active task or draft finishes",
+  },
+  "sky.hotUpdate.phaseApplying": {
+    "zh-CN": "正在免重启切换版本…",
+    en: "Switching plugin version…",
+  },
+  "sky.hotUpdate.phaseObserving": {
+    "zh-CN": "新版本健康自检观察中（异常将自动回退）",
+    en: "Observing startup health (auto-rollback if unhealthy)",
+  },
+  "sky.hotUpdate.phaseIncompatibleMin": {
+    "zh-CN": "需要 Hikoo 桌面端 v{min} 及以上版本，请先通过上方应用更新升级整包。",
+    en: "Requires Hikoo v{min} or newer. Upgrade the desktop app above first.",
+  },
+  "sky.hotUpdate.phaseIncompatibleGeneric": {
+    "zh-CN": "当前桌面端底座版本不兼容该插件热更新，请先升级整包。",
+    en: "Incompatible with the current desktop base version. Upgrade the desktop app first.",
+  },
+  "sky.hotUpdate.phaseQuarantined": {
+    "zh-CN": "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。",
+    en: "Quarantined after a failed startup check. Waiting for a fixed release.",
+  },
+  "sky.hotUpdate.phaseError": {
+    "zh-CN": "热更新校验或切换未完成，稍后将自动重试。",
+    en: "Hot update verification or switch did not complete; will retry later.",
+  },
+  "sky.hotUpdate.blockActiveTurn": {
+    "zh-CN": "有进行中的对话回合",
+    en: "active conversation turn",
+  },
+  "sky.hotUpdate.blockOpeningSession": {
+    "zh-CN": "会话正在启动",
+    en: "session starting",
+  },
+  "sky.hotUpdate.blockActiveSession": {
+    "zh-CN": "存在活跃会话",
+    en: "active session",
+  },
+  "sky.hotUpdate.blockInFlightRpc": {
+    "zh-CN": "有进行中的插件调用",
+    en: "in-flight plugin call",
+  },
+  "sky.hotUpdate.blockGatewayBusy": {
+    "zh-CN": "网关有在途请求或活跃租约",
+    en: "active gateway request or lease",
+  },
+  "sky.hotUpdate.blockActiveTerminal": {
+    "zh-CN": "有运行中的终端任务",
+    en: "active terminal task",
+  },
+  "sky.hotUpdate.blockDirtyView": {
+    "zh-CN": "页面存在未保存草稿",
+    en: "unsaved draft",
+  },
+  "sky.hotUpdate.blockModalOpen": {
+    "zh-CN": "有打开的弹窗或抽屉",
+    en: "open dialog or drawer",
+  },
+  "sky.hotUpdate.blockPageTurn": {
+    "zh-CN": "正在切换页面",
+    en: "page transition",
+  },
+  "sky.hotUpdate.blockSwitching": {
+    "zh-CN": "插件正在切换中",
+    en: "plugin switch in progress",
+  },
+  "sky.hotUpdate.recentRollbacksTitle": {
+    "zh-CN": "最近自动回退记录",
+    en: "Recent Automatic Rollbacks",
+  },
   "sky.settings.tabHarnessFallback": { "zh-CN": "本机引擎兜底", en: "Local Engines Fallback" },
   "sky.settings.harnessFallbackTitle": { "zh-CN": "本机 AI 引擎", en: "Local AI Engines" },
   "sky.settings.harnessFallbackDescPathReady": {

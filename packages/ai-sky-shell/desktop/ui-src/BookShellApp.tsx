@@ -96,9 +96,16 @@ import {
   type SkyUpdateChromeSummary,
 } from "./skyChrome.js";
 import {
+  derivePluginHotUpdateChrome,
+  formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
+  normalizePluginHotUpdateState,
+  pluginHotUpdateSignature,
+  resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
+  summarizeHotUpdateItems,
+  type PluginHotUpdateState,
 } from "./update-ui-helpers.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
@@ -324,6 +331,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
   updateStateRef.current = updateState;
+  const [pluginHotUpdateState, setPluginHotUpdateState] = useState<PluginHotUpdateState | null>(null);
+  const pluginHotUpdateRef = useRef<PluginHotUpdateState | null>(pluginHotUpdateState);
+  pluginHotUpdateRef.current = pluginHotUpdateState;
+  const [dismissedHotUpdateSig, setDismissedHotUpdateSig] = useState<string | null>(null);
+  const lastAppliedHotUpdateKeyRef = useRef<string | null>(null);
+  const autoReloadPluginIdsRef = useRef<Set<string>>(new Set());
   const lastUpdateNotifKeyRef = useRef<string | null>(null);
   const lastUpdateChannelRef = useRef<string | null>(null);
   const lastUpdateVersionRef = useRef<string | null>(null);
@@ -1043,22 +1056,60 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       });
   }, [bridge]);
 
+  const handleApplyPluginHotUpdates = useCallback(() => {
+    if (!bridge) return;
+    void bridge
+      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.apply", {})
+      .then((res) => {
+        const normalized = normalizePluginHotUpdateState(res);
+        if (normalized) setPluginHotUpdateState(normalized);
+      })
+      .catch((error) => {
+        toast.push({ tone: "error", text: formatVortexError(error) });
+      });
+  }, [bridge, toast]);
+
+  const handleDismissPluginRollbackNotice = useCallback(
+    (noticeId: string) => {
+      if (!bridge) return;
+      void bridge
+        .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.dismissNotice", { noticeId })
+        .then((res) => {
+          const normalized = normalizePluginHotUpdateState(res);
+          if (normalized) setPluginHotUpdateState(normalized);
+        })
+        .catch(() => {});
+    },
+    [bridge],
+  );
+
   const handleUpdatePillAction = useCallback(() => {
     const cur = updateStateRef.current;
-    if (!cur) return;
-    if (cur.manualChannelUpgradeOnly || cur.downloadState === "error" || cur.installState === "error") {
+    if (cur) {
+      if (cur.manualChannelUpgradeOnly || cur.downloadState === "error" || cur.installState === "error") {
+        handleOpenSettingsUpdates();
+        return;
+      }
+      if (cur.downloadState === "downloading" || cur.installState === "installing") {
+        return;
+      }
+      if (cur.downloadState === "verified") {
+        handleInstallAndRestartUpdate();
+        return;
+      }
+      handleStartUpdateDownload();
+      return;
+    }
+    const hotChrome = derivePluginHotUpdateChrome(pluginHotUpdateRef.current);
+    if (!hotChrome) return;
+    if (hotChrome.phase === "ready") {
+      handleApplyPluginHotUpdates();
+      return;
+    }
+    if (hotChrome.phase === "queued") {
       handleOpenSettingsUpdates();
-      return;
     }
-    if (cur.downloadState === "downloading" || cur.installState === "installing") {
-      return;
-    }
-    if (cur.downloadState === "verified") {
-      handleInstallAndRestartUpdate();
-      return;
-    }
-    handleStartUpdateDownload();
-  }, [handleInstallAndRestartUpdate, handleOpenSettingsUpdates, handleStartUpdateDownload]);
+  }, [handleApplyPluginHotUpdates, handleInstallAndRestartUpdate, handleOpenSettingsUpdates, handleStartUpdateDownload]);
 
   const handleDismissUpdateBanner = useCallback(() => {
     const cur = updateStateRef.current;
@@ -1069,22 +1120,37 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     writeDismissedUpdateVersion(version);
   }, []);
 
+  const pluginHotUpdateChrome = useMemo(
+    () => derivePluginHotUpdateChrome(pluginHotUpdateState),
+    [pluginHotUpdateState],
+  );
+
   const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
-    if (!updateState) return null;
-    const version = updateState.version ?? updateState.minSupportedVersion ?? "";
-    if (!version) return null;
-    return {
-      status: updateState.status,
-      version,
-      downloadState: updateState.downloadState,
-      downloadedBytes: updateState.downloadedBytes,
-      totalBytes: updateState.totalBytes,
-      installState: updateState.installState,
-      canAutoInstall: updateState.canAutoInstall,
-      installFormat: updateState.installFormat,
-      manualChannelUpgradeOnly: updateState.manualChannelUpgradeOnly,
-    };
-  }, [updateState]);
+    if (updateState) {
+      const version = updateState.version ?? updateState.minSupportedVersion ?? "";
+      if (version) {
+        return {
+          kind: "desktop",
+          status: updateState.status,
+          version,
+          downloadState: updateState.downloadState,
+          downloadedBytes: updateState.downloadedBytes,
+          totalBytes: updateState.totalBytes,
+          installState: updateState.installState,
+          canAutoInstall: updateState.canAutoInstall,
+          installFormat: updateState.installFormat,
+          manualChannelUpgradeOnly: updateState.manualChannelUpgradeOnly,
+        };
+      }
+    }
+    if (pluginHotUpdateChrome) {
+      return {
+        kind: "plugin-hot-update",
+        ...pluginHotUpdateChrome,
+      };
+    }
+    return null;
+  }, [updateState, pluginHotUpdateChrome]);
 
   const updateBannerVisible = Boolean(
     updateState &&
@@ -1092,6 +1158,33 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         (updateState.status === "update-available" &&
           (!updateState.version || dismissedUpdateVersion !== updateState.version))),
   );
+
+  const activeRollbackNotice = pluginHotUpdateState?.recentRollbacks?.[0] ?? null;
+  const queuedHotUpdateItems = useMemo(
+    () => (pluginHotUpdateState?.items ?? []).filter((item) => item.phase === "queued-apply"),
+    [pluginHotUpdateState],
+  );
+  const readyHotUpdateItems = useMemo(
+    () => (pluginHotUpdateState?.items ?? []).filter((item) => item.phase === "ready"),
+    [pluginHotUpdateState],
+  );
+  const readyHotUpdateSig = useMemo(
+    () => (readyHotUpdateItems.length > 0 ? pluginHotUpdateSignature(readyHotUpdateItems) : ""),
+    [readyHotUpdateItems],
+  );
+  const pluginHotUpdateBannerMode: "rollback" | "queued" | "ready" | null =
+    updateState?.status === "update-required"
+      ? null
+      : activeRollbackNotice
+        ? "rollback"
+        : updateBannerVisible
+          ? null
+          : queuedHotUpdateItems.length > 0
+            ? "queued"
+            : readyHotUpdateItems.length > 0 && dismissedHotUpdateSig !== readyHotUpdateSig
+              ? "ready"
+              : null;
+  const anyBannerVisible = updateBannerVisible || pluginHotUpdateBannerMode !== null;
 
   const quotaOverlayOpenRef = useRef(false);
 
@@ -1113,7 +1206,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     bridge,
     activePageRef,
     pendingFocusRef,
-    `${windowFrame}:${slots ? 1 : 0}:${updateBannerVisible ? 1 : 0}`,
+    `${windowFrame}:${slots ? 1 : 0}:${anyBannerVisible ? 1 : 0}`,
     toolsRef,
     snapshotContextRef,
   );
@@ -1399,6 +1492,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               if (toolsRes.status === "fulfilled") {
                 await pruneStale(nextTools);
                 if (!mountedRef.current || toolsSeq !== channelSeqRef.current.tools) return;
+                if (autoReloadPluginIdsRef.current.size > 0) {
+                  const activeSlot = slotForPageId(activePageRef.current);
+                  const activeTool = activeSlot ? toolForSlot(nextTools, activeSlot) : undefined;
+                  if (activeTool && autoReloadPluginIdsRef.current.has(activeTool.id)) {
+                    autoReloadPluginIdsRef.current.delete(activeTool.id);
+                    await reloadStaleView(activePageRef.current, nextTools);
+                    if (!mountedRef.current || toolsSeq !== channelSeqRef.current.tools) return;
+                  }
+                  autoReloadPluginIdsRef.current.clear();
+                }
               }
 
               if (needLanding && !initializedLandingRef.current) {
@@ -2050,10 +2153,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       dirtyFlagsRef.current.resources = true;
     }
   });
-  useUiEvent("throne.plugin.updated", () => {
+  useUiEvent("throne.plugin.updated", (payload) => {
+    const info = payload as { pluginId?: unknown; hotUpdate?: unknown; rolledBack?: unknown } | undefined;
+    const isHotOrRollback = Boolean(info && (info.hotUpdate === true || info.rolledBack === true));
+    if (isHotOrRollback && typeof info?.pluginId === "string" && info.pluginId) {
+      autoReloadPluginIdsRef.current.add(info.pluginId);
+    }
     const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "market";
     if (!onInventoryPage) dirtyFlagsRef.current.inventory = true;
-    scheduleRefresh({ tools: true, inventory: onInventoryPage });
+    scheduleRefresh({ tools: true, inventory: onInventoryPage }, isHotOrRollback);
   });
   useUiEvent("throne.registry.changed", () => {
     const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "market";
@@ -2072,6 +2180,31 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (!payload || typeof payload !== "object") return;
     syncUpdateNotification(payload as ShellUpdateEventPayload);
   });
+  const syncPluginHotUpdateState = useCallback(
+    (next: PluginHotUpdateState) => {
+      setPluginHotUpdateState(next);
+      const applied = next.lastApplied;
+      if (applied?.pluginId && applied?.version && applied?.at) {
+        const key = `${applied.pluginId}@${applied.version}@${applied.at}`;
+        if (lastAppliedHotUpdateKeyRef.current !== null && lastAppliedHotUpdateKeyRef.current !== key) {
+          toast.push({
+            id: `hot-update-applied-${applied.pluginId}`,
+            tone: "ok",
+            text: tr("sky.hotUpdate.appliedToast", "「{pluginTitle}」已热更新至 v{version}。", {
+              pluginTitle: resolveHotUpdatePluginTitle(applied.pluginId, applied.pluginTitle),
+              version: applied.version.replace(/^v/i, ""),
+            }),
+          });
+        }
+        lastAppliedHotUpdateKeyRef.current = key;
+      }
+    },
+    [toast],
+  );
+  useUiEvent("shell.pluginHotUpdate.changed", (payload) => {
+    const normalized = normalizePluginHotUpdateState(payload);
+    if (normalized) syncPluginHotUpdateState(normalized);
+  });
   useEffect(() => {
     if (!bridge) return;
     let alive = true;
@@ -2079,6 +2212,18 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       .invoke<ShellUpdateEventPayload>("shell.update.status", {})
       .then((res) => {
         if (alive && res) syncUpdateNotification(res);
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {})
+      .then((res) => {
+        const normalized = normalizePluginHotUpdateState(res);
+        if (alive && normalized) {
+          if (normalized.lastApplied?.pluginId && normalized.lastApplied?.version && normalized.lastApplied?.at) {
+            lastAppliedHotUpdateKeyRef.current = `${normalized.lastApplied.pluginId}@${normalized.lastApplied.version}@${normalized.lastApplied.at}`;
+          }
+          setPluginHotUpdateState(normalized);
+        }
       })
       .catch(() => {});
     return () => {
@@ -2541,6 +2686,109 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         )}
 
       {(slots?.updateBannerSlot ?? slots?.workArea) &&
+        pluginHotUpdateBannerMode === "rollback" &&
+        activeRollbackNotice &&
+        createPortal(
+          <div
+            className="sky-update-banner is-available"
+            role="status"
+            data-hot-update-banner="rollback"
+            data-plugin-id={activeRollbackNotice.pluginId}
+          >
+            <span className="sky-update-banner-copy">{formatHotUpdateRollbackCopy(activeRollbackNotice)}</span>
+            <div className="sky-update-banner-actions">
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="hot-update-open-settings"
+                onClick={handleOpenSettingsUpdates}
+              >
+                {tr("sky.hotUpdate.bannerDetailsBtn", "查看详情")}
+              </Button>
+              <Button
+                size="small"
+                variant="primary"
+                data-action="hot-update-dismiss-rollback"
+                onClick={() => handleDismissPluginRollbackNotice(activeRollbackNotice.id)}
+              >
+                {tr("sky.hotUpdate.bannerDismissBtn", "知道了")}
+              </Button>
+            </div>
+          </div>,
+          (slots?.updateBannerSlot ?? slots?.workArea)!,
+        )}
+
+      {(slots?.updateBannerSlot ?? slots?.workArea) &&
+        pluginHotUpdateBannerMode === "queued" &&
+        createPortal(
+          <div
+            className="sky-update-banner is-available"
+            role="status"
+            data-hot-update-banner="queued"
+          >
+            <span className="sky-update-banner-copy">
+              {tr("sky.hotUpdate.bannerQueued", "已准备应用热更新，待当前回合结束或保存草稿后自动生效。")}
+            </span>
+            <div className="sky-update-banner-actions">
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="hot-update-open-settings"
+                onClick={handleOpenSettingsUpdates}
+              >
+                {tr("sky.hotUpdate.bannerDetailsBtn", "查看详情")}
+              </Button>
+            </div>
+          </div>,
+          (slots?.updateBannerSlot ?? slots?.workArea)!,
+        )}
+
+      {(slots?.updateBannerSlot ?? slots?.workArea) &&
+        pluginHotUpdateBannerMode === "ready" &&
+        createPortal(
+          <div
+            className="sky-update-banner is-ready"
+            role="status"
+            data-hot-update-banner="ready"
+          >
+            <span className="sky-update-banner-copy">
+              {tr("sky.hotUpdate.bannerReady", "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。", {
+                summary: summarizeHotUpdateItems(readyHotUpdateItems),
+              })}
+            </span>
+            <div className="sky-update-banner-actions">
+              <Button
+                size="small"
+                variant="primary"
+                data-action="hot-update-apply-now"
+                onClick={handleApplyPluginHotUpdates}
+              >
+                {tr("sky.hotUpdate.bannerApplyBtn", "点击应用")}
+              </Button>
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="hot-update-open-settings"
+                onClick={handleOpenSettingsUpdates}
+              >
+                {tr("sky.hotUpdate.bannerDetailsBtn", "查看详情")}
+              </Button>
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="hot-update-dismiss-ready"
+                aria-label={tr("sky.hotUpdate.bannerLaterAria", "稍后应用插件热更新（顶栏入口仍保留）")}
+                onClick={() => setDismissedHotUpdateSig(readyHotUpdateSig)}
+              >
+                {tr("sky.update.bannerLater", "稍后")}
+              </Button>
+            </div>
+          </div>,
+          (slots?.updateBannerSlot ?? slots?.workArea)!,
+        )}
+
+      {(slots?.updateBannerSlot ?? slots?.workArea) &&
+        pluginHotUpdateBannerMode !== "rollback" &&
         updateBannerVisible &&
         updateState &&
         (() => {

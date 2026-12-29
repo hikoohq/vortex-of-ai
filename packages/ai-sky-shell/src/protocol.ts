@@ -34,7 +34,9 @@ export interface StaticProtocolOptions {
 export interface StaticProtocolRegistry {
   readonly scheme: string;
   mount(host: string, rootDir: string): string;
+  remount(host: string, rootDir: string, etag?: string): string;
   mountVersion(host: string, version: string, rootDir: string): string;
+  pruneVersions(host: string, keepVersions: Iterable<string>): number;
   useSession(protocol: Protocol): void;
   unmount(host: string): void;
   urlFor(host: string, entryPath?: string): string;
@@ -70,13 +72,14 @@ export function registerStaticProtocol(
 
 function createRegistry(scheme: string, options: StaticProtocolOptions): StaticProtocolRegistry {
   const roots = new Map<string, string>();
+  const etags = new Map<string, string>();
   const defaultFile = options.defaultFile ?? "index.html";
   const csp = options.csp ?? DEFAULT_CSP;
 
-  function mount(key: string, dir: string): string {
+  function mount(key: string, dir: string, allowReplace = false): string {
     const root = realpathSync(dir);
     const previous = roots.get(key);
-    if (previous && previous !== root) throw conflict("Static mount already has a different root: " + key);
+    if (!allowReplace && previous && previous !== root) throw conflict("Static mount already has a different root: " + key);
     roots.set(key, root);
     return scheme + "://" + key + "/";
   }
@@ -109,13 +112,22 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
         return new Response("Forbidden", { status: 403 });
       if (info.isDirectory()) file = await realpath(join(file, defaultFile));
       if (!isPathWithin(root, file)) return new Response("Forbidden", { status: 403 });
-      return new Response(request.method === "HEAD" ? null : new Uint8Array(await readFile(file)), {
-        headers: {
-          "content-type": MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream",
-          "content-security-policy": csp, "x-content-type-options": "nosniff",
-          ...(avatar ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
-        },
-      });
+      const ext = extname(file).toLowerCase();
+      const etagValue = avatar ? undefined : (versionRoot ? etags.get(versionKey) : etags.get(host));
+      const noCache = !avatar && (ext === ".html" || !versionRoot);
+      const etag = noCache && etagValue ? `"${etagValue}"` : undefined;
+      const headers: Record<string, string> = {
+        "content-type": MIME_TYPES[ext] ?? "application/octet-stream",
+        "content-security-policy": csp,
+        "x-content-type-options": "nosniff",
+        ...(avatar ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
+        ...(noCache ? { "cache-control": "no-cache" } : {}),
+        ...(etag ? { etag } : {}),
+      };
+      if (etag && request.headers.get("if-none-match")?.trim() === etag) {
+        return new Response(null, { status: 304, headers });
+      }
+      return new Response(request.method === "HEAD" ? null : new Uint8Array(await readFile(file)), { headers });
     } catch { return new Response("Not Found", { status: 404 }); }
   }
 
@@ -126,11 +138,42 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
       if (!isValidPluginId(key)) throw invalidArgument("Invalid static host.");
       return mount(key, dir);
     },
+    remount(host, dir, etag) {
+      const key = host.trim().toLowerCase();
+      if (!isValidPluginId(key)) throw invalidArgument("Invalid static host.");
+      const result = mount(key, dir, true);
+      if (etag) etags.set(key, etag);
+      else etags.delete(key);
+      return result;
+    },
     mountVersion(host, version, dir) {
-      if (!isValidPluginId(host) || host === "app" || !/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) {
+      const normalizedHost = host.trim().toLowerCase();
+      if (!isValidPluginId(normalizedHost) || normalizedHost === "app" || !/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) {
         throw invalidArgument("Invalid plugin UI host or version.");
       }
-      return mount(host + "/" + version, dir);
+      const versionKey = normalizedHost + "/" + version;
+      const url = mount(versionKey, dir);
+      etags.set(versionKey, version);
+      mount(normalizedHost, dir, true);
+      etags.set(normalizedHost, version);
+      return url;
+    },
+    pruneVersions(host, keepVersions) {
+      const normalizedHost = host.trim().toLowerCase();
+      const prefix = normalizedHost + "/";
+      const keep = new Set<string>();
+      for (const version of keepVersions) keep.add(prefix + version);
+      const activeTag = etags.get(normalizedHost);
+      if (activeTag) keep.add(prefix + activeTag);
+      let removed = 0;
+      for (const key of [...roots.keys()]) {
+        if (key.startsWith(prefix) && !keep.has(key)) {
+          roots.delete(key);
+          etags.delete(key);
+          removed += 1;
+        }
+      }
+      return removed;
     },
     useSession(protocol) {
       let map = sessions.get(protocol);
@@ -142,7 +185,13 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
       map.set(scheme, registry);
     },
     unmount(host) {
-      for (const key of roots.keys()) if (key === host || key.startsWith(host + "/")) roots.delete(key);
+      const normalizedHost = host.trim().toLowerCase();
+      for (const key of [...roots.keys()]) {
+        if (key === normalizedHost || key.startsWith(normalizedHost + "/")) {
+          roots.delete(key);
+          etags.delete(key);
+        }
+      }
     },
     urlFor(host, path = "") {
       return scheme + "://" + host.trim().toLowerCase() + "/" + path.replace(/^\/+/, "");
