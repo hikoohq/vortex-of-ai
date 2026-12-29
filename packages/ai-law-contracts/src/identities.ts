@@ -240,7 +240,8 @@ export type InlineToolSaveInput =
     id: string;
     name?: string;
     description?: string;
-    content: string;
+    content?: string;
+    expectedContentRevision?: string;
     userTags?: string[];
   }
   | {
