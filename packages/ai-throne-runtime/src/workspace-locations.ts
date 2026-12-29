@@ -193,6 +193,16 @@ export class WorkspaceLocations {
   }
 
   async revealLocal(params: Record<string, unknown>) {
+    // The secretary file browser also reveals its workspace root and subdirectories.
+    const input = resolveLocalFilePath(params.path);
+    const home = await realpath(this.home);
+    const [scope, items, id, folder, ...parts] = relative(home, input).split(sep);
+    if (scope === "secretary" && items === "items" && isValidHikooId(id) && folder === "workspace" &&
+        Object.keys(params).length === 1 && (await lstat(input).catch(localFileError)).isDirectory()) {
+      const root = join(home, scope, items, id, folder);
+      const { path, relativePath, identity } = await inspectWorkspacePath(root, parts.join("/"), true);
+      return this.desktopFileAction("shell.revealInFileManager", { path, root, relativePath, identity }, "revealed");
+    }
     const { path, info } = await this.localFile(params, 0);
     return this.desktopFileAction("shell.revealLocalFile", { path, dev: String(info.dev), ino: String(info.ino) }, "revealed");
   }
