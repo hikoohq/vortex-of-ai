@@ -9,6 +9,8 @@ import {
   DESKTOP_STALL_DEFAULT_MS,
   DETAIL_CODES,
   failedPrecondition,
+  invalidArgument,
+  isSupplyEntryId,
   formatDesktopStallNotice,
   isVortexError,
   normalizeModelFamilyBucket,
@@ -34,6 +36,8 @@ import {
   type HarnessTuiConnection,
   type HarnessUsageReadResult,
   type SessionUsageAttribution,
+  type SessionsRebindSupplyResult,
+  type SupplyActiveBinding,
   type TerminalSessionMeta,
 } from "@hikoo-core/ai-law-contracts";
 import { AdapterRegistry } from "./registry.js";
@@ -47,6 +51,7 @@ export interface SessionSummary {
   targetId: string;
   nativeSessionId: string | null;
   status: HarnessSessionStatus;
+  activeBinding?: SupplyActiveBinding;
 }
 export interface ChaseRuntimeOptions {
   adapters?: HarnessAdapter[];
@@ -85,14 +90,24 @@ export interface SessionPlan {
   bindNative?(id: string): Promise<void>;
   tuiLauncher?(endpoint: string): Promise<string | undefined>;
   rollbackOpen?(): Promise<void>;
+  stageOpen?(): Promise<void>;
+  commitOpen?(check?: () => void): Promise<void>;
   release?(): Promise<void>;
   onInvalidated?(listener: (reason: string) => void): () => void;
+  supply?: SessionSupplyBinding;
   prepareNextTurn?(current: {
     session: HarnessSession;
     recordId?: string;
     command: boolean;
     quotaScopeIsCurrent(): boolean;
+    supplyFailure?: "source" | "full-context";
   }): Promise<SessionPlan | undefined>;
+}
+
+type SupplyActivity = { lastTurnAtMs?: number; pendingPinnedSupplyId?: string | null; pinnedSupplyId?: string; activeProviderId?: string };
+export interface SessionSupplyBinding extends SupplyActiveBinding, SupplyActivity {
+  bindingEpoch: number;
+  persist(changes: SupplyActivity): Promise<void>;
 }
 type SessionMeta = Omit<SessionPlan, "targetId" | "options" | "warnings">;
 
@@ -157,6 +172,7 @@ interface SendingTurn {
   messageId: string;
   startedAtMs: number;
   usageRecording?: Promise<boolean>;
+  supplyRecording?: Promise<void>;
   usageSettled?: boolean;
   bufferedUsage?: BufferedTurnUsage;
   dispatched?: true;
@@ -190,7 +206,19 @@ interface SessionEntry {
   off: () => void;
   offInvalidated?: () => void;
   sending?: SendingTurn;
+  supply?: SessionSupplyBinding;
+  supplyFailure?: "source" | "full-context";
+  rebinding?: Promise<void>;
   lastMetrics?: HarnessSessionMetrics;
+}
+
+function turnSupplyFailure(error: unknown): SessionEntry["supplyFailure"] {
+  const details = isVortexError(error) ? error.details : undefined;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (details?.code === DETAIL_CODES.GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT ||
+      message.includes(DETAIL_CODES.GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT)) return "full-context";
+  if ([401, 402, 429].includes(Number(details?.status ?? details?.statusCode)) || details?.code === DETAIL_CODES.LOGIN_REQUIRED ||
+      /\bHTTP\s+(?:401|402|429)\b/i.test(message)) return "source";
 }
 
 export function withConfiguredContextWindow(
@@ -343,6 +371,35 @@ export class ChaseRuntime {
     const entry = this.sessions.get(id);
     return entry && (owner === undefined || entry.owner === owner) ? entry.recordId : undefined;
   }
+
+  sessionSupply(id: string, owner: string): SupplyActiveBinding | undefined {
+    const entry = this.sessions.get(id);
+    if (entry?.owner !== owner || !entry.supply) return;
+    const { entryId, lastTurnAtMs, sessionRecordId, bindingEpoch, activeProviderId } = entry.supply;
+    return { entryId, bindingEpoch, ...(lastTurnAtMs !== undefined && { lastTurnAtMs }), ...(sessionRecordId && { sessionRecordId }),
+      ...(activeProviderId && { activeProviderId }) };
+  }
+
+  async rebindSupply(params: Record<string, unknown>, owner: string): Promise<SessionsRebindSupplyResult> {
+    const { sessionId, pinnedSupplyId } = params;
+    if (Object.keys(params).length !== 2 || typeof sessionId !== "string" ||
+      !(pinnedSupplyId === null || isSupplyEntryId(pinnedSupplyId)))
+      throw invalidArgument("Expected a session ID and a supply entry ID or null.");
+    const session = this.requireSession(sessionId, owner);
+    const entry = this.sessions.get(sessionId)!;
+    const { supply } = entry;
+    if (!supply || !entry.prepareNextTurn) throw failedPrecondition("This session does not use a supply pool.");
+    if (entry.sending || entry.rebinding || entry.closing) throw busy("The session must be idle to rebind supply.");
+    const pending = entry.rebinding = Promise.resolve().then(async () => {
+      if ((await session.status()).state !== "idle" || entry.closing || this.sessions.get(sessionId) !== entry)
+        throw busy("The session must be idle to rebind supply.");
+      await supply.persist({ pendingPinnedSupplyId: pinnedSupplyId });
+      supply.pendingPinnedSupplyId = pinnedSupplyId;
+    });
+    try { await pending; }
+    finally { entry.rebinding = undefined; }
+    return { pendingPinnedSupplyId: pinnedSupplyId };
+  }
   turnStartedAt(id: string, messageId: string): number | undefined {
     const turn = this.sessions.get(id)?.sending;
     return turn?.dispatched && turn.messageId === messageId ? turn.startedAtMs : undefined;
@@ -483,7 +540,7 @@ export class ChaseRuntime {
     target: string,
     options: HarnessSessionOptions,
     owner: string,
-    { release, bindNative, rollbackOpen, onInvalidated, retryOnLaunchError, recordId, serializeOpen, quotaScope, initialPrompt,
+    { release, bindNative, rollbackOpen, stageOpen, commitOpen, supply, onInvalidated, retryOnLaunchError, recordId, serializeOpen, quotaScope, initialPrompt,
       usageAttribution, configuredContextWindowTokens, prepareNextTurn, continuation, tuiLauncher }: SessionMeta,
     replacement?: { id: string; previous: SessionEntry },
   ) {
@@ -545,6 +602,7 @@ export class ChaseRuntime {
       const id = replacement?.id ?? s.id;
       let nativeSessionId = s.nativeSessionId;
       let initialMetrics: HarnessSessionMetrics | undefined;
+      let initialTurnAtMs: number | undefined;
       if (initialPrompt) {
         const controller = new AbortController(), startedAtMs = Date.now(), handoffMessageId = randomUUID();
         let handoffBuffered: BufferedTurnUsage | undefined, handoffRejected = false;
@@ -583,7 +641,8 @@ export class ChaseRuntime {
           totalTimer = setTimeout(timeout, HANDOFF_TOTAL_TIMEOUT_MS).unref();
           const outcome = await Promise.race([
             aborted,
-            Promise.resolve().then(() => {
+            Promise.resolve().then(async () => {
+              await stageOpen?.();
               if (this.closing) throw unavailable("Harness runtime is shutting down.");
               if (invalidatedReason !== null) throw unavailable(invalidatedReason);
               controller.signal.throwIfAborted();
@@ -595,6 +654,7 @@ export class ChaseRuntime {
           handoffBuffered = mergeBufferedUsage(handoffBuffered, outcome, s.id);
           if (!outcome.complete || outcome.error) throw failedPrecondition(outcome.error || "The new session did not accept the handoff.");
           if (!nativeSessionId) throw failedPrecondition("The new session has no native record.");
+          initialTurnAtMs = Date.now();
           if (hasMeasurableUsage(handoffBuffered?.turnUsage)) {
             await this.recordUsage(usageAttribution, startedAtMs, {
               ...outcome, messageId: outcome.messageId || handoffMessageId,
@@ -661,7 +721,7 @@ export class ChaseRuntime {
           offInvalidated?.();
           void Promise.resolve().then(() => Promise.resolve()).then(async () => {
             if (activeTurn?.dispatched) this.settleTurnUsage(entry, activeTurn);
-            await Promise.allSettled([entry.binding?.done, activeTurn?.usageRecording]);
+            await Promise.allSettled([entry.binding?.done, activeTurn?.usageRecording, activeTurn?.supplyRecording, entry.rebinding]);
             await releaseOnce();
           }).catch(() => {});
           return;
@@ -698,6 +758,7 @@ export class ChaseRuntime {
           if (sending && eventMessageId === sending.messageId) {
             sending.settled = true;
             if (result.accepted) sending.bufferedUsage = mergeBufferedUsage(sending.bufferedUsage, result, s.id);
+            if (!incomplete && result.accepted) this.recordSupplyActivity(entry, sending);
           }
           if (incomplete) {
             event = turnFailedEvent(result.messageId, result.error || "Turn did not complete.", {
@@ -763,15 +824,28 @@ export class ChaseRuntime {
           throw error;
         }
       }
-      const existing = this.sessions.get(id);
-      if (this.closing || earlyClosed || invalidatedReason !== null || existing !== replacement?.previous || existing?.closing ||
-          replacement?.previous.sending?.cancelled || (id !== s.id && this.sessions.has(s.id))) {
+      const checkRegistration = () => {
+        const existing = this.sessions.get(id);
+        if (this.closing || earlyClosed || invalidatedReason !== null || existing !== replacement?.previous || existing?.closing ||
+            replacement?.previous.sending?.cancelled || (id !== s.id && this.sessions.has(s.id))) {
+          throw invalidatedReason !== null ? unavailable(invalidatedReason) : failedPrecondition("Cannot register this session.");
+        }
+      };
+      try {
+        checkRegistration();
+        if (supply && initialTurnAtMs !== undefined) {
+          supply.lastTurnAtMs = initialTurnAtMs;
+          await supply.persist({ lastTurnAtMs: initialTurnAtMs });
+        }
+        if (commitOpen) {
+          await commitOpen(checkRegistration);
+          checkRegistration();
+        }
+      } catch (error) {
         off();
         offInvalidated?.();
         await s.close().catch(() => {});
-        throw invalidatedReason !== null
-          ? unavailable(invalidatedReason)
-          : failedPrecondition("Cannot register this session.");
+        throw error;
       }
       registeredSessionId = id;
       const { entryPath, cwd, environment, title, assessmentWorkspace, omitTools, contextWindowTokens, permissionMode } = launchOptions;
@@ -782,7 +856,7 @@ export class ChaseRuntime {
           ...(!omitTools && !assessmentWorkspace && permissionMode !== undefined && { permissionMode }),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }) },
         release: releaseOnce, bindNative, rollbackOpen, boundNativeId, off, offInvalidated,
-        prepareNextTurn, continuation, tuiLauncher, sending: replacement?.previous.sending,
+        prepareNextTurn, continuation, tuiLauncher, sending: replacement?.previous.sending, supply,
         lastMetrics: commitTurnMetrics(undefined, initialMetrics, configuredContextWindowTokens) });
       offNative = s.onNativeSession?.((nativeId) => {
         if (this.sessions.get(id)?.session === s) void this.syncNativeId(id, nativeId).catch(() => {});
@@ -884,11 +958,12 @@ export class ChaseRuntime {
             targetId: s.targetId,
             nativeSessionId: s.nativeSessionId ?? status.nativeSessionId ?? entry.boundNativeId ?? null,
             status: metrics ? { ...status, metrics } : status,
+            ...(entry.supply && { activeBinding: this.sessionSupply(id, owner) }),
           };
         }),
     );
   }
-  async status(id: string, owner = "host:host"): Promise<HarnessSessionStatus> {
+  async status(id: string, owner = "host:host"): Promise<HarnessSessionStatus & { activeBinding?: SupplyActiveBinding }> {
     const s = this.requireSession(id, owner);
     const entry = this.sessions.get(id);
     const result = await s.status();
@@ -896,7 +971,8 @@ export class ChaseRuntime {
       await this.syncNativeId(id, result.nativeSessionId);
     }
     const metrics = mergeMetrics(entry?.lastMetrics, result.metrics, entry?.configuredContextWindowTokens);
-    return metrics ? { ...result, metrics } : result;
+    const activeBinding = this.sessionSupply(id, owner);
+    return { ...result, ...(metrics && { metrics }), ...(activeBinding && { activeBinding }) };
   }
   async send(id: string, text: string, options?: HarnessSendOptions, owner = "host:host") {
     if (options?.nativeCommand === true && this.getSession(id, owner) && this.sessions.get(id)?.continuation)
@@ -923,7 +999,7 @@ export class ChaseRuntime {
     let s = this.requireSession(id, owner);
     let entry = this.sessions.get(id)!;
     entry.rollbackOpen = undefined;
-    if (entry.sending) throw conflict("This session already has an active turn.");
+    if (entry.sending || entry.rebinding) throw conflict("This session already has an active turn or supply rebind.");
     const messageId = options?.messageId ?? randomUUID();
     const turn: SendingTurn = { messageId, startedAtMs: Date.now(), started: false, finished: false, prevMetrics: entry.lastMetrics };
     const interrupted = (): HarnessTurnResult => ({
@@ -935,6 +1011,7 @@ export class ChaseRuntime {
         const quotaScope = entry.quotaScope;
         const plan = await entry.prepareNextTurn({
           session: s, recordId: entry.recordId, command, quotaScopeIsCurrent: () => quotaScope !== undefined && entry.quotaScope === quotaScope,
+          supplyFailure: entry.supplyFailure,
         });
         if (turn.cancelled) {
           await plan?.release?.().catch(() => {});
@@ -947,6 +1024,11 @@ export class ChaseRuntime {
           previous.off();
           previous.offInvalidated?.();
           await previous.binding?.done.catch(() => {});
+          if (previous.supply?.pendingPinnedSupplyId !== undefined) {
+            await previous.supply.persist({ pendingPinnedSupplyId: undefined }).catch(error => {
+              console.error("Could not clear the previous session's pending supply:", error);
+            });
+          }
           await previous.session.close().catch(() => {});
           await previous.release?.().catch(() => {});
           const current = this.sessions.get(id);
@@ -954,8 +1036,8 @@ export class ChaseRuntime {
           entry = current;
           if (entry.quotaScope !== plan.quotaScope) throw failedPrecondition("The replacement account changed during startup.");
           turn.prevMetrics = entry.lastMetrics;
-          this.emit(id, { type: "notice", level: "info", code: "ACCOUNT_POOL_SWITCHED",
-            text: "已切换到顺序池中的另一账号。" }, owner);
+          this.emit(id, entry.supply ? { type: "notice", level: "info", code: "SUPPLY_POOL_SWITCHED", text: "已切换会话供给源。" }
+            : { type: "notice", level: "info", code: "ACCOUNT_POOL_SWITCHED", text: "已切换到顺序池中的另一账号。" }, owner);
         }
         if (this.sessions.get(id) !== entry || entry.closing) throw notFound("Harness session closed before dispatch.");
         if (options?.nativeCommand === true && entry.continuation) throw nativeCommandNeedsContinuation();
@@ -998,6 +1080,8 @@ export class ChaseRuntime {
         return result;
       }
       const incomplete = Boolean(result.error) || !result.complete;
+      if (!incomplete && result.accepted) this.recordSupplyActivity(entry, turn);
+      else if (entry.supply) entry.supplyFailure = turnSupplyFailure(result.error) ?? entry.supplyFailure;
       if (!turn.settled) {
         entry.lastMetrics = incomplete
           ? rollbackTurnSpeed(entry.lastMetrics, turn.prevMetrics)
@@ -1019,6 +1103,7 @@ export class ChaseRuntime {
       return result;
     } catch (error) {
       if (turn.cancelled && !turn.dispatched) return interrupted();
+      if (turn.dispatched && entry.supply) entry.supplyFailure = turnSupplyFailure(error) ?? entry.supplyFailure;
       const refused = !turn.dispatched || (!turn.started && isVortexError(error) && (error.code === "BUSY" || error.code === "CONFLICT" ||
         error.details?.code === DETAIL_CODES.ACCOUNT_POOL_EXHAUSTED ||
         (command && (error.code === "INVALID_ARGUMENT" || error.code === "NOT_SUPPORTED" || error.code === "NOT_FOUND"))));
@@ -1040,9 +1125,21 @@ export class ChaseRuntime {
       throw error;
     } finally {
       if (turn.usageRecording) await turn.usageRecording;
+      if (turn.supplyRecording) await turn.supplyRecording;
       if (entry.binding && entry.bindNative) await entry.binding.done.catch(() => undefined);
       if (entry.sending === turn) entry.sending = undefined;
     }
+  }
+
+  private recordSupplyActivity(entry: SessionEntry, turn: SendingTurn) {
+    const { supply } = entry;
+    if (!supply || !turn.dispatched || turn.supplyRecording) return;
+    const lastTurnAtMs = Date.now();
+    supply.lastTurnAtMs = lastTurnAtMs;
+    entry.supplyFailure = undefined;
+    turn.supplyRecording = supply.persist({ lastTurnAtMs }).catch(error => {
+      console.error("Could not persist session supply activity:", error);
+    });
   }
   private settleTurnUsage(entry: SessionEntry, turn: SendingTurn, outcome?: HarnessTurnResult) {
     if (turn.usageSettled) return;
@@ -1137,6 +1234,7 @@ export class ChaseRuntime {
           await current.binding?.done.catch(() => {});
         }
         await turn?.usageRecording?.catch(() => false);
+        await Promise.allSettled([turn?.supplyRecording, current.rebinding]);
         const removed = this.sessions.get(id) === current;
         if (removed) this.sessions.delete(id);
         const rollback = rollbackHandoff ? current.rollbackOpen : undefined;

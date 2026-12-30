@@ -42,7 +42,7 @@ const tuiInput = z.strictObject({
   permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(), sandbox: z.unknown().optional(),
 });
 const isolationField = { workspaceIsolation: z.boolean().optional() };
-const launchFields = { cwd: id, nativeSessionId: id.optional(), ...isolationField };
+const launchFields = { cwd: id, nativeSessionId: id.optional(), pinnedSupplyId: id.optional(), ...isolationField };
 const workbenchTarget = z.strictObject({ identity: hikooIdSchema, ...launchFields });
 const workbenchHarness = z.strictObject({ harness: hikooIdSchema, ...launchFields });
 const recordTarget = z.strictObject({ recordId: id, ...isolationField });
@@ -321,7 +321,7 @@ export class TerminalService {
   }
 
   private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string } &
-    Pick<WorkbenchOpenTuiInput, "cliGroupId" | "cliPaneId" | "workspaceIsolation">, caller: RpcCallContext, workbench = false) {
+    { pinnedSupplyId?: string } & Pick<WorkbenchOpenTuiInput, "cliGroupId" | "cliPaneId" | "workspaceIsolation">, caller: RpcCallContext, workbench = false) {
     this.services.pty.assertSupported();
     const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode,
       sandbox, workspaceIsolation, cliGroupId, cliPaneId, ...target } = input;
@@ -377,6 +377,9 @@ export class TerminalService {
       if (!lease.done) this.leases.set(terminalId, lease);
       if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       if (!live && nativeSessionId && (!recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
+      if (!live) await plan.commitOpen?.(() => {
+        if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
+      });
       if (!lease.done && prepared.discoverNativeSession && plan.bindNative)
         stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);
@@ -388,6 +391,7 @@ export class TerminalService {
         this.leases.delete(terminalId);
       }
       await lease.cleanup().catch(() => {});
+      if (!live) await plan.rollbackOpen?.().catch(() => {});
       throw error;
     }
   }
@@ -468,11 +472,13 @@ export class TerminalService {
     const lease = terminalId ? this.leases.get(terminalId) : undefined;
     let cleanup: (() => Promise<void>) | undefined;
     let stop: (() => Promise<void>) | undefined;
+    let rollback: SessionPlan["rollbackOpen"];
     try {
       const app = resolveTerminalApp(await this.discoverApps(), terminalApp);
       const plan = retryRecordId ? await this.planner.plan(target, caller, "workbenchResume", lease?.releasePlan)
         : await this.planner.plan(target, workbenchCaller, "workbenchOpen");
       const prepared = await this.prepare(plan);
+      rollback = plan.rollbackOpen;
       const recordId = plan.recordId!, nativeSessionId = prepared.launch.meta?.nativeSessionId ?? null;
       let release: (() => void) | undefined;
       let off: (() => void) | undefined;
@@ -503,6 +509,7 @@ export class TerminalService {
       completion.then(forget, forget);
       check();
       if (nativeSessionId && recordId !== retryRecordId) await plan.bindNative?.(nativeSessionId);
+      await plan.commitOpen?.(check);
       check();
       if (terminalId) await pty.kill(terminalId);
       if (plan.options.action === "resume") this.logResume(recordId, caller);
@@ -511,6 +518,7 @@ export class TerminalService {
     } catch (error) {
       if (stop) await stop().catch(() => {});
       else await cleanup?.().catch(() => {});
+      await rollback?.().catch(() => {});
       if (retryRecordId) {
         const details = { ...(isVortexError(error) && error.details), recordId: retryRecordId };
         if (isVortexError(error)) throw new VortexError(error.code, error.message, details);

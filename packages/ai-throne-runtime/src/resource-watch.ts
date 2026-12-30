@@ -1,7 +1,8 @@
 import { unwatchFile, watch, watchFile, type FSWatcher, type Stats } from "node:fs";
 import { lstat, mkdir, readdir } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { directories, type Kind } from "@hikoo-core/ai-scroll-spec";
+import { directories } from "@hikoo-core/ai-scroll-spec";
+import { SUPPLY_POOLS_DIRECTORY } from "./catalog-cache.js";
 
 const openFiles = [
   ["user-tags.json", "user-tags"], ["network-routing.json", "network-routing"], ["historian.json", "historian"],
@@ -16,7 +17,8 @@ function missingDirectory(error: NodeJS.ErrnoException): undefined {
 export async function watchResources(
   home: string,
   changed: (data: Change) => void,
-  onInvalidate?: (data: { kind: Kind; id?: string }) => void,
+  onInvalidate?: (data: Change) => void,
+  onSupplyPoolInvalidate?: (data: Change) => void,
 ) {
   const watchers = new Map<string, FSWatcher>();
   const stopPolling: (() => void)[] = [];
@@ -32,11 +34,11 @@ export async function watchResources(
       }, 90),
     );
   };
-  const resourceChanged = (kind: Kind, id?: string) => {
-    onInvalidate?.({ kind, id });
+  const resourceChanged = (kind: string, id?: string) => {
+    (kind === SUPPLY_POOLS_DIRECTORY ? onSupplyPoolInvalidate : onInvalidate)?.({ kind, id });
     schedule(kind, id);
   };
-  function attach(kind: Kind, dir: string) {
+  function attach(kind: string, dir: string) {
     watchers.get(kind)?.close();
     watchers.delete(kind);
     try {
@@ -45,7 +47,7 @@ export async function watchResources(
         if (!first) return resourceChanged(kind);
         const id = kind === "skill" ? first : first.replace(/\.json$/, "");
         if (/^[a-z0-9][a-z0-9-]*$/.test(id)) resourceChanged(kind, id);
-        else if (!first.endsWith(".tmp")) onInvalidate?.({ kind });
+        else if (!first.endsWith(".tmp")) (kind === SUPPLY_POOLS_DIRECTORY ? onSupplyPoolInvalidate : onInvalidate)?.({ kind });
       });
       w.on("error", () => resourceChanged(kind));
       watchers.set(kind, w);
@@ -76,7 +78,7 @@ export async function watchResources(
     watchFile(path, { interval: 250, persistent: false }, onChange);
     stopPolling.push(() => unwatchFile(path, onChange));
   }
-  const kinds = Object.entries(directories) as [Kind, string][];
+  const kinds = Object.entries({ ...directories, ...(onSupplyPoolInvalidate && { [SUPPLY_POOLS_DIRECTORY]: SUPPLY_POOLS_DIRECTORY }) });
   for (const [kind, dir] of kinds) {
     await mkdir(join(home, dir), { recursive: true, mode: 0o700 });
     attach(kind, dir);

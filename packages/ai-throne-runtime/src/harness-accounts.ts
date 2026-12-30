@@ -248,11 +248,11 @@ export class HarnessAccountManager {
     return resolveHarnessAccountPool(targetId, await this.withQuota(records), Date.now(), buckets);
   }
 
-  async resumePoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, accountId: string, model?: string) {
+  async resumePoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, accountId: string, model?: string, legacyOrder = true) {
     requireAccountLogin(adapter);
     return this.withAccountLock(accountId, async () => {
       const account = await this.findRecord(accountId);
-      if (!account || account.targetId !== adapter.targetId || account.enabled === false)
+      if (!account || account.targetId !== adapter.targetId || legacyOrder && account.enabled === false)
         throw failedPrecondition("The original Harness account is unavailable.");
       const dir = account.isNative ? undefined : await existingAccountDir(this.options.privateRoot, account);
       if (!account.isNative && !dir) throw accountLoginRequired(account);

@@ -2,6 +2,7 @@ import type { MarketProvenance } from "./market.js";
 import { EXECUTION_PERMISSION_MODES, isExecutionPermissionMode,
   type ExecutionPermissionMode, type GatewayProtocol, type HarnessCapabilities, type HarnessDefaults } from "./harness.js";
 import type { HarnessModelQuotaResolution } from "./quota.js";
+import type { IdentitySupplyConfig } from "./supply-pool.js";
 
 export const IDENTITY_PERMISSION_MODES = EXECUTION_PERMISSION_MODES;
 export type IdentityPermissionMode = ExecutionPermissionMode;
@@ -96,6 +97,7 @@ export interface CoreIdentityItem extends HarnessDefaults, HarnessModelQuotaReso
   readonly permissionMode?: ExecutionPermissionMode;
   accountId?: string;
   accountPool?: boolean;
+  supply?: IdentitySupplyConfig;
   tools?: Array<{ kind: "skill" | "mcp" | "combination"; id: string }>;
   tags?: string[];
   userTags: string[];
