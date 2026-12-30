@@ -805,7 +805,10 @@ export function IdentityQuickLaunchDialog({
         candidate: cand,
       });
       const quotaText = formatCompactSupplyQuotaLabel(snap, locale);
-      const labelParts = [meta.title];
+      const displayTitle = isOther
+        ? `${meta.title} (${tr("shared.supplyPool.quickLaunchTempShort", "临时")})`
+        : meta.title;
+      const labelParts = [displayTitle];
       if (quotaText) labelParts.push(quotaText);
       const descParts: string[] = [];
       if (cand?.activeRoute?.providerName?.trim()) descParts.push(cand.activeRoute.providerName.trim());

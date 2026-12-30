@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -109,12 +110,19 @@ export function HarnessSupplyPoolPanel({
   // IDE reverse-override popover state (null = closed, "" = all identities, entryId = entry-scoped).
   const [overrideFilterEntryId, setOverrideFilterEntryId] = useState<string | null>(null);
   const overridePopoverOpen = overrideFilterEntryId !== null;
-  const { anchorRef: overrideAnchorRef, popoverRef: overridePopoverRef } =
-    useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
-      overridePopoverOpen,
-      () => setOverrideFilterEntryId(null),
-      { align: "end", matchWidth: false, minWidth: 320, maxWidth: 420 },
-    );
+  const {
+    anchorRef: overrideAnchorRef,
+    popoverRef: overridePopoverRef,
+    place: placeOverridePopover,
+  } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
+    overridePopoverOpen,
+    () => setOverrideFilterEntryId(null),
+    { align: "end", matchWidth: false, minWidth: 320, maxWidth: 420 },
+  );
+
+  useLayoutEffect(() => {
+    if (overridePopoverOpen) placeOverridePopover();
+  }, [overrideFilterEntryId, overridePopoverOpen, placeOverridePopover]);
 
   // Pointer drag state isolated strictly to drag handles.
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -566,15 +574,10 @@ export function HarnessSupplyPoolPanel({
           <div className="sp-spool-head-actions">
             {reverseSummary && reverseSummary.totalIdentities > 0 && (
               <button
-                ref={(el) => {
-                  if (overrideFilterEntryId === "" || overrideFilterEntryId === null) {
-                    overrideAnchorRef.current = el;
-                  }
-                }}
                 type="button"
                 className="sp-spool-override-btn"
                 data-supply-overrides-badge={reverseSummary.totalIdentities}
-                aria-expanded={overridePopoverOpen}
+                aria-expanded={overridePopoverOpen && overrideFilterEntryId === ""}
                 onClick={(event) => {
                   overrideAnchorRef.current = event.currentTarget;
                   setOverrideFilterEntryId((prev) => (prev === "" ? null : ""));
@@ -745,48 +748,49 @@ export function HarnessSupplyPoolPanel({
                       hoverSummaryTitle={meta.title}
                     />
                   </div>
-                  <label
-                    className="sp-harness-switch"
-                    htmlFor={switchId}
-                    title={
-                      entry.enabled
-                        ? tr("shared.supplyPool.defaultOn", "默认开")
-                        : tr("shared.supplyPool.defaultOff", "默认关")
-                    }
-                  >
-                    <input
-                      id={switchId}
-                      type="checkbox"
-                      role="switch"
-                      checked={entry.enabled}
-                      disabled={Boolean(busyKey)}
-                      aria-label={`${meta.title} · ${
+                  <span className="sp-spool-row-controls">
+                    <label
+                      className="sp-switch"
+                      htmlFor={switchId}
+                      title={
                         entry.enabled
                           ? tr("shared.supplyPool.defaultOn", "默认开")
                           : tr("shared.supplyPool.defaultOff", "默认关")
-                      }`}
-                      onChange={(event) => handleToggleEnabled(entry, event.target.checked)}
-                    />
-                    <span className="sp-harness-switch-track" aria-hidden="true" />
-                  </label>
-                  {entry.kind === "gateway" && !isNativeSupplyEntry(entry, harness.targetId) ? (
-                    <Button
-                      size="small"
-                      variant="quiet"
-                      iconOnly
-                      disabled={Boolean(busyKey)}
-                      title={tr("shared.supplyPool.removeEntry", "移出供给池")}
-                      aria-label={`${tr("shared.supplyPool.removeEntry", "移出供给池")}: ${meta.title}`}
-                      data-action={`supply-remove-${entry.id}`}
-                      onClick={() => handleRemoveGatewayEntry(entry)}
+                      }
                     >
-                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
-                        <path d="M4 4l8 8M12 4l-8 8" />
-                      </svg>
-                    </Button>
-                  ) : (
-                    <span className="sp-spool-remove-spacer" aria-hidden="true" />
-                  )}
+                      <input
+                        id={switchId}
+                        type="checkbox"
+                        role="switch"
+                        checked={entry.enabled}
+                        disabled={Boolean(busyKey)}
+                        aria-label={`${meta.title} · ${
+                          entry.enabled
+                            ? tr("shared.supplyPool.defaultOn", "默认开")
+                            : tr("shared.supplyPool.defaultOff", "默认关")
+                        }`}
+                        onChange={(event) => handleToggleEnabled(entry, event.target.checked)}
+                      />
+                    </label>
+                    {entry.kind === "gateway" && !isNativeSupplyEntry(entry, harness.targetId) ? (
+                      <Button
+                        size="small"
+                        variant="quiet"
+                        iconOnly
+                        disabled={Boolean(busyKey)}
+                        title={tr("shared.supplyPool.removeEntry", "移出供给池")}
+                        aria-label={`${tr("shared.supplyPool.removeEntry", "移出供给池")}: ${meta.title}`}
+                        data-action={`supply-remove-${entry.id}`}
+                        onClick={() => handleRemoveGatewayEntry(entry)}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                          <path d="M4 4l8 8M12 4l-8 8" />
+                        </svg>
+                      </Button>
+                    ) : (
+                      <span className="sp-spool-remove-spacer" aria-hidden="true" />
+                    )}
+                  </span>
                 </div>
               </div>
             );
@@ -829,7 +833,7 @@ export function HarnessSupplyPoolPanel({
                     value={poolThresholdDraft.soft}
                     placeholder={tr("shared.supplyPool.thresholdPlaceholder", "未启用，按需填写百分比")}
                     disabled={Boolean(busyKey)}
-                    aria-invalid={!poolThresholdCheck.valid ? true : undefined}
+                    aria-invalid={!poolThresholdCheck.valid && poolThresholdCheck.invalidField !== "hard" ? true : undefined}
                     onChange={(event) =>
                       setPoolThresholdDraft((prev) => ({ ...prev, soft: event.target.value }))
                     }
@@ -848,7 +852,7 @@ export function HarnessSupplyPoolPanel({
                     value={poolThresholdDraft.hard}
                     placeholder={tr("shared.supplyPool.thresholdPlaceholder", "未启用，按需填写百分比")}
                     disabled={Boolean(busyKey)}
-                    aria-invalid={!poolThresholdCheck.valid ? true : undefined}
+                    aria-invalid={!poolThresholdCheck.valid && poolThresholdCheck.invalidField !== "soft" ? true : undefined}
                     onChange={(event) =>
                       setPoolThresholdDraft((prev) => ({ ...prev, hard: event.target.value }))
                     }
@@ -955,7 +959,7 @@ export function HarnessSupplyPoolPanel({
                                 value={customDraft.soft}
                                 placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                                 disabled={Boolean(busyKey)}
-                                aria-invalid={check && !check.valid ? true : undefined}
+                                aria-invalid={check && !check.valid && check.invalidField !== "hard" ? true : undefined}
                                 onChange={(event) =>
                                   setEntryThresholdDrafts((prev) => ({
                                     ...prev,
@@ -976,7 +980,7 @@ export function HarnessSupplyPoolPanel({
                                 value={customDraft.hard}
                                 placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                                 disabled={Boolean(busyKey)}
-                                aria-invalid={check && !check.valid ? true : undefined}
+                                aria-invalid={check && !check.valid && check.invalidField !== "soft" ? true : undefined}
                                 onChange={(event) =>
                                   setEntryThresholdDrafts((prev) => ({
                                     ...prev,
@@ -1043,9 +1047,14 @@ export function HarnessSupplyPoolPanel({
               <Button
                 size="small"
                 variant="quiet"
+                iconOnly
+                title={tr("shared.dialog.close", "关闭弹窗")}
+                aria-label={tr("shared.dialog.close", "关闭弹窗")}
                 onClick={() => setOverrideFilterEntryId(null)}
               >
-                {tr("shared.dialog.close", "关闭弹窗")}
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" />
+                </svg>
               </Button>
             </div>
 

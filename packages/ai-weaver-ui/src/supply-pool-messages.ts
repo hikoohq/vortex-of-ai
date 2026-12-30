@@ -156,6 +156,10 @@ export const SUPPLY_POOL_MESSAGES: MessageBundle = {
   },
   "shared.supplyPool.missingModelApplyBtn": { "zh-CN": "锁定该模型", en: "Lock Model" },
   "shared.supplyPool.identityAdvTitle": { "zh-CN": "供给高级覆写（顺序、策略与双阈值）", en: "Supply Overrides (Order, Strategy & Thresholds)" },
+  "shared.supplyPool.identityAdvResetHint": {
+    "zh-CN": "当前存在身份级供给覆写，可随时一键恢复基类继承。",
+    en: "This identity has custom supply overrides that can be reset anytime.",
+  },
   "shared.supplyPool.resetAllOverridesBtn": { "zh-CN": "一键恢复全部继承", en: "Reset All to Inherit" },
   "shared.supplyPool.orderOverrideLabel": { "zh-CN": "自定义优先级顺序", en: "Custom Priority Order" },
   "shared.supplyPool.orderOverrideInherit": { "zh-CN": "当前沿用基类顺序", en: "Inheriting base pool order" },
@@ -178,6 +182,7 @@ export const SUPPLY_POOL_MESSAGES: MessageBundle = {
   "shared.supplyPool.quickLaunchShowOthers": { "zh-CN": "展开同引擎其他兼容源（{count}）", en: "Show other compatible engine sources ({count})" },
   "shared.supplyPool.quickLaunchHideOthers": { "zh-CN": "收起其他兼容源", en: "Hide other sources" },
   "shared.supplyPool.quickLaunchTempTag": { "zh-CN": "仅本次临时使用", en: "This launch only" },
+  "shared.supplyPool.quickLaunchTempShort": { "zh-CN": "临时", en: "Temp" },
   "shared.supplyPool.quickLaunchHint": {
     "zh-CN": "仅对本次启动生效，不修改基类或身份永久配置；CLI 运行中途不会自动换源。",
     en: "Applies to this launch only without changing saved config. Running CLI sessions never switch sources automatically.",

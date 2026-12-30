@@ -2042,6 +2042,7 @@ export function resolveDerivedCoreSpecs(input: {
   capabilities?: ModelEffortCapabilities | null;
   harnessDefaultModel?: string;
   harnessDefaultEffort?: string;
+  supplyProviderOverride?: { value: string; sub?: string; muted?: boolean } | null;
 }): readonly IdentityCoreSpecItem[] {
   const {
     draft,
@@ -2056,11 +2057,20 @@ export function resolveDerivedCoreSpecs(input: {
     capabilities,
     harnessDefaultModel,
     harnessDefaultEffort,
+    supplyProviderOverride,
   } = input;
 
   // 1. Provider
   let providerSpec: IdentityCoreSpecItem;
-  if (draft.supplyMode === "gateway") {
+  if (supplyProviderOverride) {
+    providerSpec = {
+      key: "provider",
+      label: tr("shared.identity.specs.provider", "供应商"),
+      value: supplyProviderOverride.value,
+      ...(supplyProviderOverride.sub ? { sub: supplyProviderOverride.sub } : {}),
+      ...(supplyProviderOverride.muted ? { muted: true } : {}),
+    };
+  } else if (draft.supplyMode === "gateway") {
     const gwName = gateway?.name?.trim() || draft.gateway.trim();
     providerSpec = gwName
       ? {

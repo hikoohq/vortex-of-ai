@@ -30,7 +30,7 @@ import {
 } from "./identity-workbench/supply-pool-model.js";
 import { quotaToDisplaySnapshot } from "./identity-workbench/account-pool-view.js";
 
-describe("Supply Pool UI pure model & rendering invariants (Wave 2 track3)", () => {
+describe("Supply Pool UI pure model & rendering invariants", () => {
   it("keeps soft/hard thresholds blank (0% disabled) by default and strictly enforces 0 <= hard <= soft <= 100", () => {
     assert.equal(formatThresholdDraftValue(undefined), "");
     assert.equal(formatThresholdDraftValue(null), "");
@@ -59,12 +59,30 @@ describe("Supply Pool UI pure model & rendering invariants (Wave 2 track3)", () 
       assert.deepEqual(both.value, { softThresholdPercent: 20, hardThresholdPercent: 5 });
     }
 
-    // Rejects hard > soft (including blank soft + positive hard) and out-of-range values
-    assert.equal(validateThresholdDraft({ soft: "", hard: "5" }).valid, false);
-    assert.equal(validateThresholdDraft({ soft: "10", hard: "15" }).valid, false);
-    assert.equal(validateThresholdDraft({ soft: "-1", hard: "0" }).valid, false);
-    assert.equal(validateThresholdDraft({ soft: "101", hard: "5" }).valid, false);
-    assert.equal(validateThresholdDraft({ soft: "abc", hard: "0" }).valid, false);
+    // Rejects hard > soft (including blank soft + positive hard) and out-of-range values with per-field invalidField
+    const hardGtBlankSoft = validateThresholdDraft({ soft: "", hard: "5" });
+    assert.equal(hardGtBlankSoft.valid, false);
+    if (!hardGtBlankSoft.valid) assert.equal(hardGtBlankSoft.invalidField, "both");
+
+    const hardGtSoft = validateThresholdDraft({ soft: "10", hard: "15" });
+    assert.equal(hardGtSoft.valid, false);
+    if (!hardGtSoft.valid) assert.equal(hardGtSoft.invalidField, "both");
+
+    const softNeg = validateThresholdDraft({ soft: "-1", hard: "0" });
+    assert.equal(softNeg.valid, false);
+    if (!softNeg.valid) assert.equal(softNeg.invalidField, "soft");
+
+    const softOver = validateThresholdDraft({ soft: "101", hard: "5" });
+    assert.equal(softOver.valid, false);
+    if (!softOver.valid) assert.equal(softOver.invalidField, "soft");
+
+    const softNaN = validateThresholdDraft({ soft: "abc", hard: "0" });
+    assert.equal(softNaN.valid, false);
+    if (!softNaN.valid) assert.equal(softNaN.invalidField, "soft");
+
+    const hardNaN = validateThresholdDraft({ soft: "20", hard: "xyz" });
+    assert.equal(hardNaN.valid, false);
+    if (!hardNaN.valid) assert.equal(hardNaN.invalidField, "hard");
   });
 
   it("excludes external gateways and wildcard '*' models from lockable base supply pool candidates", () => {

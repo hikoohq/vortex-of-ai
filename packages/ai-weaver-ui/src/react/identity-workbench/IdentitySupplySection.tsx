@@ -525,7 +525,10 @@ export function IdentitySupplySection({
           {hasAnyOverride && (
             <div className="sp-spool-id-head">
               <span className="sp-meta">
-                {tr("shared.supplyPool.identityAdvTitle", "供给高级覆写（顺序、策略与双阈值）")}
+                {tr(
+                  "shared.supplyPool.identityAdvResetHint",
+                  "当前存在身份级供给覆写，可随时一键恢复基类继承。",
+                )}
               </span>
               <Button
                 size="small"
@@ -685,7 +688,7 @@ export function IdentitySupplySection({
                       value={idThresholdDraft.soft}
                       placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                       disabled={saving}
-                      aria-invalid={idThresholdCheck && !idThresholdCheck.valid ? true : undefined}
+                      aria-invalid={idThresholdCheck && !idThresholdCheck.valid && idThresholdCheck.invalidField !== "hard" ? true : undefined}
                       onChange={(event) =>
                         handleIdentityThresholdInput({ ...idThresholdDraft, soft: event.target.value })
                       }
@@ -703,7 +706,7 @@ export function IdentitySupplySection({
                       value={idThresholdDraft.hard}
                       placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                       disabled={saving}
-                      aria-invalid={idThresholdCheck && !idThresholdCheck.valid ? true : undefined}
+                      aria-invalid={idThresholdCheck && !idThresholdCheck.valid && idThresholdCheck.invalidField !== "soft" ? true : undefined}
                       onChange={(event) =>
                         handleIdentityThresholdInput({ ...idThresholdDraft, hard: event.target.value })
                       }
@@ -801,7 +804,7 @@ export function IdentitySupplySection({
                               value={customDraft.soft}
                               placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                               disabled={saving}
-                              aria-invalid={check && !check.valid ? true : undefined}
+                              aria-invalid={check && !check.valid && check.invalidField !== "hard" ? true : undefined}
                               onChange={(event) =>
                                 handleEntryThresholdInput(entry.id, {
                                   ...customDraft,
@@ -822,7 +825,7 @@ export function IdentitySupplySection({
                               value={customDraft.hard}
                               placeholder={tr("shared.supplyPool.thresholdShortPh", "未启用")}
                               disabled={saving}
-                              aria-invalid={check && !check.valid ? true : undefined}
+                              aria-invalid={check && !check.valid && check.invalidField !== "soft" ? true : undefined}
                               onChange={(event) =>
                                 handleEntryThresholdInput(entry.id, {
                                   ...customDraft,

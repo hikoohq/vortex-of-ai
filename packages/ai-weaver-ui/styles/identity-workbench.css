@@ -2598,6 +2598,7 @@
 
 .sp-spool-row-override-btn {
   appearance: none;
+  flex: 0 0 auto;
   padding: 1px 6px;
   border: 1px dashed color-mix(in srgb, var(--sp-gold) 55%, var(--sp-line));
   border-radius: 99px;
@@ -2606,6 +2607,7 @@
   font-family: inherit;
   font-size: var(--sp-text-data-tiny);
   line-height: 1.35;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -2616,10 +2618,54 @@
   gap: 8px;
 }
 
+.sp-spool-row-controls {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .sp-spool-quota-slot {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+}
+
+@media (max-width: 720px) {
+  .sp-spool-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .sp-spool-main {
+    flex: 1 1 calc(100% - 76px);
+    min-width: 140px;
+  }
+
+  .sp-spool-title {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  .sp-spool-row-end {
+    flex: 1 0 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--sp-line);
+  }
+
+  .sp-spool-quota-slot {
+    max-width: 100%;
+  }
+
+  .sp-spool-remove-spacer {
+    display: none;
+  }
 }
 
 .sp-spool-popover {
@@ -2825,7 +2871,7 @@
 .sp-spool-tri-btn {
   appearance: none;
   padding: 3px 8px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: calc(var(--sp-radius-s) - 2px);
   background: transparent;
   color: var(--sp-ink-2);
@@ -2837,10 +2883,12 @@
   white-space: nowrap;
   transition:
     background-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    border-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
     color 130ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .sp-spool-tri-btn.is-active {
+  border-color: var(--sp-line-strong);
   background: var(--sp-paper-raised);
   color: var(--sp-ink);
   font-weight: 600;
@@ -2848,10 +2896,14 @@
 }
 
 .sp-spool-tri-btn.is-active.is-on {
+  border-color: color-mix(in srgb, var(--sp-ok) 48%, var(--sp-line));
+  background: color-mix(in srgb, var(--sp-ok) 14%, var(--sp-paper-raised));
   color: var(--sp-ok);
 }
 
 .sp-spool-tri-btn.is-active.is-off {
+  border-color: color-mix(in srgb, var(--sp-warn) 48%, var(--sp-line));
+  background: color-mix(in srgb, var(--sp-warn) 14%, var(--sp-paper-raised));
   color: var(--sp-warn);
 }
 
@@ -2934,14 +2986,15 @@
 
 .sp-spool-remove-spacer {
   display: inline-block;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
+  width: var(--sp-control-height-small, 28px);
+  height: var(--sp-control-height-small, 28px);
+  flex: 0 0 var(--sp-control-height-small, 28px);
 }
 
 .sp-idw-children .sp-idw-quota-badge.is-resolved-supply .sp-qbadge-src {
   display: inline-flex;
-  max-width: 112px;
+  max-width: 92px;
+  margin-right: 4px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

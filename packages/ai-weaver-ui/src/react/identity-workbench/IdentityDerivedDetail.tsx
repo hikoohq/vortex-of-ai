@@ -97,7 +97,10 @@ import { isInvalidAvatarUri, SharedAvatarField } from "./IdentityWorkbenchDrawer
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
 import { replaceMountedToolVariant } from "./inline-tool-model.js";
 import {
+  describeSupplyEntry,
+  isNativeSupplyEntry,
   listGatewayLockableModels,
+  resolveEffectiveIdentitySupplyEntries,
   resolveSelectedCandidateFromDecision,
   resolveUniqueLockedModel,
 } from "./supply-pool-model.js";
@@ -1421,6 +1424,45 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
     .filter(Boolean)
     .join(" · ");
+  const isLegacyDirectSupply = Boolean(
+    !draft.supply &&
+      (draft.supplyMode === "gateway" || (draft.supplyMode === "account" && Boolean(draft.accountId.trim()))),
+  );
+  const supplyProviderOverride = useMemo(() => {
+    void locale;
+    if (!useSupplyPoolUi || isLegacyDirectSupply || !matchedHarness) return null;
+    const activeEntry =
+      resolvedSupplyCandidate?.entry ??
+      (baseSupplyPool ? resolveEffectiveIdentitySupplyEntries(baseSupplyPool, effectiveSupplyConfig)[0] : undefined);
+    if (!activeEntry) return null;
+    if (activeEntry.kind === "gateway") {
+      const gwName = gatewaysById.get(activeEntry.gatewayId)?.name?.trim() || activeEntry.gatewayId;
+      return {
+        value: tr("shared.identity.specs.providerGateway", "网关 · {name}", { name: gwName }),
+      };
+    }
+    if (activeEntry.kind === "account" && !isNativeSupplyEntry(activeEntry, matchedHarness.targetId)) {
+      const meta = describeSupplyEntry(activeEntry, {
+        targetId: matchedHarness.targetId,
+        accountsById,
+        gatewaysById,
+      });
+      return {
+        value: tr("shared.identity.specs.providerAccount", "官方账号 · {name}", { name: meta.title }),
+      };
+    }
+    return null;
+  }, [
+    accountsById,
+    baseSupplyPool,
+    effectiveSupplyConfig,
+    gatewaysById,
+    isLegacyDirectSupply,
+    locale,
+    matchedHarness,
+    resolvedSupplyCandidate,
+    useSupplyPoolUi,
+  ]);
   const coreSpecs = useMemo(() => {
     void locale;
     return resolveDerivedCoreSpecs({
@@ -1440,6 +1482,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       capabilities: effectiveCapability,
       harnessDefaultModel: inheritedBaseModel,
       harnessDefaultEffort: inheritedBaseEffort,
+      supplyProviderOverride,
     });
   }, [
     accountPoolView,
@@ -1453,6 +1496,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     modelEffort.discovered,
     selectedAccount,
     selectedGateway,
+    supplyProviderOverride,
   ]);
   const projectedEffectiveQuota = useMemo(
     () => (effectiveQuota ? projectQuotaForModel(effectiveQuota, effectiveQuotaBuckets) : null),
@@ -1461,7 +1505,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const effectiveQuotaVisible = hasVisibleQuota(projectedEffectiveQuota, poolNowMs);
   const quotaOverviewNode = useMemo(() => {
     void locale;
-    if (useSupplyPoolUi && resolvedSupplyCandidate) {
+    if (useSupplyPoolUi && resolvedSupplyCandidate && !isLegacyDirectSupply) {
       const liveSnap =
         resolvedSupplyCandidate.activeRoute?.snapshot ??
         resolvedSupplyCandidate.snapshot ??

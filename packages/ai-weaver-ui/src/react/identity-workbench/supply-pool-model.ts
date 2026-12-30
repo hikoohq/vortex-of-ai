@@ -37,11 +37,11 @@ export interface SupplyThresholdDraft {
 
 export type SupplyThresholdValidation =
   | { valid: true; value: SoftHardThresholds }
-  | { valid: false; message: string };
+  | { valid: false; message: string; invalidField: "soft" | "hard" | "both" };
 
 /**
  * Converts a stored percentage threshold into a blank-by-default text field value.
- * Per docs/006: `0`, `undefined`, `null` represent disabled and MUST render blank `""`
+ * `0`, `undefined`, `null` represent disabled thresholds and render blank `""`
  * (never pre-filled with 20 or 5).
  */
 export function formatThresholdDraftValue(value?: number | null): string {
@@ -74,12 +74,14 @@ export function validateThresholdDraft(draft: SupplyThresholdDraft): SupplyThres
   if (soft === null || hard === null) {
     return {
       valid: false,
+      invalidField: soft === null && hard === null ? "both" : soft === null ? "soft" : "hard",
       message: tr("shared.supplyPool.errThresholdRange", "阈值必须为 0 至 100 之间的有限数字。"),
     };
   }
   if (hard > soft) {
     return {
       valid: false,
+      invalidField: "both",
       message: tr(
         "shared.supplyPool.errHardExceedsSoft",
         "硬线（切换完毕阈值）不能高于软线（切换开始阈值）；若仅需硬线保护，请将软线设为不低于硬线的值。",
@@ -478,7 +480,7 @@ export function resolveEffectiveIdentitySupplyEntries(
 }
 
 /**
- * Per docs/004 §6: when ALL effective enabled entries for an identity are gateway entries
+ * When ALL effective enabled entries for an identity are gateway entries
  * locking the exact same model, returns that locked model ID so the Identity model selector
  * shows a read-only lock banner.
  */

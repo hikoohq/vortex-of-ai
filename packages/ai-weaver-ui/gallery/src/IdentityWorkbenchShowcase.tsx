@@ -687,6 +687,70 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
       .map((item) => ({ identityId: item.id, name: item.name, supply: item.supply! }));
     return { pool: existing, overrides, diagnostics: [] };
   };
+  const buildMockQuotas = (now: number) => {
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    const ahead = (ms: number) => new Date(now + ms).toISOString();
+    return [
+      {
+        scope: "account" as const,
+        scopeId: "acc-codex-work",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(300_000),
+        windows: [
+          { key: "5h", usedPercent: 100, resetsAt: ago(60_000) },
+          { key: "7d", usedPercent: 32, resetsAt: ahead(3 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "harness" as const,
+        scopeId: "claude",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(120_000),
+        windows: [
+          { key: "5h", usedPercent: 18, resetsAt: ahead(2 * 3_600_000) },
+          { key: "7d", usedPercent: 45, resetsAt: ahead(5 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "harness" as const,
+        scopeId: "codex",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(60_000),
+        windows: [
+          { key: "5h", usedPercent: 20, resetsAt: ahead(3 * 3_600_000) },
+          { key: "7d", usedPercent: 18, resetsAt: ahead(4 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "gateway" as const,
+        scopeId: "gw-primary",
+        state: "ok" as const,
+        source: "adapter-query" as const,
+        checkedAt: ago(90_000),
+        remaining: 42.5,
+        limit: 100,
+        unit: "usd" as const,
+        windows: [
+          { key: "5h", usedPercent: 60, resetsAt: ago(120_000) },
+          { key: "7d", usedPercent: 25, resetsAt: ahead(4 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "gateway" as const,
+        scopeId: "gw-anthropic",
+        state: "ok" as const,
+        source: "adapter-query" as const,
+        checkedAt: ago(90_000),
+        windows: [
+          { key: "5h", usedPercent: 35, resetsAt: ahead(4 * 3_600_000) },
+          { key: "7d", usedPercent: 22, resetsAt: ahead(5 * 86_400_000) },
+        ],
+      },
+    ];
+  };
   let prefs: UiPreferences = {
     locale: "zh-CN",
     theme: "day",
@@ -969,58 +1033,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           return { sessions: [] } as TResult;
         case "quota.list":
         case "quota.refresh": {
-          const now = Date.now();
-          const ago = (ms: number) => new Date(now - ms).toISOString();
-          const ahead = (ms: number) => new Date(now + ms).toISOString();
-          const allQuotas = [
-            {
-              scope: "account",
-              scopeId: "acc-codex-work",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(300_000),
-              windows: [
-                { key: "5h", usedPercent: 100, resetsAt: ago(60_000) },
-                { key: "7d", usedPercent: 32, resetsAt: ahead(3 * 86_400_000) },
-              ],
-            },
-            {
-              scope: "harness",
-              scopeId: "claude",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(120_000),
-              windows: [
-                { key: "5h", usedPercent: 18, resetsAt: ahead(2 * 3_600_000) },
-                { key: "7d", usedPercent: 45, resetsAt: ahead(5 * 86_400_000) },
-              ],
-            },
-            {
-              scope: "harness",
-              scopeId: "codex",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(60_000),
-              windows: [
-                { key: "5h", usedPercent: 0 },
-                { key: "7d", usedPercent: 0 },
-              ],
-            },
-            {
-              scope: "gateway",
-              scopeId: "gw-primary",
-              state: "ok",
-              source: "adapter-query",
-              checkedAt: ago(90_000),
-              remaining: 42.5,
-              limit: 100,
-              unit: "usd",
-              windows: [
-                { key: "5h", usedPercent: 60, resetsAt: ago(120_000) },
-                { key: "7d", usedPercent: 25, resetsAt: ahead(4 * 86_400_000) },
-              ],
-            },
-          ];
+          const allQuotas = buildMockQuotas(Date.now());
           const scopeFilter = typeof params?.scope === "string" ? params.scope : undefined;
           if (method === "quota.refresh") {
             const scopeId = typeof params?.scopeId === "string" ? params.scopeId : "";
@@ -1151,31 +1164,38 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           const targetId = harness?.targetId ?? item?.targetId ?? "codex-cli";
           const pool = buildMockPoolResult(targetId).pool;
           const supply = item?.supply;
+          // Legacy direct gateway identities without `supply` do not fall back to base native pool.
+          if (item && !supply && item.gateway) {
+            return { candidates: [] } as TResult;
+          }
           const effective = pool.entries.filter((entry) =>
             supply?.mode === "locked-whitelist"
               ? Boolean(supply.whitelist?.includes(entry.id))
               : (supply?.overrides?.[entry.id] ?? (entry.enabled ? "on" : "off")) === "on",
           );
-          const now = Date.now();
-          const candidates = effective.map((entry, idx) => ({
-            entry,
-            isNative: entry.id === `acct:native-${targetId}`,
-            available: true,
-            band: "above-soft" as const,
-            quotaClass: "periodic-window" as const,
-            policy: { enabled: false, mode: "advisory" as const, softThresholdPercent: 0, hardThresholdPercent: 0 },
-            snapshot: {
-              scope: entry.kind === "gateway" ? ("gateway" as const) : ("account" as const),
-              scopeId: entry.kind === "gateway" ? entry.gatewayId : entry.accountId,
-              state: "ok" as const,
-              source: "adapter-query" as const,
-              checkedAt: new Date(now - 60_000).toISOString(),
-              windows: [
-                { key: "5h", usedPercent: idx === 0 ? 20 : 35, resetsAt: new Date(now + 3 * 3_600_000).toISOString() },
-                { key: "7d", usedPercent: 18, resetsAt: new Date(now + 4 * 86_400_000).toISOString() },
-              ],
-            },
-          }));
+          const allQuotas = buildMockQuotas(Date.now());
+          const lookupEntrySnapshot = (entry: SupplyPoolEntry) => {
+            if (entry.kind === "gateway") {
+              return allQuotas.find((q) => q.scope === "gateway" && q.scopeId === entry.gatewayId);
+            }
+            if (entry.id === `acct:native-${targetId}`) {
+              const hid = harness?.id ?? (targetId === "claude-code-cli" ? "claude" : "codex");
+              return allQuotas.find((q) => q.scope === "harness" && q.scopeId === hid);
+            }
+            return allQuotas.find((q) => q.scope === "account" && q.scopeId === entry.accountId);
+          };
+          const candidates = effective.map((entry) => {
+            const snapshot = lookupEntrySnapshot(entry);
+            return {
+              entry,
+              isNative: entry.id === `acct:native-${targetId}`,
+              available: true,
+              band: "above-soft" as const,
+              quotaClass: "periodic-window" as const,
+              policy: { enabled: false, mode: "advisory" as const, softThresholdPercent: 0, hardThresholdPercent: 0 },
+              ...(snapshot ? { snapshot } : {}),
+            };
+          });
           const res: SupplyPoolResolveResult = {
             selectedEntry: candidates[0]?.entry,
             candidates,
@@ -1263,7 +1283,10 @@ export function IdentityWorkbenchShowcase({
 
   return (
     <UiBridgeProvider bridge={bridge} scrollbars="native">
-      <div className="gallery-showcase-bar" style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px" }}>
+      <div
+        className="gallery-showcase-bar"
+        style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px", flexShrink: 0 }}
+      >
         <Button
           size="small"
           variant={showcaseMode === "identities" ? "primary" : "quiet"}
