@@ -14,7 +14,7 @@ import { formatTargetDisplayLabel } from "../readable-label.js";
 import { tr } from "../../i18n.js";
 import { ActionMenu } from "../action-menu.js";
 import { AdvancedSection, type AdvancedSummaryItem } from "../advanced-section.js";
-import { resolveAccountEngineName } from "../account-auth-dialog.js";
+import { AccountAuthDialog, resolveAccountEngineName } from "../account-auth-dialog.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { formatHikooHomeDisplay, useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
 import {
@@ -65,11 +65,13 @@ import {
 } from "./harness-probe-status.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { IdentityReferencesSection } from "./IdentityReferencesSection.js";
+import { HarnessSupplyPoolPanel } from "./HarnessSupplyPoolPanel.js";
 import { quotaToDisplaySnapshot } from "./account-pool-view.js";
 import {
   matchHarnessNativeAssets,
   resolveBaseCoreSpecs,
   resolveEffectiveHarnessCapabilities,
+  type IdentityGatewaySummary,
   type IdentityLaunchRequest,
   type IdentityNoticeMessage,
   type IdentityWorkbenchItem,
@@ -86,6 +88,8 @@ export interface HarnessBaseDetailProps {
   harnessesLoadError?: string | null;
   adapters: readonly HarnessAdapterSummary[];
   harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
+  gateways?: readonly IdentityGatewaySummary[];
+  gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   derivedChildren: readonly IdentityWorkbenchItem[];
   issues: ReadonlyArray<{ kind?: string; file: string; message: string }>;
   notice: IdentityNoticeMessage | null;
@@ -127,6 +131,8 @@ export function HarnessBaseDetail({
   harnessesLoadError = null,
   adapters,
   harnessCapabilities,
+  gateways = [],
+  gatewayQuotasById,
   derivedChildren,
   issues,
   notice: _notice,
@@ -203,6 +209,7 @@ export function HarnessBaseDetail({
 
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
   const accountsSeqRef = useRef(0);
   const quotaOverlayRef = useRef(createQuotaOverlayTracker());
   const onDirtyChangeRef = useRef(onDirtyChange);
@@ -237,6 +244,10 @@ export function HarnessBaseDetail({
     harnessCapabilities,
   });
   const supportsAccounts = !probeStatus.probeFailed && Boolean(effectiveCapabilities?.identityLogin);
+  const supportsSupplyGateway =
+    !probeStatus.probeFailed &&
+    effectiveCapabilities?.modelOverride !== false &&
+    (effectiveCapabilities?.supportedModelProtocols?.length ?? 0) > 0;
   const { supportsTui, supportsDesktop, isDesktopEngine } = probeStatus;
   const supportsDesktopDir = supportsDesktopDirectory(effectiveCapabilities);
   const status = harnessUnverified
@@ -971,6 +982,22 @@ export function HarnessBaseDetail({
         </ConfigSubTabPanel>
 
         <ConfigSubTabPanel id="accounts" activeValue={subTab} idPrefix={`${idPrefix}-base-sub`}>
+          {!probeStatus.probeFailed && (supportsAccounts || supportsSupplyGateway) && (
+            <HarnessSupplyPoolPanel
+              harness={harness}
+              harnessQuota={resolvedQuota}
+              capabilities={effectiveCapabilities}
+              accounts={accounts}
+              gateways={gateways}
+              gatewayQuotasById={gatewayQuotasById}
+              onSelectDerived={onSelectDerived}
+              onRequestAddAccount={supportsAccounts ? () => setAddAccountOpen(true) : undefined}
+              onChanged={() => {
+                void loadAccounts();
+                onAccountsChanged();
+              }}
+            />
+          )}
           {supportsAccounts ? (
             <>
               {onOpenGateKeygen && Boolean(externalKeyConfig) && (
@@ -1478,6 +1505,24 @@ export function HarnessBaseDetail({
         onSave={() => void handleSaveEdit()}
         onReset={pageDraft.reset}
       />
+      {supportsAccounts && (
+        <AccountAuthDialog
+          open={addAccountOpen}
+          targetId={harness.targetId}
+          targetName={adapterName}
+          harnessId={harness.id}
+          authMethods={effectiveCapabilities?.authMethods}
+          onClose={() => setAddAccountOpen(false)}
+          onCreated={() => {
+            void loadAccounts();
+            onAccountsChanged();
+          }}
+          onAuthenticated={() => {
+            void loadAccounts();
+            onAccountsChanged();
+          }}
+        />
+      )}
     </div>
   );
 }
