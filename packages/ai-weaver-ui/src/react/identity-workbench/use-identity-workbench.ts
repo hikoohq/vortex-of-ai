@@ -125,6 +125,7 @@ const RELEVANT_OPENDATA_KINDS = new Set([
   "combination",
   "gateway",
   "user-tags",
+  "supply-pools",
 ]);
 
 const SELF_EVENT_TTL_MS = 1500;
@@ -563,6 +564,7 @@ export function useIdentityWorkbenchController(options: {
                         accountPool: prev.accountPool,
                         accountId: prev.accountId,
                         gateway: prev.gateway,
+                        ...(prev.supply ? { supply: prev.supply } : {}),
                       }
                     : {}),
                   ...(keepTools ? { tools: prev.tools, systemPrompt: prev.systemPrompt } : {}),
