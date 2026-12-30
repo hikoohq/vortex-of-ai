@@ -93,6 +93,7 @@ export class PtyManager {
   write(terminalId: string, data: string) { return this.require(terminalId).write(data); }
   resize(terminalId: string, cols: number, rows: number) { this.require(terminalId).resize(cols, rows); }
   list() { return [...this.sessions.values()].map(session => session.info); }
+  bindNativeSession(terminalId: string, id: string) { this.sessions.get(terminalId)?.bindNativeSession(id); }
   info(terminalId: string) { return this.sessions.get(terminalId)?.info; }
   attach(terminalId: string, peer?: TerminalPeer) { return this.require(terminalId).attach(peer); }
   ownsAttachment(terminalId: string, attachId: string, peer: TerminalPeer) {

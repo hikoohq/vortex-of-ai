@@ -144,6 +144,7 @@ export interface PluginHotUpdateDaemonState {
   plugins: Array<{
     pluginId: string; title?: string; enabled: boolean; active?: ReleaseIdentity;
     versions: ReleaseIdentity[]; staged?: ReleaseIdentity; quarantinedReleases: ReleaseIdentity[];
+    dismissedReleases?: ReleaseIdentity[];
     observing?: { candidate: ReleaseIdentity; deadlineMs: number };
   }>;
 }
@@ -575,6 +576,7 @@ export class PluginInstaller {
           staged: record.staged && releaseIdentity(record.staged.entry),
           observing: record.observing && { candidate: record.observing.candidate, deadlineMs: record.observing.deadlineMs },
           quarantinedReleases: record.quarantinedReleases ?? [],
+          dismissedReleases: record.dismissedReleases,
         };
       }),
     };
@@ -1704,13 +1706,21 @@ export class PluginInstaller {
         this.isSelectableRelease(id, row))
       .sort((a, b) => semver.rcompare(a.version, b.version));
     const rollback = candidates.find(row => semver.lt(row.version, active.version)) ?? candidates[0];
+    // Consecutive RCs can both be withdrawn. Keep one stable release behind them.
+    const stable = isHotUpdatableOfficialPluginId(id) && semver.prerelease(active.version)
+      ? installedVersions(record).filter(row => semver.valid(row.version) && !semver.prerelease(row.version) &&
+        semver.lt(row.version, active.version) && this.isSelectableRelease(id, row) &&
+        !record.dismissedReleases?.some(item => sameIdentity(item, row)) &&
+        !this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(row) }))
+        .sort((a, b) => semver.rcompare(a.version, b.version))[0]
+      : undefined;
     const pluginsDir = this.throne.layout.pluginsDir;
     const pluginDir = join(pluginsDir, id);
     const realPluginsDir = await realpath(pluginsDir).catch(() => null);
     if (!realPluginsDir) return;
     const removed = new Set<InstalledRelease>();
     for (const row of record.versions) {
-      if ([active, rollback, record.previousHealthy, record.observing?.previousHealthy, record.staged?.entry]
+      if ([active, rollback, stable, record.previousHealthy, record.observing?.previousHealthy, record.staged?.entry]
         .some(keep => sameIdentity(keep, row))) continue;
       if (!semver.valid(row.version) || !/^[a-z0-9-]+$/.test(row.target)) continue;
       const directory = this.directory(id, row);

@@ -29,6 +29,11 @@ export type {
   UpdateCenterMarketSnapshot,
 };
 
+export interface DesktopUpdateCheckError {
+  error?: string;
+  downloadPageUrl?: string;
+}
+
 export interface ShellUpdateState {
   status: "update-available" | "update-required";
   channel?: string;
@@ -289,14 +294,37 @@ export function formatManualChannelCopy({
 }
 
 /**
- * Classifies an update download/install failure into a sanitized, bilingual user-facing message.
+ * Classifies an update check/download/install failure into a sanitized, bilingual user-facing message.
  * Never exposes raw hex digests, expected/got hashes, stack traces, or unlocalized backend strings.
  */
 export function formatUpdateFailureReason(
-  kind: "download" | "install",
+  kind: "check" | "download" | "install",
   rawMessage?: string,
 ): string {
   const msg = typeof rawMessage === "string" ? rawMessage : "";
+  if (kind === "check") {
+    const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(msg);
+    if (httpMatch) {
+      return tr(
+        "sky.update.errCheckHttp",
+        "检查桌面端更新失败：更新服务暂不可用（HTTP {status}），请稍后重试。",
+        { status: httpMatch[1]! },
+      );
+    }
+    if (/metadata|channel|version|digest/i.test(msg)) {
+      return tr(
+        "sky.update.errCheckMetadata",
+        "检查桌面端更新失败：发布信息无效或与当前渠道不匹配，请稍后重试或前往下载页。",
+      );
+    }
+    if (/timed?\s*out|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|socket|proxy|TLS|SSL|cert/i.test(msg)) {
+      return tr(
+        "sky.update.errCheckNetwork",
+        "检查桌面端更新失败：网络连接异常，请检查网络或代理设置后重试。",
+      );
+    }
+    return tr("sky.update.errCheckGeneric", "检查桌面端更新失败，请检查网络连接后重试。");
+  }
   if (kind === "install") {
     if (/sha-?256|digest|校验/i.test(msg)) {
       return tr("sky.update.errVerifyFailed", "更新安装包校验未通过，请重新下载后重试。");

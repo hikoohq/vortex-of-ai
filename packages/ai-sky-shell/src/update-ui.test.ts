@@ -26,7 +26,7 @@ interface LoadedUpdateUiModule {
     onOpenPath: () => void;
   }>;
   SHELL_SLOTS: readonly { pageId: string }[];
-  formatUpdateFailureReason: (kind: "download" | "install", rawMessage?: string) => string;
+  formatUpdateFailureReason: (kind: "check" | "download" | "install", rawMessage?: string) => string;
   parseReleaseNotesBlocks: (notesMd: string) => Array<{ kind: string; text?: string; items?: string[] }>;
   registerSkyI18n: () => void;
 }
@@ -300,7 +300,9 @@ async function mountUpdateShell(
   mod: LoadedUpdateUiModule,
   options?: {
     initialUpdateStatus?: Record<string, unknown>;
+    onCheck?: () => Promise<unknown> | unknown;
     onDownload?: () => Promise<unknown> | unknown;
+    onMarketUpdateAll?: () => Promise<unknown> | unknown;
     tools?: Array<Record<string, unknown>>;
     views?: unknown;
   },
@@ -342,7 +344,9 @@ async function mountUpdateShell(
       if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
       if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
       if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+      if (method === "shell.update.check") return (await options?.onCheck?.()) as T;
       if (method === "shell.update.download") return (await options?.onDownload?.()) as T;
+      if (method === "shell.update.marketUpdateAll") return (await options?.onMarketUpdateAll?.()) as T;
       if (method === "shell.update.installAndRestart") return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
       return {} as T;
     },
@@ -1566,6 +1570,85 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           const bannerEn = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
           assert.match(bannerEn.textContent, /Open Archive & Quit/);
           assert.match(bannerEn.textContent, /install\.sh/);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("F-05: shows bilingual check failure reason and retry CTA in Update Center instead of 'up to date', then recovers on retry", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      assert.match(mod.formatUpdateFailureReason("check", "Release service returned HTTP 503."), /HTTP 503/);
+      assert.match(mod.formatUpdateFailureReason("check", "fetch failed: ECONNREFUSED"), /网络/);
+      assert.match(mod.formatUpdateFailureReason("check", "HTTPS proxy connection failed"), /网络/);
+      assert.match(mod.formatUpdateFailureReason("check", "Release metadata is missing"), /发布信息/);
+
+      await withFakeDom(async ({ document, container }) => {
+        let nextCheckResponse: Record<string, unknown> = makeUpdatePayload({
+          status: "up-to-date",
+          latest: { version: "0.1.6", sha256: "a".repeat(64) },
+        });
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: makeUpdatePayload({
+            status: "error",
+            latest: undefined,
+            error: "Release service returned HTTP 503.",
+          }),
+          onCheck: () => nextCheckResponse,
+          onMarketUpdateAll: () => Promise.reject(new Error("market batch failed")),
+        });
+        try {
+          // Expose Tier-3 market pill so user opens Update Center while desktop check failed
+          await act(async () => {
+            emit("shell.update.marketChanged", {
+              items: [{ localId: "s1", marketId: "skills/s1", type: "skill", name: "S1", currentVersion: "1.0.0", targetVersion: "1.1.0", targetCommit: "a".repeat(40), modified: false, batchEligible: true }],
+            });
+            await flushMicrotasks();
+          });
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks();
+          });
+          const panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0]!;
+          const deskErrZh = panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error")[0];
+          assert.ok(deskErrZh, "F-05: Update Center desktop block must render error state instead of up-to-date");
+          assert.match(deskErrZh.textContent, /HTTP 503/);
+          assert.doesNotMatch(deskErrZh.textContent, /已是最新/);
+
+          // Bilingual en check
+          await act(async () => {
+            i18n.set("en");
+            await flushMicrotasks();
+          });
+          const deskErrEn = panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error")[0]!;
+          assert.match(deskErrEn.textContent, /HTTP 503/);
+          assert.match(deskErrEn.textContent, /Retry Check/);
+          assert.doesNotMatch(deskErrEn.textContent, /up to date/i);
+          assert.doesNotMatch(deskErrEn.textContent, /[\u4e00-\u9fff]/);
+
+          // Clicking retry invokes shell.update.check and recovers cleanly to up-to-date
+          const retryBtn = deskErrEn.findAll((el) => el.getAttribute("data-action") === "update-center-retry-check")[0]!;
+          await act(async () => {
+            clickReactElement(retryBtn);
+            await flushMicrotasks(4);
+          });
+          assert.equal(invoked.some((c) => c.method === "shell.update.check"), true);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+
+          // Market batch failure must not pollute desktopCheckError into desktop error card
+          const batchBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-batch")[0]!;
+          await act(async () => {
+            clickReactElement(batchBtn);
+            await flushMicrotasks(4);
+          });
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error").length, 0);
         } finally {
           await unmount();
         }

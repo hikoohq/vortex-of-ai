@@ -329,6 +329,8 @@ export interface HarnessTuiPrepareOptions {
   /** Host-prepared launch options, including the confirmed entry path and working directory. */
   options: HarnessSessionOptions;
   connection?: HarnessTuiConnection | null;
+  /** Request a launch-specific probe for a fresh embedded workbench session. */
+  discoverNativeSession?: boolean;
   /** Whether the host will wrap the launch in a write-boundary sandbox. */
   outerWriteBoundary?: boolean;
   /** Host-validated directory for temporary launch materials. */
@@ -346,11 +348,14 @@ export interface HarnessTuiPrepareResult {
   env: Record<string, string>;
   mode: TuiTakeoverMode;
   nativeSessionId?: string;
+  canDiscoverNativeSession?: true;
   /** Opaque handle for releasing adapter-owned resources. */
   cleanupToken?: string;
 }
 
-export interface HarnessTuiPreparedLaunch extends Omit<HarnessTuiPrepareResult, "cleanupToken"> {
+export interface HarnessTuiPreparedLaunch extends Omit<HarnessTuiPrepareResult, "cleanupToken" | "canDiscoverNativeSession"> {
+  /** One non-waiting lookup, scoped to this launch. */
+  discoverNativeSession?: () => Promise<string | undefined>;
   cleanup?: () => Promise<void>;
 }
 

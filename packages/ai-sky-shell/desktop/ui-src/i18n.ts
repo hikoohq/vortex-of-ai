@@ -715,6 +715,22 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "更新安装包下载或校验未完成，请查看详情并重试。",
     en: "Update download or verification did not complete. Open details to retry.",
   },
+  "sky.update.errCheckHttp": {
+    "zh-CN": "检查桌面端更新失败：更新服务暂不可用（HTTP {status}），请稍后重试。",
+    en: "Failed to check for Hikoo Desktop updates: update service is unavailable (HTTP {status}). Please try again later.",
+  },
+  "sky.update.errCheckMetadata": {
+    "zh-CN": "检查桌面端更新失败：发布信息无效或与当前渠道不匹配，请稍后重试或前往下载页。",
+    en: "Failed to check for Hikoo Desktop updates: release metadata is invalid or does not match the selected channel. Retry later or open the download page.",
+  },
+  "sky.update.errCheckNetwork": {
+    "zh-CN": "检查桌面端更新失败：网络连接异常，请检查网络或代理设置后重试。",
+    en: "Failed to check for Hikoo Desktop updates: network error. Check your connection or proxy settings and try again.",
+  },
+  "sky.update.errCheckGeneric": {
+    "zh-CN": "检查桌面端更新失败，请检查网络连接后重试。",
+    en: "Failed to check for Hikoo Desktop updates. Check your connection and try again.",
+  },
   "sky.update.bannerUpdateNow": { "zh-CN": "立即更新", en: "Update Now" },
   "sky.update.bannerRestartNow": { "zh-CN": "重启更新", en: "Restart to Update" },
   "sky.update.bannerOpenArchiveNow": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
@@ -986,6 +1002,14 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.updateCenter.desktopUpToDate": {
     "zh-CN": "桌面端本体当前已是最新版本。",
     en: "Hikoo Desktop is up to date.",
+  },
+  "sky.updateCenter.desktopChecking": {
+    "zh-CN": "正在检查桌面端更新…",
+    en: "Checking for Hikoo Desktop updates…",
+  },
+  "sky.updateCenter.retryCheckBtn": {
+    "zh-CN": "重试检查",
+    en: "Retry Check",
   },
   "sky.updateCenter.openSettingsBtn": {
     "zh-CN": "前往设置详情",

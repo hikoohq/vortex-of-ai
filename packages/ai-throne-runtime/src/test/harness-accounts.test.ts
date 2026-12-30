@@ -67,6 +67,53 @@ function capturePoolTurns(t: TestContext, adapter: FakeAdapter) {
   return sent;
 }
 
+test("workbench migration resumes its original pool account after a priority change or fails closed", async t => {
+  const f = await setupPool(t), planner = f.resources["sessions"];
+  Object.assign(f.adapter.capabilities, { openTui: true, tuiResume: true });
+  const live = await planner.plan({ identity: "pool", cwd: f.workspace }, host, "workbenchOpen");
+  await live.bindNative!("original-thread");
+  await f.core(method("setPrimary"), { accountId: "next" });
+  const resume = () => planner.plan({ recordId: live.recordId }, host, "workbenchResume", live.release);
+  f.adapter.login = "unknown";
+  const move = await resume();
+  assert.deepEqual([move.recordId, move.options.action, move.options.nativeSessionId, move.options.environment?.configDir],
+    [live.recordId, "resume", "original-thread", live.options.environment?.configDir]);
+  await move.release!();
+  f.adapter.login = "logged-out";
+  await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
+  f.adapter.login = "logged-in";
+  await f.core(method("update"), { accountId: "first", enabled: false });
+  await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
+  assert.equal(planner["active"].get(live.recordId!)?.release, live.release);
+  await live.release!();
+});
+
+test("a native login recovers the pool after stale logout without automatic probes", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  const targetId = f.adapter.targetId, accountId = nativeHarnessAccountId(targetId);
+  await f.confirm();
+  await writeResource(f.home, "identity", "pool", poolDocument);
+  const status = (refresh = false) => f.core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId, refresh });
+  const logout = async () => { f.adapter.login = "logged-out"; await status(true); f.adapter.login = "logged-in"; };
+  const plan = (identity: boolean) => f.resources.plan({ cwd: f.workspace, ...(identity ? { identity: "pool" } : { harness: "local" }) }, host, "open");
+  await logout();
+  const checks = f.adapter.loginChecks.length;
+  await f.core(method("pool.refresh"), { targetId, auto: true });
+  assert.equal(f.adapter.loginChecks.length, checks);
+  f.adapter.login = "logged-out";
+  await assert.rejects(plan(true), error => isVortexError(error) && error.code === "FAILED_PRECONDITION" &&
+    error.details?.code === "ACCOUNT_POOL_EXHAUSTED");
+  f.adapter.login = "logged-in";
+  await (await plan(true)).release!();
+  assert.equal((await status()).state, "logged-in");
+  await logout();
+  await (await plan(false)).release!();
+  assert.equal((await status()).state, "logged-in");
+  await logout();
+  await f.core(method("pool.refresh"), { targetId, auto: false });
+  assert.equal((await status()).state, "logged-in");
+});
+
 test("fixed and pooled sessions use the native Codex login without changing its credentials", async t => {
   const f = await setupSessions(t, undefined, undefined, "codex-cli");
   const { root: fakeUserHome, home, privateRoot, adapter, workspace, core, call } = f;

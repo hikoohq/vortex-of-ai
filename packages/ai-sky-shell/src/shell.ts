@@ -1241,7 +1241,7 @@ export async function launchSkyShell(
   const unsubscribePrefs = preferences.subscribe((nextPrefs) => {
     if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
-    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+    if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
     }
     overlayViews?.broadcastPreferences(nextPrefs);

@@ -13,6 +13,7 @@ import { workspaceSandboxEnvKeys } from "./harness-workspace-sandbox.js";
 export interface TuiLaunch {
   launch: TerminalOpenOptions;
   mode: TuiTakeoverMode;
+  discoverNativeSession?: HarnessTuiPreparedLaunch["discoverNativeSession"];
   cleanup(): Promise<void>;
 }
 
@@ -48,6 +49,7 @@ export async function prepareTuiLaunch(
   plan: SessionPlan,
   adapter: Pick<HarnessAdapter, "targetId" | "capabilities" | "prepareTuiLaunch">,
   connection?: HarnessTuiConnection | null,
+  discoverNativeSession = false,
 ): Promise<TuiLaunch> {
   let prepared: HarnessTuiPreparedLaunch | undefined;
   let released: Promise<void> | undefined;
@@ -81,6 +83,7 @@ export async function prepareTuiLaunch(
         ...(spec?.env && { environment: { ...spec, env: withoutSandboxMarkers(spec.env) } }),
       },
       connection,
+      ...(discoverNativeSession && { discoverNativeSession: true }),
       outerWriteBoundary: Boolean(launcher && spec?.env?.HIKOO_SANDBOX_WRITE_BOUNDARY === "1"),
       sandboxTempRoot,
     });
@@ -88,7 +91,7 @@ export async function prepareTuiLaunch(
     const args = [...prepared.args];
     if (!args.every(arg => typeof arg === "string")) throw invalidArgument("Invalid adapter TUI arguments.");
     if (!isStringRecord(prepared.env)) throw invalidArgument("Invalid adapter TUI environment.");
-    const { mode } = prepared;
+    const { mode, discoverNativeSession: probe } = prepared;
     if (mode !== "resume" && (mode !== "attach" || !connection)) throw invalidArgument("Invalid adapter TUI mode.");
     if (prepared.command !== undefined && (typeof prepared.command !== "string" || resolve(prepared.command) !== command))
       throw invalidArgument("The adapter TUI command must match the confirmed entry path.");
@@ -110,6 +113,7 @@ export async function prepareTuiLaunch(
       launch: { kind: "tui", title: options.title, command: launcher ?? command, args: launcher ? [command, ...args] : args,
         cwd, env, focus: true, meta: { targetId, recordId, nativeSessionId, mode } },
       mode, cleanup,
+      ...(discoverNativeSession && !nativeSessionId && probe && { discoverNativeSession: async () => tuiSessionId(await probe()) }),
     };
   } catch (error) {
     await cleanup().catch(() => {});

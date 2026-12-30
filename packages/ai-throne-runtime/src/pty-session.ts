@@ -349,11 +349,19 @@ export class PtySession {
     this.onData({ terminalId: this.session.terminalId, attachId, seq: this.seq, data: "", resync: true }, peer.owner);
   }
 
-  private setActivity(activity: TerminalActivityState) {
-    if (this.session.activity === activity) return;
+  bindNativeSession(nativeSessionId: string) {
+    const { meta, status, activity } = this.session;
+    if (!meta?.workbench || !activity || status !== "running" || meta.nativeSessionId) return;
+    meta.nativeSessionId = nativeSessionId;
+    this.setActivity(activity, nativeSessionId);
+  }
+
+  private setActivity(activity: TerminalActivityState, nativeSessionId?: string) {
+    if (this.session.activity === activity && !nativeSessionId) return;
     const { terminalId, lastOutputAt } = this.session;
     this.session.activity = activity;
-    this.onState?.({ terminalId, activity, ...(lastOutputAt && { lastOutputAt }), workbench: true });
+    this.onState?.({ terminalId, activity, ...(lastOutputAt && { lastOutputAt }), workbench: true,
+      ...(nativeSessionId && { nativeSessionId }) });
   }
 
   private stopActivity() {

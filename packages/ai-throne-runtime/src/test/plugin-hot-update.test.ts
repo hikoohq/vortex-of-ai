@@ -242,6 +242,8 @@ test("ordinary plugin inventory and rollback exclude candidate-only releases unt
     { applied: true, blockedReasons: [], version: candidate.entry.version });
   assert.equal((await f.client.getPluginInventory()).plugins.find(row => row.id === id)?.activeVersion, candidate.entry.version);
   assert.equal((await f.client.rollbackPlugin({ id, version: history.entry.version, target: "any" })).version, history.entry.version);
+  const state = await f.client.getPluginHotUpdateDaemonState();
+  assert.equal(state.plugins.find(plugin => plugin.pluginId === id)?.dismissedReleases?.[0].sha256, candidate.entry.sha256);
 });
 
 test("control UI activity invalidates both kinds of in-progress switch even if the draft clears before publication",
@@ -597,6 +599,24 @@ test("a withdrawal accepted during watchdog recovery prevents the previous relea
     assert.deepEqual(state.recentRollbacks, []);
   });
 
+test("two withdrawn RCs still roll back to the last stable release", async t => {
+  const f = await setupInstaller(t, { observationMs: 60 }), pluginId = "hikoo.multi-rc";
+  await f.install(await pack(f.root, f.privateKey, pluginId, "1.0.0"));
+  const withdrawn: OfficialPluginWithdrawnEntry[] = [];
+  for (const n of [1, 2]) {
+    const version = "2.0.0-rc." + n, rc = await pack(f.root, f.privateKey, pluginId, version);
+    await f.stage(n, rc);
+    const done = new Promise(resolve => f.runtime.onEvent(THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT, resolve));
+    assert.equal((await f.commit(rc)).applied, true);
+    await done;
+    withdrawn.push({ pluginId, version, action: "rollback", reason: "Withdrawn", withdrawnAt: instant });
+  }
+  await f.installer.syncPluginHotUpdateManifest("stable", manifest(f.privateKey, 3, [], withdrawn));
+  const result = await f.installer.applyWithdrawnPluginRollback({ pluginId, version: withdrawn[1].version, uiIdle: true });
+  assert.equal(result.version, "1.0.0");
+  assert.equal(await f.runtime.call(pluginId, "marker"), "1.0.0");
+});
+
 test("a promoted RC survives older bundled preinstall and the same-line formal bundle takes precedence", async t => {
   const root = await temporaryDirectory(t, "hot-cold-");
   const home = join(root, "home"), privateRoot = join(root, "private");
@@ -746,6 +766,26 @@ test("gateway switches on the same TCP port and restores its previous listener o
   assert.equal(await runtime.call(id, "fixture.releaseRequest"), true);
   assert.equal((await rollback as PluginHotUpdateRollbackNotice).rollbackVersion, updated.entry.version);
   assert.equal(await get(), updated.entry.version);
+});
+
+test("an already occupied gateway port allows a working fallback through upgrade and restore", async t => {
+  const blocker = createServer();
+  await once(blocker.listen(0, "127.0.0.1"), "listening");
+  t.after(() => { blocker.close(); });
+  const f = await setupInstaller(t);
+  const config = (blocker.address() as { port: number }).port;
+  await writeFile(join(f.root, "gateway-port"), String(config));
+  const gateway = (version: string, fail = false) => packGateway(f.root, f.privateKey, version, fail);
+  await f.install(await gateway("1.0.0"));
+  const status = () => f.runtime.call<{ actualPort: number; portFallback: boolean }>(gatewayId, "gateway.status");
+  assert.equal((await status()).portFallback, true);
+  const bad = await gateway("2.0.0-rc.1", true), next = await gateway("2.0.0-rc.2");
+  await f.stage(1, bad);
+  await assert.rejects(f.commit(bad), detail("PLUGIN_HOT_UPDATE_QUARANTINED"));
+  assert.equal(await (await fetch("http://127.0.0.1:" + (await status()).actualPort)).text(), "1.0.0");
+  await f.stage(2, next);
+  assert.equal((await f.commit(next)).applied, true);
+  assert.equal(await (await fetch("http://127.0.0.1:" + (await status()).actualPort)).text(), next.entry.version);
 });
 
 test("a gateway listening on a fallback port fails both handshake restoration and watchdog recovery",

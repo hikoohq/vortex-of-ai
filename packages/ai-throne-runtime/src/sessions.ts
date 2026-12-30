@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
-  isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
+  isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, nativeHarnessAccountId, normalizeModelFamilyBucket,
   type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
   type HarnessSession, type HarnessSessionOptions, type RpcCallContext, type SessionsActiveInWorkspacesResult,
   type SessionSandboxSpec, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
@@ -284,20 +284,21 @@ export class SessionPlanner {
         throw invalidArgument("Resume a recorded session to use an account pool.");
       const installation = await targetAdapter.probe(destination.entry);
       if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
-      const { id: accountId, accountFingerprint, isNative } = await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
+      const { id: accountId, accountFingerprint, isNative } = input.workbench && input.record
+        ? await accounts.resumePoolAccount(targetAdapter, installation, savedPoolAccountId(input.record), resolved.options.model)
+        : await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
       pool = { accountId, accountFingerprint, isNative, installation };
       const savedFingerprint = (input.record?.["x-vortex"] as { resolvedAccountFingerprint?: unknown } | undefined)?.resolvedAccountFingerprint;
       if (input.record && (savedPoolAccountId(input.record) !== accountId ||
           (isValidAccountFingerprint(savedFingerprint) && savedFingerprint !== accountFingerprint))) {
+        if (input.workbench) throw failedPrecondition("The original Harness account login changed.");
         const record = input.record;
         const active = this.active.get(record.id);
         if (active && active.release !== replacing) throw busy("This session record is already open.");
-        if (!input.workbench) {
-          const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
-          if (owner && caller.callerKind !== "host" && owner !== callerKey(caller))
-            throw forbidden("Native session belongs to another caller.");
-          continuation = await this.poolContinuation(input, targetAdapter, installation, record);
-        }
+        const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
+        if (owner && caller.callerKind !== "host" && owner !== callerKey(caller))
+          throw forbidden("Native session belongs to another caller.");
+        continuation = await this.poolContinuation(input, targetAdapter, installation, record);
         input = { ...input, record: undefined, nativeSessionId: undefined, predecessorRecordId: record.id,
           title: input.title ?? (typeof record.title === "string" ? record.title : undefined) };
       } else if (previousPool) {
@@ -397,6 +398,13 @@ export class SessionPlanner {
         const { adapter, installation, environment } = location;
         const status = await adapter.loginStatus({ installation, environment, model: resolved.options.model });
         if (location.account) await accounts.recordLoginStatus(location.account.id, status);
+        else if (currentRoute.mode === "native" && !location.isolatedNative && adapter.capabilities.identityLogin && status.state !== "unknown") {
+          // Unbound native sessions can probe in parallel. Only the shared slot write needs a lock.
+          const id = nativeHarnessAccountId(harness.targetId);
+          await accounts.withAccountLock(id, async () => {
+            if ((await accounts.findRecord(id))?.isNative) await accounts.recordLoginStatus(id, status);
+          });
+        }
         if (status.state === "logged-out") throw accountLoginRequired(location.account);
       }
       return location;

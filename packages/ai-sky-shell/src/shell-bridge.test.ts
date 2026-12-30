@@ -939,6 +939,26 @@ test("desktop yields its lock only to a verified higher version", async t => {
   assert.deepEqual(phases, ["released", "launched", "drained", "quit"]);
 });
 
+test("standalone preferences follow a hot reload and stop at a different document", async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry: { ...entry, mode: "standalone", pluginId: official },
+    electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const view = f.asWindow(shell.window).webContents;
+  const old = view.getURL(), manifest = await f.throne.getPluginManifest(official);
+  f.throne.getPluginManifest = () => ({ ...manifest!, version: "2.0.0" });
+  shell.emitEvent("throne.plugin.updated", { pluginId: official, hotUpdate: true });
+  const next = await pluginPage(f.throne, official);
+  assert.notEqual(view.getURL(), old);
+  assert.equal(view.getURL(), next?.url);
+  await shell.preferences.update({ quotaAutoRefresh: false });
+  const received = () => view.sent.filter(([topic]) => topic === SKY_IPC.PREFS_CHANGED);
+  assert.equal((received().at(-1)?.[1] as { quotaAutoRefresh?: boolean })?.quotaAutoRefresh, false);
+  await view.loadURL(old);
+  await shell.preferences.update({ quotaAutoRefresh: true });
+  assert.equal(received().length, 1);
+});
+
 test("feedback orb preferences propagate immediately to mounted plugins", async t => {
   const f = await fixture(t);
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
