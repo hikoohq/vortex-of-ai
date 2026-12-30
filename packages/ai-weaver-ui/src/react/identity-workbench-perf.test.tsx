@@ -832,17 +832,19 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
             (getReactProps(entryInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({ target: { value: "/tmp/ux-draft-codex" } });
             await flushMicrotasks(6);
           });
+          const openDialogs = () => document.body.findAll((el) => el.getAttribute("role") === "alertdialog" && el.getAttribute("aria-modal") === "true");
           await click("open-identity-market");
           assert.equal(marketOpened, 1);
-          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+          assert.equal(openDialogs().length, 0);
           assert.equal(labelInput.value, "UX Draft Codex");
           assert.equal(entryInput.value, "/tmp/ux-draft-codex");
           await click("open-capability-matrix");
-          const dialog = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0];
+          const dialog = openDialogs()[0];
           assert.ok(dialog && !/切换节点/.test(dialog.textContent) && /离开后将丢失这些改动/.test(dialog.textContent));
           const confirmBtn = dialog.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("放弃并离开"))[0];
           assert.ok(confirmBtn);
           await act(async () => { (getReactProps(confirmBtn)?.onClick as (() => void) | undefined)?.(); await flushMicrotasks(6); });
+          assert.equal(openDialogs().length, 0);
           await click("close-capability-matrix");
           assert.equal(container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("id") ?? "").endsWith("-label")).length, 0);
           await click("register-harness");
@@ -853,7 +855,8 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
           const cancelBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0];
           assert.ok(cancelBtn);
           await act(async () => { (getReactProps(cancelBtn)?.onClick as (() => void) | undefined)?.(); await flushMicrotasks(6); });
-          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+          assert.equal(openDialogs().length, 0);
+          assert.equal(container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("id") ?? "").endsWith("-label")).length, 0);
         } finally {
           await act(async () => { root.unmount(); });
         }
