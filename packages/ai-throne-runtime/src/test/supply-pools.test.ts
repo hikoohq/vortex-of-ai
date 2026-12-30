@@ -1,15 +1,19 @@
 import * as assert from "node:assert/strict";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   assessSupplyQuota, isVortexError, nativeHarnessAccountId, unavailable, type GatewayEvaluatePoolEntriesInput, type GatewayIssueEndpointInput,
-  type GatewayUpdateLeasePolicyInput, type HarnessSendOptions, type HarnessSessionOptions, type SupplyActiveBinding, type SupplyPoolResolveResult,
+  type GatewayUpdateLeasePolicyInput, type HarnessAccountsListResult, type HarnessHistoryResult, type HarnessQuotaUpdate,
+  type HarnessSendOptions, type HarnessSessionOptions, type QuotaGetResult, type SupplyActiveBinding, type SupplyPoolResolveResult,
   type SupplyPoolsGetResult, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
   type SessionRecord } from "@hikoo-core/ai-scroll-spec";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
+import { CatalogCache } from "../catalog-cache.js";
+import { SessionRecords } from "../session-records.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
 
 const pluginId = "hikoo.gate-of-ai";
@@ -22,35 +26,40 @@ const gw = (gatewayId: string, lockedModelId = "model-a") => ({ kind: "gateway",
 
 type Opened = { id: string; recordId: string; nativeSessionId: string; activeBinding: SupplyActiveBinding };
 
-async function setupPool(t: TestContext) {
+async function setupPool(t: TestContext, { evaluate = true } = {}) {
   const f = await setupSessions(t, { pluginId });
   // Reuse real files and workspace layout with a desktop adapter boundary to avoid nested Seatbelt.
   Object.assign(f.adapter, { kind: "desktop" });
   f.adapter.capabilities.supportedModelProtocols = ["openai-responses"];
   const issues: GatewayIssueEndpointInput[] = [], updates: GatewayUpdateLeasePolicyInput["updates"] = [];
   const percentages = new Map<string, number>();
+  const observations = new Map<string, UnifiedQuotaSnapshot>();
+  const activeProviders = new Map<string, string>();
+  const evaluations: GatewayEvaluatePoolEntriesInput[] = [];
   const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
-  const snapshot = (gatewayId: string): UnifiedQuotaSnapshot => ({
+  const snapshot = (gatewayId: string): UnifiedQuotaSnapshot => observations.get(gatewayId) ?? ({
     scope: "gateway", scopeId: gatewayId, state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(),
     windows: [{ key: "5h", resetsAt, usedPercent: 100 - (percentages.get(gatewayId) ?? 3) }],
   });
   f.runtime.registerModule({ manifest: { id: pluginId, name: "Supply gateway", kind: "capability", version: "1.0.0", manifestVersion: 1, protocolMajor: 1 },
     activate: () => ({ methods: {
-      "gateways.evaluatePoolEntries": raw => {
+      ...(evaluate && { "gateways.evaluatePoolEntries": (raw: Record<string, unknown>) => {
         const { entries, nowMs } = raw as unknown as GatewayEvaluatePoolEntriesInput;
+        evaluations.push({ entries, nowMs });
         return { entries: entries.map(({ entryId, gatewayId, policy }) => {
           assert.ok(policy && "mode" in policy);
           const observed = snapshot(gatewayId);
           return { entryId, ...assessSupplyQuota(observed, policy, nowMs!), hasAlternativeInGroup: false,
-            activeRoute: { providerId: "openai", providerName: gatewayId, snapshot: observed } };
+            activeRoute: { providerId: activeProviders.get(gatewayId) ?? "openai", providerName: gatewayId, snapshot: observed } };
         }) };
-      },
+      } }),
       "gateway.issueEndpoint": raw => {
         const request = raw as unknown as GatewayIssueEndpointInput;
         issues.push(request);
         return { leaseId: `lease-${issues.length}`, endpoint: { protocol: request.protocol, apiKey: "fixture-key",
-          baseUrl: `http://127.0.0.1:17632/g/${request.gatewayId}/v1`, defaultModelId: request.lockedModelId,
-          models: [{ id: request.lockedModelId, contextLength: 128_000 }, { id: "model-b" }] } };
+          baseUrl: `http://127.0.0.1:17632/g/${request.gatewayId}/v1`,
+          ...(request.lockedModelId && { defaultModelId: request.lockedModelId,
+            models: [{ id: request.lockedModelId, contextLength: 128_000 }, { id: "model-b" }] }) } };
       },
       "gateway.updateLeasePolicy": raw => {
         const received = (raw as unknown as GatewayUpdateLeasePolicyInput).updates;
@@ -74,8 +83,352 @@ async function setupPool(t: TestContext) {
   const send = (id: string, text = "next message") => f.call("harness.send", { sessionId: id, text });
   const close = (id: string) => f.call("harness.closeSession", { sessionId: id });
   await f.confirm();
-  return { ...f, targetId, native, provider, save, resolve, open, send, close, percentages, resetsAt, issues, updates, poolPath, cursorPath };
+  return { ...f, targetId, native, provider, save, resolve, open, send, close, percentages, observations, activeProviders,
+    evaluations, resetsAt, issues, updates, poolPath, cursorPath };
 }
+
+const managedEntry = (accountId: string) => ({ kind: "account", accountId, id: `acct:${accountId}`, enabled: true });
+
+test("M01 pure supply save materializes a legacy gateway absent from the base pool", async t => {
+  const f = await setupPool(t);
+  for (const keepGateway of [false, true]) {
+    const gateway = keepGateway ? "kept-gateway" : "cleared-gateway";
+    await f.provider(gateway);
+    await writeResource(f.home, "identity", gateway, { harness: "local", gateway });
+    await f.save([f.native]);
+    const old = (await readResource(f.home, "identity", gateway)).document;
+    const entry = gw(gateway);
+    const supply = { mode: "locked-whitelist", whitelist: [entry.id] };
+    await f.core("identities.save", { id: gateway, expectedDocument: old, document: { specVersion: "1", harness: "local", supply,
+      ...(keepGateway && { gateway }) } });
+    const decision = await f.resolve("human", { ref: { identity: gateway } });
+    assert.equal(decision.selectedEntry?.id, entry.id);
+    const pool = JSON.parse(await readFile(f.poolPath, "utf8"));
+    assert.deepEqual(pool.entries.at(-1), { ...entry, enabled: false });
+    assert.equal((await readResource(f.home, "identity", gateway)).document.gateway, undefined);
+  }
+});
+
+test("M01 pure supply second-write conflict restores the on-disk pool", async t => {
+  const f = await setupPool(t);
+  await f.provider("old-gateway");
+  await writeResource(f.home, "identity", "legacy", { harness: "local", gateway: "old-gateway" });
+  await f.save([f.native]);
+  const old = (await readResource(f.home, "identity", "legacy")).document;
+  const base = await readFile(f.poolPath, "utf8");
+  const concurrent = { ...old, name: "Edit after staging the pool" };
+  const invalidate = CatalogCache.prototype.invalidate;
+  let edited = false;
+  t.mock.method(CatalogCache.prototype, "invalidate", function (this: CatalogCache, kind?: string, targetId?: string) {
+    invalidate.call(this, kind, targetId);
+    if (kind === "supply-pools" && targetId === f.targetId && !edited) {
+      edited = true;
+      writeFileSync(join(f.home, "identities", "legacy.json"), JSON.stringify(concurrent));
+    }
+  });
+  await assert.rejects(f.core("identities.save", { id: "legacy", expectedDocument: old, document: { specVersion: "1", harness: "local",
+    supply: { mode: "locked-whitelist", whitelist: [gw("old-gateway").id] } } }), { code: "CONFLICT" });
+  assert.equal(edited, true);
+  assert.equal(await readFile(f.poolPath, "utf8"), base);
+  assert.deepEqual((await readResource(f.home, "identity", "legacy")).document, concurrent);
+});
+
+test("M02 a real turn 429 preserves the quota deadline and the same session recovers after it", async t => {
+  const f = await setupPool(t);
+  await f.provider("only");
+  await f.save([gw("only"), f.native]);
+  f.percentages.set("only", 98);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const checkedAt = new Date(now).toISOString(), resetsAt = new Date(now + 10_000).toISOString();
+  const open = f.adapter.openSession.bind(f.adapter);
+  let sends = 0;
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => {
+    const session = await open(options);
+    const send = session.send.bind(session);
+    session.send = async (text, options) => {
+      if (++sends === 1) {
+        f.observations.set("only", { scope: "gateway", scopeId: "only", state: "exhausted", source: "runtime-error", checkedAt, resetsAt });
+        throw unavailable("HTTP 429", { status: 429 });
+      }
+      return send(text, options);
+    };
+    return session;
+  });
+  const session = await f.open();
+  await assert.rejects(f.send(session.id), /HTTP 429/);
+  await assert.rejects(f.send(session.id), error => {
+    assert.ok(isVortexError(error));
+    assert.deepEqual(error.details?.poolBlocked, { reason: "no_available_supply", unblockAt: resetsAt });
+    return true;
+  });
+  assert.equal(sends, 1);
+  now += 10_001;
+  await f.send(session.id);
+  assert.equal(sends, 2);
+  assert.equal(f.issues.length, 1);
+  assert.ok((await f.records.find(session.recordId, owner))["x-vortex"]?.lastTurnAtMs);
+  await f.close(session.id);
+});
+
+test("M03 persisted mixed account windows unblock at the last enforced deadline", async t => {
+  const f = await setupPool(t);
+  const entry = managedEntry("mixed-windows");
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Mixed windows" });
+  const now = Date.now(), first = new Date(now + 3_600_000).toISOString(), last = new Date(now + 4 * 3_600_000).toISOString();
+  Object.assign(f.adapter, { readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({ state: "exhausted",
+    source: "adapter-query", checkedAt: new Date(now).toISOString(), windows: [
+      { key: "5h", usedPercent: 100, resetsAt: first }, { key: "7d", usedPercent: 97, resetsAt: last },
+    ] }) });
+  const quota = await f.core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: entry.accountId });
+  assert.equal(quota.snapshot?.windows?.length, 2);
+  await f.save([entry, f.native], { strategy: "priority", ...enabled });
+  assert.deepEqual((await f.resolve("member")).poolBlocked, { reason: "no_available_supply", unblockAt: last });
+  assert.deepEqual((await f.resolve("human")).poolBlocked, { reason: "no_available_supply", unblockAt: first });
+  await f.save([entry, f.native], { strategy: "priority", ...enabled, hardThresholdPercent: 0 });
+  assert.deepEqual((await f.resolve("member")).poolBlocked, { reason: "no_available_supply", unblockAt: first });
+  await f.save([entry, f.native], { strategy: "priority", ...zero });
+  assert.deepEqual((await f.resolve("member")).poolBlocked, { reason: "no_available_supply", unblockAt: first });
+});
+
+test("M04 Harness opens and resumes managed history through its on-disk profile", async t => {
+  const f = await setupPool(t);
+  const account = managedEntry("managed-history");
+  const profile = join(f.home, "runtime", "account-profiles", f.targetId, "local", account.accountId);
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "History" });
+  assert.equal((await f.core<{ state: string }>("harnessAccounts.auth.status", { accountId: account.accountId, refresh: true })).state, "logged-in");
+  await f.provider("successor");
+  await f.save([account, gw("successor"), f.native]);
+  const location = f.adapter.resolveLocation.bind(f.adapter);
+  t.mock.method(f.adapter, "resolveLocation", async (options: Parameters<typeof location>[0]) => {
+    const resolved = await location(options);
+    return options.harnessDir ? { ...resolved, environment: { configDir: options.harnessDir } } : resolved;
+  });
+  const message = { id: "managed-first", role: "user" as const, parts: [{ type: "text" as const, text: "remember the managed history" }] };
+  t.mock.method(f.adapter, "readHistory", async ({ environment }: Parameters<typeof f.adapter.readHistory>[0]): Promise<HarnessHistoryResult> => ({
+    messages: [JSON.parse(await readFile(join(environment!.configDir!, "history.json"), "utf8"))], truncated: false,
+  }));
+  const session = await f.open();
+  assert.equal((await f.records.find(session.recordId, owner)).harnessDir, profile);
+  await writeFile(join(profile, "history.json"), JSON.stringify(message));
+  await f.close(session.id);
+  const offline = await f.call<HarnessHistoryResult>("sessions.history", { recordId: session.recordId });
+  assert.deepEqual(offline.messages, [message]);
+  let sent = "";
+  const open = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => {
+    const next = await open(options);
+    const send = next.send.bind(next);
+    next.send = (text, options) => { sent = text; return send(text, options); };
+    return next;
+  });
+  const next = await f.call<Opened>("sessions.resume", { recordId: session.recordId, pinnedSupplyId: gw("successor").id });
+  assert.notEqual(next.recordId, session.recordId);
+  await f.send(next.id, "continue");
+  assert.match(sent, /remember the managed history[\s\S]*continue/);
+  await f.close(next.id);
+});
+
+test("M05 a same-ID legacy managed login cannot hide native or open its desktop app", async t => {
+  const f = await setupPool(t);
+  const registry = join(f.privateRoot, "harness-accounts", "registry.json");
+  const managedDir = join(f.privateRoot, "harness-accounts", f.targetId, f.native.accountId);
+  await mkdir(managedDir, { recursive: true });
+  const time = new Date().toISOString();
+  await writeFile(registry, JSON.stringify([{ id: f.native.accountId, targetId: f.targetId, label: "Legacy managed login",
+    createdAt: time, updatedAt: time, lastAuthState: "logged-out" }]));
+  await f.save([{ ...f.native, enabled: true }]);
+  await writeResource(f.home, "identity", "native-identity", { harness: "local" });
+  await writeResource(f.home, "identity", "managed-identity", { harness: "local", accountId: f.native.accountId });
+  const native = await f.call<Opened>("sessions.open", { identity: "native-identity", cwd: f.workspace });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, f.adapter.nativeDir);
+  assert.equal(JSON.parse(await readFile(registry, "utf8"))[0].lastAuthState, "logged-out");
+  await f.close(native.id);
+  await f.core("harnessAccounts.auth.status", { accountId: f.native.accountId, refresh: true });
+  const managed = await f.call<Opened>("sessions.open", { identity: "managed-identity", cwd: f.workspace }, host);
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, managedDir);
+  const openDesktop = t.mock.fn(async () => ({ opened: true }));
+  Object.assign(f.adapter.capabilities, { openDesktop: true });
+  Object.assign(f.adapter, { openDesktop });
+  for (const sessionId of [undefined, managed.id]) {
+    await assert.rejects(f.core("locations.openDesktop", { identity: "managed-identity", cwd: f.workspace, ...(sessionId && { sessionId }) }),
+      { code: "FAILED_PRECONDITION", details: { code: "IDENTITY_DESKTOP_UNSUPPORTED" } });
+  }
+  assert.equal(openDesktop.mock.callCount(), 0);
+  await f.call("harness.closeSession", { sessionId: managed.id }, host);
+});
+
+test("M06 migrated whitelist and force-on bindings protect a managed account from deletion", async t => {
+  const f = await setupPool(t);
+  const account = managedEntry("protected-account");
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Protected" });
+  await f.save([account, f.native]);
+  await writeResource(f.home, "identity", "protected", { harness: "local", accountId: account.accountId });
+  const usedBy = async () => (await f.core<HarnessAccountsListResult>("harnessAccounts.list", { targetId: f.targetId })).accounts
+    .find(row => row.id === account.accountId)!.usedBy;
+  const before = await usedBy();
+  assert.equal(before.length, 1);
+  const remove = () => f.core("harnessAccounts.remove", { accountId: account.accountId });
+  const rejectsRemoval = () => assert.rejects(remove(), { details: { code: "ACCOUNT_IN_USE", accountId: account.accountId, usedBy: before } });
+  await rejectsRemoval();
+  for (const supply of [{ mode: "locked-whitelist", whitelist: [account.id] }, { mode: "follow-base", overrides: { [account.id]: "on" } }]) {
+    await f.core("identities.save", { id: "protected", document: { specVersion: "1", harness: "local", supply } });
+    assert.equal((await readResource(f.home, "identity", "protected")).document.accountId, undefined);
+    assert.deepEqual(await usedBy(), before);
+    await rejectsRemoval();
+  }
+});
+
+test("M07 automatic allocation retries a native logout and probes a recovered native login", async t => {
+  const f = await setupPool(t);
+  await f.provider("fallback");
+  await f.save([{ ...f.native, enabled: true }, gw("fallback")]);
+  f.adapter.login = "logged-out";
+  const fallback = await f.open();
+  assert.equal(fallback.activeBinding.entryId, gw("fallback").id);
+  await f.close(fallback.id);
+  const status = () => f.core<{ state: string }>("harnessAccounts.auth.status", { accountId: f.native.accountId });
+  assert.equal((await status()).state, "logged-out");
+  await assert.rejects(f.open({ pinnedSupplyId: f.native.id }), { code: "FAILED_PRECONDITION" });
+  assert.equal(f.issues.length, 1);
+  f.adapter.login = "logged-in";
+  const restored = await f.open();
+  assert.equal(restored.activeBinding.entryId, f.native.id);
+  assert.equal((await status()).state, "logged-in");
+  await f.close(restored.id);
+});
+
+test("M09 S03 a derived pool identity uses supply without a persisted pool", async t => {
+  const f = await setupPool(t);
+  await writeResource(f.home, "identity", "legacy-pool", { harness: "local", accountPool: true });
+  await f.core("identities.derive", { source: { kind: "identity", identityId: "legacy-pool" }, id: "derived", name: "Derived" });
+  const doc = (await readResource(f.home, "identity", "derived")).document;
+  assert.deepEqual(doc.supply, { mode: "follow-base" });
+  assert.equal(doc.accountPool, undefined);
+  await assert.rejects(stat(f.poolPath), { code: "ENOENT" });
+  const session = await f.call<Opened>("sessions.open", { identity: "derived", cwd: f.workspace });
+  assert.equal(session.activeBinding.entryId, f.native.id);
+  await f.close(session.id);
+  await f.core("identities.save", { id: "derived", document: { ...doc, accountPool: true } });
+  const saved = (await readResource(f.home, "identity", "derived")).document;
+  assert.deepEqual(saved.supply, doc.supply);
+  assert.equal(saved.accountPool, undefined);
+});
+
+test("M09 S03 new-engine gateway planning rejects lack of evaluation and ambiguous legacy models", async t => {
+  const f = await setupPool(t, { evaluate: false });
+  await Promise.all([f.provider("single"), f.provider("none", []), f.provider("multiple", ["model-a", "model-b"])]);
+  for (const id of ["single", "none", "multiple"]) await writeResource(f.home, "identity", id, { harness: "local", gateway: id });
+  await assert.rejects(f.call("sessions.open", { identity: "single", cwd: f.workspace, pinnedSupplyId: gw("single").id }),
+    { details: { code: "GATEWAY_PROVIDER_UNAVAILABLE" } });
+  await f.save([gw("single"), f.native]);
+  const open = (identity: string) => f.call("sessions.open", { identity, cwd: f.workspace });
+  for (const id of ["none", "multiple"]) {
+    await assert.rejects(open(id), { details: { code: "GATEWAY_LOCKED_MODEL_REQUIRED", gatewayId: id } });
+  }
+  await assert.rejects(open("single"), /evaluat/i);
+  assert.equal(f.issues.length, 0);
+});
+
+test("a genuine legacy fixed gateway still issues the original endpoint shape", async t => {
+  const f = await setupPool(t, { evaluate: false });
+  await f.provider("legacy", []);
+  await writeResource(f.home, "identity", "legacy", { harness: "local", gateway: "legacy" });
+  const session = await f.call<Opened>("sessions.open", { identity: "legacy", cwd: f.workspace });
+  assert.equal(session.activeBinding, undefined);
+  assert.equal(f.issues.length, 1);
+  assert.equal(Object.hasOwn(f.issues[0], "lockedModelId"), false);
+  assert.equal(f.evaluations.length, 0);
+  await f.close(session.id);
+});
+
+test("S01 a slow cold round-robin launch leaves a hot turn and a pinned launch unblocked", async t => {
+  const f = await setupPool(t);
+  await Promise.all([f.provider("first"), f.provider("second")]);
+  await f.save([gw("second"), gw("first"), f.native]);
+  const hot = await f.open();
+  await f.send(hot.id);
+  assert.equal((await f.records.find(hot.recordId, owner))["x-vortex"]?.pinnedSupplyId, undefined);
+  await f.save([gw("first"), gw("second"), f.native], { strategy: "session-round-robin" });
+  let enter!: () => void, release!: () => void;
+  const opening = new Promise<void>(resolve => { enter = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const open = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => {
+    if (options.modelEndpoint?.baseUrl.includes("/first/")) { enter(); await hold; }
+    return open(options);
+  });
+  const cold = f.open();
+  await opening;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const hotAndPinned = Promise.all([f.send(hot.id), f.open({ pinnedSupplyId: gw("second").id })]);
+  try {
+    const [, pinned] = await Promise.race([hotAndPinned, new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error("Hot or pinned work waited for cold startup")), 2_000);
+    })]);
+    assert.equal(pinned.activeBinding.entryId, gw("second").id);
+    await assert.rejects(stat(f.cursorPath), { code: "ENOENT" });
+  } finally { clearTimeout(watchdog); release(); }
+  await cold;
+  assert.deepEqual(JSON.parse(await readFile(f.cursorPath, "utf8")), { rrCursors: { [f.targetId]: 1 } });
+});
+
+test("S02 a provider's completed turn writes activity once and performs no completion evaluation", async t => {
+  const f = await setupPool(t);
+  await f.provider("provider");
+  await f.save([gw("provider"), f.native]);
+  const opened = await f.open();
+  const before = f.evaluations.length;
+  const patch = t.mock.method(SessionRecords.prototype, "patchSupply");
+  await f.send(opened.id);
+  assert.equal(f.evaluations.length - before, 1, "the single evaluation is before dispatch");
+  assert.equal(patch.mock.callCount(), 1);
+  assert.equal(opened.activeBinding.activeProviderId, "openai");
+  assert.ok((await f.records.find(opened.recordId, owner))["x-vortex"]?.lastTurnAtMs);
+  await f.close(opened.id);
+});
+
+test("S02 a group refreshes and saves the observed provider with the same activity write", async t => {
+  const f = await setupPool(t);
+  await Promise.all([f.provider("first"), f.provider("second")]);
+  const routes = ["first", "second"].map(gatewayId => ({ gatewayId, modelId: "model-a" }));
+  await writeResource(f.home, "gateway", "group", { entryKind: "group", virtualModels: [{ id: "model-a", routes }] });
+  await f.save([gw("group"), f.native]);
+  f.activeProviders.set("group", "first");
+  const opened = await f.open();
+  const send = f.chase.getSession(opened.id, "plugin:example.groups")!;
+  const original = send.send.bind(send);
+  t.mock.method(send, "send", (...args: Parameters<typeof original>) => {
+    f.activeProviders.set("group", "second");
+    return original(...args);
+  });
+  const before = f.evaluations.length;
+  const patch = t.mock.method(SessionRecords.prototype, "patchSupply");
+  await f.send(opened.id);
+  assert.equal(f.evaluations.length - before, 2);
+  assert.equal(patch.mock.callCount(), 1);
+  const activity = (await f.records.find(opened.recordId, owner))["x-vortex"];
+  assert.equal(activity?.activeProviderId, "second");
+  assert.ok(activity?.lastTurnAtMs);
+  await f.close(opened.id);
+});
+
+test("S02 accepted handoff persists stage and binding, with activity folded into the binding write", async t => {
+  const f = await setupPool(t);
+  await f.provider("provider");
+  await f.save([gw("provider"), f.native]);
+  const previous = await f.call<Opened>("sessions.openMember", member);
+  await f.close(previous.id);
+  const save = t.mock.method(SessionRecords.prototype, "save");
+  const patch = t.mock.method(SessionRecords.prototype, "patchSupply");
+  const session = await f.call<Opened>("sessions.openMember", { ...member, handoff: { previousRecordId: previous.recordId, prompt: "Continue" } });
+  assert.equal(save.mock.callCount(), 2);
+  assert.equal(patch.mock.callCount(), 0);
+  const index = (await readSessionIndex(f.workspace, "lead"))!;
+  assert.equal(index.current, session.recordId);
+  assert.ok(index.records.find(row => row.id === session.recordId)?.["x-vortex"]?.lastTurnAtMs);
+  await f.close(session.id);
+});
 
 test("Core RPC leaves 3% usable with blank defaults, honors opt-in and refreshes live leases back to disabled", async t => {
   const f = await setupPool(t);

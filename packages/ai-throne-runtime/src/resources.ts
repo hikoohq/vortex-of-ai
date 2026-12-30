@@ -923,7 +923,7 @@ export class OpenResources {
     const params = parseWithSchema(z.strictObject({ ref: z.strictObject({ identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional() }),
       callerScope: z.enum(["member", "human"]), pinnedSupplyId: supplyId.optional(), advanceCursor: z.literal(false).optional(),
       activeBinding: z.strictObject({ entryId: supplyId, lastTurnAtMs: z.number().nonnegative().optional(), sessionRecordId: z.string().min(1).optional(),
-        bindingEpoch: z.number().int().nonnegative().optional(), activeProviderId: z.string().min(1).optional() }).optional(),
+        bindingEpoch: z.number().int().nonnegative().optional(), activeProviderId: z.string().min(1).optional(), isNative: z.boolean().optional() }).optional(),
     }), p, "supplyPools.resolve");
     const mode = params.callerScope === "member" ? "enforced" : "advisory";
     if (mode === "enforced" && (caller.callerKind !== "plugin" || !this.authority.hasPrivilege(caller.callerId, "groups")))
@@ -932,7 +932,7 @@ export class OpenResources {
     const { resources } = await this.catalog.read(["harness", "identity", "gateway"]);
     const { harness, identity, options, issues } = resolveIdentity(resources, reference(params.ref), {}, true);
     if (!harness || issues.some(issue => issue.severity === "error")) throw failedPrecondition("Resolve identity issues before continuing.", { issues });
-    const { strategy: _strategy, gatewayEvaluationAvailable: _gatewayEvaluation, ...result } = await this.supplyPools.resolve(harness, identity, resources,
+    const { strategy: _strategy, ...result } = await this.supplyPools.resolve(harness, identity, resources,
       { mode, model: options.model, activeBinding: params.activeBinding, pinnedSupplyId: params.pinnedSupplyId });
     return result;
   }
@@ -1861,7 +1861,7 @@ export class OpenResources {
         const { targetId, auto } = parseWithSchema(poolRefreshInput, p, "harnessAccounts.pool.refresh");
         return this.refreshPool(targetId, auto);
       },
-      "harnessAccounts.remove": (p) => this.harnessAccounts.remove(p),
+      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() => this.harnessAccounts.remove(p)),
       "harnessAccounts.auth.status": (p) => this.harnessAccounts.status(p),
       "harnessAccounts.auth.start": (p) => this.harnessAccounts.start(p),
       "harnessAccounts.auth.cancel": (p) => this.harnessAccounts.cancel(p),

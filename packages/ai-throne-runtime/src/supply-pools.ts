@@ -70,6 +70,10 @@ function assertExpected(current: Document, expected?: Document) {
 
 export function requirePoolSupply(result: SupplyPoolResolveResult): SupplyPoolEntry {
   if (result.selectedEntry) return result.selectedEntry;
+  if (result.candidates.some(entry => entry.unavailableReason === "gateway_evaluation_unavailable"))
+    throw failedPrecondition("The gateway cannot evaluate a locked supply entry. Update the gateway plugin.", {
+      code: DETAIL_CODES.GATEWAY_PROVIDER_UNAVAILABLE,
+    });
   throw failedPrecondition("No supply is available for this session.", { code: DETAIL_CODES.SUPPLY_POOL_BLOCKED,
     poolBlocked: result.poolBlocked, candidates: result.candidates });
 }
@@ -92,17 +96,31 @@ type ResolveOptions = {
   mode: GatewayThresholdPolicy["mode"];
   model?: string;
   capabilities?: HarnessCapabilities;
-  excludeEntryId?: string;
   excludedEntries?: ReadonlySet<string>;
+  recentFailure?: { entryId: string; cooldown: { retryAtMs: number } };
+  recoverNativeLogin?: boolean;
+  stored?: HarnessSupplyPoolDocument | null;
   cursor?: number;
 };
 
-type SupplyDecision = SupplyPoolResolveResult & { strategy: SupplyPoolStrategy; gatewayEvaluationAvailable?: boolean };
+type SupplyDecision = SupplyPoolResolveResult & { strategy: SupplyPoolStrategy };
+
+function applyRecentFailure(row: SupplyPoolCandidate, recent: ResolveOptions["recentFailure"], now: number): SupplyPoolCandidate {
+  if (row.entry.id !== recent?.entryId) return row;
+  if (!row.available || row.band === "unavailable") {
+    const reset = row.unblockAt === undefined ? NaN : Date.parse(row.unblockAt);
+    if (row.band === "unavailable" && reset > now) recent.cooldown.retryAtMs = reset;
+    return row;
+  }
+  if (recent.cooldown.retryAtMs <= now) return row;
+  return { ...row, available: false, band: "unavailable", unavailableReason: "recent_failure",
+    unblockAt: new Date(recent.cooldown.retryAtMs).toISOString() };
+}
 
 export class SupplyPools {
   readonly identityWrites = new SerialQueue();
   private readonly poolWrites = new KeyedSerialQueue();
-  private readonly allocations = new KeyedSerialQueue();
+  private readonly pendingCold = new Map<string, Promise<void>>();
   private readonly cursorWrites = new SerialQueue();
   private readonly cursorFile: string;
   private readonly leases = new Set<{ targetId: string; refresh: (force?: boolean) => Promise<void> }>();
@@ -162,9 +180,10 @@ export class SupplyPools {
   }
 
   private entryProblem(entry: SupplyPoolEntry, targetId: string, gateways: readonly Gateway[], accounts: readonly HarnessAccountRecord[],
-    caps = this.options.capabilities(targetId)): SupplyEntryIncompatibility | "ACCOUNT_NOT_FOUND" | "GATEWAY_NOT_MANAGED" | undefined {
+    caps = this.options.capabilities(targetId), native = entry.id === nativeEntryId(targetId)):
+    SupplyEntryIncompatibility | "ACCOUNT_NOT_FOUND" | "GATEWAY_NOT_MANAGED" | undefined {
     if (entry.kind === "account") {
-      if (entry.id === nativeEntryId(targetId)) return;
+      if (native) return;
       const account = accounts.find(row => row.id === entry.accountId);
       return !account ? DETAIL_CODES.ACCOUNT_NOT_FOUND : account.targetId !== targetId ? DETAIL_CODES.ACCOUNT_TARGET_MISMATCH
         : caps?.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED : undefined;
@@ -187,21 +206,29 @@ export class SupplyPools {
     if (code) throw incompatibleSupplyEntry(code, entry.id, targetId);
   }
 
-  async validateIdentity(identity: Identity, targetId: string, additional?: SupplyPoolEntry): Promise<void> {
-    if (!identity.supply) return;
+  async validateIdentity(identity: Identity, targetId: string, additional?: SupplyPoolEntry,
+    previousAccountId = identity.accountId): Promise<SupplyPoolEntry[]> {
+    if (!identity.supply) return [];
     const inventory = await this.inventory(targetId);
     const base = this.base(targetId, inventory.accounts, inventory.stored);
+    const storedIds = new Set(base.entries.map(entry => entry.id));
     const entries = this.project(targetId, inventory, base).pool.entries;
     const byId = new Map(entries.map(entry => [entry.id, entry]));
     if (additional) byId.set(additional.id, additional);
     const { mode, whitelist, overrides, orderOverride, entryThresholdsOverride } = identity.supply;
     const ids = new Set([...(mode === "locked-whitelist" ? whitelist ?? [] : Object.keys(overrides ?? {})),
       ...orderOverride ?? [], ...Object.keys(entryThresholdsOverride ?? {})]);
+    if (ids.has(nativeEntryId(targetId)) && previousAccountId === nativeHarnessAccountId(targetId) &&
+        inventory.accounts.some(account => account.id === previousAccountId && account.targetId === targetId && !account.isNative))
+      throw invalidArgument("The legacy managed login shares the native slot ID. Choose a different supply entry.", { targetId });
+    const toWrite: SupplyPoolEntry[] = [];
     for (const id of ids) {
       const entry = isSupplyEntryId(id) && byId.get(id);
       if (!entry) throw invalidArgument("Identity references an unknown supply entry.", { entryId: id, targetId });
-      if (overrides?.[id] !== "off") this.validateEntry(entry, targetId, inventory);
+      if (!storedIds.has(entry.id)) toWrite.push(entry);
+      if (mode !== "follow-base" || overrides?.[id] !== "off") this.validateEntry(entry, targetId, inventory);
     }
+    return toWrite;
   }
 
   async save(targetId: string, entries: unknown, policy: unknown): Promise<SupplyPoolsGetResult> {
@@ -265,12 +292,12 @@ export class SupplyPools {
 
   async addFromIdentity(identityId: string, entry: SupplyPoolEntry, expected?: Document) {
     return this.identityWrites.run(async () => {
-      const { row, targetId, supply = { mode: "locked-whitelist" }, projectedEntry } = await this.identity(identityId);
+      const { row, targetId, supply = { mode: "locked-whitelist" } } = await this.identity(identityId);
       const next: IdentitySupplyConfig = supply.mode === "follow-base"
         ? { ...supply, overrides: { ...supply.overrides, [entry.id]: "on" } }
         : { ...supply, whitelist: [...new Set([...supply.whitelist ?? [], entry.id])] };
-      // The old gateway entry must remain addressable when adding another entry to its whitelist.
-      await this.withEntries(targetId, [entry, ...(projectedEntry && projectedEntry.id !== entry.id ? [projectedEntry] : [])], async () => {
+      const toWrite = await this.validateIdentity({ ...row, supply: next }, targetId, entry);
+      await this.withEntries(targetId, toWrite, async () => {
         assertExpected((await readResource(this.options.home, "identity", identityId)).document, expected ?? row.document);
         await this.writeIdentity(identityId, next);
       });
@@ -312,8 +339,8 @@ export class SupplyPools {
     const projection = projectIdentitySupply(identity, targetId, gateways);
     if (projection.diagnostic) throw failedPrecondition("Choose one concrete gateway model.", projection.diagnostic);
     if (!projection.supply) return { candidates: [], strategy: "priority" };
-    const [accounts, stored] = await Promise.all([this.options.accounts(), this.persisted(targetId)]);
-    const base = this.withNative(this.base(targetId, accounts, stored));
+    const [accounts, stored] = await Promise.all([this.options.accounts(), options.stored === undefined ? this.persisted(targetId) : options.stored]);
+    const base = this.base(targetId, accounts, stored ?? undefined);
     const entries = [...base.entries];
     const projected = projection.projectedEntry;
     if (projected && !entries.some(entry => entry.id === projected.id)) entries.push(projected);
@@ -328,10 +355,15 @@ export class SupplyPools {
     const effective = supplyEntries({ ...base, entries }, supply, options.pinnedSupplyId);
     const local = await Promise.all(effective.map(async (entry): Promise<SupplyPoolCandidate> => {
       const policy = gatewayThresholdPolicy(effectiveThresholds(entry, base.policy, supply), mode);
-      const assessment = assessSupplyQuota(undefined, policy, now);
-      const unavailable = (unavailableReason: string) => ({ entry, policy, ...assessment, available: false, band: "unavailable" as const, unavailableReason });
-      if (entry.id === options.excludeEntryId || options.excludedEntries?.has(entry.id)) return unavailable("recent_failure");
-      const problem = this.entryProblem(entry, targetId, gateways, accounts, options.capabilities);
+      const account = entry.kind === "account" ? accounts.find(row => row.id === entry.accountId) : undefined;
+      const legacyFixed = entry.kind === "account" && !identity?.supply && identity?.accountId === entry.accountId;
+      const isNative = entry.kind === "account" && entry.id === nativeEntryId(targetId) &&
+        (!legacyFixed || account?.targetId === targetId && account.isNative === true);
+      const baseCandidate = { entry, policy, ...(entry.kind === "account" && { isNative }) };
+      const unavailable = (unavailableReason: string): SupplyPoolCandidate => ({ ...baseCandidate,
+        available: false, band: "unavailable", quotaClass: "unknown-observation", unavailableReason });
+      if (options.excludedEntries?.has(entry.id)) return unavailable("logged_out");
+      const problem = this.entryProblem(entry, targetId, gateways, accounts, options.capabilities, isNative);
       if (problem) return unavailable(problem);
       if (entry.kind === "gateway") {
         const { gatewayId, lockedModelId } = entry;
@@ -339,20 +371,23 @@ export class SupplyPools {
           ...(entry.id === activeId && options.activeBinding?.sessionRecordId && { sessionAffinityKey: options.activeBinding.sessionRecordId }) });
         return unavailable("gateway_unavailable");
       }
-      const account = accounts.find(row => row.id === entry.accountId);
-      if (account?.lastAuthState === "logged-out") return unavailable("logged_out");
-      const snapshot = await this.options.quota(harness, account, options.model);
-      return { entry, policy, ...(snapshot && { snapshot }), ...assessSupplyQuota(snapshot, policy, now) };
+      const quotaAccount = isNative && (account?.isNative !== true || account.targetId !== targetId) ? undefined : account;
+      const loggedOut = quotaAccount?.lastAuthState === "logged-out";
+      if (loggedOut && (!isNative || !options.recoverNativeLogin || activeId === entry.id)) return unavailable("logged_out");
+      const quota = await this.options.quota(harness, quotaAccount, options.model);
+      const snapshot = loggedOut && quota?.errorKind === "auth" ? undefined : quota;
+      return { ...baseCandidate, ...(snapshot && { snapshot }), ...assessSupplyQuota(snapshot, policy, now) };
     }));
     const gateway = pendingGateway.length ? await this.evaluateGateway(pendingGateway, now) : undefined;
     const byId = new Map(gateway?.entries.map(row => [row.entryId, row]));
+    const queriedIds = new Set(pendingGateway.map(entry => entry.entryId));
     const candidates = local.map(row => {
       const remote = byId.get(row.entry.id);
-      if (!remote) return row;
+      if (!remote) return !gateway && queriedIds.has(row.entry.id) ? { ...row, unavailableReason: "gateway_evaluation_unavailable" } : row;
       const { available, band, quotaClass, activeRoute, hasAlternativeInGroup, unblockAt, unavailableReason } = remote;
       return { entry: row.entry, policy: row.policy, available, band, quotaClass, activeRoute, hasAlternativeInGroup, unblockAt, unavailableReason,
         ...(activeRoute?.snapshot && { snapshot: activeRoute.snapshot }) };
-    });
+    }).map(row => applyRecentFailure(row, options.recentFailure, now));
     const active = candidates.find(row => row.entry.id === activeId);
     const gatewayId = active?.activeRoute?.providerId ?? (active?.entry.kind === "gateway" ? active.entry.gatewayId : undefined);
     const activeGateway = gateways.find(gateway => gateway.id === gatewayId);
@@ -362,7 +397,7 @@ export class SupplyPools {
     const isCacheHot = lastTurnAt !== undefined && now >= lastTurnAt && now - lastTurnAt < cacheTtlMs(provider);
     return { ...resolveSupplyPool(candidates, { strategy, mode, activeEntryId: activeId, isCacheHot,
       cursor: options.cursor ?? (strategy === "session-round-robin" ? (await this.cursors())[targetId] : undefined),
-      pinnedSupplyId: options.pinnedSupplyId, nowMs: now }), strategy, ...(pendingGateway.length && { gatewayEvaluationAvailable: gateway !== undefined }) };
+      pinnedSupplyId: options.pinnedSupplyId, nowMs: now }), strategy };
   }
 
   async evaluateGateway(entries: GatewayPoolEvaluationInput[], nowMs = Date.now()): Promise<GatewayEvaluatePoolEntriesResult | undefined> {
@@ -411,26 +446,23 @@ export class SupplyPools {
   }
 
   async reserve(targetId: string) {
-    let unlock!: () => void;
-    const done = new Promise<void>(resolve => { unlock = resolve; });
-    let acquire!: () => void;
-    const ready = new Promise<void>(resolve => { acquire = resolve; });
-    const held = this.allocations.run(targetId, async () => { acquire(); await done; });
-    await ready;
-    const cancel = () => { unlock(); return held; };
+    let prior: Promise<void> | undefined;
+    while ((prior = this.pendingCold.get(targetId))) await prior;
+    let complete!: () => void;
+    const done = new Promise<void>(resolve => { complete = resolve; });
+    this.pendingCold.set(targetId, done);
+    const cancel = async () => {
+      if (this.pendingCold.get(targetId) !== done) return;
+      this.pendingCold.delete(targetId);
+      complete();
+    };
     return { cancel, commit: async (check?: () => void) => {
       try {
         await this.cursorWrites.run(async () => {
-          const stored = await readJsonFile<{ rrCursors: Record<string, number> }>(this.cursorFile);
-          const rrCursors = stored?.rrCursors ?? {};
+          if (this.pendingCold.get(targetId) !== done) return;
+          const rrCursors = await this.cursors();
           check?.();
           await writeJsonAtomic(this.cursorFile, { rrCursors: { ...rrCursors, [targetId]: (rrCursors[targetId] ?? 0) + 1 } });
-          try { check?.(); }
-          catch (error) {
-            if (stored) await writeJsonAtomic(this.cursorFile, stored);
-            else await unlink(this.cursorFile);
-            throw error;
-          }
         });
       } finally { await cancel(); }
     } };

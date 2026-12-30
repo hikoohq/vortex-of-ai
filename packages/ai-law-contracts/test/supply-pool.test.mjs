@@ -122,3 +122,35 @@ test("gateway exhaustion reasons take precedence over display bands on both side
   }
   assert.equal(decide({ ...gated, available: true, unavailableReason: undefined }, enabled, "advisory").advisory.level, "hard");
 });
+
+test("M08 a 100% threshold compares only measured periodic windows", () => {
+  const unknown = quota(0, { state: "unknown", windows: [] });
+  const apiKey = quota(0, { state: "ok", remaining: 21, windows: [] });
+  for (const hardThresholdPercent of [100, 0]) {
+    const policy = gatewayThresholdPolicy({ softThresholdPercent: 100, hardThresholdPercent }, "enforced");
+    const candidates = [unknown, apiKey].map((snapshot, index) => ({
+      entry: account(`candidate-${index}`), policy, ...assessSupplyQuota(snapshot, policy, now),
+    }));
+    assert.deepEqual(candidates.map(row => [row.quotaClass, row.available, row.band]), [
+      ["unknown-observation", true, "above-soft"], ["unmetered-api-key", true, "above-soft"],
+    ]);
+    assert.equal(resolveSupplyPool(candidates, { strategy: "free-first", mode: "enforced", nowMs: now }).selectedEntry.id, "acct:candidate-1");
+    assert.equal(assessSupplyQuota(quota(100), policy, now).band, hardThresholdPercent === 100 ? "below-hard" : "below-soft");
+  }
+});
+
+test("M10 a contradictory unavailable band remains blocked and active bands retain their display value", () => {
+  const mode = "advisory";
+  const policy = gatewayThresholdPolicy(closed, mode);
+  const entry = { id: "gw:fixture:model", kind: "gateway", enabled: true, gatewayId: "fixture", lockedModelId: "model" };
+  const result = (band, available = true) => resolveSupplyPool([{ entry, policy, available, band, quotaClass: "periodic-window", snapshot: quota(3) }],
+    { strategy: "priority", mode, nowMs: now });
+  assert.equal(result("unavailable").poolBlocked?.reason, "no_available_supply");
+  for (const band of ["below-soft", "below-hard"]) {
+    const resolved = result(band);
+    assert.equal(resolved.selectedEntry, entry);
+    assert.equal(resolved.candidates[0].band, band);
+    assert.equal(resolved.advisory, undefined);
+    assert.equal(result(band, false).candidates[0].band, "above-soft");
+  }
+});

@@ -16,6 +16,7 @@ import {
   normalizeModelFamilyBucket,
   notFound,
   notSupported,
+  runtimeQuotaCooldownEndsAt,
   unavailable,
   type HarnessAdapter,
   type HarnessEnvironmentSpec,
@@ -100,11 +101,12 @@ export interface SessionPlan {
     recordId?: string;
     command: boolean;
     quotaScopeIsCurrent(): boolean;
-    supplyFailure?: "source" | "full-context";
+    supplyFailure?: SessionSupplyFailure;
   }): Promise<SessionPlan | undefined>;
 }
 
 type SupplyActivity = { lastTurnAtMs?: number; pendingPinnedSupplyId?: string | null; pinnedSupplyId?: string; activeProviderId?: string };
+type SessionSupplyFailure = { kind: "source"; retryAtMs: number } | { kind: "full-context" };
 export interface SessionSupplyBinding extends SupplyActiveBinding, SupplyActivity {
   bindingEpoch: number;
   persist(changes: SupplyActivity): Promise<void>;
@@ -207,7 +209,7 @@ interface SessionEntry {
   offInvalidated?: () => void;
   sending?: SendingTurn;
   supply?: SessionSupplyBinding;
-  supplyFailure?: "source" | "full-context";
+  supplyFailure?: SessionSupplyFailure;
   rebinding?: Promise<void>;
   lastMetrics?: HarnessSessionMetrics;
 }
@@ -216,9 +218,16 @@ function turnSupplyFailure(error: unknown): SessionEntry["supplyFailure"] {
   const details = isVortexError(error) ? error.details : undefined;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (details?.code === DETAIL_CODES.GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT ||
-      message.includes(DETAIL_CODES.GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT)) return "full-context";
+      message.includes(DETAIL_CODES.GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT)) return { kind: "full-context" };
   if ([401, 402, 429].includes(Number(details?.status ?? details?.statusCode)) || details?.code === DETAIL_CODES.LOGIN_REQUIRED ||
-      /\bHTTP\s+(?:401|402|429)\b/i.test(message)) return "source";
+      /\bHTTP\s+(?:401|402|429)\b/i.test(message)) {
+    const now = Date.now();
+    const after = details?.retryAfterMs;
+    const reset = typeof details?.resetsAt === "string" ? Date.parse(details.resetsAt) : NaN;
+    const delayed = typeof after === "number" && after >= 0 ? new Date(now + after).getTime() : NaN;
+    const retryAtMs = reset > now ? reset : Number.isFinite(delayed) ? delayed : runtimeQuotaCooldownEndsAt({ checkedAt: new Date(now).toISOString() });
+    return { kind: "source", retryAtMs };
+  }
 }
 
 export function withConfiguredContextWindow(
@@ -375,9 +384,9 @@ export class ChaseRuntime {
   sessionSupply(id: string, owner: string): SupplyActiveBinding | undefined {
     const entry = this.sessions.get(id);
     if (entry?.owner !== owner || !entry.supply) return;
-    const { entryId, lastTurnAtMs, sessionRecordId, bindingEpoch, activeProviderId } = entry.supply;
+    const { entryId, lastTurnAtMs, sessionRecordId, bindingEpoch, activeProviderId, isNative } = entry.supply;
     return { entryId, bindingEpoch, ...(lastTurnAtMs !== undefined && { lastTurnAtMs }), ...(sessionRecordId && { sessionRecordId }),
-      ...(activeProviderId && { activeProviderId }) };
+      ...(activeProviderId && { activeProviderId }), ...(isNative !== undefined && { isNative }) };
   }
 
   async rebindSupply(params: Record<string, unknown>, owner: string): Promise<SessionsRebindSupplyResult> {
@@ -602,7 +611,6 @@ export class ChaseRuntime {
       const id = replacement?.id ?? s.id;
       let nativeSessionId = s.nativeSessionId;
       let initialMetrics: HarnessSessionMetrics | undefined;
-      let initialTurnAtMs: number | undefined;
       if (initialPrompt) {
         const controller = new AbortController(), startedAtMs = Date.now(), handoffMessageId = randomUUID();
         let handoffBuffered: BufferedTurnUsage | undefined, handoffRejected = false;
@@ -654,7 +662,7 @@ export class ChaseRuntime {
           handoffBuffered = mergeBufferedUsage(handoffBuffered, outcome, s.id);
           if (!outcome.complete || outcome.error) throw failedPrecondition(outcome.error || "The new session did not accept the handoff.");
           if (!nativeSessionId) throw failedPrecondition("The new session has no native record.");
-          initialTurnAtMs = Date.now();
+          if (supply) supply.lastTurnAtMs = Date.now();
           if (hasMeasurableUsage(handoffBuffered?.turnUsage)) {
             await this.recordUsage(usageAttribution, startedAtMs, {
               ...outcome, messageId: outcome.messageId || handoffMessageId,
@@ -824,23 +832,18 @@ export class ChaseRuntime {
           throw error;
         }
       }
-      const checkRegistration = () => {
+      const checkRegistration = (checkInterrupt = true) => {
         const existing = this.sessions.get(id);
         if (this.closing || earlyClosed || invalidatedReason !== null || existing !== replacement?.previous || existing?.closing ||
-            replacement?.previous.sending?.cancelled || (id !== s.id && this.sessions.has(s.id))) {
+            (checkInterrupt && replacement?.previous.sending?.cancelled) || (id !== s.id && this.sessions.has(s.id))) {
           throw invalidatedReason !== null ? unavailable(invalidatedReason) : failedPrecondition("Cannot register this session.");
         }
       };
       try {
-        checkRegistration();
-        if (supply && initialTurnAtMs !== undefined) {
-          supply.lastTurnAtMs = initialTurnAtMs;
-          await supply.persist({ lastTurnAtMs: initialTurnAtMs });
-        }
         if (commitOpen) {
           await commitOpen(checkRegistration);
-          checkRegistration();
-        }
+          checkRegistration(false);
+        } else checkRegistration();
       } catch (error) {
         off();
         offInvalidated?.();

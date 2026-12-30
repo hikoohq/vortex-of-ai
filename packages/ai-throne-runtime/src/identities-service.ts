@@ -348,10 +348,10 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
   }
 
   async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false,
-    supply?: { targetId: string; entry?: SupplyPoolEntry; expected?: Document }) {
+    supply?: { targetId: string; entries: SupplyPoolEntry[]; expected?: Document }) {
     if (createOnly) await assertIdentityIdAvailable(home, id);
     const commit = async () => {
-      if (supply?.expected && !isDeepStrictEqual((await readResource(home, "identity", id)).document, supply.expected))
+      if (supply?.entries.length && supply.expected && !isDeepStrictEqual((await readResource(home, "identity", id)).document, supply.expected))
         throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
       await writeResource(home, "identity", id, document, { createOnly, replace });
     };
@@ -359,7 +359,7 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
       if (userTags === undefined) await commit();
       else await tags.update("identity", id, userTags, commit);
     };
-    if (supply?.entry) await supplyPools.withEntries(supply.targetId, [supply.entry], save);
+    if (supply?.entries.length) await supplyPools.withEntries(supply.targetId, supply.entries, save);
     else await save();
     changed({ kind: "identity", id });
     if (supply) await supplyPools.refreshLeases(supply.targetId);
@@ -384,7 +384,10 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
   }
 
   async function supplyChange(identity: Identity, document: Document, current?: Identity) {
-    if (!identity.harness) return;
+    if (!identity.harness) {
+      if (identity.supply) for (const field of ["gateway", "accountId", "accountPool"]) document[field] = undefined;
+      return;
+    }
     const harness = await readResource(home, "harness", identity.harness).catch(error => missingResource(error, "Harness")) as Harness;
     const { resources } = await cache.read(["gateway"]);
     const gateways = resources.filter((row): row is Gateway => row.kind === "gateway");
@@ -398,12 +401,10 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
     const selected = identity.supply ?? (projection.projectedEntry ? projection.supply : undefined) ??
       (newIdentity ? { mode: "follow-base" as const } : undefined);
     if (!selected) return;
-    const entry = projection.projectedEntry;
-    await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, entry);
+    const entries = await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, projection.projectedEntry, current?.accountId);
     document.supply = selected;
     for (const field of ["gateway", "accountId", "accountPool"]) document[field] = undefined;
-    return { targetId: harness.targetId, entry: entry && (selected.whitelist?.includes(entry.id) || selected.overrides?.[entry.id] === "on")
-      ? entry : undefined, expected: current?.document };
+    return { targetId: harness.targetId, entries, expected: current?.document };
   }
 
   async function save({ id, document: raw, create, userTags: rawTags, expectedDocument, preservePublicLabels, replaceDocument }: IdentitySaveInput) {
@@ -421,6 +422,7 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
     if (expectedDocument !== undefined && !isDeepStrictEqual(current.document, expectedDocument)) {
       throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
     }
+    if (!identity.supply && (raw.supply === null || resolveSessionRoute(identity).mode !== "native")) document.supply = undefined;
     if (!identity.supply) await validateSavedRoute(identity, current);
     const supply = await supplyChange(identity, document, current);
     if ((current as Identity).permissionMode !== undefined) await pinLegacyIdentityPermission?.(id);
@@ -509,7 +511,8 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
       const gateway = selected.mode === "gateway" ? resources.find((row): row is Gateway => row.kind === "gateway" && row.id === selected.gatewayId) : undefined;
       const caps = harnessCapabilities[harness.id] ?? adapterCapabilities[harness.targetId];
       const account = selected.mode === "account" ? records.find(({ id }) => id === selected.accountId) : undefined;
-      const gatewayProtocol = selected.mode === "account-pool" && await supplyPools.persisted(harness.targetId) ? undefined
+      const followPool = selected.mode === "account-pool" && (!route || !!await supplyPools.persisted(harness.targetId));
+      const gatewayProtocol = followPool ? undefined
         : validateIdentityRoute(selected, harness, caps, gateway, account);
       const { description, avatar, systemPrompt, tools } = identity ?? {};
       let reasoningEffort = requestedEffort ?? identity?.reasoningEffort;
@@ -523,7 +526,7 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
         model: model ?? (JSON.stringify(selected) === JSON.stringify(previous) ? identity?.model ?? defaultModel : defaultModel),
         ...(selected.mode === "gateway" && { gateway: selected.gatewayId }),
         ...(selected.mode === "account" && { accountId: selected.accountId }),
-        ...(selected.mode === "account-pool" && { accountPool: true, supply: { mode: "follow-base" } }),
+        ...(selected.mode === "account-pool" && (followPool ? { supply: { mode: "follow-base" } } : { accountPool: true })),
         ...(selected.mode === "native" && { supply: route
           ? { mode: "locked-whitelist", whitelist: [`acct:${nativeHarnessAccountId(harness.targetId)}`] } : { mode: "follow-base" } }) });
       try { return displayIdentity(await write(id, document, true, undefined, false, selected.mode === "gateway" && gateway && !isExternalGateway(gateway)

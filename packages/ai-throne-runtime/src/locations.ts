@@ -194,14 +194,16 @@ export class Locations {
       const session = this.chase.getSession?.(sessionId, owner);
       if (!session || session.targetId !== targetId) throw notFound("Harness session not found.");
       const binding = this.chase.sessionSupply?.(sessionId, owner);
-      if (binding && binding.entryId !== `acct:native-${targetId}`)
+      if (binding && binding.isNative !== true)
         throw failedPrecondition("The current session does not use the native desktop login.", { code: DETAIL_CODES.IDENTITY_DESKTOP_UNSUPPORTED });
       if (binding) target.route = { mode: "native" };
     } else if (this.supplyPools && !(target.gateway && isExternalGateway(target.gateway)) &&
         (target.identity?.supply || await this.supplyPools.persisted(targetId))) {
-      const entry = requirePoolSupply(await this.supplyPools.resolve(target.harness, target.identity, target.resources, { mode: "advisory", model: target.model }));
+      const decision = await this.supplyPools.resolve(target.harness, target.identity, target.resources, { mode: "advisory", model: target.model });
+      const entry = requirePoolSupply(decision);
+      const native = decision.candidates.find(row => row.entry.id === entry.id)?.isNative;
       target.route = entry.kind === "gateway" ? { mode: "gateway", gatewayId: entry.gatewayId }
-        : entry.accountId === `native-${targetId}` ? { mode: "native" } : { mode: "account", accountId: entry.accountId };
+        : native ? { mode: "native" } : { mode: "account", accountId: entry.accountId };
     }
     await this.requireNativeDesktop(target.route, target.harness.targetId);
     const adapter = this.adapterFor(target.harness.targetId);

@@ -238,6 +238,7 @@ export const memberAccountProfile = (privateRoot: string, targetId: string, work
   join(privateRoot, "account-profiles", checkId(targetId), "members", checkId(workspaceId), checkId(memberId), checkId(accountId));
 export const poolAccountProfile = (home: string, targetId: string, identityId: string, accountId: string) =>
   join(accountProfilesPath(home), checkId(targetId), checkId(identityId), checkId(accountId));
+export const poolAccountProfileKey = (identityId: string | undefined, harnessId: string | undefined) => checkId(identityId ?? harnessId);
 
 export function savedPoolAccountId(record: SessionRecord): string {
   return id(object(record["x-vortex"] ?? {}, "record configuration").resolvedAccountId, "resolvedAccountId");
@@ -316,7 +317,7 @@ export async function sessionProfile(services: Pick<Services, "home" | "privateR
       ? memberAccountProfile(services.privateRoot, adapter.targetId, member.workspaceId, member.memberId, managedAccount.id)
       : gatewayProfilesRoot ? join(base, "gateway", gatewaySupplyKey ?? "") : base;
   } else if (accountProfilesRoot) {
-    targetDir = poolAccountId ? poolAccountProfile(services.home, adapter.targetId, checkId(identityId), poolAccountId)
+    targetDir = poolAccountId ? poolAccountProfile(services.home, adapter.targetId, poolAccountProfileKey(identityId, harness?.id), poolAccountId)
       : join(accountProfilesRoot, adapter.targetId, checkId(identityId));
   } else if (gatewayProfilesRoot && (identityId || gatewaySupplyKey && harness)) {
     targetDir = join(gatewayProfilesRoot, adapter.targetId, identityId ?? harness!.id, gatewaySupplyKey ?? "");
@@ -364,8 +365,7 @@ export async function sessionLocation(services: Services, input: Input, destinat
   const { targetId } = destination.harness, adapter = services.adapterFor(targetId);
   const member = input.profileMember ?? (input.member &&
     { root: input.member.root, workspaceId: input.member.registration.id, memberId: input.member.member.id });
-  const profile = await sessionProfile(services, adapter, route, member, identityId ?? (pool ? destination.harness.id : undefined),
-    destination.harness, pool?.accountId, gatewaySupplyKey);
+  const profile = await sessionProfile(services, adapter, route, member, identityId, destination.harness, pool?.accountId, gatewaySupplyKey);
   const { accountProfilesRoot, gatewayProfilesRoot, cleanProfilesRoot, identityProfileDir, targetDir, nativeOptions } = profile;
   const previousDir = input.record?.harnessDir;
   async function checkResumeDir(currentDir: string) {

@@ -104,6 +104,7 @@ export interface GatewayEvaluatePoolEntriesResult { entries: GatewayPoolEntryEva
 
 export interface SupplyPoolCandidate extends SupplyQuotaAssessment {
   entry: SupplyPoolEntry;
+  isNative?: boolean;
   policy: GatewayThresholdPolicy;
   snapshot?: UnifiedQuotaSnapshot;
   activeRoute?: GatewayPoolEntryEvaluation["activeRoute"];
@@ -121,6 +122,7 @@ export interface SupplyPoolResolveResult {
 
 export interface SupplyActiveBinding {
   entryId: string;
+  isNative?: boolean;
   lastTurnAtMs?: number;
   sessionRecordId?: string;
   bindingEpoch?: number;
@@ -203,8 +205,9 @@ export function gatewayThresholdPolicy(thresholds: SoftHardThresholds, mode: Gat
 function remainingPercent(window: QuotaWindow): number | undefined {
   if (window.status === "exhausted" || window.remaining === 0) return 0;
   if (window.usedPercent !== undefined && Number.isFinite(window.usedPercent)) return Math.max(0, 100 - window.usedPercent);
-  if (window.unit === "percent" && window.remaining !== undefined) return window.remaining;
-  if (window.remaining !== undefined && window.limit !== undefined && window.limit > 0) return 100 * window.remaining / window.limit;
+  if (window.remaining === undefined || !Number.isFinite(window.remaining)) return;
+  if (window.unit === "percent") return window.remaining;
+  if (window.limit !== undefined && Number.isFinite(window.limit) && window.limit > 0) return 100 * window.remaining / window.limit;
 }
 
 function quotaWindows(snapshot: UnifiedQuotaSnapshot): QuotaWindow[] {
@@ -226,7 +229,7 @@ export function sourceUnblockAt(snapshot: UnifiedQuotaSnapshot, hard = 0, nowMs 
   if (snapshot.errorKind === "auth" || snapshot.errorKind === "retired" || snapshot.spendControlReached || isIndefiniteGatewayExhaustion(snapshot)) return;
   const deadlines = quotaWindows(snapshot).filter(window => {
     if (classifyQuotaState({ windows: [window] }) === "exhausted") return true;
-    return hard > 0 && isPeriodicQuotaWindow(window, snapshot.source, snapshot.runtimeErrorBuckets) && (remainingPercent(window) ?? 100) <= hard;
+    return hard > 0 && isPeriodicQuotaWindow(window, snapshot.source, snapshot.runtimeErrorBuckets) && (remainingPercent(window) ?? Infinity) <= hard;
   }).map(window => quotaWindowResetAt(window, snapshot));
   if (deadlines.some(deadline => !Number.isFinite(deadline) || deadline <= nowMs)) return;
   for (const value of [snapshot.resetsAt, snapshot.cooldownUntil]) {
@@ -259,9 +262,12 @@ export function assessSupplyQuota(raw: UnifiedQuotaSnapshot | null | undefined, 
     : snapshot.spendControlReached || !paid && (snapshot.state === "exhausted" ||
       classifyQuotaState({ remaining: snapshot.remaining, limit: snapshot.limit, windows }) === "exhausted" ||
       windows.some(window => remainingPercent(window) === 0)) ? "exhausted" : undefined;
-  if (unavailableReason) return { available: false, band: "unavailable", quotaClass, unavailableReason, unblockAt: sourceUnblockAt(snapshot, 0, nowMs) };
+  if (unavailableReason) {
+    const enforcedHard = enabled && policy.mode === "enforced" ? hard : 0;
+    return { available: false, band: "unavailable", quotaClass, unavailableReason, unblockAt: sourceUnblockAt(snapshot, enforcedHard, nowMs) };
+  }
   const periodic = windows.filter(window => isPeriodicQuotaWindow(window, snapshot.source, snapshot.runtimeErrorBuckets));
-  const percent = Math.min(100, ...periodic.map(window => remainingPercent(window) ?? 100));
+  const percent = Math.min(...periodic.map(window => remainingPercent(window) ?? Infinity));
   const band = !enabled ? "above-soft" : paid && policy.mode === "enforced" || hard > 0 && percent <= hard ? "below-hard"
     : soft > 0 && percent <= soft ? "below-soft" : "above-soft";
   const blocked = band === "below-hard" && policy.mode === "enforced";
@@ -279,13 +285,14 @@ function normalizeSupplyCandidate(row: SupplyPoolCandidate, mode: GatewayThresho
   const { policy, band, available, unavailableReason } = row;
   const threshold = unavailableReason === "all_below_hard";
   const disabled = !policy.enabled || !thresholdsEnabled(policy);
-  const genuine = unavailableReason !== undefined && !threshold || band === "unavailable" && !threshold && !(disabled && available);
+  const genuine = band === "unavailable" || unavailableReason !== undefined && !threshold;
   if (genuine) return available || band !== "unavailable" ? { ...row, available: false, band: "unavailable" } : row;
-  if (threshold || disabled && band !== "above-soft") {
-    if (!disabled && mode === "enforced") return { ...row, available: false, band: "below-hard" };
+  if (threshold && !disabled && mode === "enforced") return { ...row, available: false, band: "below-hard" };
+  if (threshold || !available && (disabled || mode === "advisory") && (band === "below-soft" || band === "below-hard")) {
     const real = assessSupplyQuota(row.snapshot ?? row.activeRoute?.snapshot, { ...policy, enabled: false }, nowMs);
     if (!real.available) return { ...row, ...real };
-    return { ...row, available: true, band: disabled ? "above-soft" : "below-hard", unavailableReason: undefined, unblockAt: undefined };
+    return { ...row, available: true, band: disabled ? "above-soft" : threshold ? "below-hard" : band,
+      unavailableReason: undefined, unblockAt: undefined };
   }
   return row;
 }
@@ -303,30 +310,31 @@ export function resolveSupplyPool(observed: SupplyPoolCandidate[], selection: {
   const now = selection.nowMs ?? Date.now();
   const candidates = observed.map(row => normalizeSupplyCandidate(row, mode, now));
   const usable = (row: SupplyPoolCandidate) => row.available;
+  const rankBand = (row: SupplyPoolCandidate) => row.policy.enabled && thresholdsEnabled(row.policy) ? row.band : "above-soft";
   const pinned = pinnedSupplyId && candidates.find(row => row.entry.id === pinnedSupplyId);
   const active = candidates.find(row => row.entry.id === selection.activeEntryId);
   const relevant = pinnedSupplyId ? (pinned ? [pinned] : []) : candidates;
   const eligible = relevant.filter(usable);
-  const above = eligible.filter(row => row.band === "above-soft" && row.quotaClass !== "free-exhausted-paid-credits");
+  const above = eligible.filter(row => rankBand(row) === "above-soft" && row.quotaClass !== "free-exhausted-paid-credits");
   const paid = eligible.filter(row => row.quotaClass === "free-exhausted-paid-credits");
-  const remaining = eligible.filter(row => row.band !== "above-soft" && row.quotaClass !== "free-exhausted-paid-credits");
+  const remaining = eligible.filter(row => rankBand(row) !== "above-soft" && row.quotaClass !== "free-exhausted-paid-credits");
   const best = above.length ? above : remaining.length ? remaining : paid;
   const freeFirst = strategy === "free-first" ? best.find(row => row.quotaClass === "periodic-window") ??
     best.find(row => row.quotaClass !== "unknown-observation") : undefined;
   const retain = active && usable(active) && (mode === "advisory" || !active.policy.enabled || selection.isCacheHot ||
-    active.band !== "below-soft" || !above.length);
+    rankBand(active) !== "below-soft" || !above.length);
   const selected = pinnedSupplyId ? eligible[0] : retain ? active
     : freeFirst ?? best[strategy === "session-round-robin" && best.length ? (selection.cursor ?? 0) % best.length : 0];
   if (!selected) {
-    const reason = mode === "enforced" && relevant.some(row => row.policy.enabled && thresholdsEnabled(row.policy) && row.unavailableReason === "all_below_hard")
+    const reason = mode === "enforced" && relevant.some(row => rankBand(row) === "below-hard" && row.unavailableReason === "all_below_hard")
       ? "all_below_hard" : "no_available_supply";
     const unblockAt = poolUnblockAt(relevant.map(row => row.unblockAt));
     return { candidates, poolBlocked: { reason, ...(unblockAt && { unblockAt }) } };
   }
   const band = selected.band;
-  const next = candidates.find(row => row.available && row.entry.id !== selected.entry.id && row.band === "above-soft") ??
+  const next = candidates.find(row => row.available && row.entry.id !== selected.entry.id && rankBand(row) === "above-soft") ??
     candidates.find(row => row.available && row.entry.id !== selected.entry.id);
-  const advisory = mode === "advisory" && selected.policy.enabled && (band === "below-soft" || band === "below-hard")
+  const advisory = mode === "advisory" && rankBand(selected) !== "above-soft" && (band === "below-soft" || band === "below-hard")
     ? { level: band === "below-hard" ? "hard" as const : "soft" as const, currentEntry: selected.entry,
       ...(next && { recommendedNextEntry: next.entry }) } : undefined;
   return { selectedEntry: selected.entry, candidates, ...(advisory && { advisory }) };

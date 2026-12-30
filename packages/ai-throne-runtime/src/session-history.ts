@@ -13,7 +13,7 @@ import { existingLocation, memberWorkspace, SessionRecords, type IndexedSessionR
 import type { SessionDestination } from "./sessions.js";
 import { existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import { accountProfilesPath, cleanProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
-  poolAccountProfile, savedPoolAccountId } from "./session-helpers.js";
+  poolAccountProfile, poolAccountProfileKey, savedPoolAccountId } from "./session-helpers.js";
 import type { SecretVault } from "./vault.js";
 import { readCommunityHistory } from "./community-history.js";
 
@@ -183,9 +183,9 @@ export class SessionHistory {
       const root = row?.workspace ? this.privateRoot : accountProfilesPath(this.home);
       const expected = row?.workspace
         ? memberAccountProfile(root, harness.targetId, row.workspace.id, row.workspace.memberId, accountId)
-        : row?.record.identity && (route.mode === "account-pool"
-          ? poolAccountProfile(this.home, harness.targetId, row.record.identity, accountId)
-          : join(root, harness.targetId, checkId(row.record.identity)));
+        : row && route.mode === "account-pool"
+          ? poolAccountProfile(this.home, harness.targetId, poolAccountProfileKey(row.record.identity, row.record.harnessId), accountId)
+          : row?.record.identity && join(root, harness.targetId, checkId(row.record.identity));
       // A removed managed account may share its ID with the new native slot.
       if (!native || (harnessDir && harnessDir === expected)) {
         requireAccountLogin(adapter);

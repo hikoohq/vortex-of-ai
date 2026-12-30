@@ -553,13 +553,23 @@ export class HarnessAccountManager {
   }
 
   private async usage() {
-    const { resources } = await readCatalog(this.options.home, ["identity"]);
+    const { resources } = await readCatalog(this.options.home, ["identity", "harness"]);
     const usage = new Map<string, HarnessAccountUsageRef[]>();
+    const targets = new Map(resources.flatMap(row => row.kind === "harness" ? [[row.id, row.targetId] as const] : []));
     for (const identity of resources) {
-      if (identity.kind !== "identity" || !identity.accountId || !identity.harness) continue;
-      const rows = usage.get(identity.accountId) ?? [];
-      rows.push({ identityId: identity.id, identityName: identity.name, harnessId: identity.harness });
-      usage.set(identity.accountId, rows);
+      if (identity.kind !== "identity" || !identity.harness) continue;
+      const { supply, harness: harnessId } = identity;
+      const targetId = targets.get(harnessId);
+      const native = targetId && `acct:${nativeHarnessAccountId(targetId)}`;
+      const entries = supply?.mode === "locked-whitelist" ? supply.whitelist ?? []
+        : Object.entries(supply?.overrides ?? {}).flatMap(([entryId, value]) => value === "on" ? [entryId] : []);
+      const accountIds = new Set(entries.flatMap(entryId => entryId.startsWith("acct:") && entryId !== native ? [entryId.slice(5)] : []));
+      if (!supply && identity.accountId) accountIds.add(identity.accountId);
+      for (const accountId of accountIds) {
+        const rows = usage.get(accountId) ?? [];
+        rows.push({ identityId: identity.id, identityName: identity.name, harnessId });
+        usage.set(accountId, rows);
+      }
     }
     return usage;
   }
