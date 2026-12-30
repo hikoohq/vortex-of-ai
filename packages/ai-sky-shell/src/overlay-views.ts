@@ -10,6 +10,7 @@ import {
   type QuickFeedbackOverlayState,
 } from "./quick-feedback-contract.js";
 import type { EmbeddedViewManager, ShellOverlayLayer } from "./views.js";
+import { applyZoomFactor, normalizeZoomFactor, scaleAnchorToDip, scaleBoundsToDip } from "./zoom.js";
 
 export type ManagedOverlayLayer = ShellOverlayLayer;
 
@@ -124,6 +125,8 @@ export interface ShellOverlayViewsOptions {
   resolveMarketPublishDocument?: () => Promise<EvaluationOverlayDocument | undefined>;
   bindOverlayView: (view: WebContentsView, url: URL, layer: ManagedOverlayLayer, meta?: unknown) => void;
   onStateChange: (state: ShellOverlayState) => void;
+  /** Current global page zoom (CSS → DIP factor for overlay geometry). */
+  zoomFactor?: () => number;
   now?: () => number;
 }
 
@@ -132,6 +135,10 @@ export class ShellOverlayViewsController {
   private readonly now: () => number;
   private stageBounds?: EmbeddedViewBounds;
   private notificationAnchor?: ShellOverlayAnchor;
+  // Zoom at which the renderer-reported CSS geometry was captured; used to rescale immediately
+  // when zoom changes, before the host renderer reports fresh CSS rects.
+  private stageBoundsZoom = 1;
+  private notificationAnchorZoom = 1;
   private terminalRatio = DEFAULT_TERMINAL_RATIO;
   private terminalDrag?: { startScreenY: number; startHeight: number };
   private notificationOpen = false;
@@ -156,6 +163,41 @@ export class ShellOverlayViewsController {
 
   constructor(private readonly options: ShellOverlayViewsOptions) {
     this.now = options.now ?? Date.now;
+  }
+
+  private zoom(): number {
+    const raw = this.options.zoomFactor?.() ?? this.options.window.webContents.getZoomFactor?.() ?? 1;
+    return normalizeZoomFactor(raw);
+  }
+
+  /** Re-applies a zoom change to every mounted overlay and refreshes its DIP bounds. */
+  applyZoom(zoom: number): void {
+    const factor = normalizeZoomFactor(zoom);
+    for (const slot of this.slots.values()) {
+      if (slot.view.webContents.isDestroyed()) continue;
+      applyZoomFactor(slot.view.webContents, factor);
+    }
+    const scaleCss = (bounds: EmbeddedViewBounds, from: number): EmbeddedViewBounds => {
+      if (from === factor) return bounds;
+      const ratio = from / factor;
+      return {
+        x: Math.round(bounds.x * ratio),
+        y: Math.round(bounds.y * ratio),
+        width: Math.round(bounds.width * ratio),
+        height: Math.round(bounds.height * ratio),
+      };
+    };
+    if (this.stageBounds) this.stageBounds = scaleCss(this.stageBounds, this.stageBoundsZoom);
+    this.stageBoundsZoom = factor;
+    if (this.notificationAnchor) {
+      const ratio = this.notificationAnchorZoom / factor;
+      this.notificationAnchor = {
+        right: Math.round(this.notificationAnchor.right * ratio),
+        bottom: Math.round(this.notificationAnchor.bottom * ratio),
+      };
+    }
+    this.notificationAnchorZoom = factor;
+    this.refreshBounds();
   }
 
   isNotificationAvailable(): boolean {
@@ -251,12 +293,14 @@ export class ShellOverlayViewsController {
       const { x, y, width, height } = params.stageBounds;
       if ([x, y, width, height].every(Number.isFinite) && width > 0 && height > 0) {
         this.stageBounds = { x, y, width, height };
+        this.stageBoundsZoom = this.zoom();
       }
     }
     if (params.notificationAnchor) {
       const { right, bottom } = params.notificationAnchor;
       if (Number.isFinite(right) && Number.isFinite(bottom)) {
         this.notificationAnchor = { right, bottom };
+        this.notificationAnchorZoom = this.zoom();
       }
     }
     if (typeof params.terminalRatio === "number" && Number.isFinite(params.terminalRatio)) {
@@ -563,7 +607,8 @@ export class ShellOverlayViewsController {
   }
 
   dragTerminal(params: { action: "start" | "move" | "end"; screenY: number }): { ratio: number; height: number } {
-    const stage = this.resolveStageBounds();
+    // Pointer screen coordinates are DIP, so the drag math runs on DIP stage bounds.
+    const stage = scaleBoundsToDip(this.resolveStageBounds(), this.zoom());
     if (!Number.isFinite(params.screenY) || stage.height <= 0) {
       const current = computeTerminalDrawerBounds(stage, this.terminalRatio);
       return { ratio: this.terminalRatio, height: current.height };
@@ -712,7 +757,9 @@ export class ShellOverlayViewsController {
   }
 
   private positionSlot(slot: OverlaySlot): void {
-    const stage = this.resolveStageBounds();
+    // Stored stage/anchor are CSS pixels from the host renderer; compute DIP bounds for Electron.
+    const zoom = this.zoom();
+    const stage = scaleBoundsToDip(this.resolveStageBounds(), zoom);
     if (slot.layer === "terminal-drawer") {
       slot.view.setBounds(computeTerminalDrawerBounds(stage, this.terminalRatio));
       return;
@@ -726,7 +773,8 @@ export class ShellOverlayViewsController {
       return;
     }
     const winBounds = this.options.window.getContentBounds();
-    slot.view.setBounds(computeNotificationBounds(winBounds, stage, this.notificationAnchor));
+    const anchor = this.notificationAnchor ? scaleAnchorToDip(this.notificationAnchor, zoom) : undefined;
+    slot.view.setBounds(computeNotificationBounds(winBounds, stage, anchor));
   }
 
   private sendToSlot(slot: OverlaySlot, topic: string, payload: unknown): boolean {
@@ -772,6 +820,7 @@ export class ShellOverlayViewsController {
 
   private createSlot(layer: ManagedOverlayLayer, url: URL, meta?: unknown): OverlaySlot {
     const { WebContentsView, preloadPath, staticProtocol, preferences, views, homeArguments, initialPrefsArg } = this.options;
+    const zoomFactor = this.zoom();
     const view = new WebContentsView({
       webPreferences: {
         preload: preloadPath,
@@ -780,6 +829,7 @@ export class ShellOverlayViewsController {
           ...(layer === "quick-feedback" ? [] : homeArguments),
           ...(initialPrefsArg ? [initialPrefsArg()] : []),
         ],
+        zoomFactor,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -787,6 +837,8 @@ export class ShellOverlayViewsController {
       },
     });
     const contents = view.webContents;
+    applyZoomFactor(contents, zoomFactor);
+    contents.on("did-finish-load", () => applyZoomFactor(contents, this.zoom()));
     view.setBackgroundColor("#00000000");
     view.setVisible(false);
     staticProtocol.useSession(contents.session.protocol);

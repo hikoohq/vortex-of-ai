@@ -36,6 +36,7 @@ import {
   resolveQuickSwitchModifier,
   SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_BOOKMARK_PAGE_IDS,
+  stepUiZoom,
   unavailable,
   type MarketPage,
   type OfficialPrivilege,
@@ -112,6 +113,7 @@ import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } 
 import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { canReceiveGatewayQuota, EmbeddedViewManager, GATEWAY_QUOTA_CHANGED_EVENT, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
+import { applyZoomFactor, normalizeZoomFactor } from "./zoom.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const MARKET_MUTATION_METHODS = new Set([
@@ -404,6 +406,7 @@ export async function launchSkyShell(
   });
   const initialPrefs = await preferences.load();
   syncNativeTheme(nativeTheme, initialPrefs);
+  let appliedUiZoom = normalizeZoomFactor(initialPrefs.uiZoom);
 
   let targetUrl = options.entry.entryUrl;
   const standalone = options.entry.mode === "standalone";
@@ -465,8 +468,10 @@ export async function launchSkyShell(
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      zoomFactor: appliedUiZoom,
     },
   });
+  applyZoomFactor(mainWindow.webContents, appliedUiZoom);
 
   const bindNativeContextMenu = (contents: Electron.WebContents) =>
     bindContextMenu(contents, mainWindow, electron, () => preferences.get().locale);
@@ -567,6 +572,7 @@ export async function launchSkyShell(
     window: mainWindow,
     preloadPath,
     encodeCapture,
+    zoomFactor: appliedUiZoom,
     onViewEvent(id, event) {
       if (event.state === "reclaimed") {
         logShell("info", `view reclaimed: id=${id} idleMs=${event.idleMs}`);
@@ -624,7 +630,7 @@ export async function launchSkyShell(
       bindWindowIpc(ipcMain, view.webContents, url, handlers);
       watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
     },
-    createView: ({ preloadPath: viewPreload, partition, official }) => {
+    createView: ({ preloadPath: viewPreload, partition, official, zoomFactor }) => {
       const view = new WebContentsView({
         webPreferences: {
           preload: viewPreload,
@@ -634,6 +640,7 @@ export async function launchSkyShell(
           nodeIntegration: false,
           sandbox: true,
           spellcheck: false,
+          zoomFactor,
         },
       });
       return view;
@@ -650,11 +657,12 @@ export async function launchSkyShell(
     preview = new PreviewViewManager({
       create: partition => {
         const view = new WebContentsView({
-          webPreferences: { partition, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false },
+          webPreferences: { partition, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false, zoomFactor: appliedUiZoom },
         });
         bindNativeContextMenu(view.webContents);
         return view;
       },
+      getZoom: () => appliedUiZoom,
       mount: view => { mainWindow.contentView.addChildView(view); views.ensureOverlayOnTop(); },
       unmount: view => { if (!mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(view); },
       isCurrent: ({ webContentsId, documentId }) => !mainWindow.isDestroyed() && documentId ===
@@ -894,6 +902,7 @@ export async function launchSkyShell(
       staticProtocol,
       preloadPath,
       homeArguments,
+      zoomFactor: () => appliedUiZoom,
       hasQuickFeedbackOverlay: ["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]
         .every(file => existsSync(join(overlayRoot, file))),
       initialPrefsArg: () => {
@@ -977,6 +986,14 @@ export async function launchSkyShell(
     });
     mainWindow.on("resize", () => overlayViews?.refreshBounds());
   }
+  // One global zoom factor drives the host shell, embedded views, overlays and previews together.
+  const applyUiZoom = (zoom: number) => {
+    appliedUiZoom = normalizeZoomFactor(zoom);
+    if (!mainWindow.isDestroyed()) applyZoomFactor(mainWindow.webContents, appliedUiZoom);
+    views.setZoomFactor(appliedUiZoom);
+    overlayViews?.applyZoom(appliedUiZoom);
+    preview?.setZoomFactor(appliedUiZoom);
+  };
   const navigateWithOverlays = async (
     payload: ShellFocusPayload, evaluationOverlay: boolean, originLayer?: ManagedOverlayLayer | null,
   ) => {
@@ -1241,6 +1258,8 @@ export async function launchSkyShell(
   const unsubscribePrefs = preferences.subscribe((nextPrefs) => {
     if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
+    const nextZoom = normalizeZoomFactor(nextPrefs.uiZoom);
+    if (nextZoom !== appliedUiZoom) applyUiZoom(nextZoom);
     if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
     }
@@ -2099,6 +2118,11 @@ export async function launchSkyShell(
       },
     ],
     [SKY_IPC.PREFS_GET, () => preferences.get()],
+    [SKY_IPC.ZOOM_COMMAND, async (_event: Electron.IpcMainInvokeEvent, action: unknown) => {
+      if (action !== "in" && action !== "out" && action !== "reset") return preferences.get();
+      const nextZoom = stepUiZoom(preferences.get().uiZoom, action);
+      return preferences.update({ uiZoom: nextZoom });
+    }],
     [SKY_IPC.VIEW_KEEP_ALIVE, (event: Electron.IpcMainInvokeEvent, keepAlive: unknown, reason: unknown, modalOpen: unknown, blockingModalOpen?: unknown) => {
       const nextKeepAlive = Boolean(keepAlive);
       const nextModalOpen = Boolean(modalOpen);

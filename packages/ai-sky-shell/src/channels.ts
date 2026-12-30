@@ -4,6 +4,7 @@ export const SKY_IPC = Object.freeze({
   PREFS_GET: "vortex:prefs:get",
   PREFS_SET: "vortex:prefs:set",
   PREFS_CHANGED: "vortex:prefs:changed",
+  ZOOM_COMMAND: "vortex:zoom:command",
   DIALOG_DIRECTORY: "vortex:dialog:directory",
   DIALOG_DIRECTORY_TARGET: "vortex:dialog:directoryTarget",
   DIALOG_FILE: "vortex:dialog:file",

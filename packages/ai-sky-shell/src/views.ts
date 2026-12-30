@@ -17,9 +17,10 @@ import { guardNavigation, sameDocument } from "./ipc.js";
 import { capturePageWithTimeout, createCaptureGate, sharedCaptureGate, type CaptureGate } from "./capture-image.js";
 import { SKY_IPC } from "./channels.js";
 import { settleWithin } from "./settle.js";
+import { applyZoomFactor, normalizeZoomFactor, scaleBoundsToDip } from "./zoom.js";
 
 export interface EmbeddedViewFactory {
-  createView(options: { preloadPath: string; partition: string; official: boolean }): WebContentsView;
+  createView(options: { preloadPath: string; partition: string; official: boolean; zoomFactor: number }): WebContentsView;
 }
 
 export interface MountEmbeddedViewOptions {
@@ -126,6 +127,8 @@ export class EmbeddedViewManager {
   private readonly overlayViews = new Map<ShellOverlayLayer, WebContentsView>();
   private activeTarget: "host" | string = "host";
   private blurTarget: "host" | string | null = null;
+  /** Global page zoom; saved view bounds stay in renderer CSS pixels and are scaled on apply. */
+  private zoomFactor: number;
 
   private readonly onHostBlur = (): void => {
     this.blurTarget = this.activeTarget;
@@ -160,9 +163,11 @@ export class EmbeddedViewManager {
     reclaimRetainCount?: number;
     reclaimIdleMs?: number;
     reclaimIntervalMs?: number;
+    zoomFactor?: number;
     now?: () => number;
   }) {
     this.hostWindow = options.window;
+    this.zoomFactor = normalizeZoomFactor(options.zoomFactor);
     this.bindView = options.bindView;
     this.preloadPath = options.preloadPath;
     this.createView = options.createView;
@@ -228,13 +233,15 @@ export class EmbeddedViewManager {
       preloadPath: this.preloadPath,
       partition: `persist:vortex-view-${id}`,
       official: isOfficialPluginId(options.pluginId?.trim()),
+      zoomFactor: this.zoomFactor,
     });
+    applyZoomFactor(view.webContents, this.zoomFactor);
 
     guardNavigation(view.webContents, parsed);
 
     const bounds: EmbeddedViewBounds = options.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     view.setBackgroundColor?.("#00000000");
-    view.setBounds(bounds);
+    view.setBounds(scaleBoundsToDip(bounds, this.zoomFactor));
     view.setVisible(options.visible !== false);
     this.hostWindow.contentView.addChildView(view);
     this.ensureOverlayOnTop();
@@ -292,6 +299,7 @@ export class EmbeddedViewManager {
     const report = (event: EmbeddedViewEvent) => {
       if (this.views.get(id) === managed) this.onViewEvent?.(id, event);
     };
+    view.webContents.on("did-finish-load", () => applyZoomFactor(view.webContents, this.zoomFactor));
     view.webContents.on("did-fail-load", (_event, errorCode, _desc, _url, isMainFrame) => {
       if (this.views.get(id) !== managed || !isMainFrame || errorCode === -3) return;
       managed.pendingHealth = false;
@@ -361,7 +369,22 @@ export class EmbeddedViewManager {
 
   previewParentBounds(webContentsId: number): EmbeddedViewBounds | undefined {
     const managed = [...this.views.values()].find(item => item.view.webContents.id === webContentsId);
-    if (managed?.visible && managed.loaded && !managed.modalOpen) return managed.bounds;
+    if (managed?.visible && managed.loaded && !managed.modalOpen) return scaleBoundsToDip(managed.bounds, this.zoomFactor);
+  }
+
+  getZoomFactor(): number {
+    return this.zoomFactor;
+  }
+
+  /** Applies a global zoom change to every mounted view and repositions them without a remount. */
+  setZoomFactor(zoom: number): void {
+    const next = normalizeZoomFactor(zoom);
+    this.zoomFactor = next;
+    for (const managed of this.views.values()) {
+      if (managed.view.webContents.isDestroyed()) continue;
+      applyZoomFactor(managed.view.webContents, next);
+      managed.view.setBounds(scaleBoundsToDip(managed.bounds, next));
+    }
   }
 
   sendToWebContents(webContentsId: number, topic: string, payload: unknown): boolean {
@@ -371,6 +394,7 @@ export class EmbeddedViewManager {
     return false;
   }
 
+  /** `bounds` arrive in host renderer CSS pixels and are stored unscaled for zoom re-application. */
   setBounds(id: string, bounds: EmbeddedViewBounds): void {
     const managed = this.views.get(id);
     if (!managed) return;
@@ -380,7 +404,7 @@ export class EmbeddedViewManager {
       width: Math.max(0, Math.round(bounds.width)),
       height: Math.max(0, Math.round(bounds.height)),
     };
-    managed.view.setBounds(managed.bounds);
+    managed.view.setBounds(scaleBoundsToDip(managed.bounds, this.zoomFactor));
   }
 
   show(id: string): void {

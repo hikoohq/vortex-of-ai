@@ -6,6 +6,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { parseWithSchema, z } from "@hikoo-core/ai-tide-core";
 import { sharedCaptureGate, type CaptureGate } from "./capture-image.js";
+import { applyZoomFactor, normalizeZoomFactor } from "./zoom.js";
 
 interface PreviewOwner {
   webContentsId: number;
@@ -70,12 +71,26 @@ export class PreviewViewManager {
     changed(owner: PreviewOwner, event: PreviewChangedEvent): void;
     openExternal(url: string): Promise<void>;
     capture?: CaptureGate;
+    getZoom?: () => number;
   }) {}
+
+  private currentZoom(): number {
+    return normalizeZoomFactor(this.options.getZoom?.() ?? 1);
+  }
+
+  /** Keeps the preview page aligned with the global page zoom. */
+  setZoomFactor(zoom: number): void {
+    const factor = normalizeZoomFactor(zoom);
+    if (this.view && !this.view.webContents.isDestroyed()) applyZoomFactor(this.view.webContents, factor);
+    this.refresh();
+  }
 
   private ensureView() {
     if (this.view) return this.view;
     const view = this.options.create("hikoo-preview-" + randomUUID());
     const contents = view.webContents;
+    applyZoomFactor(contents, this.currentZoom());
+    contents.on("did-finish-load", () => applyZoomFactor(contents, this.currentZoom()));
     view.setVisible(false);
     const cancelDownload = (event: Electron.Event) => event.preventDefault();
     const session = contents.session;
