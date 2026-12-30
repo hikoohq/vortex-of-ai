@@ -20,6 +20,12 @@ import type { PluginLease } from "./session-helpers.js";
 
 const coreCaller = { callerKind: "plugin", callerId: "vortex.core" } as const;
 const nativeEntryId = (targetId: string) => `acct:${nativeHarnessAccountId(targetId)}` as const;
+type SupplyEntryIncompatibility = "ACCOUNT_TARGET_MISMATCH" | "IDENTITY_LOGIN_UNSUPPORTED" |
+  "GATEWAY_PROTOCOL_INCOMPATIBLE" | "GATEWAY_LOCKED_MODEL_REQUIRED";
+
+function incompatibleSupplyEntry(code: SupplyEntryIncompatibility, entryId: string, targetId: string) {
+  return failedPrecondition("The supply entry is incompatible with this target.", { code, entryId, targetId });
+}
 
 export function parseSupplyEntry(raw: unknown, defaults?: { enabled: boolean }): SupplyPoolEntry {
   const row = object(raw, "supply entry");
@@ -156,7 +162,7 @@ export class SupplyPools {
   }
 
   private entryProblem(entry: SupplyPoolEntry, targetId: string, gateways: readonly Gateway[], accounts: readonly HarnessAccountRecord[],
-    caps = this.options.capabilities(targetId)): string | undefined {
+    caps = this.options.capabilities(targetId)): SupplyEntryIncompatibility | "ACCOUNT_NOT_FOUND" | "GATEWAY_NOT_MANAGED" | undefined {
     if (entry.kind === "account") {
       if (entry.id === nativeEntryId(targetId)) return;
       const account = accounts.find(row => row.id === entry.accountId);
@@ -175,7 +181,10 @@ export class SupplyPools {
 
   private validateEntry(entry: SupplyPoolEntry, targetId: string, inventory: Awaited<ReturnType<SupplyPools["inventory"]>>) {
     const code = this.entryProblem(entry, targetId, inventory.gateways, inventory.accounts);
-    if (code) throw failedPrecondition("The supply entry is incompatible with this target.", { code, entryId: entry.id, targetId });
+    if (code === "GATEWAY_NOT_MANAGED") throw invalidArgument("Only managed gateways can join a supply pool.", { entryId: entry.id, targetId });
+    if (code === DETAIL_CODES.ACCOUNT_NOT_FOUND)
+      throw notFound("Supply account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, entryId: entry.id, targetId });
+    if (code) throw incompatibleSupplyEntry(code, entry.id, targetId);
   }
 
   async validateIdentity(identity: Identity, targetId: string, additional?: SupplyPoolEntry): Promise<void> {

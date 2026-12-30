@@ -155,7 +155,7 @@ test("read-time migration retains old native and single-model gateway bindings a
   assert.ok(directory.pool.entries.some(entry => entry.id === gw("single").id && entry.enabled === false));
   assert.ok(directory.pool.entries.every(entry => entry.kind !== "gateway" || entry.gatewayId !== "external"));
   await assert.rejects(f.save([gw("external"), f.native]),
-    { details: { code: "GATEWAY_NOT_MANAGED", entryId: gw("external").id, targetId: f.targetId } });
+    { code: "INVALID_ARGUMENT", details: { entryId: gw("external").id, targetId: f.targetId } });
   const nativeOpen = await f.call<Opened>("sessions.open", { identity: "native-old", cwd: f.workspace });
   assert.equal(nativeOpen.activeBinding.entryId, f.native.id);
   const gatewayOpen = await f.call<Opened>("sessions.open", { identity: "single", cwd: f.workspace });
