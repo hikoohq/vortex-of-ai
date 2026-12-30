@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { TRAY_BOOK_FRAMES } from "./tray-book.js";
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const desktopDir = join(pkgDir, "desktop");
@@ -18,6 +19,18 @@ const STANDALONE_ICON_NAMES = [
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ICO_MAGIC = Buffer.from([0x00, 0x00, 0x01, 0x00]);
+
+test("tray book frames are 1x/2x RGBA PNGs with an identical open fallback", () => {
+  for (const [suffix, size] of [[".png", 20], ["@2x.png", 40]] as const) {
+    for (const frame of TRAY_BOOK_FRAMES) {
+      const file = `tray-book-${frame}${suffix}`;
+      const png = readFileSync(join(desktopDir, file));
+      assert.deepEqual(png.subarray(0, 8), PNG_MAGIC, file);
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20), png[25]], [size, size, 6], file);
+      if (frame === "open") assert.deepEqual(png, readFileSync(join(desktopDir, "tray" + suffix)));
+    }
+  }
+});
 
 test("desktop startup disables renderer backgrounding before launch", () => {
   const mainSource = readFileSync(join(desktopDir, "main.mjs"), "utf8");
