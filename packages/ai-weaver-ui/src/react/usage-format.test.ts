@@ -21,11 +21,13 @@ import { UsageTrendChart } from "./usage/UsageCharts.js";
 import { shouldShowUsageNativeMetaStrip, UsageNativeMetaStrip, UsageStatusBanners } from "./usage/UsageStatusBanners.js";
 import type { UsageDashboardActionContext } from "./usage/types.js";
 import {
+  fmtBudgetUsd,
   fmtCompactTokens,
   fmtDelta,
   fmtEquivUsd,
   fmtMs,
   fmtPercent,
+  fmtProjectedBudgetUsd,
   fmtQuotaDeltaPercent,
   fmtTps,
   fmtUsd,
@@ -883,6 +885,66 @@ describe("shared usage UI perspective rendering", () => {
       assert.ok(nativeHtml.includes('class="sp-usage-native-details"'), "native scan diagnostics must be collapsed inside <details>");
       assert.ok(!nativeHtml.includes("<details open"), "native scan details must be closed by default");
       assert.match(nativeHtml, /<summary\b[^>]*>.*本地日志索引详情.*<\/summary>/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("F21-06: never formats pure unknown/incomplete budget or projection as definite $0.00 while preserving known subtotals", () => {
+    const prevLocale = i18n.get();
+    try {
+      // Positive: paid stream missing usage without pricing -> todayUsd=0, unpricedRequests=0, known=false
+      i18n.set("zh-CN");
+      const unknownZh = fmtBudgetUsd(0, 0, false);
+      assert.doesNotMatch(unknownZh, /\$0\.00/);
+      assert.match(unknownZh, /未完整计费/);
+      assert.equal(fmtProjectedBudgetUsd(0, 0, false), null);
+      const bannerZh = renderToStaticMarkup(
+        createElement(UsageStatusBanners, {
+          perspective: "gateway", validCustom: true, error: null, showDegradedNotice: false, hasLegacyBuckets: false,
+          budgetStatus: {
+            config: { specVersion: "1" }, todayUsd: 0, todayTokens: 100, monthUsd: 0, monthTokens: 100,
+            dailyBurnUsd: 0, dailyBurnTokens: 100, todayUnpricedRequests: 0, monthUnpricedRequests: 0,
+            todayUsdKnown: false, monthUsdKnown: false, projectedMonthUsd: 0, projectedMonthTokens: 3000,
+            dailyUsdRatio: null, monthlyUsdRatio: null, dailyTokensRatio: 0.9, monthlyTokensRatio: null, alertLevel: "warn",
+          },
+        }),
+      );
+      assert.match(bannerZh, /月末暂无法预测/);
+      assert.doesNotMatch(bannerZh, /\$0\.00|预测月底\s*暂无法估算/);
+
+      i18n.set("en");
+      const unknownEn = fmtBudgetUsd(0, 0, false);
+      assert.doesNotMatch(unknownEn, /\$0\.00/);
+      assert.doesNotMatch(unknownEn, /[\u4e00-\u9fff]/);
+      assert.equal(fmtProjectedBudgetUsd(0, 0, false), null);
+
+      // Boundary 1: mixed known subtotal + incomplete request keeps priced subtotal and marks projection
+      i18n.set("zh-CN");
+      assert.match(fmtBudgetUsd(1.5, 0, false), /\$1\.500.*未完整计费/);
+      assert.equal(fmtProjectedBudgetUsd(6, 0, false), "$6.000*");
+
+      // Boundary 2: truly known zero (e.g. subscription / failed / empty) still renders $0.00
+      assert.equal(fmtBudgetUsd(0, 0, true), "$0.00");
+      assert.equal(fmtProjectedBudgetUsd(0, 0, true), "$0.00");
+
+      // Singular vs plural unpriced KPI copy in EN and ZH
+      const renderCostKpi = (requests: number, unpricedRequests: number) =>
+        renderToStaticMarkup(
+          createElement(UsageKpiGrid, {
+            perspective: "gateway",
+            totals: makeRow({ requests, unpricedRequests, estimatedCostUsd: null, priceSource: "unpriced" }),
+            rows: [],
+          }),
+        );
+      i18n.set("en");
+      assert.match(renderCostKpi(1, 1), /1 unpriced request</);
+      assert.match(renderCostKpi(3, 1), /1 unpriced request</);
+      assert.match(renderCostKpi(2, 2), /2 unpriced requests</);
+      i18n.set("zh-CN");
+      assert.match(renderCostKpi(1, 1), /1 次请求未匹配参考单价/);
+      assert.match(renderCostKpi(3, 1), /另有 1 次请求未匹配参考单价/);
+      assert.match(renderCostKpi(2, 2), /2 次请求均未匹配参考单价/);
     } finally {
       i18n.set(prevLocale);
     }

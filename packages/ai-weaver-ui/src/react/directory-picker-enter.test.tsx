@@ -6,8 +6,10 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contracts";
 import { FakeElement, FakeNode, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { DirectoryPickerField } from "./inputs.js";
 
@@ -154,5 +156,32 @@ describe("W3-25 DirectoryPickerField onEnter & W3-20 ConfirmDialog CSS guards", 
     assert.match(responsive, /\.sp-confirm-backdrop\s*\{[^}]*box-sizing:\s*border-box/);
     assert.match(responsive, /@media\s*\(max-width:\s*768px\)[\s\S]*\.sp-confirm-backdrop\s*\{[^}]*padding:\s*16px\s+8px/);
     assert.match(responsive, /@media\s*\(max-width:\s*768px\)[\s\S]*\.sp-confirm--modal\s*\{[^}]*box-sizing:\s*border-box/);
+  });
+
+  it("F21-05: DirectoryPickerField default choose button localizes in zh-CN and en when chooseLabel is omitted", () => {
+    const prev = i18n.get();
+    const bridge: UiBridge = {
+      invoke: (async () => undefined) as UiBridge["invoke"],
+      onEvent: () => () => {},
+      getPreferences: async () => DEFAULT_UI_PREFERENCES,
+      setPreferences: async () => DEFAULT_UI_PREFERENCES,
+      onPreferencesChange: () => () => {},
+      chooseDirectory: async () => null,
+    };
+    const render = () => renderToStaticMarkup(
+      <UiBridgeProvider bridge={bridge}>
+        <DirectoryPickerField value="" onChange={() => {}} />
+      </UiBridgeProvider>,
+    );
+    try {
+      i18n.set("zh-CN");
+      assert.match(render(), />选择目录</);
+      i18n.set("en");
+      const enHtml = render();
+      assert.match(enHtml, />Choose folder</);
+      assert.doesNotMatch(enHtml, /选择目录/);
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

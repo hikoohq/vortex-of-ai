@@ -123,6 +123,20 @@ test("a malformed registry is rebuilt atomically and isolates separate runtime d
   assert.deepEqual(await new PortRegistry(join(dir, "other-home"), options).list(), []);
 });
 
+test("a live PID registered before IPv6 startup discovers and retains the listening host", async t => {
+  const dir = await temporaryDirectory(t, "ports-");
+  const registry = new PortRegistry(dir);
+  const { lease: { port } } = await registry.allocate(ref("late"));
+  await registry.register({ ...ref("late"), port, pid: process.pid });
+  const server = createServer(socket => socket.end()).listen(port, "::1");
+  t.after(() => { server.close(); });
+  await once(server, "listening");
+  const url = `http://[::1]:${port}`;
+  assert.equal((await registry.list())[0].url, url);
+  const reloaded = new PortRegistry(dir, { isListening: async () => assert.fail("already confirmed") });
+  assert.equal((await reloaded.list())[0].url, url);
+});
+
 test("real loopback listeners prevent allocation on both address families", async t => {
   for (const host of ["127.0.0.1", "::1"]) {
     const server = createServer(socket => socket.end());

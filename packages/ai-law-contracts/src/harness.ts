@@ -709,6 +709,8 @@ export type SessionRecordSourceKind = "workspace" | "relay" | "standalone" | "na
 
 export interface SessionRecordSummary {
   sourceKind: SessionRecordSourceKind;
+  /** Archive caller can read this record but must hand off to continue it. */
+  ownerHandoffRequired?: boolean;
   recordId?: string;
   predecessorRecordId?: string;
   workspaceId?: string;

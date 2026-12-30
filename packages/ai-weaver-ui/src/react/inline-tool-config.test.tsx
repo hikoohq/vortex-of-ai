@@ -672,17 +672,27 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     const skillDraft = createSkillDrawerDraft(skillDetail);
     assert.equal(isSkillDrawerDirty(skillDraft, skillDetail), false);
 
-    // Unchanged tags -> omitted from payload
+    // Unchanged tags & content -> both omitted from payload (F21-11: never overwrite newer disk SKILL.md)
     const renamedPayload = buildSkillSavePayload({ ...skillDraft, name: "代码审查 Pro" }, skillDetail);
     assert.equal("userTags" in renamedPayload, false);
+    assert.equal("content" in renamedPayload, false);
 
-    // Cleared tags -> explicitly sends []
+    // Cleared tags -> explicitly sends [] and still omits unchanged content
     const clearedPayload = buildSkillSavePayload({ ...skillDraft, userTags: [] }, skillDetail);
     assert.deepEqual(clearedPayload.userTags, []);
+    assert.equal("content" in clearedPayload, false);
 
-    // Modified tags -> included
+    // Modified tags only -> includes userTags and omits unchanged content
     const taggedPayload = buildSkillSavePayload({ ...skillDraft, userTags: ["质量", "精选"] }, skillDetail);
     assert.deepEqual(taggedPayload.userTags, ["质量", "精选"]);
+    assert.equal("content" in taggedPayload, false);
+
+    // Explicit content edit -> includes updated content
+    const contentEditedPayload = buildSkillSavePayload(
+      { ...skillDraft, content: "---\nname: Review\n---\nUpdated body" },
+      skillDetail,
+    );
+    assert.equal(contentEditedPayload.content, "---\nname: Review\n---\nUpdated body");
 
     // Combination payload keeps expectedRevision & items, omits userTags
     const comboDetail: InlineToolCombinationDetail = {

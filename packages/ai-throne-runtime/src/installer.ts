@@ -15,6 +15,7 @@ import {
   MARKET_PLUGIN_ID,
   THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT,
   THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
+  busy,
   canonicalHotUpdateJson,
   compareStrictSemver,
   conflict,
@@ -1834,7 +1835,8 @@ export class PluginInstaller {
       );
     }
   }
-  async rollback(id: string, version: string, target: string, expectedActive?: InstalledRelease) {
+  async rollback(id: string, version: string, target: string, expectedActive?: InstalledRelease,
+    activity: PluginSwitchRequest = { pluginId: id, uiIdle: true }) {
     if (!isValidPluginId(id)) throw invalidArgument("Invalid plugin ID.");
     return this.runRelease(id, async () => {
       if (expectedActive && !isDeepStrictEqual(this.activeRelease(id), expectedActive)) return null;
@@ -1849,9 +1851,16 @@ export class PluginInstaller {
       }
       const previous = this.installedActive(id);
       if (!previous || !isDeepStrictEqual(releaseIdentity(previous), releaseIdentity(v))) {
-        await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, {
-          runtimeTarget: v.community?.release.target_id, selection: previous && releaseIdentity(previous),
-        });
+        try {
+          await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, {
+            runtimeTarget: v.community?.release.target_id, selection: previous && releaseIdentity(previous),
+            // An expected release identifies compensation for a failed market install.
+            replacement: expectedActive ? undefined : { checkActivity: this.activity(activity), rolledBack: true },
+          });
+        } catch (error) {
+          if (error instanceof PluginSwitchBlocked) throw busy(error.message, { blockedReasons: error.reasons });
+          throw error;
+        }
       } else if (id === telegramPluginId) await this.resumeTelegram();
       return v;
     });

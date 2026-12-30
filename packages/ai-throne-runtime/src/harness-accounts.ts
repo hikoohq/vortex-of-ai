@@ -64,6 +64,7 @@ type Flow = Available & {
   browser?: string;
   browserOpenShimDir?: string;
   terminal?: (stop: boolean) => Promise<void>;
+  terminalStart?: HarnessLoginStatus;
   finish?: Promise<void>;
 };
 
@@ -422,6 +423,8 @@ export class HarnessAccountManager {
     if (refresh !== true) return this.authStatus(await this.requireRecord(accountId));
     return this.withAccountLock(accountId, async () => {
       const account = await this.requireRecord(accountId);
+      // Only the terminal exit may settle an interactive login, even when an old login still works.
+      if (this.flows.get(accountId)?.result?.kind === "terminal") return this.authStatus(account);
       let status: HarnessLoginStatus = { state: "logged-out" };
       const native = account.isNative === true;
       const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account);
@@ -435,7 +438,7 @@ export class HarnessAccountManager {
       }
       const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
       // The account captured at start may still be signed in while a replacement login is pending.
-      if (flow && flow.result?.kind !== "terminal" && flow.account.lastAuthState === "logged-in" &&
+      if (flow && flow.account.lastAuthState === "logged-in" &&
           (!isValidAccountFingerprint(flow.account.accountFingerprint) || !isValidAccountFingerprint(status.accountFingerprint) ||
             status.accountFingerprint === flow.account.accountFingerprint)) {
         return this.authStatus(account);
@@ -449,6 +452,7 @@ export class HarnessAccountManager {
   async recordLoginStatus(accountId: string, status: HarnessLoginStatus,
     { notify = true, reauthenticated = false, forceClear = false } = {}): Promise<HarnessAccountRecord> {
     const previous = await this.requireRecord(accountId);
+    if (!reauthenticated && this.flows.get(accountId)?.result?.kind === "terminal") return previous;
     const loggedOut = status.state === "logged-out";
     const fingerprint = isValidAccountFingerprint(status.accountFingerprint) ? status.accountFingerprint : undefined;
     const updated = await this.updateRecord(accountId, { lastAuthState: status.state, lastCheckedAt: new Date().toISOString(),
@@ -659,6 +663,9 @@ export class HarnessAccountManager {
         result.warnings = [{ code: "BROWSER_NOT_ISOLATED" }];
       }
     } else if (!flow.finish && kind === "terminal") {
+      if (adapter.targetId === "opencode-cli") {
+        flow.terminalStart = await adapter.loginStatus({ installation, environment }).catch(() => ({ state: "unknown" as const }));
+      }
       flow.browserOpenShimDir = await writeBrowserOpenShimDir(privateRoot, flow.browser);
       const basePath = environment.env?.PATH ?? process.env.PATH ?? "";
       const terminalEnv = buildIsolatedEnv(process.env, {
@@ -696,6 +703,19 @@ export class HarnessAccountManager {
           reason = "STATUS_READ_FAILED";
           await this.options.clearQuota?.(await this.requireRecord(account.id));
           return;
+        }
+        const before = flow.terminalStart;
+        if (before) {
+          const previous = before.accountFingerprint ?? (before.state === "unknown" ? account.accountFingerprint : undefined);
+          if (status.state === "unknown" || (status.state === "logged-in" && !isValidAccountFingerprint(status.accountFingerprint)) ||
+              (before.state !== "logged-out" && !isValidAccountFingerprint(previous))) {
+            reason = "STATUS_READ_FAILED";
+            return;
+          }
+          if (status.state !== "logged-in" || status.accountFingerprint === previous) {
+            reason = "LOGIN_FAILED";
+            return;
+          }
         }
         await this.recordLoginStatus(account.id, status, { notify: false, reauthenticated: true });
         authState = status.state;

@@ -241,9 +241,14 @@ test("ordinary plugin inventory and rollback exclude candidate-only releases unt
   assert.deepEqual(await f.client.applyWithdrawnPluginRollback({ pluginId: id, version: current.entry.version, uiIdle: true }),
     { applied: true, blockedReasons: [], version: candidate.entry.version });
   assert.equal((await f.client.getPluginInventory()).plugins.find(row => row.id === id)?.activeVersion, candidate.entry.version);
+  const dirty = { id, version: history.entry.version, target: "any", uiIdle: false, uiBlockReasons: ["dirty-view" as const] };
+  await assert.rejects(f.client.rollbackPlugin(dirty), { code: "BUSY", details: { blockedReasons: ["dirty-view"] } });
+  assert.equal(await f.client.call(id, "marker", {}), candidate.entry.version);
+  const updated = waitEvent(f.client, "throne.plugin.updated");
   assert.equal((await f.client.rollbackPlugin({ id, version: history.entry.version, target: "any" })).version, history.entry.version);
   const state = await f.client.getPluginHotUpdateDaemonState();
   assert.equal(state.plugins.find(plugin => plugin.pluginId === id)?.dismissedReleases?.[0].sha256, candidate.entry.sha256);
+  assert.deepEqual(await updated, { pluginId: id, version: history.entry.version, rolledBack: true });
 });
 
 test("control UI activity invalidates both kinds of in-progress switch even if the draft clears before publication",

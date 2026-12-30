@@ -264,6 +264,7 @@ export class SessionHistory {
     const result: SessionsListRecordsResult = { items: [], warnings: [] };
     const items = new Map<string, SessionRecordSummary>(), otherRecords: SessionRecordSummary[] = [];
     const seenRecords = new Set<string>();
+    const archiveCaller = caller.callerKind === "plugin" && this.official(caller, "sessions-archive") ? callerKey(caller) : undefined;
     const registered = rows
       .filter((row) => (!targetId || row.record.targetId === targetId) && (scoped || this.visible(caller, row)))
       .map((row): SessionRecordSummary & { recordId: string } => {
@@ -278,6 +279,8 @@ export class SessionHistory {
         else if (scoped) cwd = row.cwd ?? cwd;
         return {
           sourceKind: row.workspace ? "workspace" : relayThreadId ? "relay" : "standalone", recordId: id, targetId, harnessId, nativeSessionId,
+          ...(archiveCaller && !row.workspace &&
+            (row.owner !== archiveCaller || this.savedOwner(targetId, nativeSessionId) !== archiveCaller) && { ownerHandoffRequired: true }),
           ...(predecessorRecordId && { predecessorRecordId }),
           identityRef: identity ? { identity } : { harness: harness ?? harnessId },
           ...(row.workspace ? { workspaceId: row.workspace.id, memberId: row.workspace.memberId } : {}),
