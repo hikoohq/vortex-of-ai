@@ -269,6 +269,7 @@ export function IdentityWorkbench({
     startCreateDerived,
     startScanHarness,
     startRegisterHarness,
+    exitCreationMode,
     guardNavigation,
     loadAll,
   } = ctrl;
@@ -305,7 +306,14 @@ export function IdentityWorkbench({
     startRegisterHarness();
     revealDetail();
   }, [revealDetail, startRegisterHarness]);
-  const handleOpenMatrix = useCallback(() => guardNavigation(() => setMatrixOpen(true)), [guardNavigation]);
+  const handleOpenMatrix = useCallback(
+    () =>
+      guardNavigation(() => {
+        exitCreationMode();
+        setMatrixOpen(true);
+      }),
+    [exitCreationMode, guardNavigation],
+  );
   const handleOpenMarket = useCallback(() => {
     onOpenMarket?.();
   }, [onOpenMarket]);
@@ -357,10 +365,7 @@ export function IdentityWorkbench({
           isMobile={tier === "mobile"}
           labelDraft={ctrl.createHarnessLabelDraft}
           onLabelDraftChange={ctrl.setCreateHarnessLabelDraft}
-          onCancel={() => {
-            if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.guardNavigation(() => ctrl.setSelection(null));
-          }}
+          onCancel={() => ctrl.guardNavigation(ctrl.exitCreationMode)}
           onSaved={handleHarnessSaved}
           onDirtyChange={ctrl.setHarnessPaneDirty}
         />
@@ -471,10 +476,7 @@ export function IdentityWorkbench({
           getIdentityMoreActions={getIdentityMoreActions}
           onOpenPublish={onOpenPublish}
           onBack={() => setMobileView("list")}
-          onCancelCreate={() => {
-            if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.guardNavigation(() => ctrl.setSelection(null));
-          }}
+          onCancelCreate={() => ctrl.guardNavigation(ctrl.exitCreationMode)}
           onDraftChange={ctrl.updateDraft}
           onSaveAll={() => ctrl.saveDerivedIdentity()}
           onResetAll={ctrl.resetDerivedIdentity}

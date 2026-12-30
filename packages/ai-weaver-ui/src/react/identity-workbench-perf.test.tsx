@@ -825,15 +825,35 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
             await flushMicrotasks(10);
           });
           await click("register-harness");
-          const input = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("placeholder") ?? "").includes("codex"))[0];
-          await act(async () => { (getReactProps(input)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({ target: { value: "/tmp/ux-draft-codex" } }); await flushMicrotasks(6); });
+          const labelInput = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("id") ?? "").endsWith("-label"))[0];
+          const entryInput = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("placeholder") ?? "").includes("codex"))[0];
+          await act(async () => {
+            (getReactProps(labelInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({ target: { value: "UX Draft Codex" } });
+            (getReactProps(entryInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({ target: { value: "/tmp/ux-draft-codex" } });
+            await flushMicrotasks(6);
+          });
           await click("open-identity-market");
           assert.equal(marketOpened, 1);
           assert.equal(document.body.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
-          assert.equal(input.value, "/tmp/ux-draft-codex");
+          assert.equal(labelInput.value, "UX Draft Codex");
+          assert.equal(entryInput.value, "/tmp/ux-draft-codex");
           await click("open-capability-matrix");
           const dialog = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0];
           assert.ok(dialog && !/切换节点/.test(dialog.textContent) && /离开后将丢失这些改动/.test(dialog.textContent));
+          const confirmBtn = dialog.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("放弃并离开"))[0];
+          assert.ok(confirmBtn);
+          await act(async () => { (getReactProps(confirmBtn)?.onClick as (() => void) | undefined)?.(); await flushMicrotasks(6); });
+          await click("close-capability-matrix");
+          assert.equal(container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("id") ?? "").endsWith("-label")).length, 0);
+          await click("register-harness");
+          const freshLabel = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("id") ?? "").endsWith("-label"))[0];
+          const freshEntry = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("placeholder") ?? "").includes("codex"))[0];
+          assert.equal(freshLabel?.value, "Codex");
+          assert.equal(freshEntry?.value, "");
+          const cancelBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0];
+          assert.ok(cancelBtn);
+          await act(async () => { (getReactProps(cancelBtn)?.onClick as (() => void) | undefined)?.(); await flushMicrotasks(6); });
+          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
         } finally {
           await act(async () => { root.unmount(); });
         }

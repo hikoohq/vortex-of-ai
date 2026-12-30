@@ -867,7 +867,15 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         variant="quiet"
         data-action="open-capability-matrix"
         disabled={Boolean(busyId)}
-        onClick={() => guardNavigation(() => setMatrixOpen(true))}
+        onClick={() =>
+          guardNavigation(() => {
+            if (rightMode === "create") {
+              setRightMode("detail");
+              setCreateLabelDraft("");
+            }
+            setMatrixOpen(true);
+          })
+        }
       >
         {tr("shared.matrix.openBtn", "能力一览")}
       </Button>
@@ -1089,6 +1097,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         onConfirm={() => {
           const run = pendingNav;
           setPendingNav(null);
+          if (rightMode === "create") setCreateLabelDraft("");
           setPaneDirty(false);
           run?.();
         }}
