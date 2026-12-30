@@ -22,7 +22,9 @@ import { Button } from "../controls.js";
 import { formatVortexError } from "../errors.js";
 import { usePaperToast } from "../paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "../popover.js";
+import { useQuotaLocalClock } from "./hooks.js";
 import {
+  formatSubscriptionExpiryDateText,
   formatSubscriptionExpiryLabel,
   formatSubscriptionExpiryTooltip,
   isValidCalendarDateInput,
@@ -133,7 +135,17 @@ export function SubscriptionExpiryControl({
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const idPrefix = useId();
-  const effectiveNowMs = nowMs ?? Date.now();
+  const provisionalExpiry = resolveSubscriptionExpiry(
+    { subscriptionExpiresAt, subscriptionOverride },
+    nowMs ?? Date.now(),
+  );
+  const needsLiveClock =
+    nowMs === undefined &&
+    provisionalExpiry?.source === "auto" &&
+    provisionalExpiry.remainingMs !== undefined &&
+    Math.abs(provisionalExpiry.remainingMs) <= 86_400_000;
+  const localNowMs = useQuotaLocalClock(needsLiveClock);
+  const effectiveNowMs = nowMs ?? localNowMs;
 
   const expiry = resolveSubscriptionExpiry(
     { subscriptionExpiresAt, subscriptionOverride },
@@ -212,11 +224,11 @@ export function SubscriptionExpiryControl({
       ? tr("shared.quotaSub.editAria", "编辑「{name}」订阅到期日：{status}（{date}）", {
           name: subjectName,
           status: formatSubscriptionExpiryLabel(expiry, { variant: "full" }),
-          date: expiry.date,
+          date: formatSubscriptionExpiryDateText(expiry),
         })
       : tr("shared.quotaSub.editAriaGeneric", "编辑订阅到期日：{status}（{date}）", {
           status: formatSubscriptionExpiryLabel(expiry, { variant: "full" }),
-          date: expiry.date,
+          date: formatSubscriptionExpiryDateText(expiry),
         })
     : subjectName
       ? tr("shared.quotaSub.setEntryAria", "设置「{name}」订阅到期日", { name: subjectName })
@@ -334,9 +346,13 @@ export function SubscriptionExpiryControl({
 
             {defaults.autoDate ? (
               <div className="sp-sub-exp-auto-note">
-                {tr("shared.quotaSub.autoDetectedHint", "自动探测到期日：{date}", {
-                  date: defaults.autoDate,
-                })}
+                {defaults.autoDateTime
+                  ? tr("shared.quotaSub.autoDetectedHintPrecise", "自动探测到期时间：{date}", {
+                      date: defaults.autoDateTime,
+                    })
+                  : tr("shared.quotaSub.autoDetectedHint", "自动探测到期日：{date}", {
+                      date: defaults.autoDate,
+                    })}
               </div>
             ) : null}
 

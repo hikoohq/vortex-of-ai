@@ -307,7 +307,7 @@
   gap: 4px;
   min-height: 28px;
   height: 28px;
-  max-width: 118px;
+  max-width: 132px;
   padding: 0 8px;
   box-sizing: border-box;
   border: 1px solid var(--sp-tone-waiting-border);
@@ -378,7 +378,7 @@
 .sp-qf-sub-popover {
   position: fixed;
   z-index: var(--sp-z-popover, 2100);
-  width: min(360px, calc(100vw - 16px));
+  width: min(420px, calc(100vw - 16px));
   max-width: calc(100vw - 16px);
   max-height: min(480px, calc(100dvh - 68px));
   overflow-y: auto;

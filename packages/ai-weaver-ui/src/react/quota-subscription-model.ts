@@ -109,20 +109,110 @@ export function formatSubscriptionShortDate(isoDate: string): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? isoDate.slice(5) : isoDate;
 }
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+/** Formats an automatic ISO expiry timestamp as local `YYYY-MM-DD HH:mm[:ss]`. */
+export function formatSubscriptionExpiryLocalTime(
+  expiresAt: string,
+  options?: { seconds?: boolean },
+): string {
+  const date = new Date(expiresAt);
+  if (!Number.isFinite(date.getTime())) return expiresAt;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const day = `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const includeSeconds = options?.seconds ?? /\d{2}:\d{2}:\d{2}/.test(expiresAt);
+  return includeSeconds ? `${day} ${time}:${pad(date.getSeconds())}` : `${day} ${time}`;
+}
+
+/** Precise local timestamp for automatic expiries; date-only (no fabricated time) for manual overrides. */
+export function formatSubscriptionExpiryDateText(
+  expiry: SubscriptionExpiry,
+  options?: { seconds?: boolean },
+): string {
+  return expiry.source === "auto" && expiry.expiresAt
+    ? formatSubscriptionExpiryLocalTime(expiry.expiresAt, options)
+    : expiry.date;
+}
+
+function formatPreciseSubscriptionExpiryLabel(
+  remainingMs: number,
+  date: string,
+  variant: "full" | "compact" | "capsule",
+  showShortDate: boolean,
+): string {
+  const elapsed = Math.abs(remainingMs);
+  const minutes = Math.floor(elapsed / MINUTE_MS);
+  const hours = Math.floor(elapsed / HOUR_MS);
+  const days = Math.floor(elapsed / DAY_MS);
+  let core: string;
+  if (elapsed < MINUTE_MS) {
+    core = remainingMs <= 0
+      ? tr("shared.quotaSub.expiredJustNow", "刚刚过期")
+      : tr("shared.quotaSub.dueSoon", "即将到期");
+  } else if (remainingMs <= 0) {
+    if (days >= 1) {
+      core = variant === "capsule"
+        ? tr("shared.quotaSub.capsuleExpired", "已过期{days}天", { days, count: days })
+        : variant === "compact"
+          ? tr("shared.quotaSub.expiredCompact", "过期 {days} 天", { days, count: days })
+          : tr("shared.quotaSub.expiredDays", "已过期 {days} 天", { days, count: days });
+    } else if (hours >= 1) {
+      core = variant === "capsule"
+        ? tr("shared.quotaSub.capsuleExpiredHours", "已过期{hours}小时", { hours, count: hours })
+        : variant === "compact"
+          ? tr("shared.quotaSub.expiredHoursCompact", "过期 {hours} 小时", { hours, count: hours })
+          : tr("shared.quotaSub.expiredHours", "已过期 {hours} 小时", { hours, count: hours });
+    } else {
+      core = variant === "capsule"
+        ? tr("shared.quotaSub.capsuleExpiredMinutes", "已过期{minutes}分钟", { minutes, count: minutes })
+        : variant === "compact"
+          ? tr("shared.quotaSub.expiredMinutesCompact", "过期 {minutes} 分钟", { minutes, count: minutes })
+          : tr("shared.quotaSub.expiredMinutes", "已过期 {minutes} 分钟", { minutes, count: minutes });
+    }
+  } else if (days >= 1) {
+    core = variant === "capsule"
+      ? tr("shared.quotaSub.capsuleSoon", "{days}天后到期", { days, count: days })
+      : variant === "compact"
+        ? tr("shared.quotaSub.daysLeftCompact", "剩 {days} 天", { days, count: days })
+        : tr("shared.quotaSub.daysLeft", "剩余 {days} 天到期", { days, count: days });
+  } else if (hours >= 1) {
+    core = variant === "capsule"
+      ? tr("shared.quotaSub.capsuleHoursSoon", "{hours}小时后到期", { hours, count: hours })
+      : variant === "compact"
+        ? tr("shared.quotaSub.hoursLeftCompact", "剩 {hours} 小时", { hours, count: hours })
+        : tr("shared.quotaSub.hoursLeft", "剩余 {hours} 小时到期", { hours, count: hours });
+  } else {
+    core = variant === "capsule"
+      ? tr("shared.quotaSub.capsuleMinutesSoon", "{minutes}分钟后到期", { minutes, count: minutes })
+      : variant === "compact"
+        ? tr("shared.quotaSub.minutesLeftCompact", "剩 {minutes} 分钟", { minutes, count: minutes })
+        : tr("shared.quotaSub.minutesLeft", "剩余 {minutes} 分钟到期", { minutes, count: minutes });
+  }
+  return showShortDate && variant !== "capsule" && remainingMs > 0
+    ? `${core} · ${formatSubscriptionShortDate(date)}`
+    : core;
+}
+
 export function formatSubscriptionExpiryLabel(
   expiry: SubscriptionExpiry,
   options: { variant?: "full" | "compact" | "capsule"; showShortDate?: boolean } = {},
 ): string {
   const { variant = "full", showShortDate = false } = options;
+  if (expiry.remainingMs !== undefined) {
+    return formatPreciseSubscriptionExpiryLabel(expiry.remainingMs, expiry.date, variant, showShortDate);
+  }
   let core: string;
   if (expiry.daysRemaining < 0) {
     const overdue = Math.abs(expiry.daysRemaining);
     core =
       variant === "capsule"
-        ? tr("shared.quotaSub.capsuleExpired", "已过期{days}天", { days: overdue })
+        ? tr("shared.quotaSub.capsuleExpired", "已过期{days}天", { days: overdue, count: overdue })
         : variant === "compact"
-          ? tr("shared.quotaSub.expiredCompact", "过期 {days} 天", { days: overdue })
-          : tr("shared.quotaSub.expiredDays", "已过期 {days} 天", { days: overdue });
+          ? tr("shared.quotaSub.expiredCompact", "过期 {days} 天", { days: overdue, count: overdue })
+          : tr("shared.quotaSub.expiredDays", "已过期 {days} 天", { days: overdue, count: overdue });
   } else if (expiry.daysRemaining === 0) {
     core =
       variant === "capsule"
@@ -131,10 +221,10 @@ export function formatSubscriptionExpiryLabel(
   } else {
     core =
       variant === "capsule"
-        ? tr("shared.quotaSub.capsuleSoon", "{days}天后到期", { days: expiry.daysRemaining })
+        ? tr("shared.quotaSub.capsuleSoon", "{days}天后到期", { days: expiry.daysRemaining, count: expiry.daysRemaining })
         : variant === "compact"
-          ? tr("shared.quotaSub.daysLeftCompact", "剩 {days} 天", { days: expiry.daysRemaining })
-          : tr("shared.quotaSub.daysLeft", "剩余 {days} 天到期", { days: expiry.daysRemaining });
+          ? tr("shared.quotaSub.daysLeftCompact", "剩 {days} 天", { days: expiry.daysRemaining, count: expiry.daysRemaining })
+          : tr("shared.quotaSub.daysLeft", "剩余 {days} 天到期", { days: expiry.daysRemaining, count: expiry.daysRemaining });
   }
   if (showShortDate && variant !== "capsule" && expiry.daysRemaining > 0) {
     return `${core} · ${formatSubscriptionShortDate(expiry.date)}`;
@@ -147,6 +237,12 @@ export function formatSubscriptionExpiryTooltip(expiry: SubscriptionExpiry): str
     expiry.source === "manual"
       ? tr("shared.quotaSub.sourceManual", "手动设置")
       : tr("shared.quotaSub.sourceAuto", "自动读取");
+  if (expiry.source === "auto" && expiry.expiresAt) {
+    return tr("shared.quotaSub.tooltipDetailPrecise", "到期时间：{date} · {source}", {
+      date: formatSubscriptionExpiryLocalTime(expiry.expiresAt),
+      source,
+    });
+  }
   return expiry.renewalMode === "monthly"
     ? tr("shared.quotaSub.tooltipDetailMonthly", "到期日：{date} · {source} · 按月续期", {
         date: expiry.date,
@@ -166,6 +262,7 @@ export function resolveSubscriptionEditorDefaults(
   renewalMode: SubscriptionRenewalMode;
   hasManualOverride: boolean;
   autoDate: string | null;
+  autoDateTime: string | null;
   resolvedDate: string | null;
 } {
   const resolved = resolveSubscriptionExpiry(meta, nowMs);
@@ -182,6 +279,7 @@ export function resolveSubscriptionEditorDefaults(
     renewalMode: hasManualOverride ? meta!.subscriptionOverride!.renewalMode : "once",
     hasManualOverride,
     autoDate: autoOnly?.date ?? null,
+    autoDateTime: autoOnly?.expiresAt ? formatSubscriptionExpiryLocalTime(autoOnly.expiresAt) : null,
     resolvedDate: resolved?.date ?? null,
   };
 }
@@ -487,11 +585,15 @@ export function buildSubscriptionExpirySubjects(
 export function selectUrgentSubscriptionSubjects(
   subjects: readonly SubscriptionExpirySubject[],
 ): SubscriptionExpirySubject[] {
+  const remainingMs = (expiry: SubscriptionExpiry) =>
+    expiry.remainingMs ?? expiry.daysRemaining * DAY_MS;
+  const statusRank = (expiry: SubscriptionExpiry) => (expiry.status === "expired" ? 0 : 1);
   return subjects
     .filter((s) => s.expiry.status === "expired" || s.expiry.status === "expiring")
     .sort(
       (a, b) =>
-        a.expiry.daysRemaining - b.expiry.daysRemaining ||
+        statusRank(a.expiry) - statusRank(b.expiry) ||
+        remainingMs(a.expiry) - remainingMs(b.expiry) ||
         a.name.localeCompare(b.name) ||
         a.id.localeCompare(b.id),
     );
