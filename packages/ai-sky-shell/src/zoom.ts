@@ -51,7 +51,9 @@ export function applyZoomFactor(contents: ZoomableContents | undefined, zoom: nu
 /**
  * Replaces Electron's default View zoom roles, which would otherwise scale only the focused view
  * (and bypass uiZoom / terminal isolation), with menu items that step the shared uiZoom preference.
- * Accelerators are display-only; the preload key listener routes real key presses.
+ * The items carry no accelerator: Electron only honours `registerAccelerator` on Linux/Windows, so
+ * a macOS chord would be registered by Cocoa and steal `.xterm` font shortcuts. The preload key
+ * listener owns Cmd/Ctrl +=/-/0 on every platform; these items are the pointer/menu entry points.
  */
 export function installZoomApplicationMenu(
   electron: typeof Electron,
@@ -60,18 +62,15 @@ export function installZoomApplicationMenu(
   const menu = electron.Menu;
   if (!menu || typeof menu.buildFromTemplate !== "function" || typeof menu.setApplicationMenu !== "function") return;
   const isMac = process.platform === "darwin";
-  const zh = preferences.get().locale === "zh-CN";
+  const zh = preferences.get().locale.startsWith("zh");
   const step = (action: "in" | "out" | "reset") => {
     const next = stepUiZoom(preferences.get().uiZoom, action);
     void preferences.update({ uiZoom: next }).catch(() => undefined);
   };
-  // Only macOS shows the hint without registering the chord; elsewhere the preload owns the keys
-  // so the terminal keeps its own Cmd/Ctrl +=/-/0 font shortcuts.
-  const hint = (accelerator: string) => (isMac ? { accelerator, registerAccelerator: false } : {});
   const viewItems: Electron.MenuItemConstructorOptions[] = [
-    { label: zh ? "放大界面" : "Zoom In", ...hint("CommandOrControl+="), click: () => step("in") },
-    { label: zh ? "缩小界面" : "Zoom Out", ...hint("CommandOrControl+-"), click: () => step("out") },
-    { label: zh ? "实际大小（100%）" : "Actual Size (100%)", ...hint("CommandOrControl+0"), click: () => step("reset") },
+    { label: zh ? "放大界面" : "Zoom In", click: () => step("in") },
+    { label: zh ? "缩小界面" : "Zoom Out", click: () => step("out") },
+    { label: zh ? "实际大小（100%）" : "Actual Size (100%)", click: () => step("reset") },
     { type: "separator" },
     { role: "reload" },
     { role: "forceReload" },
@@ -89,6 +88,7 @@ export function installZoomApplicationMenu(
       { type: "separator" },
       { role: "quit" },
     ] } as Electron.MenuItemConstructorOptions] : []),
+    { role: "fileMenu" },
     { label: zh ? "编辑" : "Edit", submenu: [
       { role: "undo" },
       { role: "redo" },
@@ -99,7 +99,7 @@ export function installZoomApplicationMenu(
       { role: "selectAll" },
     ] },
     { label: zh ? "视图" : "View", submenu: viewItems },
-    ...(isMac ? [{ role: "windowMenu" } as Electron.MenuItemConstructorOptions] : []),
+    { role: "windowMenu" },
   ];
   menu.setApplicationMenu(menu.buildFromTemplate(template));
 }

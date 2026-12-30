@@ -84,15 +84,14 @@ test("application menu replaces Electron default zoom roles with uiZoom steps", 
   assert.ok(view && Array.isArray(view.submenu), "View menu must be explicit");
   const items = view.submenu as Electron.MenuItemConstructorOptions[];
   assert.deepEqual(items.filter(item => item.role && /zoom/i.test(item.role)), []);
+  assert.ok(template.some(item => item.role === "fileMenu"), "fileMenu (Cmd+W / Ctrl+Q) must stay");
+  assert.ok(template.some(item => item.role === "windowMenu"), "windowMenu must stay on every platform");
   const zoomItems = items.filter(item => typeof item.click === "function");
   assert.equal(zoomItems.length, 3);
   for (const item of zoomItems) {
-    if (process.platform === "darwin") {
-      assert.ok(item.accelerator);
-      assert.equal(item.registerAccelerator, false);
-    } else {
-      assert.equal(item.accelerator, undefined, "non-mac menus must not steal terminal zoom chords");
-    }
+    // Cocoa ignores registerAccelerator, so any chord here would steal Cmd+=/-/0 from .xterm.
+    assert.equal(item.accelerator, undefined);
+    assert.equal(item.registerAccelerator, undefined);
   }
   for (const item of zoomItems) (item.click as () => void)();
   assert.deepEqual(updates, [{ uiZoom: 1.5 }, { uiZoom: 1.1 }, { uiZoom: 1 }]);
