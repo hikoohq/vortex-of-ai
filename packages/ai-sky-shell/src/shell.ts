@@ -110,7 +110,7 @@ import {
 import { UpdateCenterMarketService } from "./update-center-market.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
 import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
-import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
+import { canReceiveGatewayQuota, EmbeddedViewManager, GATEWAY_QUOTA_CHANGED_EVENT, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
@@ -342,9 +342,7 @@ export function canMainWindowReceiveEvent(
 ): boolean {
   const platformAccount = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
   if (topic === NOTIFICATIONS_CHANGED_EVENT) return !ownerCallerId && !standalone && !pluginId;
-  if (topic === "hikoo.gate-of-ai.quota.changed") {
-    return ownerCallerId === "plugin:hikoo.gate-of-ai" && ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai");
-  }
+  if (topic === GATEWAY_QUOTA_CHANGED_EVENT) return canReceiveGatewayQuota(ownerCallerId, pluginId, standalone);
   if (topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT)
     return !ownerCallerId && (!pluginId || isOfficialPluginId(pluginId));
   if (!ownerCallerId) return !platformAccount;

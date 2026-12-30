@@ -34,6 +34,12 @@ export interface MountEmbeddedViewOptions {
 /** Longest a plugin page may take to bind and load before the mount fails with a retryable error. */
 export const MOUNT_TIMEOUT_MS = 15_000;
 const MAIN_APP_VIEW_ID = "plugin-hikoo-as-ai-has-written";
+export const GATEWAY_QUOTA_CHANGED_EVENT = "hikoo.gate-of-ai.quota.changed";
+
+export function canReceiveGatewayQuota(ownerCallerId: string | undefined, pluginId: string | undefined, standalone = false): boolean {
+  return ownerCallerId === "plugin:hikoo.gate-of-ai" &&
+    ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai" || pluginId === "hikoo.as-ai-has-written");
+}
 
 export type ShellOverlayLayer =
   | "terminal-drawer"
@@ -575,9 +581,12 @@ export class EmbeddedViewManager {
     if (topic === NOTIFICATIONS_CHANGED_EVENT) return;
     const officialOnly = topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT;
     const targets = [...this.views.values()]
-      .filter((managed) => managed.pluginId &&
-        (!officialOnly || isOfficialPluginId(managed.pluginId)) &&
-        (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: managed.pluginId })))
+      .filter(({ pluginId }) => {
+        if (!pluginId) return false;
+        if (topic === GATEWAY_QUOTA_CHANGED_EVENT) return canReceiveGatewayQuota(ownerCallerId, pluginId);
+        return (!officialOnly || isOfficialPluginId(pluginId)) &&
+          (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: pluginId }));
+      })
       .sort((a, b) => Number(b.visible) - Number(a.visible));
     targets.forEach((managed, index) => {
       if (!staggerMs || index === 0) this.sendEvent(managed.id, topic, payload);

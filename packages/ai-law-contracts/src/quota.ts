@@ -195,6 +195,10 @@ export function resolveSubscriptionExpiry(meta: Pick<QuotaMetadata, "subscriptio
 }
 
 export interface QuotaMetadata {
+  /** Gateway scope only. The provider itself or the available group route supplying these metrics. */
+  activeGatewayId?: string;
+  /** Configured provider name, when present. The scope ID still identifies the original binding. */
+  activeGatewayName?: string;
   planLabel?: string;
   subscriptionExpiresAt?: string;
   subscriptionOverride?: SubscriptionOverride;
