@@ -61,7 +61,7 @@ const methods = [
   "closeSession",
 ].map((m) => "harness." + m);
 methods.push("sessions.open", "sessions.openMember", "sessions.resume", "sessions.activeInWorkspace", "sessions.activeInWorkspaces",
-  "sessions.listRecords", "sessions.history", "sessions.nativeCandidates");
+  "sessions.listRecords", "sessions.history", "sessions.nativeCandidates", "sessions.rebindSupply");
 export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
   activeInWorkspace?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<WorkspaceActiveSession[]>,
   sessionHistory?: {
@@ -88,30 +88,16 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
       const chase = runtime ?? new ChaseRuntime();
       const off = chase.onSessionEvent((sessionId, event, ownerCallerId) =>
         context.host.emitEvent("harness.session.event", { sessionId, event, ownerCallerId,
-          ...(event.type === "notice" && event.code === "ACCOUNT_POOL_SWITCHED" &&
-            { recordId: chase.sessionRecordId(sessionId, ownerCallerId) }) }),
+          ...(event.type === "notice" && (event.code === "ACCOUNT_POOL_SWITCHED" || event.code === "SUPPLY_POOL_SWITCHED") &&
+            { recordId: chase.sessionRecordId(sessionId, ownerCallerId),
+              ...(event.code === "SUPPLY_POOL_SWITCHED" && { activeBinding: chase.sessionSupply(sessionId, ownerCallerId) }) }) }),
       );
       const open = async (p: Record<string, unknown>, c: RpcCallContext | undefined, mode: "open" | "openMember" | "resume") => {
         const owner = caller(c);
         if (!plan) throw notSupported("Session planning is unavailable.");
         const ready = await plan(p, c!, mode);
-        const s = await chase.openSession(ready.targetId, ready.options, {
-          forCallerId: owner,
-          recordId: ready.recordId,
-          configuredContextWindowTokens: ready.configuredContextWindowTokens,
-          usageAttribution: ready.usageAttribution,
-          quotaScope: ready.quotaScope,
-          release: ready.release,
-          bindNative: ready.bindNative,
-          rollbackOpen: ready.rollbackOpen,
-          initialPrompt: ready.initialPrompt,
-          continuation: ready.continuation,
-          prepareNextTurn: ready.prepareNextTurn,
-          tuiLauncher: ready.tuiLauncher,
-          onInvalidated: ready.onInvalidated,
-          retryOnLaunchError: ready.retryOnLaunchError,
-          serializeOpen: ready.serializeOpen,
-        });
+        const { targetId, options, warnings: _warnings, ...meta } = ready;
+        const s = await chase.openSession(targetId, options, { ...meta, forCallerId: owner });
         let status: HarnessSessionStatus;
         try {
           status = await s.status();
@@ -150,6 +136,7 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
             scope: ready.quotaScope.scope, id: ready.quotaScope.scopeId, bucket: ready.quotaScope.bucket,
           } }),
           warnings: ready.warnings ?? [],
+          ...(ready.supply && { activeBinding: chase.sessionSupply(s.id, owner) }),
         };
       };
       return {
@@ -176,6 +163,7 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
           "sessions.open": (p, c) => open(p, c, "open"),
           "sessions.openMember": (p, c) => open(p, c, "openMember"),
           "sessions.resume": (p, c) => open(p, c, "resume"),
+          "sessions.rebindSupply": (p, c) => chase.rebindSupply(p, caller(c)),
           "sessions.activeInWorkspace": (p, c) => {
             caller(c);
             if (!activeInWorkspace) throw notSupported("Workspace session lookup is unavailable.");

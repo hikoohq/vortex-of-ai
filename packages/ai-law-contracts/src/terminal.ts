@@ -52,7 +52,7 @@ export interface TerminalAppsResult {
   workspaceSandbox?: WorkspaceSandboxCapabilitySummary;
 }
 
-export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string }) & {
+export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string; pinnedSupplyId?: string }) | { recordId: string }) & {
   workspaceIsolation?: boolean;
 };
 export type WorkbenchOpenTuiInput = WorkbenchLaunchTarget & {

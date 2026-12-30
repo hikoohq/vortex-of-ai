@@ -12,6 +12,7 @@ export * from "./knowledge.js";
 export * from "./network.js";
 export * from "./user-tags.js";
 export * from "./identity-document.js";
+export * from "./identity-supply.js";
 export * from "./native-links.js";
 export * from "./market-merge.js";
 export {

@@ -20,6 +20,7 @@ import {
   notFound,
   notSupported,
   quotaScopeKey,
+  projectQuotaForModel,
   resolveModelQuotaBucketsFromCatalog,
   assertLocalMediaConnection,
   runtimeQuotaCooldownEndsAt,
@@ -59,12 +60,14 @@ import {
   freezeTools,
   gatewayDestinationDigest,
   isExternalGateway,
+  isSupplyEntryId,
   normalizeUserTags,
   object,
   readCatalog,
   readResource,
   removeResource,
   resolveSessionRoute,
+  resolveIdentity,
   resolveTools,
   string as nonEmptyString,
   writeResource,
@@ -83,7 +86,7 @@ import { MemberKeys } from "./member-keys.js";
 import { SessionPlanner, type PluginLease } from "./sessions.js";
 import { ensureMemberDirectory, registeredWorkspace } from "./session-records.js";
 import type { SessionHistory } from "./session-history.js";
-import { accountQuotaProfiles, cleanProfilesPath, existingQuotaProfile, type Services } from "./session-helpers.js";
+import { accountQuotaProfiles, cleanProfilesPath, existingQuotaProfile, reference, type Services } from "./session-helpers.js";
 import { ensureAccountDir, existingAccountDir, HarnessAccountManager, poolInput, resolvePoolInput } from "./harness-accounts.js";
 import { GatewayAuthManager } from "./gateway-auth.js";
 import { PlatformAccountGateway } from "./platform-auth.js";
@@ -103,6 +106,7 @@ import { NetworkService } from "./network-service.js";
 import { UserTagsService } from "./user-tags-service.js";
 import { identityMethods } from "./identities-service.js";
 import { CatalogCache } from "./catalog-cache.js";
+import { parseSupplyEntry, SupplyPools } from "./supply-pools.js";
 import { assertCorePolicy, canConfirmHarness, type CoreAuthority, type CoreMethod, type CORE_BASE_POLICY } from "./core-policy.js";
 import { TerminalService, type TerminalServices } from "./terminal-service.js";
 import { isActiveRuntimeQuotaCooldown, isSuccessfulQuotaRead, QuotaStore, storedQuotaScope } from "./quota-store.js";
@@ -164,7 +168,7 @@ const MAX_MODEL_BUCKET_CACHE = 256;
 const modelDiscoveryTimeoutMs = 60_000;
 type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" | "quotaScopeEpoch" |
   "sessionRecordId" | "turnStartedAt" | "onSessionEvent" | "findLiveHistory" | "tuiPlan" | "readActiveSessionQuota" | "sessionModel" |
-  "sessionQuotaBucketMode" | "hasActiveQuotaTurn" | "adapters">;
+  "sessionQuotaBucketMode" | "hasActiveQuotaTurn" | "adapters" | "rebindSupply" | "getSession" | "sessionSupply">;
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope; offlineOnly?: boolean };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
@@ -233,6 +237,7 @@ export class OpenResources {
   private readonly runs = new Map<string, RunRecord>();
   private readonly runWriter = new SerialQueue();
   private readonly sessions: SessionPlanner;
+  private readonly supplyPools: SupplyPools;
   private readonly locations: Locations;
   private readonly workspaceLocations: WorkspaceLocations;
   private readonly localMedia = new LocalMediaServer();
@@ -471,6 +476,19 @@ export class OpenResources {
       flushQuotaInvalidations: () => this.quota.flushInvalidations(),
       resolveModelQuotaBuckets: (targetId, model) => this.resolveModelQuotaBuckets(targetId, model),
       ...services.harnessAccounts, confirm: (harness) => this.confirmSession(harness, [], false), terminals: services.terminals });
+    this.supplyPools = new SupplyPools({ home, privateRoot, cache: this.catalog, changed, ...this.gatewayQuotaServices,
+      accounts: () => this.harnessAccounts.records(), capabilities: targetId => services.chase.adapters.get(targetId)?.capabilities,
+      quota: async (harness, account, model) => {
+        const snapshot = account ? await this.cachedQuota("account", account.id, undefined, account) : null;
+        const native = !account || account.isNative;
+        const bucket = native && model && services.chase.adapters.get(harness.targetId)?.capabilities.quotaBuckets === "model-family"
+          ? normalizeModelFamilyBucket(model) : undefined;
+        const observed = bucket ? await this.cachedQuota("harness", harness.id, bucket) ?? snapshot
+          : snapshot ?? (native ? await this.cachedQuota("harness", harness.id) : null);
+        const buckets = model && (await this.resolveModelQuota(harness.targetId, model)).quotaBuckets;
+        return observed && buckets ? projectQuotaForModel(observed, buckets) : observed;
+      },
+    });
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
       native: services.nativeUsage,
       runtime: now => this.turnUsage.entries(now),
@@ -484,7 +502,7 @@ export class OpenResources {
       }),
     });
     this.identities = identityMethods({
-      home, authority: this.authority, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
+      home, authority: this.authority, chase: services.chase, accounts: this.harnessAccounts, supplyPools: this.supplyPools, adaptersReady: services.adaptersReady,
       cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
       toolingProvider: services.toolingProvider, leasePlugin: services.leasePlugin,
       pinLegacyIdentityPermission: async identityId => {
@@ -499,6 +517,8 @@ export class OpenResources {
       resolveModelQuota: (targetId, model) => this.resolveModelQuota(targetId, model),
     });
     this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
+      supplyPools: this.supplyPools,
+      modelReasoningEfforts: (targetId, model) => this.discoveredModelsByTarget.get(targetId)?.find(row => row.id === model)?.reasoningEfforts,
       listWorkspacePorts: workspaceId => this.workspaceServices.listPorts(workspaceId),
       gatewayPort: async () => {
         const gateway = "hikoo.gate-of-ai";
@@ -522,7 +542,7 @@ export class OpenResources {
       release: (id, caller) => this.release(id, caller, true),
     });
     this.locations = new Locations(home, privateRoot, services.adapterFor,
-      (harness) => this.confirmSession(harness, [], false), this.harnessAccounts, services.chase, services.terminals);
+      (harness) => this.confirmSession(harness, [], false), this.harnessAccounts, services.chase, services.terminals, this.supplyPools);
     this.workspaceLocations = new WorkspaceLocations(home, services.workspaceDesktop, privateRoot);
     if (services.terminals)
       this.terminals = new TerminalService({ ...services.terminals, shellSandbox: {
@@ -641,7 +661,7 @@ export class OpenResources {
     this.gatewayAuth.dispose();
     this.platformAccount.dispose();
     await Promise.all([this.harnessAccounts.dispose(), this.hostText.dispose(), this.network.dispose(),
-      this.quota.dispose(), this.turnUsage.dispose(), this.quotaConsumption.dispose()]);
+      this.quota.dispose(), this.turnUsage.dispose(), this.quotaConsumption.dispose(), this.supplyPools.flush()]);
   }
   private resolveGatewayOwner(caller: RpcCallContext, providerId: unknown): string {
     if (caller.callerKind === "plugin") {
@@ -896,6 +916,25 @@ export class OpenResources {
   }
   plan(p: Record<string, unknown>, caller: RpcCallContext, mode: "open" | "openMember" | "resume"): Promise<SessionPlan> {
     return this.sessions.plan(p, caller, mode);
+  }
+
+  private async resolveSupply(p: Record<string, unknown>, caller: RpcCallContext) {
+    const supplyId = z.string().refine(isSupplyEntryId);
+    const params = parseWithSchema(z.strictObject({ ref: z.strictObject({ identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional() }),
+      callerScope: z.enum(["member", "human"]), pinnedSupplyId: supplyId.optional(), advanceCursor: z.literal(false).optional(),
+      activeBinding: z.strictObject({ entryId: supplyId, lastTurnAtMs: z.number().nonnegative().optional(), sessionRecordId: z.string().min(1).optional(),
+        bindingEpoch: z.number().int().nonnegative().optional(), activeProviderId: z.string().min(1).optional(), isNative: z.boolean().optional() }).optional(),
+    }), p, "supplyPools.resolve");
+    const mode = params.callerScope === "member" ? "enforced" : "advisory";
+    if (mode === "enforced" && (caller.callerKind !== "plugin" || !this.authority.hasPrivilege(caller.callerId, "groups")))
+      throw forbidden("Member supply previews require the official groups capability.");
+    await this.adaptersReady?.();
+    const { resources } = await this.catalog.read(["harness", "identity", "gateway"]);
+    const { harness, identity, options, issues } = resolveIdentity(resources, reference(params.ref), {}, true);
+    if (!harness || issues.some(issue => issue.severity === "error")) throw failedPrecondition("Resolve identity issues before continuing.", { issues });
+    const { strategy: _strategy, ...result } = await this.supplyPools.resolve(harness, identity, resources,
+      { mode, model: options.model, activeBinding: params.activeBinding, pinnedSupplyId: params.pinnedSupplyId });
+    return result;
   }
   activeInWorkspace(p: Record<string, unknown>, caller: RpcCallContext) { return this.sessions.activeInWorkspace(p, caller); }
   activeInWorkspaces(p: Record<string, unknown>, caller: RpcCallContext) { return this.sessions.activeInWorkspaces(p, caller); }
@@ -1723,6 +1762,28 @@ export class OpenResources {
         if (!history) throw notSupported("Session archiving is unavailable.");
         return history.archive(p, c!);
       },
+      "sessions.rebindSupply": (p, c) => this.chase.rebindSupply(p, callerKey(c!)),
+      "supplyPools.get": async p => {
+        await this.adaptersReady?.();
+        return this.supplyPools.get(parseWithSchema(poolInput, p, "supplyPools.get").targetId);
+      },
+      "supplyPools.save": async p => {
+        const { targetId, entries, policy } = parseWithSchema(poolInput.extend({ entries: z.array(z.unknown()), policy: z.unknown().optional() }), p, "supplyPools.save");
+        await this.adaptersReady?.();
+        return this.supplyPools.save(targetId, entries, policy);
+      },
+      "supplyPools.addEntryFromIdentity": async p => {
+        const { identityId, entry, expectedDocument } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entry: z.unknown(),
+          expectedDocument: z.record(z.string(), z.unknown()).optional() }), p, "supplyPools.addEntryFromIdentity");
+        await this.adaptersReady?.();
+        return this.supplyPools.addFromIdentity(identityId, parseSupplyEntry(entry, { enabled: false }), expectedDocument);
+      },
+      "supplyPools.resetIdentityOverrides": p => {
+        const { identityId, entryId } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entryId: z.string().refine(isSupplyEntryId).optional() }),
+          p, "supplyPools.resetIdentityOverrides");
+        return this.supplyPools.resetIdentityOverrides(identityId, entryId);
+      },
+      "supplyPools.resolve": (p, c) => this.resolveSupply(p, c!),
       ...this.identities,
       "harnesses.list": () => this.harnesses.list(),
       "harnesses.listModels": (p) => this.listHarnessModels(parseWithSchema(listModelsInput, p, "harnesses.listModels")),
@@ -1800,7 +1861,7 @@ export class OpenResources {
         const { targetId, auto } = parseWithSchema(poolRefreshInput, p, "harnessAccounts.pool.refresh");
         return this.refreshPool(targetId, auto);
       },
-      "harnessAccounts.remove": (p) => this.harnessAccounts.remove(p),
+      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() => this.harnessAccounts.remove(p)),
       "harnessAccounts.auth.status": (p) => this.harnessAccounts.status(p),
       "harnessAccounts.auth.start": (p) => this.harnessAccounts.start(p),
       "harnessAccounts.auth.cancel": (p) => this.harnessAccounts.cancel(p),

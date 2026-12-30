@@ -14,6 +14,7 @@ export * from "./quota.js";
 export * from "./quota-forecast.js";
 export * from "./notifications.js";
 export * from "./gateway.js";
+export * from "./supply-pool.js";
 export * from "./channel.js";
 export * from "./shell.js";
 export * from "./update-center.js";

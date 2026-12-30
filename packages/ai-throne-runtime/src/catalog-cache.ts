@@ -8,6 +8,10 @@ import {
   type Kind,
   type Skill,
 } from "@hikoo-core/ai-scroll-spec";
+import { invalidArgument } from "@hikoo-core/ai-law-contracts";
+import { readJsonFile } from "@hikoo-core/ai-tide-core";
+
+export const SUPPLY_POOLS_DIRECTORY = "supply-pools";
 
 const ALL_KINDS: readonly Kind[] = ["skill", "mcp", "combination", "harness", "identity", "workspace", "gateway"];
 
@@ -43,6 +47,7 @@ export class CatalogCache {
   private readonly byKind = new Map<Kind, KindEntry>();
   private readonly skills = new Map<string, SkillEntry>();
   private readonly generations = new Map<Kind, number>();
+  private readonly supplyPools = new Map<string, { stamp: string; value: unknown }>();
   private watched = false;
 
   constructor(private readonly home: string) {}
@@ -56,6 +61,12 @@ export class CatalogCache {
       for (const k of ALL_KINDS) this.generations.set(k, this.gen(k) + 1);
       this.byKind.clear();
       this.skills.clear();
+      this.supplyPools.clear();
+      return;
+    }
+    if (kind === SUPPLY_POOLS_DIRECTORY) {
+      if (id) this.supplyPools.delete(id);
+      else this.supplyPools.clear();
       return;
     }
     if (!isKind(kind)) return;
@@ -64,6 +75,25 @@ export class CatalogCache {
     if (kind === "skill") {
       if (id) this.skills.delete(id);
       else this.skills.clear();
+    }
+  }
+
+  async readSupplyPool(targetId: string): Promise<unknown> {
+    const root = join(this.home, SUPPLY_POOLS_DIRECTORY);
+    const file = join(root, `${targetId}.json`);
+    try {
+      if (!(await lstat(root)).isDirectory()) throw invalidArgument("Expected a supply pools directory.");
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile()) throw invalidArgument("Expected a regular supply pool JSON file.");
+      const stamp = `${info.ino}:${info.mtimeNs}:${info.ctimeNs}`;
+      const cached = this.supplyPools.get(targetId);
+      if (this.watched && cached?.stamp === stamp) return cached.value;
+      const value = await readJsonFile<unknown>(file);
+      if (this.watched) this.supplyPools.set(targetId, { stamp, value });
+      return value;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.supplyPools.delete(targetId);
     }
   }
 

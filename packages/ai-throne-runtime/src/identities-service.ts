@@ -3,28 +3,30 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   alreadyExists, configuredGatewayName, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
-  registeredHarnessDisplayNames,
+  nativeHarnessAccountId, registeredHarnessDisplayNames,
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
   type HarnessAccountRecord, type HarnessModelQuotaResolution, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
   type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
   type IdentityUserTagsResult, type InlineToolDetail, type InlineToolSaveResult, type RpcHandler, type UserTagsStoreFile,
+  type SupplyPoolEntry,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
   assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols, isAvailableVirtualModel,
   identityDocument, isExternalGateway, isGatewayGroup, isProviderGateway,
-  normalizeUserTags, parseJson, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
+  normalizeUserTags, parseJson, projectIdentitySupply, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
   requireIdentityFile, resolveProviderModelEndpoint, resolveProviderProtocolEndpoints, resolveSessionRoute, resolveIdentity,
   resolveResourceUserTags, writeResource,
   type Catalog, type Combination, type Document, type Gateway, type GatewayProtocol, type Harness, type IdentitiesCatalogResult,
   type Identity, type IdentityCatalogGateway, type IdentityCatalogTool, type Kind, type Mcp, type Selection, type SessionRoute, type Skill,
 } from "@hikoo-core/ai-scroll-spec";
-import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
+import { nonEmptyStringSchema, parseWithSchema, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CatalogCache } from "./catalog-cache.js";
 import { canCallCore, type CoreAuthority } from "./core-policy.js";
 import { summarizeHarnessCapabilities } from "./harness-capabilities.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { PluginLease } from "./session-helpers.js";
+import type { SupplyPools } from "./supply-pools.js";
 import { readMarketIdentityIds, type UserTagsService } from "./user-tags-service.js";
 
 const listInput: z.ZodType<IdentitiesListInput> = z.object({
@@ -60,10 +62,10 @@ const deriveInput = z.strictObject({
     z.strictObject({ mode: z.literal("account"), accountId: hikooIdSchema })]).optional(),
 });
 function displayIdentity({ id, ref, name, harnessId, targetId, avatar, description, model, quotaBuckets, quotaScopeBucket, reasoningEffort,
-  contextWindowTokens, gateway, gatewayName, accountId, accountPool }: CoreIdentityItem) {
+  contextWindowTokens, gateway, gatewayName, accountId, accountPool, supply }: CoreIdentityItem) {
   return { id, ref, name, harnessId, targetId, avatar, description, model, ...(quotaBuckets?.length && { quotaBuckets }),
     ...(quotaScopeBucket && { quotaScopeBucket }), reasoningEffort, contextWindowTokens,
-    gateway, gatewayName, accountId, accountPool };
+    gateway, gatewayName, accountId, accountPool, ...(supply && { supply }) };
 }
 const copyFields = { newId: hikooIdSchema, name: nonEmptyStringSchema.optional(), combinationId: hikooIdSchema.optional() };
 const copyInput: z.ZodType<IdentityCopyInput> = z.union([identityRef.extend(copyFields), harnessRef.extend(copyFields)]);
@@ -111,6 +113,7 @@ interface IdentityServices {
   authority: CoreAuthority;
   chase: Pick<ChaseRuntime, "listAdapters">;
   accounts: Pick<HarnessAccountManager, "records">;
+  supplyPools: SupplyPools;
   inspectHarness(harness: Harness): Promise<{ resolvedEntry: string; capabilities?: AdapterCapabilitySummary }>;
   adaptersReady?: () => Promise<unknown>;
   cache: CatalogCache;
@@ -153,6 +156,7 @@ function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: Ada
     return protocol;
   }
   if (route.mode === "account") {
+    if (route.accountId === nativeHarnessAccountId(harness.targetId)) return;
     if (!account) throw notFound("Account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId: route.accountId });
     if (account.targetId !== harness.targetId)
       throw failedPrecondition("Account does not match the engine.", { code: DETAIL_CODES.ACCOUNT_TARGET_MISMATCH });
@@ -172,9 +176,10 @@ type IdentityProjectionContext = {
 
 function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef, input: IdentitiesListInput,
   { harness, identity, gateway, options, issues, tools }: ReturnType<typeof resolveIdentity>,
-  { adapter, accountById, marketIdentities, tagStore, modelQuota }: Pick<IdentityProjectionContext, "accountById" | "marketIdentities" | "tagStore"> & {
+  { adapter, accountById, marketIdentities, tagStore, modelQuota, gateways }: Pick<IdentityProjectionContext, "accountById" | "marketIdentities" | "tagStore"> & {
     adapter?: AdapterCapabilitySummary;
     modelQuota?: HarnessModelQuotaResolution;
+    gateways: Gateway[];
   }): CoreIdentityItem {
   const defaultIdentity = resource.kind === "harness";
   const identityIssues: CoreIdentityIssue[] = [...issues];
@@ -189,16 +194,15 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
   if (identity?.accountId && harness) {
     const { accountId } = identity;
     const account = accountById.get(accountId);
-    const code = adapter && adapter.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
+    const code = accountId === nativeHarnessAccountId(harness.targetId) ? undefined
+      : adapter && adapter.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
       : !account ? DETAIL_CODES.ACCOUNT_NOT_FOUND
       : account.targetId !== harness.targetId ? DETAIL_CODES.ACCOUNT_TARGET_MISMATCH : undefined;
     if (code) identityIssues.push({ code, severity: "error",
       details: { accountId, targetId: harness.targetId, harnessId: harness.id, accountTargetId: account?.targetId } });
   }
-  if (identity?.accountPool && harness && adapter && adapter.identityLogin !== true) {
-    identityIssues.push({ code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED, severity: "error",
-      details: { targetId: harness.targetId, harnessId: harness.id } });
-  }
+  const projection = harness && projectIdentitySupply(identity, harness.targetId, gateways);
+  if (projection?.diagnostic) identityIssues.push({ code: projection.diagnostic.code, severity: "error", details: projection.diagnostic });
   const marker = defaultIdentity ? undefined : resource.document[MARKET_MARKER];
   const fromMarket = Boolean(marker) || (!defaultIdentity && marketIdentities.has(resource.id));
   const categories = resource.categories;
@@ -219,6 +223,7 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
     ...(quotaScopeBucket && resolveSessionRoute(identity).mode === "native" && { quotaScopeBucket }),
     accountId: identity?.accountId,
     ...(identity?.accountPool && { accountPool: true }),
+    ...(projection?.supply && { supply: projection.supply }),
     ...(options.contextWindowTokens !== undefined && { contextWindowTokens: options.contextWindowTokens }),
     ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),
     tools: identity?.tools.map(({ kind, id }) => ({ kind, id })), tags,
@@ -232,9 +237,9 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
   };
 }
 
-export function identityMethods({ home, authority, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
+export function identityMethods({ home, authority, chase, accounts, supplyPools, inspectHarness, adaptersReady, cache, tags, changed,
   toolingProvider, leasePlugin, pinLegacyIdentityPermission, missingSecretCount, resolveModelQuota }: IdentityServices) {
-  const writes = new SerialQueue();
+  const writes = supplyPools.identityWrites;
 
   async function callTooling<T>(method: "core.tool.get" | "core.tool.save", params: Record<string, unknown>): Promise<T> {
     const provider = toolingProvider?.();
@@ -264,7 +269,8 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
     const effectiveModel = options.model?.trim();
     const modelQuota = resource.kind === "identity" && !identity?.gateway?.trim() && harness?.targetId && effectiveModel
       ? await resolveModelQuota?.(harness.targetId, effectiveModel).catch(() => undefined) : undefined;
-    return projectIdentityItem(resource, ref, input, resolved, { ...context, adapter, modelQuota });
+    return projectIdentityItem(resource, ref, input, resolved, { ...context, adapter, modelQuota,
+      gateways: context.resources.filter((row): row is Gateway => row.kind === "gateway") });
   }
 
   async function read(input: IdentitiesListInput, includeInventory = false) {
@@ -341,12 +347,22 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
       harnessCapabilities: Object.fromEntries(capabilitiesByHarness) };
   }
 
-  async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false) {
+  async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false,
+    supply?: { targetId: string; entries: SupplyPoolEntry[]; expected?: Document }) {
     if (createOnly) await assertIdentityIdAvailable(home, id);
-    const commit = () => writeResource(home, "identity", id, document, { createOnly, replace });
-    if (userTags === undefined) await commit();
-    else await tags.update("identity", id, userTags, commit);
+    const commit = async () => {
+      if (supply?.entries.length && supply.expected && !isDeepStrictEqual((await readResource(home, "identity", id)).document, supply.expected))
+        throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
+      await writeResource(home, "identity", id, document, { createOnly, replace });
+    };
+    const save = async () => {
+      if (userTags === undefined) await commit();
+      else await tags.update("identity", id, userTags, commit);
+    };
+    if (supply?.entries.length) await supplyPools.withEntries(supply.targetId, supply.entries, save);
+    else await save();
     changed({ kind: "identity", id });
+    if (supply) await supplyPools.refreshLeases(supply.targetId);
     return readSingleIdentity(id);
   }
 
@@ -363,7 +379,32 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
     const gateway = route.mode === "gateway"
       ? await readResource(home, "gateway", route.gatewayId).catch(error => missingResource(error, "Gateway")) as Gateway : undefined;
     const account = route.mode === "account" ? (await accounts.records()).find(row => row.id === route.accountId) : undefined;
+    if (route.mode === "account-pool" && await supplyPools.persisted(harness.targetId)) return;
     validateIdentityRoute(route, harness, caps, gateway, account);
+  }
+
+  async function supplyChange(identity: Identity, document: Document, current?: Identity) {
+    if (!identity.harness) {
+      if (identity.supply) for (const field of ["gateway", "accountId", "accountPool"]) document[field] = undefined;
+      return;
+    }
+    const harness = await readResource(home, "harness", identity.harness).catch(error => missingResource(error, "Harness")) as Harness;
+    const { resources } = await cache.read(["gateway"]);
+    const gateways = resources.filter((row): row is Gateway => row.kind === "gateway");
+    const gateway = gateways.find(row => row.id === identity.gateway);
+    if (gateway && isExternalGateway(gateway)) {
+      if (identity.supply) throw invalidArgument("External gateway identities use their direct endpoint.");
+      return;
+    }
+    const projection = projectIdentitySupply({ ...identity, supply: undefined }, harness.targetId, gateways);
+    const newIdentity = !current && resolveSessionRoute(identity).mode === "native";
+    const selected = identity.supply ?? (projection.projectedEntry ? projection.supply : undefined) ??
+      (newIdentity ? { mode: "follow-base" as const } : undefined);
+    if (!selected) return;
+    const entries = await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, projection.projectedEntry, current?.accountId);
+    document.supply = selected;
+    for (const field of ["gateway", "accountId", "accountPool"]) document[field] = undefined;
+    return { targetId: harness.targetId, entries, expected: current?.document };
   }
 
   async function save({ id, document: raw, create, userTags: rawTags, expectedDocument, preservePublicLabels, replaceDocument }: IdentitySaveInput) {
@@ -372,22 +413,24 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
     const identity = parseJson("identity", id, document) as Identity;
     const userTags = rawTags === undefined ? undefined : normalizeUserTags(rawTags);
     if (create) {
-      await validateSavedRoute(identity);
+      if (!identity.supply) await validateSavedRoute(identity);
       delete document[MARKET_MARKER];
-      return write(id, document, true, userTags);
+      return write(id, document, true, userTags, false, await supplyChange(identity, document));
     }
     await requireIdentityFile(home, id);
-    const current = await readResource(home, "identity", id);
+    const current = await readResource(home, "identity", id) as Identity;
     if (expectedDocument !== undefined && !isDeepStrictEqual(current.document, expectedDocument)) {
       throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
     }
-    await validateSavedRoute(identity, current as Identity);
+    if (!identity.supply && (raw.supply === null || resolveSessionRoute(identity).mode !== "native")) document.supply = undefined;
+    if (!identity.supply) await validateSavedRoute(identity, current);
+    const supply = await supplyChange(identity, document, current);
     if ((current as Identity).permissionMode !== undefined) await pinLegacyIdentityPermission?.(id);
     document[MARKET_MARKER] = current.document[MARKET_MARKER];
     if (!replaceDocument || document.marketRecommendations === undefined) {
       document.marketRecommendations = (current as Identity).marketRecommendations;
     }
-    if (replaceDocument) return write(id, document, false, userTags, true);
+    if (replaceDocument) return write(id, document, false, userTags, true, supply);
     if ((document[MARKET_MARKER] || marketAdopted) && (!Array.isArray(document.categories) || !document.categories.length) && current.categories?.length) {
       document.categories = current.categories;
     }
@@ -402,7 +445,7 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
         else if (!preservePublicLabels) patch[field] = raw[field];
       }
     }
-    return write(id, patch, false, userTags);
+    return write(id, patch, false, userTags, false, supply);
   }
 
   async function withCombination(tools: Selection[], combinationId: string) {
@@ -468,7 +511,9 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
       const gateway = selected.mode === "gateway" ? resources.find((row): row is Gateway => row.kind === "gateway" && row.id === selected.gatewayId) : undefined;
       const caps = harnessCapabilities[harness.id] ?? adapterCapabilities[harness.targetId];
       const account = selected.mode === "account" ? records.find(({ id }) => id === selected.accountId) : undefined;
-      const gatewayProtocol = validateIdentityRoute(selected, harness, caps, gateway, account);
+      const followPool = selected.mode === "account-pool" && (!route || !!await supplyPools.persisted(harness.targetId));
+      const gatewayProtocol = followPool ? undefined
+        : validateIdentityRoute(selected, harness, caps, gateway, account);
       const { description, avatar, systemPrompt, tools } = identity ?? {};
       let reasoningEffort = requestedEffort ?? identity?.reasoningEffort;
       if (requestedEffort !== undefined && caps?.reasoningEfforts?.length && !caps.reasoningEfforts.includes(requestedEffort))
@@ -481,8 +526,11 @@ export function identityMethods({ home, authority, chase, accounts, inspectHarne
         model: model ?? (JSON.stringify(selected) === JSON.stringify(previous) ? identity?.model ?? defaultModel : defaultModel),
         ...(selected.mode === "gateway" && { gateway: selected.gatewayId }),
         ...(selected.mode === "account" && { accountId: selected.accountId }),
-        ...(selected.mode === "account-pool" && { accountPool: true }) });
-      try { return displayIdentity(await write(id, document, true)); }
+        ...(selected.mode === "account-pool" && (followPool ? { supply: { mode: "follow-base" } } : { accountPool: true })),
+        ...(selected.mode === "native" && { supply: route
+          ? { mode: "locked-whitelist", whitelist: [`acct:${nativeHarnessAccountId(harness.targetId)}`] } : { mode: "follow-base" } }) });
+      try { return displayIdentity(await write(id, document, true, undefined, false, selected.mode === "gateway" && gateway && !isExternalGateway(gateway)
+        ? await supplyChange(parseJson("identity", id, document) as Identity, document) : undefined)); }
       catch (error) {
         if (isVortexError(error) && error.code === "ALREADY_EXISTS") throw alreadyExists("Identity ID is already in use.", { code: "ID_EXISTS" });
         throw error;
