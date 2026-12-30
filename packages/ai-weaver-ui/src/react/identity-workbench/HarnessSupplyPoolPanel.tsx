@@ -615,16 +615,25 @@ export function HarnessSupplyPoolPanel({
                   )}
                 </span>
                 <div className="sp-spool-diag-links">
-                  {diagnostics.map((diag) => (
-                    <Button
-                      key={`${diag.identityId}:${diag.gatewayId}`}
-                      size="small"
-                      variant="quiet"
-                      onClick={() => onSelectDerived(diag.identityId)}
-                    >
-                      {diag.identityId} ({diag.gatewayId}) ↗
-                    </Button>
-                  ))}
+                  {diagnostics.map((diag) => {
+                    const identityLabel =
+                      overrides.find((item) => item.identityId === diag.identityId)?.name?.trim() ||
+                      harness.usedBy.find((item) => item.id === diag.identityId)?.name?.trim() ||
+                      tr("shared.identity.unnamed", "未命名身份");
+                    const gatewayLabel =
+                      gatewaysById.get(diag.gatewayId)?.name?.trim() ||
+                      tr("shared.supplyPool.typeGateway", "网关");
+                    return (
+                      <Button
+                        key={`${diag.identityId}:${diag.gatewayId}`}
+                        size="small"
+                        variant="quiet"
+                        onClick={() => onSelectDerived(diag.identityId)}
+                      >
+                        {identityLabel} ({gatewayLabel}) ↗
+                      </Button>
+                    );
+                  })}
                 </div>
               </>
             }
