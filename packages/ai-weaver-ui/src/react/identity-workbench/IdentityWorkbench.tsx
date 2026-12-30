@@ -205,10 +205,8 @@ export function IdentityWorkbench({
       onConsumeFocusRequestRef.current?.(focusRequest.seq);
       const openMarket = onOpenMarketRef.current;
       if (openMarket) {
-        ctrl.guardNavigation(() => {
-          setMatrixOpen(false);
-          openMarket();
-        });
+        setMatrixOpen(false);
+        openMarket();
       }
       return;
     }
@@ -309,8 +307,8 @@ export function IdentityWorkbench({
   }, [revealDetail, startRegisterHarness]);
   const handleOpenMatrix = useCallback(() => guardNavigation(() => setMatrixOpen(true)), [guardNavigation]);
   const handleOpenMarket = useCallback(() => {
-    if (onOpenMarket) guardNavigation(onOpenMarket);
-  }, [guardNavigation, onOpenMarket]);
+    onOpenMarket?.();
+  }, [onOpenMarket]);
   const handleTreeRefresh = useCallback(() => void loadAll(), [loadAll]);
 
   const existingIdentityIds = useMemo(() => {
@@ -361,7 +359,7 @@ export function IdentityWorkbench({
           onLabelDraftChange={ctrl.setCreateHarnessLabelDraft}
           onCancel={() => {
             if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.setSelection(null);
+            else ctrl.guardNavigation(() => ctrl.setSelection(null));
           }}
           onSaved={handleHarnessSaved}
           onDirtyChange={ctrl.setHarnessPaneDirty}
@@ -475,7 +473,7 @@ export function IdentityWorkbench({
           onBack={() => setMobileView("list")}
           onCancelCreate={() => {
             if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.setSelection(null);
+            else ctrl.guardNavigation(() => ctrl.setSelection(null));
           }}
           onDraftChange={ctrl.updateDraft}
           onSaveAll={() => ctrl.saveDerivedIdentity()}
@@ -550,7 +548,7 @@ export function IdentityWorkbench({
                   </Button>
                 )}
                 {onOpenMarket && ctrl.harnesses.length === 0 && (
-                  <Button size="small" variant="quiet" data-action="open-identity-market" onClick={() => ctrl.guardNavigation(onOpenMarket)}>
+                  <Button size="small" variant="quiet" data-action="open-identity-market" onClick={handleOpenMarket}>
                     {tr("shared.market.installFromMarket", "从市场安装")}
                   </Button>
                 )}
@@ -711,8 +709,8 @@ export function IdentityWorkbench({
       <ConfirmDialog
         open={Boolean(ctrl.pendingNav)}
         title={tr("shared.identity.discardTitle", "放弃未保存的改动？")}
-        text={tr("shared.identity.discardText", "当前表单存在未保存修改，切换节点将丢失这些改动。")}
-        confirmLabel={tr("shared.identity.discardConfirm", "放弃并切换")}
+        text={tr("shared.identity.discardText", "当前表单存在未保存修改，离开后将丢失这些改动。")}
+        confirmLabel={tr("shared.identity.discardConfirm", "放弃并离开")}
         cancelLabel={tr("shared.identity.discardCancel", "继续编辑")}
         danger
         onCancel={() => ctrl.setPendingNav(null)}

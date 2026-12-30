@@ -790,4 +790,54 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
       i18n.set(prevLocale);
     }
   });
+
+  it("P1-1: market keep-alive skips discard modal and keeps subsequent leave guard", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        let marketOpened = 0;
+        const adapters = [{ targetId: "codex-cli", displayName: "Codex", kind: "cli" }];
+        const res: Record<string, unknown> = {
+          "core.identities.catalog": { identities: [], harnesses: [], tools: [], gateways: [], issues: [] },
+          "harnesses.list": { harnesses: [], adapters, issues: [] },
+          "harnesses.discover": { adapters, discovered: [] },
+          "harnessAccounts.list": { accounts: [] },
+          "quota.list": { items: [] },
+        };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(m: string) => (res[m] ?? {}) as T,
+          onEvent: () => () => {},
+          getPreferences: async () => DEFAULT_UI_PREFERENCES,
+          setPreferences: async () => DEFAULT_UI_PREFERENCES,
+          onPreferencesChange: () => () => {},
+        };
+        const root = createRoot(container as unknown as Element);
+        const click = async (action: string) => {
+          const btn = container.findAll((el) => el.getAttribute("data-action") === action)[0];
+          assert.ok(btn);
+          await act(async () => { (getReactProps(btn)?.onClick as (() => void) | undefined)?.(); await flushMicrotasks(6); });
+        };
+        try {
+          await act(async () => {
+            root.render(<UiBridgeProvider bridge={bridge} scrollbars="native"><PaperToastProvider><IdentityWorkbench surface="embedded" active onOpenMarket={() => { marketOpened += 1; }} /></PaperToastProvider></UiBridgeProvider>);
+            await flushMicrotasks(10);
+          });
+          await click("register-harness");
+          const input = container.findAll((el) => el.tagName === "INPUT" && String(el.getAttribute("placeholder") ?? "").includes("codex"))[0];
+          await act(async () => { (getReactProps(input)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({ target: { value: "/tmp/ux-draft-codex" } }); await flushMicrotasks(6); });
+          await click("open-identity-market");
+          assert.equal(marketOpened, 1);
+          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+          assert.equal(input.value, "/tmp/ux-draft-codex");
+          await click("open-capability-matrix");
+          const dialog = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0];
+          assert.ok(dialog && !/切换节点/.test(dialog.textContent) && /离开后将丢失这些改动/.test(dialog.textContent));
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally { i18n.set(prevLocale); }
+  });
 });

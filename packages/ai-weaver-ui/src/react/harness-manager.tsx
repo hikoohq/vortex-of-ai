@@ -858,7 +858,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         {tr("shared.harness.register", "手动登记")}
       </Button>
       {onOpenMarket && (
-        <Button size="small" data-action="open-harness-market" disabled={Boolean(busyId)} onClick={() => guardNavigation(onOpenMarket)}>
+        <Button size="small" data-action="open-harness-market" disabled={Boolean(busyId)} onClick={onOpenMarket}>
           {tr("shared.market.installFromMarket", "从市场安装")}
         </Button>
       )}
@@ -996,7 +996,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
                         </Button>
                       )}
                       {onOpenMarket && (
-                        <Button size="small" data-action="open-harness-market" onClick={() => guardNavigation(onOpenMarket)}>
+                        <Button size="small" data-action="open-harness-market" onClick={onOpenMarket}>
                           {tr("shared.market.installFromMarket", "从市场安装")}
                         </Button>
                       )}

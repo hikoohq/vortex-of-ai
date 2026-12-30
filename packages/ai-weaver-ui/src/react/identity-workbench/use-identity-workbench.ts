@@ -216,7 +216,7 @@ export function runIdentityNavigationGuard(
 
 /**
  * Restores the active derived/create draft back to its persisted baseline once the user
- * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix or Market).
+ * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix).
  */
 export function resolveDraftAfterConfirmedDiscard(input: {
   selection: WorkbenchSelection;
