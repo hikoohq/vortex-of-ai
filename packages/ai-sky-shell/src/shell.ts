@@ -113,7 +113,7 @@ import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } 
 import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { canReceiveGatewayQuota, EmbeddedViewManager, GATEWAY_QUOTA_CHANGED_EVENT, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
-import { applyZoomFactor, normalizeZoomFactor } from "./zoom.js";
+import { applyZoomFactor, installZoomApplicationMenu, normalizeZoomFactor } from "./zoom.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const MARKET_MUTATION_METHODS = new Set([
@@ -159,6 +159,7 @@ const QUICK_FEEDBACK_CHANNELS = new Set<string>([
   SKY_IPC.PREFS_GET,
   SKY_IPC.OPEN_EXTERNAL,
   SKY_IPC.VIEW_KEEP_ALIVE,
+  SKY_IPC.ZOOM_COMMAND,
 ]);
 const QUICK_FEEDBACK_METHODS = new Set([
   "shell.overlay.state",
@@ -407,6 +408,8 @@ export async function launchSkyShell(
   const initialPrefs = await preferences.load();
   syncNativeTheme(nativeTheme, initialPrefs);
   let appliedUiZoom = normalizeZoomFactor(initialPrefs.uiZoom);
+  installZoomApplicationMenu(electron, preferences);
+  let appliedMenuLocale = initialPrefs.locale;
 
   let targetUrl = options.entry.entryUrl;
   const standalone = options.entry.mode === "standalone";
@@ -472,6 +475,8 @@ export async function launchSkyShell(
     },
   });
   applyZoomFactor(mainWindow.webContents, appliedUiZoom);
+  // Reloads (Cmd+R, plugin hot reload, watchdog) recreate the renderer; re-assert the live zoom.
+  mainWindow.webContents.on("did-finish-load", () => applyZoomFactor(mainWindow.webContents, appliedUiZoom));
 
   const bindNativeContextMenu = (contents: Electron.WebContents) =>
     bindContextMenu(contents, mainWindow, electron, () => preferences.get().locale);
@@ -1258,6 +1263,10 @@ export async function launchSkyShell(
   const unsubscribePrefs = preferences.subscribe((nextPrefs) => {
     if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
+    if (nextPrefs.locale !== appliedMenuLocale) {
+      appliedMenuLocale = nextPrefs.locale;
+      installZoomApplicationMenu(electron, preferences);
+    }
     const nextZoom = normalizeZoomFactor(nextPrefs.uiZoom);
     if (nextZoom !== appliedUiZoom) applyUiZoom(nextZoom);
     if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {

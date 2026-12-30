@@ -379,9 +379,20 @@ export class EmbeddedViewManager {
   /** Applies a global zoom change to every mounted view and repositions them without a remount. */
   setZoomFactor(zoom: number): void {
     const next = normalizeZoomFactor(zoom);
+    const previous = this.zoomFactor;
     this.zoomFactor = next;
+    // Stored CSS bounds still reflect the previous zoom until the renderer re-reports its layout.
+    const ratio = previous / next;
     for (const managed of this.views.values()) {
       if (managed.view.webContents.isDestroyed()) continue;
+      if (previous !== next) {
+        managed.bounds = {
+          x: managed.bounds.x * ratio,
+          y: managed.bounds.y * ratio,
+          width: managed.bounds.width * ratio,
+          height: managed.bounds.height * ratio,
+        };
+      }
       applyZoomFactor(managed.view.webContents, next);
       managed.view.setBounds(scaleBoundsToDip(managed.bounds, next));
     }
@@ -549,10 +560,11 @@ export class EmbeddedViewManager {
     for (const view of ordered) content.addChildView(view);
   }
 
+  /** Bounds are reported in DIP so they align with DIP window captures (feedback composite, overlays). */
   getVisibleViewInfo(): { id: string; bounds: EmbeddedViewBounds } | null {
     for (const managed of Array.from(this.views.values()).reverse()) {
       if (managed.visible && !managed.view.webContents.isDestroyed() && managed.bounds.width > 0 && managed.bounds.height > 0)
-        return { id: managed.id, bounds: { ...managed.bounds } };
+        return { id: managed.id, bounds: scaleBoundsToDip(managed.bounds, this.zoomFactor) };
     }
     return null;
   }
@@ -566,10 +578,11 @@ export class EmbeddedViewManager {
         ? await capturePageWithTimeout(() => managed.view.webContents.capturePage(), timeoutMs)
         : await this.captureGate(() => managed.view.webContents.capturePage(), managed.view.webContents.id);
       if (!image || image.isEmpty() || managed.view.webContents.isDestroyed()) return null;
+      const dip = scaleBoundsToDip(managed.bounds, this.zoomFactor);
       return {
         dataUrl: this.encodeCapture?.(image) ?? image.toDataURL(),
-        width: managed.bounds.width,
-        height: managed.bounds.height,
+        width: dip.width,
+        height: dip.height,
       };
     } catch {
       return null;

@@ -17,7 +17,7 @@ import { computeNotificationBounds, computeTerminalDrawerBounds, ShellOverlayVie
 import { PreferencesStore } from "./preferences.js";
 import type { StaticProtocolRegistry } from "./protocol.js";
 import { EmbeddedViewManager } from "./views.js";
-import { scaleAnchorToDip, scaleBoundsToDip } from "./zoom.js";
+import { installZoomApplicationMenu, scaleAnchorToDip, scaleBoundsToDip } from "./zoom.js";
 
 test("uiZoom preference whitelists presets, falls back to 100% and steps within bounds", () => {
   assert.deepEqual([...UI_ZOOM_LEVELS], [0.85, 0.9, 1, 1.1, 1.25, 1.5]);
@@ -63,6 +63,39 @@ test("bounds and anchor convert from CSS pixels to DIP at the unified boundary",
   assert.deepEqual(scaleBoundsToDip({ x: 20, y: 40, width: 200, height: 100 }, 0.85), { x: 17, y: 34, width: 170, height: 85 });
   assert.deepEqual(scaleBoundsToDip(css, 150), css, "invalid zoom falls back to 100%");
   assert.deepEqual(scaleAnchorToDip({ right: 40, bottom: 20 }, 1.25), { right: 50, bottom: 25 });
+});
+
+test("application menu replaces Electron default zoom roles with uiZoom steps", () => {
+  let template: Electron.MenuItemConstructorOptions[] = [];
+  const updates: unknown[] = [];
+  const prefs = {
+    get: () => ({ ...DEFAULT_UI_PREFERENCES, uiZoom: 1.25 }),
+    update: async (patch: unknown) => { updates.push(patch); return { ...DEFAULT_UI_PREFERENCES, uiZoom: 1.25 }; },
+  };
+  const electronLike = {
+    app: { name: "Hikoo" },
+    Menu: {
+      buildFromTemplate: (next: Electron.MenuItemConstructorOptions[]) => ({ template: next }),
+      setApplicationMenu: (menu: { template: Electron.MenuItemConstructorOptions[] }) => { template = menu.template; },
+    },
+  } as unknown as typeof Electron;
+  installZoomApplicationMenu(electronLike, prefs as never);
+  const view = template.find(item => item.label === "View" || item.label === "视图");
+  assert.ok(view && Array.isArray(view.submenu), "View menu must be explicit");
+  const items = view.submenu as Electron.MenuItemConstructorOptions[];
+  assert.deepEqual(items.filter(item => item.role && /zoom/i.test(item.role)), []);
+  const zoomItems = items.filter(item => typeof item.click === "function");
+  assert.equal(zoomItems.length, 3);
+  for (const item of zoomItems) {
+    if (process.platform === "darwin") {
+      assert.ok(item.accelerator);
+      assert.equal(item.registerAccelerator, false);
+    } else {
+      assert.equal(item.accelerator, undefined, "non-mac menus must not steal terminal zoom chords");
+    }
+  }
+  for (const item of zoomItems) (item.click as () => void)();
+  assert.deepEqual(updates, [{ uiZoom: 1.5 }, { uiZoom: 1.1 }, { uiZoom: 1 }]);
 });
 
 function fakeHostWindow() {
@@ -125,6 +158,7 @@ function createFakeViewClass() {
         focus: () => {},
         close: () => {},
         setWindowOpenHandler: () => {},
+        capturePage: async () => ({ isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" }),
         setZoomFactor: (factor: number) => { view.zoom = factor; },
         getZoomFactor: () => view.zoom,
       });
@@ -164,7 +198,12 @@ test("embedded views mount and re-bounds at the global zoom, including views cre
 
   manager.setZoomFactor(1.5);
   assert.equal(first.zoom, 1.5);
-  assert.deepEqual(first.bounds, { x: 96, y: 48, width: 960, height: 720 });
+  // Stale CSS bounds are rescaled by prev/next zoom so the DIP bounds stay put until the host re-reports.
+  assert.deepEqual(first.bounds, { x: 80, y: 40, width: 800, height: 600 });
+  assert.deepEqual(manager.previewParentBounds(first.webContents.id), { x: 80, y: 40, width: 800, height: 600 });
+  assert.deepEqual(manager.getVisibleViewInfo(), { id: "view-a", bounds: { x: 80, y: 40, width: 800, height: 600 } });
+  const captured = await manager.capture("view-a");
+  assert.deepEqual([captured?.width, captured?.height], [800, 600]);
 
   await manager.mount({ id: "view-b", url: "https://example.test/b", bounds: { x: 10, y: 20, width: 200, height: 100 }, visible: false });
   assert.deepEqual(factoryZooms, [1.25, 1.5]);
@@ -194,6 +233,15 @@ test("overlay drawer and notification bounds stay aligned after CSS → DIP conv
     onStateChange: () => {},
   });
   t.after(() => controller.dispose());
+
+  // Before the host reports CSS stage bounds, the window-bounds fallback is already DIP (never scaled twice).
+  zoom = 1.5;
+  controller.setTerminal({ open: true });
+  const fallbackView = win.contentView.children.at(-1) as unknown as InstanceType<typeof FakeView>;
+  assert.deepEqual(fallbackView.bounds, computeTerminalDrawerBounds({ x: 0, y: 0, width: 1200, height: 800 }, 0.38));
+  assert.equal(fallbackView.zoom, 1.5);
+  controller.setTerminal({ open: false });
+  zoom = 1.25;
 
   const stageCss = { x: 8, y: 24, width: 800, height: 600 };
   const stageDip = scaleBoundsToDip(stageCss, 1.25);

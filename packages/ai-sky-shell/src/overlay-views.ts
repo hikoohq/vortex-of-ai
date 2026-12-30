@@ -608,7 +608,7 @@ export class ShellOverlayViewsController {
 
   dragTerminal(params: { action: "start" | "move" | "end"; screenY: number }): { ratio: number; height: number } {
     // Pointer screen coordinates are DIP, so the drag math runs on DIP stage bounds.
-    const stage = scaleBoundsToDip(this.resolveStageBounds(), this.zoom());
+    const stage = this.resolveStageBoundsDip();
     if (!Number.isFinite(params.screenY) || stage.height <= 0) {
       const current = computeTerminalDrawerBounds(stage, this.terminalRatio);
       return { ratio: this.terminalRatio, height: current.height };
@@ -748,9 +748,10 @@ export class ShellOverlayViewsController {
     this.options.onStateChange(state);
   }
 
-  private resolveStageBounds(): EmbeddedViewBounds {
+  /** Stored stage bounds are host CSS pixels; the window-bounds fallback is already DIP. */
+  private resolveStageBoundsDip(): EmbeddedViewBounds {
     if (this.stageBounds && this.stageBounds.width > 0 && this.stageBounds.height > 0) {
-      return this.stageBounds;
+      return scaleBoundsToDip(this.stageBounds, this.zoom());
     }
     const { width, height } = this.options.window.getContentBounds();
     return { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) };
@@ -759,7 +760,7 @@ export class ShellOverlayViewsController {
   private positionSlot(slot: OverlaySlot): void {
     // Stored stage/anchor are CSS pixels from the host renderer; compute DIP bounds for Electron.
     const zoom = this.zoom();
-    const stage = scaleBoundsToDip(this.resolveStageBounds(), zoom);
+    const stage = this.resolveStageBoundsDip();
     if (slot.layer === "terminal-drawer") {
       slot.view.setBounds(computeTerminalDrawerBounds(stage, this.terminalRatio));
       return;
