@@ -464,6 +464,19 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   },
   "shared.harnessAccounts.checkAll": { "zh-CN": "检查状态", en: "Check Status" },
   "shared.harnessAccounts.checkOne": { "zh-CN": "检查状态", en: "Check" },
+  "shared.harnessAccounts.openBrowser": { "zh-CN": "打开浏览器", en: "Open Browser" },
+  "shared.harnessAccounts.accountNotFound": {
+    "zh-CN": "该官方账号已失效或已被删除，请刷新账号列表后重试。",
+    en: "This official account is no longer available. Refresh the account list and try again.",
+  },
+  "shared.harnessAccounts.browserOpened": {
+    "zh-CN": "已打开账号「{label}」的专属浏览器。",
+    en: "Opened the dedicated browser for “{label}”.",
+  },
+  "shared.harnessAccounts.browserFallback": {
+    "zh-CN": "未检测到支持隔离配置目录的浏览器，已回退系统默认浏览器。",
+    en: "No profile-isolating browser detected; fell back to the system default browser.",
+  },
   "shared.harnessAccounts.emptyTitle": { "zh-CN": "尚未托管官方账号", en: "No official accounts yet" },
   "shared.harnessAccounts.emptyText": { "zh-CN": "新增一个独立托管的官方账号，登录后即可在多个身份中直接复用，互不抢占登录态。", en: "Add a managed official account here, then reuse it across multiple identities without session conflicts." },
   "shared.harnessAccounts.loading": { "zh-CN": "正在读取账号列表…", en: "Loading accounts…" },

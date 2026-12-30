@@ -1,7 +1,7 @@
 import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, isVortexError, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal, unavailable,
+import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, isNativeHarnessAccountId, isVortexError, mergeHarnessCapabilities, notFound, notSupported, supportsEmbeddedTerminal, unavailable,
   type HarnessAdapter, type HarnessInstallation,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
@@ -65,12 +65,26 @@ export class Locations {
     private readonly chase: Services["chase"],
     private readonly terminals?: EmbeddedTerminals) {}
   async openBrowser(params: Record<string, unknown>) {
-    if (Object.keys(params).some((key) => key !== "identity")) throw invalidArgument("Expected a saved identity.");
-    let identity: string;
-    try { identity = checkId(params.identity); } catch { throw invalidArgument("Invalid identity."); }
-    await readResource(this.home, "identity", identity);
-    const plan = await planBrowser(this.home, identity), result = await openExternalBrowser("about:blank", { args: plan.args });
-    if (result.code !== 0) throw failedPrecondition("Could not open the identity browser.");
+    if (Object.keys(params).some((key) => key !== "identity" && key !== "accountId"))
+      throw invalidArgument("Expected a saved identity or managed account.");
+    const hasIdentity = params.identity !== undefined, hasAccount = params.accountId !== undefined;
+    if (hasIdentity === hasAccount) throw invalidArgument("Expected exactly one of identity or accountId.");
+    let profileId: string, target = "identity";
+    if (hasAccount) {
+      try { profileId = checkId(params.accountId); } catch { throw invalidArgument("Invalid accountId."); }
+      if (isNativeHarnessAccountId(profileId))
+        throw invalidArgument("Native accounts use the local default browser and have no isolated Hikoo browser profile.");
+      const record = await this.accounts.findRecord(profileId);
+      if (!record) throw notFound("Harness account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId: profileId });
+      if (record.isNative === true)
+        throw invalidArgument("Native accounts use the local default browser and have no isolated Hikoo browser profile.");
+      target = "account";
+    } else {
+      try { profileId = checkId(params.identity); } catch { throw invalidArgument("Invalid identity."); }
+      await readResource(this.home, "identity", profileId);
+    }
+    const plan = await planBrowser(this.home, profileId), result = await openExternalBrowser("about:blank", { args: plan.args });
+    if (result.code !== 0) throw failedPrecondition("Could not open the " + target + " browser.");
     return { ...plan, warnings: plan.isolated ? [] : [{ code: "BROWSER_NOT_ISOLATED" }] };
   }
   private async resolveTarget(params: Record<string, unknown>, actionLabel: string, cwdKind?: "desktop" | "terminal") {

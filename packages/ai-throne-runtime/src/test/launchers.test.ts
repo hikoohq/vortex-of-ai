@@ -290,6 +290,25 @@ test("HIKOO_DISABLE_EXTERNAL_OPEN makes writeBrowserLauncher an executable no-op
     },
   });
   await core("harnessAccounts.create", { id: "work", targetId: adapter.targetId, label: "Work" });
+
+  // 1b. browsers.open managed account: reuses home/browsers/<accountId> and keeps existing cookies
+  const accountProfile = join(home, "browsers", "work", "chrome");
+  await mkdir(accountProfile, { recursive: true });
+  const cookieSentinel = join(accountProfile, "Cookies");
+  await writeFile(cookieSentinel, "keep-me");
+  const accountBrowser = await core<{ isolated: boolean; profilePath?: string; warnings: unknown[] }>("browsers.open", { accountId: "work" });
+  assert.equal(accountBrowser.isolated, true);
+  assert.equal(accountBrowser.profilePath, accountProfile);
+  assert.deepEqual(accountBrowser.warnings, []);
+  assert.equal(await readFile(cookieSentinel, "utf8"), "keep-me");
+  await assert.rejects(core("browsers.open", { accountId: "missing-account" }), { code: "NOT_FOUND" });
+  await assert.rejects(lstat(join(home, "browsers", "missing-account")), { code: "ENOENT" });
+  const nativeAccountId = "native-" + adapter.targetId;
+  await assert.rejects(core("browsers.open", { accountId: nativeAccountId }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(lstat(join(home, "browsers", nativeAccountId)), { code: "ENOENT" });
+  for (const bad of [{}, { identity: "saved", accountId: "work" }, { accountId: "work", extra: true }, { accountId: "../bad id" }])
+    await assert.rejects(core("browsers.open", bad), { code: "INVALID_ARGUMENT" });
+
   const deviceFlow = await core<HarnessAuthStartResult>("harnessAccounts.auth.start", { accountId: "work", method: "device-code" });
   assert.equal(deviceFlow.flowId, "device-flow");
   assert.ok(capturedLauncher);
