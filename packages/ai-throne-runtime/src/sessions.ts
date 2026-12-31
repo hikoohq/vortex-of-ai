@@ -57,6 +57,12 @@ type SelectedSupply = {
 const poolHistoryLimit = 20;
 const poolHistoryPrefix = "以下是上一账号的近期对话，仅用于续接。\n";
 
+function gatewayProfileKey(targetId: string, recordId: string, record?: SessionRecord, supplyId?: string) {
+  if (targetId === "minimax-code-cli" && (!record || record["x-vortex"]?.recordProfile === true))
+    return configDigest(["record", recordId]).slice(0, 20);
+  if (supplyId && (!record || record["x-vortex"]?.supplyProfile === true)) return configDigest(supplyId).slice(0, 20);
+}
+
 function continuationFromHistory(history?: HarnessHistoryResult, full = false): string | undefined {
   const lines: string[] = [];
   const prefix = full ? "以下是上一会话的完整对话，仅用于续接。\n" : poolHistoryPrefix;
@@ -453,7 +459,7 @@ export class SessionPlanner {
       const old = parseSessionRoute(saved["x-vortex"]?.route);
       if (old?.mode === "account-pool") selected!.continuation = await this.poolContinuation(input, targetAdapter, await targetAdapter.probe(destination.entry), saved);
       else if (old && saved.nativeSessionId && targetAdapter.readHistory) {
-        const gatewayKey = old.mode === "gateway" && saved["x-vortex"]?.supplyProfile === true ? configDigest(savedEntry).slice(0, 20) : undefined;
+        const gatewayKey = old.mode === "gateway" ? gatewayProfileKey(saved.targetId, saved.id, saved, savedEntry) : undefined;
         const prior = await sessionLocation(this.services, input, destination, old, resolved.identity?.id, undefined, gatewayKey);
         try {
           const read = (options?: Parameters<NonNullable<HarnessSession["history"]>>[0]) => targetAdapter.readHistory!({
@@ -602,8 +608,8 @@ export class SessionPlanner {
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
     const locate = async () => {
-      const gatewayKey = entry?.kind === "gateway" && (!input.record || input.record["x-vortex"]?.supplyProfile === true)
-        ? configDigest(entry.id).slice(0, 20) : undefined;
+      const gatewayKey = currentRoute.mode === "gateway"
+        ? gatewayProfileKey(harness.targetId, recordId, input.record, entry?.kind === "gateway" ? entry.id : undefined) : undefined;
       const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool, gatewayKey);
       releaseAccountSession = location.releaseAccountSession;
       if (!gateway && !pool) {
@@ -1183,6 +1189,7 @@ export class SessionPlanner {
         extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
         ...(effectiveModel && { effectiveModel }),
         ...(gatewayProtocol && { gatewayProtocol }),
+        ...(!input.record && route.mode === "gateway" && destination.harness.targetId === "minimax-code-cli" && { recordProfile: true }),
         ...(selected && { boundSupplyEntry: selected.entry.id, bindingEpoch: selected.bindingEpoch, pinnedSupplyId: selected.pinnedSupplyId,
           pendingPinnedSupplyId: undefined, activeProviderId, ...(selected.entry.kind === "gateway" && !input.record && { supplyProfile: true }) }),
         ...(permissionMode !== undefined && { permissionMode }),

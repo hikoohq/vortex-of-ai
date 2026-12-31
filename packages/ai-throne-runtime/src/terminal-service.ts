@@ -477,6 +477,15 @@ export class TerminalService {
       const app = resolveTerminalApp(await this.discoverApps(), terminalApp);
       const plan = retryRecordId ? await this.planner.plan(target, caller, "workbenchResume", lease?.releasePlan)
         : await this.planner.plan(target, workbenchCaller, "workbenchOpen");
+      if (terminalId) {
+        cleanup = plan.release;
+        if (plan.options.action !== "resume" || plan.recordId !== retryRecordId || plan.options.nativeSessionId !== originalNativeId)
+          throw failedPrecondition("The original terminal session could not be resumed.");
+        // Finish removing the old profile mounts before the adapter can install new ones.
+        await pty.stop(terminalId);
+        await lease?.done;
+        cleanup = undefined; // prepare takes ownership of plan.release, including on failure.
+      }
       const prepared = await this.prepare(plan);
       rollback = plan.rollbackOpen;
       const recordId = plan.recordId!, nativeSessionId = prepared.launch.meta?.nativeSessionId ?? null;
@@ -491,14 +500,9 @@ export class TerminalService {
       const check = () => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       };
-      if (terminalId && (plan.options.action !== "resume" || recordId !== retryRecordId || nativeSessionId !== originalNativeId))
+      if (terminalId && nativeSessionId !== originalNativeId)
         throw failedPrecondition("The original terminal session could not be resumed.");
       const launched = await openExternalTui(this.privateRoot, app, prepared.launch, async () => {
-        check();
-        if (terminalId) {
-          await pty.stop(terminalId);
-          await lease?.done;
-        }
         check();
         if (nativeSessionId) release = chase.reserveTui(plan.targetId, nativeSessionId);
       });

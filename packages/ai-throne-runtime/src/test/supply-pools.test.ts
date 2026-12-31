@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
@@ -12,6 +12,7 @@ import {
 import { readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
   type SessionRecord } from "@hikoo-core/ai-scroll-spec";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
+import { reserveGatewayProfile } from "@hikoo-core/ai-tide-core/adapter";
 import { CatalogCache } from "../catalog-cache.js";
 import { SessionRecords } from "../session-records.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
@@ -443,6 +444,30 @@ test("M09 S03 new-engine gateway planning rejects lack of evaluation and ambiguo
   }
   await assert.rejects(open("single"), /evaluat/i);
   assert.equal(f.issues.length, 0);
+});
+
+test("MiniMax gateway handoff isolates the successor and resumes its original profile", async t => {
+  const f = await setupPool(t, { target: "minimax-code-cli" });
+  await f.provider("gateway");
+  await f.save([gw("gateway"), f.native]);
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => {
+    const dir = options.environment!.configDir!, release = await reserveGatewayProfile(dir);
+    const session = await open(options);
+    await writeFile(join(dir, "config"), session.nativeSessionId!);
+    return { ...session, close: async () => { await session.close(); await unlink(join(dir, "config")); release(); } };
+  };
+  const first = await f.open();
+  const next = await f.open({ handoff: { previousRecordId: first.recordId, prompt: "Continue" } });
+  const dir = (await f.records.find(next.recordId, owner)).harnessDir;
+  assert.notEqual(dir, (await f.records.find(first.recordId, owner)).harnessDir);
+  await f.close(first.id);
+  assert.equal(await readFile(join(dir, "config"), "utf8"), next.nativeSessionId);
+  await assert.rejects(reserveGatewayProfile(dir), { details: { code: "GATEWAY_PROFILE_IN_USE" } });
+  await f.close(next.id);
+  const resumed = await f.call<Opened>("sessions.resume", { recordId: next.recordId });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(resumed.id);
 });
 
 test("a genuine legacy fixed gateway still issues the original endpoint shape", async t => {

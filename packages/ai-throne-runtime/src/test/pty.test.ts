@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo, TerminalStateEvent } from "@hikoo-core/ai-law-contracts";
 import { isProcessAlive, runProcess } from "@hikoo-core/ai-tide-core";
-import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
+import { adapterMethods, reserveGatewayProfile } from "@hikoo-core/ai-tide-core/adapter";
 import { bridgeAdapter, host, setupSessions } from "./session-fixture.js";
 import { isWindowsConPtySupported, PtyManager, resolveTerminalPtyHelper } from "../pty-manager.js";
 import { defaultTerminalShell, defaultTerminalShellArgs, PtySession } from "../pty-session.js";
@@ -210,17 +211,45 @@ test("workbench binds a late adapter RPC thread and migrates the same record", {
   const move = () => methods["sessions.openTuiExternal"]({ terminalId, terminalApp: "terminal", workspaceIsolation: false }, host);
   await until(() => probes > 0);
   await assert.rejects(move(), { code: "FAILED_PRECONDITION" });
+  assert.equal(manager.info(terminalId)?.status, "running");
   thread = "late-thread";
   await manager.write(terminalId, "turn");
   await until(() => events.some(event => event.terminalId === terminalId && event.nativeSessionId === thread));
   assert.equal(manager.list()[0].meta?.nativeSessionId, thread);
   assert.equal(manager.attach(terminalId, { connectionId: "desktop" }).session.meta?.nativeSessionId, thread);
-  await assert.rejects(move(), { code: "FAILED_PRECONDITION" });
-  assert.equal(manager.info(terminalId)?.status, "running");
+  // Adapter ID checks follow profile release. Retry from the original record instead of a stopped PTY.
+  await assert.rejects(move(), { code: "FAILED_PRECONDITION", details: { recordId: meta!.recordId } });
+  assert.equal(manager.info(terminalId)?.status, "exited");
   mismatch = false;
-  const moved = await move();
+  const moved = await methods["sessions.openTuiExternal"]({ recordId: meta!.recordId, terminalApp: "terminal", workspaceIsolation: false }, host);
   assert.deepEqual([moved.opened, moved.recordId, moved.nativeSessionId], [true, meta!.recordId, thread]);
   await service.dispose();
+});
+
+test("MiniMax migration releases the old profile before preparing --session", { skip: process.platform === "win32" }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "minimax-code-cli"), executable = join(f.root, "terminal");
+  await writeFile(executable, '#!/bin/sh\nexec "$2"\n', { mode: 0o755 });
+  await writeFile(f.entryPath, '#!/bin/sh\nprintf "%s" "$*" > "$MINIMAX_DATA_DIR/args"\n');
+  await f.confirm();
+  f.adapter.prepareTuiLaunch = async ({ options }) => {
+    const dir = options.environment!.configDir!, release = await reserveGatewayProfile(dir);
+    return { args: options.nativeSessionId ? ["--session", options.nativeSessionId] : [], env: { MINIMAX_DATA_DIR: dir },
+      mode: "resume", nativeSessionId: options.nativeSessionId ?? "thread", cleanup: async () => release() };
+  };
+  const { manager, spawnMock } = await windowsPipeManager(t);
+  const service = new TerminalService({ pty: manager, chase: f.chase, shellOnline: () => true, publish() {} },
+    f.resources["sessions"], f.privateRoot, () => f.adapter, () => true,
+    async () => [{ id: "terminal", name: "Terminal", launch: "linux", executable, execFlag: "-e", preferred: true }]);
+  t.after(() => service.dispose());
+  const methods = service.methods();
+  const { session } = await methods["sessions.openTui"]({ surface: "workbench", harness: "local", cwd: f.workspace, workspaceIsolation: false }, host);
+  spawnMock.mock.restore();
+  syncBuiltinESMExports();
+  const moved = await methods["sessions.openTuiExternal"]({ terminalId: session.terminalId, terminalApp: "terminal", workspaceIsolation: false }, host);
+  assert.equal(moved.recordId, session.meta!.recordId);
+  const args = join((await f.records.find(moved.recordId!, host)).harnessDir, "args");
+  await until(() => existsSync(args));
+  assert.equal(await readFile(args, "utf8"), "--session thread");
 });
 
 test("Windows PTY ConPTY failure invalidates cached capability and retains the running terminal", { timeout: 8_000 }, async t => {
