@@ -1,7 +1,6 @@
 import {
   buildTrustForApp,
   type BuildTrust,
-  type HostMcpStaleStatus,
   type PluginHotUpdateBlockReason,
   type PluginHotUpdateItemPhase,
   type PluginHotUpdateItemStatus,
@@ -20,7 +19,6 @@ import { SHELL_SLOTS, slotTitle } from "./types.js";
 
 export type {
   BuildTrust,
-  HostMcpStaleStatus,
   PluginHotUpdateBlockReason,
   PluginHotUpdateItemPhase,
   PluginHotUpdateItemStatus,
@@ -137,26 +135,6 @@ export interface PluginHotUpdateChromeModel {
   phase: "ready" | "queued" | "applying" | "rollback";
   count: number;
   summary: string;
-}
-
-export function normalizeHostMcpStaleItems(raw: unknown): HostMcpStaleStatus[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)
-      ? (raw as { items: unknown[] }).items
-      : null;
-  if (!list) return [];
-  const seen = new Set<string>();
-  const stale: HostMcpStaleStatus[] = [];
-  for (const entry of list) {
-    if (!entry || typeof entry !== "object") continue;
-    const item = entry as Partial<HostMcpStaleStatus>;
-    if (item.stale !== true || typeof item.targetId !== "string" || !item.targetId.trim()) continue;
-    if (seen.has(item.targetId)) continue;
-    seen.add(item.targetId);
-    stale.push(item as HostMcpStaleStatus);
-  }
-  return stale;
 }
 
 export function normalizeUpdateCenterMarketSnapshot(raw: unknown): UpdateCenterMarketSnapshot | null {
@@ -306,13 +284,6 @@ export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null):
     };
   }
   return null;
-}
-
-export function pluginHotUpdateSignature(items: readonly PluginHotUpdateItemStatus[]): string {
-  return items
-    .map((item) => `${item.pluginId}@${item.targetVersion}`)
-    .sort()
-    .join(",");
 }
 
 export type ReleaseNoteBlock =

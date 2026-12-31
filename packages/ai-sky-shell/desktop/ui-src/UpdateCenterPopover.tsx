@@ -90,7 +90,6 @@ export function UpdateCenterPopover({
 
   const safeBatchCount = countSafeBatchMarketItems(marketUpdates);
   const marketItems = marketUpdates?.items ?? [];
-  const staleHostMcpItems = hostMcpStaleItems.filter((item) => item.stale);
   const hotItems = pluginHotUpdate?.items ?? [];
   const hotRollbacks = pluginHotUpdate?.recentRollbacks ?? [];
   const readyHotCount = hotItems.filter((item) => item.phase === "ready").length;
@@ -511,7 +510,7 @@ export function UpdateCenterPopover({
         </header>
 
         <div className="sky-uc-columns">
-          {staleHostMcpItems.length > 0 && (
+          {hostMcpStaleItems.length > 0 && (
             <section
               className="sky-uc-host-mcp-section"
               data-update-center-section="host-mcp"
@@ -522,11 +521,11 @@ export function UpdateCenterPopover({
                   {tr("sky.updateCenter.hostMcpSectionTitle", "桌面宿主 MCP 对齐")}
                 </h3>
                 <span className="sky-uc-host-mcp-badge">
-                  {tr("sky.updateCenter.hostMcpCount", "{count} 项待刷新", { count: staleHostMcpItems.length })}
+                  {tr("sky.updateCenter.hostMcpCount", "{count} 项待刷新", { count: hostMcpStaleItems.length })}
                 </span>
               </div>
               <HostMcpReloadBanner
-                items={staleHostMcpItems}
+                items={hostMcpStaleItems}
                 onReload={onReloadHostMcp}
                 className="sky-uc-host-mcp-banner"
               />

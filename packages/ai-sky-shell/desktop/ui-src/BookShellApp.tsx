@@ -106,7 +106,6 @@ import {
   formatUpdateFailureReason,
   isUnofficialBuildTrust,
   normalizeBuildTrust,
-  normalizeHostMcpStaleItems,
   normalizePluginHotUpdateState,
   normalizeUpdateCenterMarketSnapshot,
   resolveHotUpdatePluginTitle,
@@ -230,6 +229,16 @@ function normalizeUpdateInstallState(raw: unknown): ShellUpdateState["installSta
   return raw === "installing" || raw === "error" ? raw : "idle";
 }
 
+function collectStaleHostMcpItems(items: readonly HostMcpStaleStatus[]): HostMcpStaleStatus[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (!item || item.stale !== true || typeof item.targetId !== "string" || !item.targetId.trim()) return false;
+    if (seen.has(item.targetId)) return false;
+    seen.add(item.targetId);
+    return true;
+  });
+}
+
 function resolveStartupPageId(
   prefs: UiPreferences,
   tools: readonly ToolEntry[],
@@ -312,6 +321,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const updateEventSeqRef = useRef(0);
   const [pluginHotUpdateState, setPluginHotUpdateState] = useState<PluginHotUpdateState | null>(null);
   const [hostMcpStaleItems, setHostMcpStaleItems] = useState<HostMcpStaleStatus[]>([]);
+  const hostMcpStaleItemsRef = useRef<HostMcpStaleStatus[]>(hostMcpStaleItems);
+  hostMcpStaleItemsRef.current = hostMcpStaleItems;
   const hostMcpSeqRef = useRef(0);
   const [marketUpdates, setMarketUpdates] = useState<UpdateCenterMarketSnapshot | null>(null);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
@@ -1120,7 +1131,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       const res = await bridge.invoke<{ items?: HostMcpStaleStatus[] }>("hostMcp.status", {});
       if (seq !== hostMcpSeqRef.current) return undefined;
       if (Array.isArray(res?.items)) {
-        const stale = normalizeHostMcpStaleItems(res.items);
+        const stale = collectStaleHostMcpItems(res.items);
+        hostMcpStaleItemsRef.current = stale;
         setHostMcpStaleItems(stale);
         return stale;
       }
@@ -1138,8 +1150,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         action,
         ...(confirmed === true ? { confirmed: true } : {}),
       });
-      await refreshHostMcpStatus();
-      return res;
+      const refreshed = await refreshHostMcpStatus();
+      const latestItems = refreshed ?? hostMcpStaleItemsRef.current;
+      return res ? { ...res, items: latestItems } : { items: latestItems };
     },
     [bridge, refreshHostMcpStatus],
   );
@@ -2334,7 +2347,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     hostMcpSeqRef.current += 1;
     const payload = raw as { items?: HostMcpStaleStatus[] } | undefined;
     if (Array.isArray(payload?.items)) {
-      setHostMcpStaleItems(normalizeHostMcpStaleItems(payload.items));
+      const stale = collectStaleHostMcpItems(payload.items);
+      hostMcpStaleItemsRef.current = stale;
+      setHostMcpStaleItems(stale);
     } else {
       void refreshHostMcpStatus();
     }

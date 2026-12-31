@@ -24,7 +24,6 @@ interface HotUpdateHelpersModule {
     reason: string;
     at: string;
   }) => string;
-  pluginHotUpdateSignature: (items: ReadonlyArray<{ pluginId: string; targetVersion: string }>) => string;
   registerSkyI18n: () => void;
 }
 
@@ -39,7 +38,7 @@ function loadHelpers(): Promise<HotUpdateHelpersModule> {
     } = await build({
       stdin: {
         contents: [
-          'export { derivePluginHotUpdateChrome, formatHotUpdateBlockReasons, formatHotUpdateRollbackCopy, pluginHotUpdateSignature } from "./update-ui-helpers.ts";',
+          'export { derivePluginHotUpdateChrome, formatHotUpdateBlockReasons, formatHotUpdateRollbackCopy } from "./update-ui-helpers.ts";',
           'export { registerSkyI18n } from "./i18n.ts";',
         ].join("\n"),
         resolveDir: uiSrcDir,
@@ -179,13 +178,6 @@ describe("plugin hot-update UI helper derivations and bilingual copy", () => {
       ],
     };
     assert.equal(mod.derivePluginHotUpdateChrome(userApplying)?.phase, "applying");
-    assert.equal(
-      mod.pluginHotUpdateSignature([
-        { pluginId: "hikoo.hand-of-ai", targetVersion: "0.1.12-rc.1" },
-        { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2" },
-      ]),
-      "hikoo.gate-of-ai@0.1.12-rc.2,hikoo.hand-of-ai@0.1.12-rc.1",
-    );
   });
 
   it("formats watchdog and withdrawn rollback notices and block reasons in zh-CN and en", async () => {

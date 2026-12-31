@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   HOST_MCP_STALE_EVENT,
   type HarnessRecoveryAction,
@@ -20,7 +20,12 @@ export interface HostMcpReloadBannerProps {
     targetId: string,
     action: HarnessRecoveryAction,
     confirmed?: boolean,
-  ) => Promise<{ recovered?: boolean; suggestedAction?: HarnessRecoveryAction; reason?: string } | void> | void;
+  ) => Promise<{
+    recovered?: boolean;
+    suggestedAction?: HarnessRecoveryAction;
+    reason?: string;
+    items?: readonly HostMcpStaleStatus[];
+  } | void> | void;
   onDismiss?: () => void;
   className?: string;
 }
@@ -39,16 +44,17 @@ function summarizeCounts(status: HostMcpStaleStatus): string {
 function describeStatus(status: HostMcpStaleStatus): string {
   const versionPart = status.providerVersion ? ` v${status.providerVersion}` : "";
   const counts = summarizeCounts(status);
-  const countText = counts ? tr("shared.hostMcp.countParen", "（{counts}工具）", { counts }) : "";
   if (status.reason === "BRIDGE_VERSION_MISMATCH") {
     const oldVer = status.connectedAdapterVersion ? `v${status.connectedAdapterVersion}` : tr("shared.hostMcp.oldBridge", "旧版");
     const newVer = status.adapterVersion ? `v${status.adapterVersion}` : tr("shared.hostMcp.newBridge", "新版");
+    const countSuffix = counts ? tr("shared.hostMcp.mismatchCountsSuffix", "，含{counts}工具", { counts }) : "";
     return tr(
       "shared.hostMcp.bridgeMismatch",
-      "宿主端仍运行 {oldVer} 桥接进程（已升级至 {newVer}）{countText}；刷新或重启宿主应用后将自动对齐并隐藏此提示。",
-      { oldVer, newVer, countText },
+      "当前宿主仍使用 {oldVer} MCP 连接（已升级至 {newVer}{countSuffix}）；刷新或重启宿主应用后将自动对齐并隐藏此提示。",
+      { oldVer, newVer, countSuffix },
     );
   }
+  const countText = counts ? tr("shared.hostMcp.countParen", "（{counts}工具）", { counts }) : "";
   return tr(
     "shared.hostMcp.toolsStale",
     "主应用{versionPart}{countText} MCP 工具清单已更新，当前宿主缓存尚未同步；点击刷新即可让新旧模型发现全部工具。",
@@ -71,6 +77,8 @@ export function HostMcpReloadBanner({
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const controlled = controlledItems !== undefined;
+  const controlledItemsRef = useRef(controlledItems);
+  controlledItemsRef.current = controlledItems;
 
   const [fetchedItems, setFetchedItems] = useState<HostMcpStaleStatus[]>([]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -131,7 +139,14 @@ export function HostMcpReloadBanner({
     setBusyKey(key);
     setError("");
     try {
-      const res = onReload
+      const res:
+        | {
+            recovered?: boolean;
+            suggestedAction?: HarnessRecoveryAction;
+            reason?: string;
+            items?: readonly HostMcpStaleStatus[];
+          }
+        | void = onReload
         ? await onReload(item.targetId, action, confirmed)
         : bridge
           ? await bridge.invoke<{ recovered?: boolean; suggestedAction?: HarnessRecoveryAction; reason?: string }>(
@@ -139,25 +154,35 @@ export function HostMcpReloadBanner({
               { targetId: item.targetId, action, ...(confirmed === true ? { confirmed: true } : {}) },
             )
           : undefined;
-      if (res?.suggestedAction === "reopen-desktop") {
+      if (action === "reopen-desktop") setConfirmReopenTarget(null);
+      const refreshed: readonly HostMcpStaleStatus[] | undefined = !controlled
+        ? await loadStatus()
+        : res?.items;
+      const latestList = refreshed ?? (controlled ? controlledItemsRef.current : undefined);
+      const latestEntry = latestList?.find((entry) => entry.targetId === item.targetId);
+      const stillStale = latestList ? Boolean(latestEntry?.stale) : item.stale;
+      if (!stillStale) {
+        setReopenSuggestedIds((prev) => {
+          if (!prev[item.targetId]) return prev;
+          const next = { ...prev };
+          delete next[item.targetId];
+          return next;
+        });
+      } else if (res?.suggestedAction === "reopen-desktop") {
         setReopenSuggestedIds((prev) => ({ ...prev, [item.targetId]: true }));
       }
-      if (action === "reopen-desktop") setConfirmReopenTarget(null);
-      const refreshed = !controlled ? await loadStatus() : undefined;
-      const stillStale = controlled
-        ? item.stale
-        : Boolean(refreshed?.some((entry) => entry.targetId === item.targetId && entry.stale));
+      const latestReason = latestEntry?.reason ?? item.reason;
       if (
         action === "reload-mcp" &&
         stillStale &&
-        (item.reason === "BRIDGE_VERSION_MISMATCH" || res?.suggestedAction === "reopen-desktop" || res?.recovered === false)
+        (latestReason === "BRIDGE_VERSION_MISMATCH" || res?.suggestedAction === "reopen-desktop" || res?.recovered === false)
       ) {
         toast.push({
           id: `host-mcp-reload-${item.targetId}`,
           tone: "info",
           text: tr(
             "shared.hostMcp.reloadedNeedReopen",
-            "已刷新工具清单缓存；如需切换新版桥接进程，请点击「重启宿主以刷新」。",
+            "已刷新工具清单缓存；如需切换到新版 MCP 连接，请点击「重启宿主以刷新」。",
           ),
         });
       }
@@ -221,10 +246,10 @@ export function HostMcpReloadBanner({
 
       <ConfirmDialog
         open={Boolean(confirmReopenTarget)}
-        title={tr("shared.hostMcp.reopenConfirmTitle", "重启宿主应用以刷新 MCP 桥接？")}
+        title={tr("shared.hostMcp.reopenConfirmTitle", "重启宿主应用以刷新 MCP 连接？")}
         text={tr(
           "shared.hostMcp.reopenConfirmText",
-          "将关闭并重新打开「{name}」，使其载入新版 mcp-bridge 与完整工具清单。重连对齐后本提示会自动消失。",
+          "将关闭并重新打开「{name}」，使其载入新版 MCP 连接与完整工具清单。重连对齐后本提示会自动消失。",
           { name: confirmReopenTarget?.displayName || confirmReopenTarget?.targetId || "" },
         )}
         confirmLabel={tr("shared.hostMcp.reopenConfirmAction", "确认重启宿主")}

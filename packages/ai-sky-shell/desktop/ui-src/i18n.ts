@@ -736,11 +736,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.bannerOpenArchiveNow": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
   "sky.update.bannerOpenInstallerNow": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
   "sky.update.bannerNotesSettings": { "zh-CN": "更新说明", en: "Release Notes" },
-  "sky.update.bannerLater": { "zh-CN": "稍后", en: "Later" },
-  "sky.update.bannerDismissAria": {
-    "zh-CN": "稍后提醒 v{version} 更新（顶栏入口仍保留）",
-    en: "Dismiss v{version} banner for now (top-bar update button stays visible)",
-  },
   "sky.update.pillAvailable": { "zh-CN": "发现新版本 v{version} · 立即更新", en: "New v{version} · Update" },
   "sky.update.pillAvailableShort": { "zh-CN": "更新 v{version}", en: "Update v{version}" },
   "sky.update.pillRequired": { "zh-CN": "强制更新 v{version} · 立即更新", en: "Required v{version} · Update" },
@@ -882,18 +877,6 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "应用中…",
     en: "Applying…",
   },
-  "sky.hotUpdate.bannerQueued": {
-    "zh-CN": "已准备应用热更新，待当前回合结束或保存草稿后自动生效。",
-    en: "Update queued · Will apply once active task or draft finishes.",
-  },
-  "sky.hotUpdate.bannerReady": {
-    "zh-CN": "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。",
-    en: "Plugin hot update ready ({summary}). Click Apply to update without restarting.",
-  },
-  "sky.hotUpdate.bannerApplyBtn": {
-    "zh-CN": "点击应用",
-    en: "Apply Now",
-  },
   "sky.hotUpdate.bannerDetailsBtn": {
     "zh-CN": "查看详情",
     en: "Details",
@@ -901,10 +884,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.hotUpdate.bannerDismissBtn": {
     "zh-CN": "知道了",
     en: "Got it",
-  },
-  "sky.hotUpdate.bannerLaterAria": {
-    "zh-CN": "稍后应用插件热更新（顶栏入口仍保留）",
-    en: "Remind later about plugin hot updates (top bar button stays available)",
   },
   "sky.hotUpdate.rollbackWatchdog": {
     "zh-CN": "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",

@@ -702,7 +702,6 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.doesNotMatch(notesBox.textContent, /##\s|-\s/);
 
             // 7. update-required is non-dismissible with alert role AND distinct required pill wording
-            dom.storage.set("hikoo.sky.dismissedUpdateBannerVersion", "0.1.8");
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-required",
@@ -1764,13 +1763,14 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           await step(() => clickReactElement(reloadBtn));
           assert.deepEqual(reloadCalls.at(-1), { targetId: "antigravity", action: "reload-mcp" });
 
-          // Reopen confirm: cancel has 0 side effect; confirm passes confirmed: true
+          // Reopen confirm: opening dialog and cancelling must both produce 0 reload calls; confirm passes confirmed: true
+          const callsBeforeReopen = reloadCalls.length;
           await step(() => clickReactElement(reopenBtn));
+          assert.equal(reloadCalls.length, callsBeforeReopen);
           const cancelBtn = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0]!
             .findAll((el) => el.tagName === "BUTTON").find((b) => b.textContent.includes("取消"))!;
-          const callsBeforeCancel = reloadCalls.length;
           await step(() => clickReactElement(cancelBtn));
-          assert.equal(reloadCalls.length, callsBeforeCancel);
+          assert.equal(reloadCalls.length, callsBeforeReopen);
 
           await step(() => clickReactElement(reopenBtn));
           const confirmBtn = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0]!
