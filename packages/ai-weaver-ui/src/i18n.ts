@@ -1462,7 +1462,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.toolDrawer.adoptLatestContent": { "zh-CN": "采用最新正文", en: "Use latest content" },
   "shared.identity.toolDrawer.skillConflictAdoptedToast": { "zh-CN": "已采用最新 SKILL.md 正文，其余名称、说明与标签修改已保留。", en: "Loaded the latest SKILL.md content while keeping your name, description, and tag edits." },
   "shared.identity.toolDrawer.skillRevisionMissing": { "zh-CN": "当前工具插件未返回正文版本号，为避免覆盖外部修改，暂不支持在此修改 SKILL.md 正文（名称、说明与标签仍可保存）。请更新「工具」插件或前往「工具」编辑正文。", en: "The Tools plugin did not provide a content revision. To prevent overwriting external edits, SKILL.md content is read-only here (name, description, and tags can still be saved). Update the Tools plugin or edit content in Tools." },
-  "shared.identity.toolDrawer.skillRevisionMissingSaveError": { "zh-CN": "缺少 SKILL.md 正文版本号，为避免覆盖外部修改已阻止保存正文。请重新加载或前往「工具」编辑。", en: "SKILL.md content cannot be saved without a content revision to avoid overwriting external edits. Reload or edit it in Tools." },
   "shared.identity.toolDrawer.partialSecretsWarning": { "zh-CN": "部分密钥变更可能已生效，请重新打开核对。", en: "Some secret updates may already have been applied. Reopen to verify." },
   "shared.identity.toolDrawer.discardTitle": { "zh-CN": "放弃未保存的工具修改？", en: "Discard unsaved tool changes?" },
   "shared.identity.toolDrawer.discardText": { "zh-CN": "当前抽屉内有尚未保存的改动，关闭后将丢失这些编辑。", en: "Closing now will discard your unsaved edits in this drawer." },

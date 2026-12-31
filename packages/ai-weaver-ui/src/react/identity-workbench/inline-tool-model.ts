@@ -357,10 +357,6 @@ export function isValidHttpUrl(raw: string): boolean {
   return validateInlineMcpHttpUrl(raw) === null;
 }
 
-export type InlineToolSkillDetailWithRevision = InlineToolSkillDetail & {
-  contentRevision?: string;
-};
-
 export interface SkillContentConflictDetails {
   readonly id: string;
   readonly content: string;
@@ -377,14 +373,14 @@ export interface SkillDrawerDraft {
 }
 
 function readSkillContentRevision(
-  detail: Pick<InlineToolSkillDetailWithRevision, "contentRevision">,
+  detail: Pick<InlineToolSkillDetail, "contentRevision">,
 ): string | undefined {
   return typeof detail.contentRevision === "string" && detail.contentRevision.trim()
     ? detail.contentRevision.trim()
     : undefined;
 }
 
-export function createSkillDrawerDraft(detail: InlineToolSkillDetailWithRevision): SkillDrawerDraft {
+export function createSkillDrawerDraft(detail: InlineToolSkillDetail): SkillDrawerDraft {
   return {
     name: detail.name ?? "",
     description: detail.description ?? "",
@@ -429,7 +425,7 @@ export function isSkillDrawerDirty(draft: SkillDrawerDraft, detail: InlineToolSk
 
 export function buildSkillSavePayload(
   draft: SkillDrawerDraft,
-  detail: InlineToolSkillDetailWithRevision,
+  detail: InlineToolSkillDetail,
   overrideContentRevision?: string,
 ): Extract<InlineToolSaveInput, { kind: "skill" }> {
   const contentChanged = isSkillContentChanged(draft, detail);
@@ -457,55 +453,45 @@ export type SkillSavePreparation =
  */
 export function prepareSkillSave(
   draft: SkillDrawerDraft,
-  detail: InlineToolSkillDetailWithRevision,
+  detail: InlineToolSkillDetail,
   overrideContentRevision?: string,
 ): SkillSavePreparation {
-  const contentChanged = isSkillContentChanged(draft, detail);
-  const expectedContentRevision = contentChanged
-    ? resolveSkillExpectedContentRevision(draft, overrideContentRevision)
-    : undefined;
-  if (contentChanged && !expectedContentRevision) {
+  const payload = buildSkillSavePayload(draft, detail, overrideContentRevision);
+  if (payload.content !== undefined && !payload.expectedContentRevision) {
     return { ok: false, reason: "missing_content_revision" };
   }
-  return {
-    ok: true,
-    payload: buildSkillSavePayload(draft, detail, expectedContentRevision),
-  };
+  return { ok: true, payload };
 }
 
 export function parseSkillContentConflict(error: unknown): SkillContentConflictDetails | null {
-  let cur: unknown = error;
-  for (let depth = 0; depth <= 2 && cur && typeof cur === "object"; depth += 1) {
-    const rec = cur as {
-      details?: Record<string, unknown>;
-      data?: { details?: Record<string, unknown> };
-      cause?: unknown;
+  if (!error || typeof error !== "object") return null;
+  const rec = error as {
+    details?: Record<string, unknown>;
+    cause?: { details?: Record<string, unknown> };
+  };
+  const details = rec.details ?? rec.cause?.details;
+  if (
+    details &&
+    details.code === "SKILL_CONTENT_CONFLICT" &&
+    typeof details.id === "string" &&
+    typeof details.content === "string" &&
+    typeof details.contentRevision === "string" &&
+    details.contentRevision.trim().length > 0
+  ) {
+    return {
+      id: details.id,
+      content: details.content,
+      contentRevision: details.contentRevision.trim(),
     };
-    const details = rec.details ?? rec.data?.details;
-    if (
-      details &&
-      details.code === "SKILL_CONTENT_CONFLICT" &&
-      typeof details.id === "string" &&
-      typeof details.content === "string" &&
-      typeof details.contentRevision === "string" &&
-      details.contentRevision.trim().length > 0
-    ) {
-      return {
-        id: details.id,
-        content: details.content,
-        contentRevision: details.contentRevision.trim(),
-      };
-    }
-    cur = rec.cause;
   }
   return null;
 }
 
 export function adoptSkillConflictContent(
   draft: SkillDrawerDraft,
-  detail: InlineToolSkillDetailWithRevision,
+  detail: InlineToolSkillDetail,
   conflict: SkillContentConflictDetails,
-): { draft: SkillDrawerDraft; detail: InlineToolSkillDetailWithRevision } {
+): { draft: SkillDrawerDraft; detail: InlineToolSkillDetail } {
   return {
     draft: {
       ...draft,
