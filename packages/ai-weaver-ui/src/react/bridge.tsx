@@ -380,9 +380,19 @@ export function useViewportTier(): ViewportTier {
     update();
     mobileQuery.addEventListener?.("change", update);
     tabletQuery.addEventListener?.("change", update);
+    window.addEventListener?.("resize", update);
+    document.addEventListener?.("visibilitychange", update);
+    const ro =
+      typeof ResizeObserver === "function" && document.documentElement
+        ? new ResizeObserver(update)
+        : null;
+    ro?.observe(document.documentElement);
     return () => {
       mobileQuery.removeEventListener?.("change", update);
       tabletQuery.removeEventListener?.("change", update);
+      window.removeEventListener?.("resize", update);
+      document.removeEventListener?.("visibilitychange", update);
+      ro?.disconnect();
     };
   }, []);
 
