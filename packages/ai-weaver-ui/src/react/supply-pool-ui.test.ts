@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -24,6 +25,7 @@ import {
 import { IdentityTreeRow } from "./identity-workbench/IdentityTreeRow.js";
 import {
   buildReverseOverridesSummary,
+  buildSupplyPoolAccountsSyncKey,
   enableSupplyEntryInDraft,
   extractUniqueLockedWhitelistModel,
   formatCompactSupplyQuotaLabel,
@@ -397,5 +399,25 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
       lockedModelId: "claude-opus-4-6",
     });
     assert.equal(specs.find((s) => s.key === "model")?.value, "claude-opus-4-6");
+  });
+
+  it("D2-05: tracks enabled state in supply pool sync key and subscribes to HARNESS_ACCOUNTS_CHANGED_EVENT", () => {
+    const before = buildSupplyPoolAccountsSyncKey([
+      { id: "native-codex-cli", enabled: true },
+      { id: "acct-a", enabled: true },
+    ]);
+    const toggledOff = buildSupplyPoolAccountsSyncKey([
+      { id: "native-codex-cli", enabled: true },
+      { id: "acct-a", enabled: false },
+    ]);
+    const reordered = buildSupplyPoolAccountsSyncKey([
+      { id: "acct-a", enabled: true },
+      { id: "native-codex-cli", enabled: true },
+    ]);
+    assert.notEqual(before, toggledOff);
+    assert.notEqual(before, reordered);
+    const panelJs = readFileSync(new URL("./identity-workbench/HarnessSupplyPoolPanel.js", import.meta.url), "utf8");
+    assert.doesNotMatch(panelJs, /"harnessAccounts\.changed"/);
+    assert.match(panelJs, /HARNESS_ACCOUNTS_CHANGED_EVENT/);
   });
 });

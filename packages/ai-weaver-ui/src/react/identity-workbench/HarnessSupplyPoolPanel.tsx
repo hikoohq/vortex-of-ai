@@ -10,8 +10,10 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
   normalizePoolThresholds,
   thresholdsEnabled,
+  type HarnessAccountsChangedEvent,
   type HarnessAccountSummary,
   type HarnessSupplyPoolDocument,
   type SoftHardThresholds,
@@ -38,6 +40,7 @@ import { QuotaInlineBadge } from "../quota-components/index.js";
 import type { EffectiveHarnessCapabilities, IdentityGatewaySummary } from "./model.js";
 import {
   buildReverseOverridesSummary,
+  buildSupplyPoolAccountsSyncKey,
   describeSupplyEntry,
   formatSupplyStrategyLabel,
   formatThresholdsSummaryChip,
@@ -179,7 +182,7 @@ export function HarnessSupplyPoolPanel({
   );
 
   const accountsKey = useMemo(
-    () => accounts.map((acc) => acc.id).join("\0"),
+    () => buildSupplyPoolAccountsSyncKey(accounts),
     [accounts],
   );
   const prevAccountsKeyRef = useRef<string | null>(null);
@@ -209,7 +212,7 @@ export function HarnessSupplyPoolPanel({
     }
   });
 
-  useUiEvent<{ targetId?: string }>("harnessAccounts.changed", (payload) => {
+  useUiEvent<HarnessAccountsChangedEvent>(HARNESS_ACCOUNTS_CHANGED_EVENT, (payload) => {
     if (!payload?.targetId || payload.targetId === harness.targetId) {
       void loadPool(false);
     }

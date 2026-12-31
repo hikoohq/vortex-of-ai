@@ -610,6 +610,12 @@ export function resolveUniqueLockedModel(
   return { lockedModelId, hasGatewayEntries, hasAccountEntries };
 }
 
+export function buildSupplyPoolAccountsSyncKey(
+  accounts: ReadonlyArray<Pick<HarnessAccountSummary, "id" | "enabled">>,
+): string {
+  return accounts.map((acc) => `${acc.id}:${acc.enabled === false ? "0" : "1"}`).join("\0");
+}
+
 export function reorderSupplyEntries(
   entries: readonly SupplyPoolEntry[],
   fromIndex: number,
