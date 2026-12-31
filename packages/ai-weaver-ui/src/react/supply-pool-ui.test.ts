@@ -25,6 +25,7 @@ import { IdentityTreeRow } from "./identity-workbench/IdentityTreeRow.js";
 import {
   buildReverseOverridesSummary,
   enableSupplyEntryInDraft,
+  extractUniqueLockedWhitelistModel,
   formatCompactSupplyQuotaLabel,
   formatThresholdDraftValue,
   listCompatibleManagedGateways,
@@ -380,10 +381,14 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     assert.deepEqual(groups.flatMap((g) => g.children.map((c) => c.id)), ["f06-id"]);
     const chips = describeIdentityOverrides(item, new Map(), new Map([["gw-f06", { id: "gw-f06", name: "F06 GW", entryKind: "provider" }]]));
     assert.equal(chips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
-    // Multi-entry whitelist (account + gateway) still shows the active gateway's locked model when resolved.
-    const comboItem = normalizeWorkbenchItem({ ...item, supply: { mode: "locked-whitelist", whitelist: ["acct:f03", "gw:gw-f06:claude-opus-4-6"] } });
-    const comboChips = describeIdentityOverrides(comboItem, new Map(), new Map(), { lockedModelId: "claude-opus-4-6" });
-    assert.equal(comboChips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
+    // Combo whitelist (account + locked gateway, regardless of order) extracts the unique locked gateway model without needing resolvedSupply.
+    const comboSupply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["acct:w23-r2-private", "gw:gw-f06:claude-opus-4-6"] };
+    assert.equal(extractUniqueLockedWhitelistModel(comboSupply), "claude-opus-4-6");
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["gw:gw-f06:claude-opus-4-6", "acct:w23-r2-private"] }), "claude-opus-4-6");
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["acct:w23-r2-private"] }), null);
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["gw:g1:claude-opus-4-6", "gw:g2:claude-sonnet-4-6"] }), null);
+    const comboItem = normalizeWorkbenchItem({ ...item, supply: comboSupply });
+    assert.equal(describeIdentityOverrides(comboItem, new Map(), new Map()).find((c) => c.key === "model")?.label, "claude-opus-4-6");
     const specs = resolveDerivedCoreSpecs({
       draft: createDraftFromIdentity("claude-main", item),
       engineName: "Claude",

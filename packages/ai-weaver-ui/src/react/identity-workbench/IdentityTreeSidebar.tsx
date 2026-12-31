@@ -28,6 +28,7 @@ import {
 import { IdentityTreeRow, type IdentityTreeRowProps } from "./IdentityTreeRow.js";
 import {
   describeSupplyEntry,
+  extractUniqueLockedWhitelistModel,
   formatResolvedBindingSourceLabel,
   resolveEffectiveIdentitySupplyEntries,
   resolveSelectedCandidateFromDecision,
@@ -386,7 +387,8 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
             : "account";
       const lockedModelId =
         (basePool ? resolveUniqueLockedModel(basePool, item.supply).lockedModelId : null) ??
-        (entry.kind === "gateway" ? entry.lockedModelId : null);
+        (entry.kind === "gateway" ? entry.lockedModelId : null) ??
+        extractUniqueLockedWhitelistModel(item.supply);
       map.set(id, {
         sourceLabel,
         sourceKind,

@@ -447,14 +447,14 @@ export function pruneStaleFollowBaseOffOverrides(
 }
 
 /**
- * Synchronously extracts the single locked gateway model from a `locked-whitelist` supply config
- * when every whitelisted entry locks the same concrete gateway model.
+ * Synchronously extracts the unique locked gateway model from a `locked-whitelist` supply config
+ * (ignoring `acct:` entries; returns `null` when zero or multiple distinct gateway models exist).
  */
 export function extractUniqueLockedWhitelistModel(supply?: IdentitySupplyConfig | null): string | null {
   if (supply?.mode !== "locked-whitelist" || !supply.whitelist?.length) return null;
   const models = new Set<string>();
   for (const id of supply.whitelist) {
-    if (!id.startsWith("gw:")) return null;
+    if (!id.startsWith("gw:")) continue;
     const rest = id.slice(3);
     const sep = rest.indexOf(":");
     const modelId = sep > 0 ? rest.slice(sep + 1) : "";

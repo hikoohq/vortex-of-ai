@@ -101,6 +101,7 @@ import { replaceMountedToolVariant } from "./inline-tool-model.js";
 import {
   describeSupplyEntry,
   enableSupplyEntryInDraft,
+  extractUniqueLockedWhitelistModel,
   isNativeSupplyEntry,
   listGatewayLockableModels,
   resolveEffectiveIdentitySupplyEntries,
@@ -680,7 +681,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     : draft.supplyMode;
   const activeLockedModelId =
     lockedModelInfo.lockedModelId ??
-    (activeSupplyEntry?.kind === "gateway" ? activeSupplyEntry.lockedModelId : null);
+    (activeSupplyEntry?.kind === "gateway" ? activeSupplyEntry.lockedModelId : null) ??
+    extractUniqueLockedWhitelistModel(effectiveSupplyConfig);
 
   const effectiveModel =
     activeLockedModelId ||
