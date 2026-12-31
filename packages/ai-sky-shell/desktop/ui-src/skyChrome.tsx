@@ -48,6 +48,10 @@ export type SkyUpdateChromeSummary =
   | {
       kind: "market-subtle";
       count: number;
+    }
+  | {
+      kind: "unofficial-build";
+      marketCount: number;
     };
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
@@ -171,7 +175,49 @@ export function useSkyChrome({
           "is-error",
           "is-hot-update",
           "is-market-subtle",
+          "is-unofficial",
         );
+      } else if (updateSummary.kind === "unofficial-build") {
+        const count = Math.max(0, updateSummary.marketCount);
+        const fullText = count > 0
+          ? tr("sky.update.pillUnofficialWithMarket", "非官方版本 · {count} 项扩展更新", { count })
+          : tr("sky.update.pillUnofficial", "非官方版本 · 安全提示");
+        const shortText = count > 0
+          ? tr("sky.update.pillUnofficialWithMarketShort", "非官方 · {count}", { count })
+          : tr("sky.update.pillUnofficialShort", "非官方版");
+        const titleText = count > 0
+          ? tr(
+              "sky.update.pillUnofficialWithMarketTitle",
+              "当前为非官方构建，另有 {count} 项市场已装扩展可更新；点击打开更新中心",
+              { count },
+            )
+          : tr(
+              "sky.update.pillUnofficialTitle",
+              "当前为非官方构建，无法自动更新；点击打开更新中心查看安全警示与官方仓库",
+            );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "unofficial-build");
+        updateBtn.setAttribute("data-update-tier", "medium");
+        updateBtn.setAttribute("data-update-phase", "unofficial");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", true);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "market-subtle") {
         const count = Math.max(1, updateSummary.count);
         const fullText = tr("sky.updateCenter.pillMarketSubtle", "更新 · {count}", { count });
@@ -201,6 +247,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", true);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "plugin-hot-update") {
@@ -259,6 +306,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", true);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else {
@@ -365,6 +413,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", phase === "error");
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       }

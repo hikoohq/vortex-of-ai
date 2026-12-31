@@ -114,6 +114,9 @@ describe("4-choice placement & readable label pure helpers", () => {
     assert.equal(formatMarketFieldLabel("group-template", "members[tech-lead].fallbackIdentities", false), "岗位「tech-lead」替补身份链");
     assert.equal(formatMarketFieldLabel("group-template", "members[tech-lead].fallbackIdentities", true), 'Role "tech-lead" · Fallback identities');
     assert.equal(formatMarketFieldLabel("secretary", "fallbackIdentityHints[saintess].model", false), "替补「saintess」推荐 · 模型");
+    assert.equal(formatMarketFieldLabel("skill", "files.SKILL\\.md.contentBase64", false), "SKILL.md 正文");
+    assert.equal(formatMarketFieldLabel("skill", "files.SKILL\\.md.contentBase64", true), "SKILL.md content");
+    assert.equal(formatMarketFieldLabel("skill", "files.scripts/run\\.sh.mode", false), "文件权限 · scripts/run.sh");
   });
 
   it("partitionMarketConfirmations isolates dangling-combination reviews from generic security reviews", () => {
