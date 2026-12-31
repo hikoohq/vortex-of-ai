@@ -251,6 +251,16 @@ export type InlineToolSaveInput =
     id: string;
     name: string;
     description?: string;
+    userTags?: string[];
+    metadataOnly: true;
+    transport?: never;
+  }
+  | {
+    metadataOnly?: never;
+    kind: "mcp";
+    id: string;
+    name: string;
+    description?: string;
     transport: "stdio" | "http" | "sse";
     command?: string;
     args?: string[];
