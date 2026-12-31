@@ -93,6 +93,17 @@ export function toggleBookmarkTagSelection(
   return current.length === 1 && current[0] === clean ? [] : [clean];
 }
 
+export function shouldCommitTagBookmarkKey(event: {
+  key: string;
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}): boolean {
+  if (event.isComposing || event.nativeEvent?.isComposing) return false;
+  if (event.keyCode === 229 || event.nativeEvent?.keyCode === 229) return false;
+  return event.key === "Enter";
+}
+
 const STAR_OUTLINE = (
   <svg className="sp-tbm-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M12 3.5l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17.4 6.6 20.3l1-6.1-4.4-4.3 6.1-.9L12 3.5z" />
@@ -459,7 +470,7 @@ export function TagBookmarkBar({
                       setDraft(e.target.value);
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (shouldCommitTagBookmarkKey(e)) {
                         e.preventDefault();
                         handleAddDraft();
                       }

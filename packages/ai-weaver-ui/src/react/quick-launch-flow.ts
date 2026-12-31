@@ -384,7 +384,7 @@ export function buildCliTerminalSelectOptions(input: {
     ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 组（主工作台，推荐）") }
     : {
         value: "cli-workbench",
-        label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 组（Windows 暂不支持）"),
+        label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 组（当前环境不可用）"),
         disabled: true,
       };
   const externalOpts: SelectOptionItem[] = [];
@@ -428,7 +428,7 @@ export function resolveQuickLaunchBlockNotice(
         tone: "warn",
         text: tr(
           "shared.launch.windowsNoTerminalBlock",
-          "Windows 暂不支持内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
+          "当前系统环境无法启用内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
         ),
       };
     case "engine-unsupported":

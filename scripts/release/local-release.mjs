@@ -5,7 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { ALL_PINNED_REPOS, DEFAULT_RELEASE_REPO, MAIN_REPO, validatePinsDoc } from "./release-catalog.mjs";
+import { resolveLinuxPtyHelperArtifact, resolveWindowsPtyHelperArtifact } from "../../packages/ai-throne-runtime/scripts/build-pty-helper.mjs";
+import { ALL_PINNED_REPOS, DEFAULT_RELEASE_REPO, isStrictSemver, MAIN_REPO, resolveReleaseChannel, validatePinsDoc } from "./release-catalog.mjs";
 import {
   getRemoteUrl,
   inspectReleaseRepos,
@@ -294,7 +295,7 @@ Options:
   --env-file <path>      Private chmod-600 env file (default: ~/.hikoo-release-keys/release.env)
   --workspace <path>     Parent directory containing vortex-of-ai + 7 sibling repos (default: ..)
   --pins <path>          Hikoo source pins (default: <workspace>/hikoo/release-pins.json)
-  --channel <name>       stable | beta (default: stable)
+  --channel <name>       stable | beta (defaults to beta for prereleases, stable otherwise)
   --tag <vX.Y.Z>         Release tag (must match the selected vortex-of-ai desktop version)
   --targets <list>       Comma-separated subset of: ${ALL_TARGETS.join(",")}
   --notes-file <path>    Custom Markdown release notes file
@@ -318,7 +319,7 @@ function main() {
       "env-file": { type: "string" },
       workspace: { type: "string" },
       pins: { type: "string" },
-      channel: { type: "string", default: "stable" },
+      channel: { type: "string" },
       tag: { type: "string" },
       targets: { type: "string", default: ALL_TARGETS.join(",") },
       "notes-file": { type: "string" },
@@ -354,7 +355,7 @@ function main() {
   }
 
   const requestedTag = (values.tag || "").trim();
-  if (requestedTag && !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(requestedTag)) {
+  if (requestedTag && (!requestedTag.startsWith("v") || !isStrictSemver(requestedTag.slice(1)))) {
     throw new Error(`Invalid release tag: ${requestedTag}`);
   }
 
@@ -367,7 +368,6 @@ function main() {
   const fileEnv = parseEnvFile(envFilePath);
   const cfg = (key, fallback = "") => (process.env[key] ?? fileEnv[key] ?? fallback).trim();
 
-  const channel = values.channel === "beta" ? "beta" : "stable";
   const targets = values.targets
     .split(",")
     .map((s) => s.trim())
@@ -378,8 +378,10 @@ function main() {
     }
   }
   const hasMacos = targets.some((t) => t.startsWith("macos-"));
-  const hasWindows = targets.includes("windows-x64");
+  const hasWindows = targets.some((target) => target.startsWith("windows-"));
   const hasLinux = targets.includes("linux-x64");
+  const winPtyHelper = hasWindows ? resolveWindowsPtyHelperArtifact(expandHome(cfg("HIKOO_WIN_PTY_HELPER")), true) : undefined;
+  const linuxPtyHelper = hasLinux ? resolveLinuxPtyHelperArtifact(expandHome(cfg("HIKOO_LINUX_PTY_HELPER")), true) : undefined;
 
   // 1. Validate required secrets/files (never logging values)
   const releaseKeyFile = assertPrivateFile(cfg("HIKOO_RELEASE_KEY_FILE", join(defaultKeysDir, "release-private.pem")), "Ed25519 private key");
@@ -453,6 +455,7 @@ function main() {
   let buildRoot = root;
   let buildWorkspace = workspace;
   let initialTag = requestedTag;
+  let channel;
 
   if (useRemote) {
     if (values.check) {
@@ -468,9 +471,7 @@ function main() {
           checkOnly: true,
         });
         for (const w of remoteInfo.warnings) console.warn(`[warn] ${w}`);
-        if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(remoteInfo.tag)) {
-          throw new Error(`Invalid release tag: ${remoteInfo.tag}`);
-        }
+        channel = resolveReleaseChannel(remoteInfo.tag.slice(1), values.channel);
         console.log(
           `[preflight] OK (clean-remote) — tag=${remoteInfo.tag} vortex=${pins[MAIN_REPO].slice(0, 7)} channel=${channel} targets=${targets.join(",")} repo=${releaseRepo} dryRun=${values["dry-run"]}`,
         );
@@ -497,9 +498,7 @@ function main() {
     });
     for (const w of warnings) console.warn(`[warn] ${w}`);
     initialTag = requestedTag || packageTag;
-    if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(initialTag)) {
-      throw new Error(`Invalid release tag: ${initialTag}`);
-    }
+    channel = resolveReleaseChannel(initialTag.slice(1), values.channel);
     if (values.check) {
       console.log(
         `[preflight] OK (--local-workspace) — tag=${initialTag} channel=${channel} targets=${targets.join(",")} repo=${releaseRepo} dryRun=${values["dry-run"]} (8 repos clean & synced with live origin/main)`,
@@ -514,26 +513,32 @@ function main() {
   const outRoot = values.out ? resolve(expandHome(values.out)) : mkdtempSync(join(tmpdir(), outPrefix));
   mkdirSync(outRoot, { recursive: true });
   let cleanWorkspaceDir = "";
-  const loginKeychain = join(homedir(), "Library/Keychains/login.keychain-db");
+  let originalKeychains;
   let tmpKeychain = "";
   let tmpP12 = "";
 
+  // Always finish cleanup and leave any primary build/signing error intact.
+  const cleanupStep = (label, run) => {
+    try { run(); }
+    catch (error) {
+      console.error(label, error.message);
+      process.exitCode = 1;
+    }
+  };
   const cleanup = () => {
     if (tmpKeychain) {
-      try {
-        execFileSync("security", ["list-keychains", "-d", "user", "-s", loginKeychain], { stdio: "ignore" });
-      } catch {}
-      try {
-        execFileSync("security", ["delete-keychain", tmpKeychain], { stdio: "ignore" });
-      } catch {}
+      cleanupStep("Could not restore keychain search list:", () =>
+        execFileSync("security", ["list-keychains", "-d", "user", "-s", ...originalKeychains], { stdio: "ignore" }));
+      cleanupStep("Could not delete temporary keychain:", () =>
+        execFileSync("security", ["delete-keychain", tmpKeychain], { stdio: "ignore" }));
       tmpKeychain = "";
     }
     if (tmpP12) {
-      rmSync(tmpP12, { force: true });
+      cleanupStep("Could not delete temporary certificate:", () => rmSync(tmpP12, { force: true }));
       tmpP12 = "";
     }
     if (cleanWorkspaceDir) {
-      rmSync(cleanWorkspaceDir, { recursive: true, force: true });
+      cleanupStep("Could not remove clean workspace:", () => rmSync(cleanWorkspaceDir, { recursive: true, force: true }));
       cleanWorkspaceDir = "";
     }
   };
@@ -565,9 +570,7 @@ function main() {
       buildRoot = remoteInfo.vortexDir;
       buildWorkspace = remoteInfo.workspaceDir;
       tag = remoteInfo.tag;
-      if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag)) {
-        throw new Error(`Invalid release tag: ${tag}`);
-      }
+      channel = resolveReleaseChannel(tag.slice(1), values.channel);
       console.log(
         `[from-remote] Installing dependencies and building clean remote checkout (${tag} @ ${pins[MAIN_REPO].slice(0, 7)})...`,
       );
@@ -585,7 +588,10 @@ function main() {
     );
 
     if (hasMacos) {
-      tmpKeychain = join(outRoot, "hikoo-signing.keychain-db");
+      originalKeychains = execFileSync("security", ["list-keychains", "-d", "user"], { encoding: "utf8" })
+        .split(/\r?\n/).map(line => line.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+      if (!originalKeychains.length) throw new Error("Cannot sign with an empty user keychain search list.");
+      const keychainPath = join(outRoot, "hikoo-signing.keychain-db");
       const kcPass = randomBytes(24).toString("hex");
       let importP12 = p12Path;
       let importPass = p12Password;
@@ -601,7 +607,8 @@ function main() {
         importP12 = tmpP12;
       }
 
-      runSensitiveCommand("security", ["create-keychain", "-p", kcPass, tmpKeychain], "Create temporary keychain");
+      runSensitiveCommand("security", ["create-keychain", "-p", kcPass, keychainPath], "Create temporary keychain");
+      tmpKeychain = keychainPath;
       execFileSync("security", ["set-keychain-settings", "-lut", "21600", tmpKeychain]);
       runSensitiveCommand("security", ["unlock-keychain", "-p", kcPass, tmpKeychain], "Unlock temporary keychain");
       runSensitiveCommand(
@@ -614,7 +621,7 @@ function main() {
         ["set-key-partition-list", "-S", "apple-tool:,apple:", "-k", kcPass, tmpKeychain],
         "Grant code signing access to the temporary keychain",
       );
-      execFileSync("security", ["list-keychains", "-d", "user", "-s", tmpKeychain, loginKeychain]);
+      execFileSync("security", ["list-keychains", "-d", "user", "-s", tmpKeychain, ...originalKeychains]);
       if (tmpP12) {
         rmSync(tmpP12, { force: true });
         tmpP12 = "";
@@ -636,6 +643,8 @@ function main() {
     // 6. Assemble all requested targets (reusing plugins after the first target)
     const assembleEnv = {
       ...process.env,
+      ...(winPtyHelper && { HIKOO_WIN_PTY_HELPER: winPtyHelper }),
+      ...(linuxPtyHelper && { HIKOO_LINUX_PTY_HELPER: linuxPtyHelper }),
       ...(hasMacos
         ? {
             APPLE_API_KEY: appleApiKey,

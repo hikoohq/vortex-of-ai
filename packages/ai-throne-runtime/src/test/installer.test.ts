@@ -322,6 +322,8 @@ test("inventories installed and bundled releases, preserves files on untrust, an
   await select("1.9.0");
   const recovered = (await control.getPluginInventory()).plugins.find((p) => p.id === id);
   assert.deepEqual([recovered?.state, recovered?.activeVersion], ["running", "1.9.0"]);
+  await control.installPlugin(upgrade);
+  assert.equal(await control.call(id, "probe", {}), "1.10.0");
 });
 
 test("install and bundled upgrades keep a rollback release and retry occupied directories", async t => {
@@ -471,6 +473,27 @@ test("installing an intermediate version after rollback keeps the last lower rel
   await assert.rejects(lstat(f.directory("3.0.0")), { code: "ENOENT" });
 });
 
+test("W6-08 market calls use the verified caller manifest after re-enable and upgrade", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.as-ai-has-written";
+  await mkdir(bundle);
+  const caller = `ctx => ({ methods: { probe: () => ctx.host.callCapability("market", "market.list", {},
+    { pluginId: "${MARKET_PLUGIN_ID}" }) } })`;
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey, "groups", caller, ["groups", "avatar"]);
+  await packRelease(bundle, MARKET_PLUGIN_ID, "1.0.0", f.official.privateKey, "market",
+    '() => ({ methods: { "market.list": (_p, c) => ({ caller: c.callerId, privileges: c.callerPrivileges ?? [] }) } })', ["market"]);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  const control = await f.restart();
+  const probe = () => control.call(id, "probe", {});
+  const initial = { caller: id, privileges: ["groups", "avatar"] };
+  assert.deepEqual(await probe(), initial);
+  await control.setPluginEnabled({ id, enabled: false });
+  await assert.rejects(probe(), { code: "NOT_FOUND" });
+  await control.setPluginEnabled({ id, enabled: true });
+  assert.deepEqual(await probe(), initial);
+  await control.installPlugin(await packRelease(f.root, id, "1.1.0", f.official.privateKey, "groups", caller, ["groups"]));
+  assert.deepEqual(await probe(), { caller: id, privileges: ["groups"] });
+});
+
 test("cold startup verifies bundles and respects disable and uninstall across restarts", async t => {
   const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.test-bundled";
   await mkdir(bundle);
@@ -488,10 +511,74 @@ test("cold startup verifies bundles and respects disable and uninstall across re
   await assert.rejects(control.uninstallPlugin({ id: "vortex.core" }), { code: "FORBIDDEN" });
   await control.uninstallPlugin({ id });
   control = await f.restart();
-  assert.equal(await row(), undefined);
+  assert.equal((await control.listPlugins()).some(plugin => plugin.id === id), false);
+  await assert.rejects(control.call(id, "probe", {}), { code: "NOT_FOUND" });
+  const available = await row();
+  assert.deepEqual([available?.source, available?.state, available?.enabled], ["available", "available", false]);
   await control.installPlugin(release);
   assert.equal(await control.call(id, "probe", {}), "1.0.0");
   assert.deepEqual(JSON.parse(await readFile(join(f.home, "bundled-dismissed.json"), "utf8")), []);
+});
+
+test("W4-13 a rolled-back bundled release stays dismissed across enable and restart", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.test-bundled-rollback";
+  await mkdir(bundle);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  let control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+
+  const declined = await packRelease(bundle, id, "1.1.0", f.official.privateKey);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  assert.deepEqual(await control.request("plugins.preinstallBundled", { dir: bundle }), { installed: [] });
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+  await control.setPluginEnabled({ id, enabled: false });
+  await control.setPluginEnabled({ id, enabled: true });
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+
+  await control.installPlugin(declined);
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+  const registry = JSON.parse(await readFile(join(f.home, "registry.json"), "utf8"));
+  assert.equal(registry[id].dismissedReleases, undefined);
+
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  const repaired = await packRelease(bundle, id, "1.1.0", f.official.privateKey, undefined,
+    `() => ({ methods: { probe: () => "1.1.0 repaired" } })`);
+  assert.notEqual(repaired.signature.sha256, declined.signature.sha256);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.1.0 repaired");
+
+  await control.rollbackPlugin({ id, version: "1.0.0", target: "any" });
+  await packRelease(bundle, id, "1.2.0", f.official.privateKey);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.2.0");
+});
+
+test("bundled channels use the shipped manifest and only fall back to the newest version when absent", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-discord";
+  const manifest = join(bundle, "manifest.json");
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  const shipped = await packRelease(bundle, id, "1.9.0", f.official.privateKey);
+  await packRelease(bundle, id, "1.10.0", f.official.privateKey);
+  await writeFile(manifest, JSON.stringify({ specVersion: "1", releases: [basename(shipped.source)] }));
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  let control = await f.restart();
+  const version = async () => (await control.getPluginInventory()).plugins.find(p => p.id === id)?.activeVersion;
+  assert.equal(await version(), "1.9.0");
+  await control.installBundledPlugin({ id });
+  assert.equal(await control.call(id, "probe", {}), "1.9.0");
+
+  await control.uninstallPlugin({ id });
+  await rm(manifest);
+  assert.equal(await version(), "1.10.0");
+  await writeFile(manifest, "{");
+  const log = t.mock.method(console, "error");
+  control = await f.restart();
+  assert.equal(await version(), undefined);
+  assert.ok(log.mock.calls.some(call => String(call.arguments[0]).includes("manifest.json")));
 });
 
 test("shipped channel plugins show inventory metadata and only install on request", async t => {
@@ -538,7 +625,9 @@ test("OPS-01 localizes all nine bundled channels through daemon inventory", asyn
   const available = await english();
   for (const [channel, name] of Object.entries(channels)) {
     const row = available.plugins.find(plugin => plugin.id === `hikoo.channel-${channel}`)!;
-    assert.deepEqual([row.name, row.source, row.publisher, row.signatureStatus], [name, "available", "official", "bundled"]);
+    const preinstalled = channel === "wechat" || channel === "lark";
+    assert.deepEqual([row.name, row.source, row.publisher, row.signatureStatus],
+      [name, preinstalled ? "installed" : "available", "official", preinstalled ? "verified" : "bundled"]);
     assert.match(row.description!, /^[\x20-\x7e]+$/);
   }
   assert.deepEqual(labels(whatsapp(available)), [channels.whatsapp, "Unofficial WhatsApp Web messaging", "official", "bundled"]);
@@ -600,6 +689,63 @@ async function setupRekey(t: TestContext, id = "hikoo.test-rekey") {
   };
 }
 
+test("reimport repairs a broken same-version release and restores the directory on activation failure", async t => {
+  const f = await setupRekey(t), release = await f.packOld();
+  const install = () => f.installer.install(release.source, release.signature);
+  await install();
+  const dir = f.directory(release.signature);
+  await rm(join(dir, "index.mjs"));
+  const replace = t.mock.method(f.runtime, "replace", async () => { throw new Error("candidate failed"); }, { times: 1 });
+  await assert.rejects(install(), /candidate failed/);
+  assert.equal(f.runtime.getPluginBaseDir(f.id), dir);
+  await assert.rejects(lstat(join(dir, "index.mjs")), { code: "ENOENT" });
+  replace.mock.restore();
+  await f.runtime.unregister(f.id);
+  await f.installer.load();
+  assert.equal((await f.installer.inventory()).plugins[0].state, "load-error");
+  await install();
+  assert.equal(await f.runtime.call(f.id, "probe"), "old");
+  assert.equal((await f.installer.inventory()).plugins[0].state, "running");
+});
+
+async function setupMissingPage(t: TestContext) {
+  const { root, runtime, installer, id, version, signPayload } = await setupArchiveValidation(t);
+  const dir = join(root, id + "-" + version), entry = "ui/index.html", archive = join(root, "page.tar.gz");
+  await writePluginFixture(dir, { id, version, kind: "composite", ui: { entry } }, rekeyProbe("ok"));
+  await mkdir(join(dir, "ui"));
+  await writeFile(join(dir, entry), "page");
+  await create({ cwd: dir, file: archive, gzip: true }, ["plugin.json", "index.mjs", "ui"]);
+  const signature = await signPayload(archive);
+  await installer.install(archive, signature);
+  const page = join(runtime.getPluginBaseDir(id)!, entry);
+  await rm(page);
+  return { runtime, installer, id, archive, signature, page };
+}
+
+test("cold load keeps the backend callable when a composite plugin's UI entry is missing", async t => {
+  const { runtime, installer, id } = await setupMissingPage(t);
+  await runtime.unregister(id);
+  await installer.load();
+  assert.equal(await runtime.call(id, "probe"), "ok");
+});
+
+test("reimport restores a missing UI entry even when the backend module is intact", async t => {
+  const { installer, archive, signature, page } = await setupMissingPage(t);
+  await installer.install(archive, signature);
+  assert.equal(await readFile(page, "utf8"), "page");
+});
+
+test("offline verification and install direct a trusted external adapter to the market", async t => {
+  const f = await setupRekey(t, "example.adapter");
+  await f.installer.trust(f.id, publicPem(f.oldKey.publicKey));
+  const release = await packRelease(f.bundle, f.id, "1.0.0", f.oldKey.privateKey, "harness.adapter", undefined, undefined, "harness-adapter");
+  const report = await f.installer.verify(release);
+  assert.deepEqual([report.ok, report.requiresMarket, report.digestStatus], [false, true, "matched"]);
+  assert.ok(report.reason && report.reasons.includes(report.reason));
+  await assert.rejects(f.installer.install(release.source, release.signature, true),
+    { code: "FORBIDDEN", details: { requiresMarket: true } });
+});
+
 test("the Market center stays enabled and can recover from its signed bundle", async t => {
   const f = await setupRekey(t, MARKET_PLUGIN_ID);
   const bundled = await packRelease(f.bundle, f.id, "1.0.0", f.oldKey.privateKey);
@@ -615,7 +761,17 @@ test("the Market center stays enabled and can recover from its signed bundle", a
   const update = await f.packOld("1.1.0");
   await f.installer.install(update.source, update.signature);
   assert.equal(await f.runtime.call(f.id, "probe"), "old");
+  const recovery = async () => (await f.installer.inventory()).plugins[0].marketRecovery;
+  assert.deepEqual(await recovery(), { kind: "rollback", version: "1.0.0", target: "any" });
+  await assert.rejects(f.installer.installBundled(f.id, true), { details: { code: "PLUGIN_DOWNGRADE_BLOCKED" } });
   await f.installer.rollback(f.id, "1.0.0", "any");
+  assert.equal(await f.runtime.call(f.id, "probe"), "1.0.0");
+  await f.installer.install(update.source, update.signature);
+  await f.runtime.stopAll(); // Drain the retired version before damaging its recorded signature.
+  await rm(f.metadata(bundled.signature));
+  assert.deepEqual(await recovery(), { kind: "bundled", version: "1.0.0", target: "any" });
+  await assert.rejects(f.installer.installBundled(f.id), { details: { code: "PLUGIN_DOWNGRADE_BLOCKED" } });
+  await f.installer.installBundled(f.id, true);
   assert.equal(await f.runtime.call(f.id, "probe"), "1.0.0");
 });
 
@@ -884,8 +1040,12 @@ test("bundled rekey honors dismissal with and without an installed release", asy
     assert.equal(await f.registry(), registry);
     if (installed) assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
     else {
-      assert.deepEqual((await installer.inventory()).plugins, []);
+      assert.deepEqual((await installer.inventory()).plugins, [{
+        id: f.id, name: f.id, activeVersion: next.signature.version, activeTarget: next.signature.target, source: "available",
+        state: "available", enabled: false, versions: [], publisher: "official", signatureStatus: "bundled",
+      }]);
       await assert.rejects(lstat(f.directory(next.signature)), { code: "ENOENT" });
+      assert.equal((await installer.installBundled(f.id))?.version, next.signature.version);
     }
   });
 });

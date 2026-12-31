@@ -25,6 +25,7 @@ export interface DissolveController {
     originX: number,
     originY: number,
     isValid?: () => boolean,
+    durationMs?: number,
   ): Promise<void>;
   cancel(): void;
   isActive(): boolean;
@@ -40,6 +41,8 @@ interface OffscreenLayer {
 export const PARTITION_COLUMNS = 224;
 export const PARTITION_ROWS = 140;
 export const PARTITION_DURATION_MS = 1250;
+export const TAB_PARTITION_DURATION_MS = 220;
+export const TAB_BURN_DURATION_MS = 280;
 export const PARTITION_STAGES = 19;
 export const BURN_SPARK_TIMES = [310, 575, 795, 975, 1115, 1225, 1310, 1380] as const;
 
@@ -179,7 +182,13 @@ export function createDissolveController(): DissolveController {
     if (scorch) output.drawImage(scorch.layer, 0, 0, canvas.width, canvas.height);
   }
 
-  function createPartitionPainter(width: number, height: number, originX: number, originY: number) {
+  function createPartitionPainter(
+    width: number,
+    height: number,
+    originX: number,
+    originY: number,
+    durationMs = PARTITION_DURATION_MS,
+  ) {
     const columns = PARTITION_COLUMNS;
     const rows = PARTITION_ROWS;
     const mask = createBuffer(columns, rows);
@@ -210,17 +219,18 @@ export function createDissolveController(): DissolveController {
         grain[index] = firstRegion ? fleck * clamp(distance / (firstRadius * 0.5)) : fleck;
       }
     }
+    const effectiveDuration = Math.max(1, durationMs);
     let stage = -1;
     const maskData = mask.image.data;
     const invStages = 1 / PARTITION_STAGES;
     return (elapsed: number): boolean => {
-      if (elapsed >= PARTITION_DURATION_MS) return false;
-      const nextStage = Math.floor((elapsed / PARTITION_DURATION_MS) * PARTITION_STAGES);
+      if (elapsed >= effectiveDuration) return false;
+      const nextStage = Math.floor((elapsed / effectiveDuration) * PARTITION_STAGES);
       if (nextStage === stage) return true;
       stage = nextStage;
-      const stageFrac = stage * invStages;
+      const stageFrac = (stage + 1) * invStages;
       for (let index = 0, byte = 3; index < grain.length; index++, byte += 4) {
-        const local = clamp((stageFrac - starts[index] * 0.1875) * 4);
+        const local = clamp((stageFrac - starts[index] * 0.14) / 0.32);
         maskData[byte] = (255 * clamp((grain[index] - local * 1.03 + 0.03) / 0.03)) | 0;
       }
       mask.context.putImageData(mask.image, 0, 0);
@@ -229,7 +239,13 @@ export function createDissolveController(): DissolveController {
     };
   }
 
-  function createBurnPainter(width: number, height: number, x: number, y: number) {
+  function createBurnPainter(
+    width: number,
+    height: number,
+    x: number,
+    y: number,
+    durationMs?: number,
+  ) {
     const scale = Math.min(0.55, 520 / Math.max(width, height, 1));
     const columns = Math.max(1, Math.ceil(width * scale));
     const rows = Math.max(1, Math.ceil(height * scale));
@@ -298,9 +314,13 @@ export function createDissolveController(): DissolveController {
       if (rMax > farthest) farthest = rMax;
     }
 
+    const playSpeed =
+      typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+        ? Math.max(speed, (farthest + 16) / durationMs)
+        : speed;
     const rowBytes = columns * 4;
     return (elapsed: number): boolean => {
-      const reach = 6 + speed * elapsed;
+      const reach = 6 + playSpeed * elapsed;
       if (reach >= farthest + 3) return false;
       let dirtyTop = rows;
       let dirtyBottom = -1;
@@ -409,6 +429,7 @@ export function createDissolveController(): DissolveController {
     originX: number,
     originY: number,
     isValid?: () => boolean,
+    durationMs?: number,
   ): Promise<void> {
     if (!snapshot || !canvas || !output) return Promise.resolve();
     const { width, height } = canvas.getBoundingClientRect();
@@ -432,8 +453,8 @@ export function createDissolveController(): DissolveController {
     canvas.dataset.paperDissolveState = "playing";
     const paint =
       effect === "focusEdge"
-        ? createBurnPainter(width, height, startX, startY)
-        : createPartitionPainter(width, height, startX, startY);
+        ? createBurnPainter(width, height, startX, startY, durationMs)
+        : createPartitionPainter(width, height, startX, startY, durationMs);
     return new Promise((resolve) => {
       const started = performance.now();
       let frame = 0;

@@ -8,17 +8,25 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import type {
-  ResolvedTheme,
-  TerminalAppsResult,
-  TerminalAttachResult,
-  TerminalDataEvent,
-  TerminalExitEvent,
-  TerminalOpenedEvent,
-  TerminalSessionInfo,
+import {
+  supportsEmbeddedTerminal,
+  type ResolvedTheme,
+  type TerminalAppsResult,
+  type TerminalAttachResult,
+  type TerminalDataEvent,
+  type TerminalExitEvent,
+  type TerminalOpenedEvent,
+  type TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
-import { tr } from "@hikoo-core/ai-weaver-ui";
-import { formatVortexError, usePaperToast, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { classifyTerminalSeq, tr } from "@hikoo-core/ai-weaver-ui";
+import {
+  extractVortexErrorCode,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
+  useUiEvent,
+  useUiLocale,
+} from "@hikoo-core/ai-weaver-ui/react";
 import {
   TERMINAL_DEFAULT_FONT_SIZE,
   TerminalPanel,
@@ -46,6 +54,7 @@ export interface TerminalDockSummary {
   open: boolean;
   runningCount: number;
   tuiCount: number;
+  embeddedSupported?: boolean;
 }
 
 export interface TerminalDockProps {
@@ -79,6 +88,38 @@ function writeStoredString(key: string, value: string): void {
 function clampBottomRatio(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_BOTTOM_RATIO;
   return Math.max(MIN_BOTTOM_RATIO, Math.min(MAX_BOTTOM_RATIO, value));
+}
+
+export function shouldTerminalDockDismissOnEscape(
+  event: Pick<
+    KeyboardEvent,
+    "key" | "defaultPrevented" | "isComposing" | "keyCode" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "target"
+  >,
+  shellEl: Pick<HTMLElement, "querySelector"> | null,
+  activeElement?: Element | null,
+): boolean {
+  if (
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey
+  ) {
+    return false;
+  }
+  if (shellEl?.querySelector('[role="alertdialog"], [role="dialog"]')) return false;
+  const target = event.target as { closest?: (selector: string) => unknown; parentElement?: Element | null } | null;
+  const targetEl =
+    typeof target?.closest === "function"
+      ? target
+      : target?.parentElement ?? activeElement ?? null;
+  if (typeof targetEl?.closest === "function" && targetEl.closest('.sp-term-slot[data-active="true"]')) {
+    return false;
+  }
+  return true;
 }
 
 function readStoredBottomRatio(): number {
@@ -123,6 +164,7 @@ export function TerminalDock({
   const pendingRatioRef = useRef<number | null>(null);
   const attachedSeqRef = useRef<Map<string, number>>(new Map());
   const attachIdsRef = useRef<Map<string, string | null>>(new Map());
+  const attachEpochsRef = useRef<Map<string, number>>(new Map());
   const renderedSeqRef = useRef<Map<string, number>>(new Map());
   const attachingBuffersRef = useRef<Map<string, TerminalDataEvent[]>>(new Map());
   const ackBytesRef = useRef<Map<string, number>>(new Map());
@@ -130,6 +172,8 @@ export function TerminalDock({
   const wasOpenRef = useRef(false);
   const closingIdsRef = useRef<Set<string>>(new Set());
   const autoOpeningRef = useRef(false);
+  const capsInFlightRef = useRef<Promise<boolean> | null>(null);
+  const openSystemExternalRef = useRef<() => Promise<void>>(async () => {});
 
   const [localOpen, setLocalOpen] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -140,7 +184,8 @@ export function TerminalDock({
   const [dockError, setDockError] = useState<string | null>(null);
   const [terminalCaps, setTerminalCaps] = useState<TerminalAppsResult | null>(null);
   const [openingExternal, setOpeningExternal] = useState(false);
-  const embeddedSupported = terminalCaps?.embeddedSupported ?? bridge?.platform !== "win32";
+  const embeddedSupported =
+    terminalCaps?.embeddedSupported ?? supportsEmbeddedTerminal(bridge?.platform);
   const externalApps = terminalCaps?.apps ?? EMPTY_TERMINAL_APPS;
   const defaultExternalApp = terminalCaps?.defaultApp ?? null;
   const capabilitiesLoaded = terminalCaps !== null;
@@ -236,6 +281,9 @@ export function TerminalDock({
       ...attachedSeqRef.current.keys(),
       ...attachingBuffersRef.current.keys(),
     ]);
+    for (const terminalId of ids) {
+      attachEpochsRef.current.set(terminalId, (attachEpochsRef.current.get(terminalId) ?? 0) + 1);
+    }
     ackBytesRef.current.clear();
     attachedSeqRef.current.clear();
     attachIdsRef.current.clear();
@@ -248,17 +296,38 @@ export function TerminalDock({
     }
   }, [bridge]);
 
+  const releaseSessionForResync = useCallback(
+    (terminalId: string) => {
+      if (!bridge) return;
+      ackBytesRef.current.delete(terminalId);
+      attachedSeqRef.current.delete(terminalId);
+      attachIdsRef.current.delete(terminalId);
+      renderedSeqRef.current.delete(terminalId);
+      attachingBuffersRef.current.delete(terminalId);
+      panelRef.current?.markReleased(terminalId);
+      void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
+    },
+    [bridge],
+  );
+
   const attachSession = useCallback(
     async (terminalId: string) => {
       if (!bridge || !openRef.current) return;
+      const epoch = (attachEpochsRef.current.get(terminalId) ?? 0) + 1;
+      attachEpochsRef.current.set(terminalId, epoch);
       attachingBuffersRef.current.set(terminalId, []);
       try {
         const res = await coreCall<TerminalAttachResult>(bridge, "terminal.attach", { terminalId });
-        if (!openRef.current) {
-          attachingBuffersRef.current.delete(terminalId);
-          void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
+        const isCurrent = attachEpochsRef.current.get(terminalId) === epoch;
+        if (!openRef.current || !isCurrent) {
+          if (isCurrent) attachingBuffersRef.current.delete(terminalId);
+          if (!openRef.current) {
+            void coreCall(bridge, "terminal.ack", { terminalId, release: true }).catch(() => {});
+          }
           return;
         }
+        const pendingBuffer = attachingBuffersRef.current.get(terminalId) ?? [];
+        attachingBuffersRef.current.delete(terminalId);
         const prevRendered = renderedSeqRef.current.get(terminalId);
         attachedSeqRef.current.set(terminalId, res.seq);
         attachIdsRef.current.set(terminalId, res.attachId ?? null);
@@ -266,49 +335,80 @@ export function TerminalDock({
         if (prevRendered === undefined || res.seq !== prevRendered) {
           panelRef.current?.resetAndWrite(terminalId, res.replay);
         }
-        const buffered = attachingBuffersRef.current.get(terminalId) ?? [];
-        attachingBuffersRef.current.delete(terminalId);
-        for (const chunk of buffered) {
-          const prev = attachedSeqRef.current.get(terminalId) ?? 0;
-          if (chunk.seq > prev) {
-            attachedSeqRef.current.set(terminalId, chunk.seq);
-            renderedSeqRef.current.set(terminalId, chunk.seq);
-            writeAndAck(terminalId, chunk.data);
+        for (const chunk of pendingBuffer) {
+          const action = classifyTerminalSeq(
+            attachedSeqRef.current.get(terminalId) ?? null,
+            chunk.seq,
+            chunk.resync,
+          );
+          if (action === "ignore") continue;
+          if (action === "gap") {
+            releaseSessionForResync(terminalId);
+            void attachSession(terminalId);
+            return;
           }
+          attachedSeqRef.current.set(terminalId, chunk.seq);
+          renderedSeqRef.current.set(terminalId, chunk.seq);
+          if (chunk.data) writeAndAck(terminalId, chunk.data);
         }
         panelRef.current?.markAttached(terminalId, res.attachId ?? null);
       } catch (error) {
-        attachingBuffersRef.current.delete(terminalId);
-        reportError(error);
+        if (attachEpochsRef.current.get(terminalId) === epoch) {
+          attachingBuffersRef.current.delete(terminalId);
+          if (openRef.current) reportError(error);
+        }
       }
     },
-    [bridge, reportError, writeAndAck],
+    [bridge, releaseSessionForResync, reportError, writeAndAck],
   );
 
-  const syncTerminalCapabilities = useCallback(async () => {
-    if (!bridge) return;
-    try {
-      const res = await coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {});
-      if (res && Array.isArray(res.apps)) {
-        const nextCaps: TerminalAppsResult = {
-          apps: res.apps,
-          defaultApp: res.defaultApp ?? null,
-          embeddedSupported:
-            typeof res.embeddedSupported === "boolean"
-              ? res.embeddedSupported
-              : bridge.platform !== "win32",
-        };
-        terminalCapsRef.current = nextCaps;
-        embeddedSupportedRef.current = nextCaps.embeddedSupported;
-        setTerminalCaps(nextCaps);
-      }
-    } catch {
-      // Keep platform fallback until daemon responds.
-    }
+  const resyncSession = useCallback(
+    (terminalId: string) => {
+      if (!bridge || !openRef.current) return;
+      releaseSessionForResync(terminalId);
+      void attachSession(terminalId);
+    },
+    [attachSession, bridge, releaseSessionForResync],
+  );
+
+  const syncTerminalCapabilities = useCallback((): Promise<boolean> => {
+    if (!bridge) return Promise.resolve(embeddedSupportedRef.current);
+    if (capsInFlightRef.current) return capsInFlightRef.current;
+    const req = coreCall<TerminalAppsResult>(bridge, "locations.terminalApps", {})
+      .then((res) => {
+        if (res && (Array.isArray(res.apps) || typeof res.embeddedSupported === "boolean")) {
+          const nextCaps: TerminalAppsResult = {
+            apps: Array.isArray(res.apps) ? res.apps : [],
+            defaultApp: res.defaultApp ?? null,
+            embeddedSupported:
+              typeof res.embeddedSupported === "boolean"
+                ? res.embeddedSupported
+                : supportsEmbeddedTerminal(bridge.platform),
+            ...(typeof res.embeddedUnavailableReason === "string" && res.embeddedUnavailableReason.trim()
+              ? { embeddedUnavailableReason: res.embeddedUnavailableReason.trim() }
+              : {}),
+          };
+          terminalCapsRef.current = nextCaps;
+          embeddedSupportedRef.current = nextCaps.embeddedSupported;
+          setTerminalCaps(nextCaps);
+          return nextCaps.embeddedSupported;
+        }
+        return embeddedSupportedRef.current;
+      })
+      .catch(() => embeddedSupportedRef.current)
+      .finally(() => {
+        if (capsInFlightRef.current === req) capsInFlightRef.current = null;
+      });
+    capsInFlightRef.current = req;
+    return req;
   }, [bridge]);
 
   const handleNewTerminal = useCallback(async () => {
-    if (!bridge || !embeddedSupportedRef.current) return;
+    if (!bridge) return;
+    if (!embeddedSupportedRef.current) {
+      await openSystemExternalRef.current();
+      return;
+    }
     try {
       const res = await coreCall<{ session: TerminalSessionInfo }>(bridge, "terminal.open", {
         kind: "shell",
@@ -325,13 +425,27 @@ export function TerminalDock({
         void attachSession(created.terminalId);
       }
     } catch (error) {
+      if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+        embeddedSupportedRef.current = false;
+        setTerminalCaps((prev) => {
+          const degraded: TerminalAppsResult = {
+            apps: prev?.apps ?? EMPTY_TERMINAL_APPS,
+            defaultApp: prev?.defaultApp ?? null,
+            embeddedSupported: false,
+            ...(prev?.embeddedUnavailableReason ? { embeddedUnavailableReason: prev.embeddedUnavailableReason } : {}),
+          };
+          terminalCapsRef.current = degraded;
+          return degraded;
+        });
+        void syncTerminalCapabilities();
+      }
       reportError(error);
     }
-  }, [bridge, isOverlay, attachSession, reportError]);
+  }, [bridge, isOverlay, attachSession, reportError, syncTerminalCapabilities]);
 
   const syncSessions = useCallback(
-    async (autoCreateIfEmpty = false) => {
-      if (!bridge || !embeddedSupportedRef.current) return;
+    async (autoCreateIfEmpty = false): Promise<number> => {
+      if (!bridge) return 0;
       try {
         const res = await coreCall<{ sessions: TerminalSessionInfo[] }>(bridge, "terminal.list");
         const list = (res?.sessions ?? []).filter(isDockManagedTerminal);
@@ -341,14 +455,14 @@ export function TerminalDock({
           return list[0]?.terminalId ?? null;
         });
         if (openRef.current) {
-          if (list.length === 0 && autoCreateIfEmpty && !autoOpeningRef.current) {
+          if (list.length === 0 && autoCreateIfEmpty && embeddedSupportedRef.current && !autoOpeningRef.current) {
             autoOpeningRef.current = true;
             try {
               await handleNewTerminal();
             } finally {
               autoOpeningRef.current = false;
             }
-            return;
+            return 0;
           }
           for (const session of list) {
             if (!attachedSeqRef.current.has(session.terminalId) && !attachingBuffersRef.current.has(session.terminalId)) {
@@ -356,16 +470,23 @@ export function TerminalDock({
             }
           }
         }
+        return list.length;
       } catch {
         // Daemon may still be starting/reconnecting.
+        return sessionsRef.current.length;
       }
     },
     [bridge, attachSession, handleNewTerminal],
   );
 
   useEffect(() => {
-    void syncTerminalCapabilities();
-    if (embeddedSupportedRef.current) void syncSessions(false);
+    let alive = true;
+    void syncTerminalCapabilities().then(() => {
+      if (alive && !openRef.current) void syncSessions(false);
+    });
+    return () => {
+      alive = false;
+    };
   }, [syncSessions, syncTerminalCapabilities]);
 
   // Hydrate persisted height ratio into the main process overlay on mount.
@@ -380,17 +501,26 @@ export function TerminalDock({
     if (open) {
       wasOpenRef.current = true;
       if (isOverlay && !prefersInstantMotion()) setAnimateEnter(true);
-      if (!embeddedSupportedRef.current) {
-        if (!terminalCapsRef.current || !terminalCapsRef.current.apps.some((app) => app.launchable)) {
-          void syncTerminalCapabilities();
-        }
-        return;
-      }
-      void syncSessions(true);
-      requestAnimationFrame(() => {
-        panelRef.current?.fitActive(true);
-        panelRef.current?.focusActive();
-      });
+      let cancelled = false;
+      const runOpen = async () => {
+        const needsProbe =
+          !terminalCapsRef.current ||
+          (!embeddedSupportedRef.current && !terminalCapsRef.current.apps.some((app) => app.launchable));
+        const supported = needsProbe
+          ? await syncTerminalCapabilities()
+          : embeddedSupportedRef.current;
+        if (cancelled || !openRef.current) return;
+        const count = await syncSessions(supported);
+        if (cancelled || !openRef.current || (!supported && count === 0)) return;
+        requestAnimationFrame(() => {
+          panelRef.current?.fitActive(true);
+          panelRef.current?.focusActive();
+        });
+      };
+      void runOpen();
+      return () => {
+        cancelled = true;
+      };
     } else if (wasOpenRef.current) {
       wasOpenRef.current = false;
       setAnimateEnter(false);
@@ -469,8 +599,8 @@ export function TerminalDock({
         if (s.kind === "tui") tuiCount += 1;
       }
     }
-    return { open, runningCount, tuiCount };
-  }, [open, sessions]);
+    return { open, runningCount, tuiCount, embeddedSupported };
+  }, [open, sessions, embeddedSupported]);
 
   useEffect(() => {
     onSummaryChange?.(summary);
@@ -500,7 +630,7 @@ export function TerminalDock({
   });
 
   useUiEvent<TerminalDataEvent>("terminal.data", (ev) => {
-    if (!openRef.current || !ev?.terminalId || typeof ev.data !== "string") return;
+    if (!openRef.current || !ev?.terminalId || (typeof ev.data !== "string" && !ev.resync)) return;
     if (!sessionsRef.current.some((s) => s.terminalId === ev.terminalId) && !attachingBuffersRef.current.has(ev.terminalId)) {
       return;
     }
@@ -509,13 +639,19 @@ export function TerminalDock({
       buffer.push(ev);
       return;
     }
-    const prevSeq = attachedSeqRef.current.get(ev.terminalId) ?? 0;
-    if (typeof ev.seq === "number" && ev.seq <= prevSeq) return;
-    if (typeof ev.seq === "number") {
-      attachedSeqRef.current.set(ev.terminalId, ev.seq);
-      renderedSeqRef.current.set(ev.terminalId, ev.seq);
+    const action = classifyTerminalSeq(
+      attachedSeqRef.current.get(ev.terminalId) ?? null,
+      ev.seq,
+      ev.resync,
+    );
+    if (action === "ignore") return;
+    if (action === "gap") {
+      resyncSession(ev.terminalId);
+      return;
     }
-    writeAndAck(ev.terminalId, ev.data);
+    attachedSeqRef.current.set(ev.terminalId, ev.seq);
+    renderedSeqRef.current.set(ev.terminalId, ev.seq);
+    if (ev.data) writeAndAck(ev.terminalId, ev.data);
   });
 
   useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {
@@ -563,32 +699,24 @@ export function TerminalDock({
       clearTimeout(ackTimerRef.current);
       ackTimerRef.current = null;
     }
+    for (const id of new Set([...attachedSeqRef.current.keys(), ...attachingBuffersRef.current.keys()])) {
+      attachEpochsRef.current.set(id, (attachEpochsRef.current.get(id) ?? 0) + 1);
+    }
     ackBytesRef.current.clear();
     attachedSeqRef.current.clear();
     attachIdsRef.current.clear();
     renderedSeqRef.current.clear();
     attachingBuffersRef.current.clear();
     panelRef.current?.markReleased();
-    void syncTerminalCapabilities();
-    if (embeddedSupportedRef.current) void syncSessions(false);
+    void syncTerminalCapabilities().then(() => {
+      void syncSessions(false);
+    });
   });
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey
-      ) {
-        return;
-      }
-      if (shellRef.current?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
+      if (!shouldTerminalDockDismissOnEscape(event, shellRef.current, document.activeElement)) return;
       event.preventDefault();
       event.stopPropagation();
       if (isOverlay) onRequestClose?.();
@@ -615,6 +743,7 @@ export function TerminalDock({
           }
         }
         setDockError(null);
+        attachEpochsRef.current.set(terminalId, (attachEpochsRef.current.get(terminalId) ?? 0) + 1);
         ackBytesRef.current.delete(terminalId);
         attachedSeqRef.current.delete(terminalId);
         attachIdsRef.current.delete(terminalId);
@@ -696,6 +825,7 @@ export function TerminalDock({
       setOpeningExternal(false);
     }
   }, [bridge, externalLaunchDir, onError, openingExternal, preferredExternalApp, toast]);
+  openSystemExternalRef.current = handleOpenSystemExternal;
 
   const handleOpenExternal = useCallback(
     (terminalId: string) => {
@@ -907,7 +1037,7 @@ export function TerminalDock({
             </button>
           </div>
         )}
-        {!embeddedSupported ? (
+        {!embeddedSupported && sessions.length === 0 ? (
           <section
             className="sp-term-panel sky-term-unsupported"
             aria-label={tr("sky.terminal.externalHeaderTitle", "外部终端")}
@@ -918,7 +1048,7 @@ export function TerminalDock({
                   {tr("sky.terminal.externalHeaderTitle", "外部终端")}
                 </span>
                 <span className="sky-term-unsupported-pill">
-                  {tr("sky.terminal.windowsUnsupportedBadge", "Windows 暂不支持内置终端")}
+                  {tr("sky.terminal.windowsUnsupportedBadge", "内置终端不可用")}
                 </span>
               </div>
               <div className="sp-term-actions">
@@ -938,13 +1068,14 @@ export function TerminalDock({
             <div className="sky-term-unsupported-stage">
               <div className="sky-term-unsupported-card">
                 <p className="sp-term-empty-title">
-                  {tr("sky.terminal.windowsUnsupportedTitle", "当前系统暂不支持内置终端")}
+                  {tr("sky.terminal.windowsUnsupportedTitle", "当前环境无法启用内置终端")}
                 </p>
                 <p className="sp-term-empty-hint">
-                  {tr(
-                    "sky.terminal.windowsUnsupportedBody",
-                    "Windows 平台暂不支持应用内 PTY 终端，你可以一键打开系统外部终端继续操作。",
-                  )}
+                  {terminalCaps?.embeddedUnavailableReason ||
+                    tr(
+                      "sky.terminal.windowsUnsupportedBody",
+                      "当前系统环境无法启用内置终端，你可以一键打开系统外部终端（Windows Terminal / PowerShell）继续操作。",
+                    )}
                 </p>
                 <div className="sky-term-unsupported-actions">
                   <button

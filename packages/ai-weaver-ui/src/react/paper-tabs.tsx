@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { isBrowser } from "../html.js";
+import { tr } from "../i18n.js";
 import { motion } from "../theme.js";
 import { useUiBridge, useUiPreferences } from "./bridge.js";
 import { useSlidingIndicator } from "./sliding-indicator.js";
@@ -252,21 +253,53 @@ export function PaperTabs({
 
   useEffect(() => {
     const list = listRef.current;
-    if (!list || typeof ResizeObserver !== "function") return;
+    if (!list || !isBrowser()) return;
     let prevWidth = list.clientWidth;
-    const observer = new ResizeObserver(() => {
-      const nextWidth = list.clientWidth;
-      if (nextWidth > 0 && (prevWidth === 0 || Math.abs(nextWidth - prevWidth) > 2)) {
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(() => {
+        const nextWidth = list.clientWidth;
+        if (nextWidth > 0 && (prevWidth === 0 || Math.abs(nextWidth - prevWidth) > 2)) {
+          prevWidth = nextWidth;
+          ensureTabVisible(currentIdRef.current, true);
+          return;
+        }
         prevWidth = nextWidth;
-        ensureTabVisible(currentIdRef.current, true);
-        return;
+        measure();
+      });
+      observer.observe(list);
+    }
+    window.addEventListener("resize", measure);
+    let active = true;
+    const fontsReady = (document as Document & { fonts?: { ready?: Promise<unknown> } }).fonts?.ready;
+    if (fontsReady) {
+      void fontsReady.then(() => {
+        if (active) measure();
+      });
+    }
+    return () => {
+      active = false;
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [ensureTabVisible, measure, tabSignature, surface, preferences.locale]);
+
+  const scrollTabsBy = useCallback(
+    (direction: -1 | 1) => {
+      const list = listRef.current;
+      if (!list) return;
+      const step = Math.max(120, Math.round(list.clientWidth * 0.65));
+      const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
+      const nextLeft = Math.max(0, Math.min(maxScroll, list.scrollLeft + direction * step));
+      if (typeof list.scrollTo === "function") {
+        list.scrollTo({ left: nextLeft, behavior: motion.reduced() ? "auto" : "smooth" });
+      } else {
+        list.scrollLeft = nextLeft;
       }
-      prevWidth = nextWidth;
       measure();
-    });
-    observer.observe(list);
-    return () => observer.disconnect();
-  }, [ensureTabVisible, measure]);
+    },
+    [measure],
+  );
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, id: string) => {
     const enabled = visible.filter((tab) => !tab.disabled);
@@ -300,6 +333,18 @@ export function PaperTabs({
       data-tab-transition={effectiveTransition}
     >
       <div className="paper-tabbar">
+        {edges.start && (
+          <button
+            type="button"
+            className="paper-tabbar-scroll is-start"
+            data-tab-scroll="start"
+            aria-label={tr("shared.tabs.scrollPrev", "向左查看更多标签页")}
+            title={tr("shared.tabs.scrollPrev", "向左查看更多标签页")}
+            onClick={() => scrollTabsBy(-1)}
+          >
+            <span aria-hidden="true">‹</span>
+          </button>
+        )}
         <div
           ref={listRef}
           className="paper-tablist"
@@ -351,6 +396,18 @@ export function PaperTabs({
           })}
           <span className="paper-tab-ink" aria-hidden="true" />
         </div>
+        {edges.end && (
+          <button
+            type="button"
+            className="paper-tabbar-scroll is-end"
+            data-tab-scroll="end"
+            aria-label={tr("shared.tabs.scrollNext", "向右查看更多标签页")}
+            title={tr("shared.tabs.scrollNext", "向右查看更多标签页")}
+            onClick={() => scrollTabsBy(1)}
+          >
+            <span aria-hidden="true">›</span>
+          </button>
+        )}
         {trailing ? <div className="paper-tabbar-trailing">{trailing}</div> : null}
       </div>
       {visible.map((tab) => {

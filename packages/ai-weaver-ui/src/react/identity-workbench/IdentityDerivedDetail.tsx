@@ -33,7 +33,7 @@ import {
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "../config-card.js";
-import { Button, Notice, StatusBadge } from "../controls.js";
+import { Button, ConfirmDialog, Notice, StatusBadge } from "../controls.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { HelpTip } from "../help-tip.js";
@@ -105,6 +105,7 @@ import {
   isIdentityUserTagsDirty,
   readIdentityMarketCategories,
   resolveDerivedCoreSpecs,
+  resolveDerivedModelEffortPair,
   resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
   type CrossGatewayFillSuggestion,
@@ -186,7 +187,7 @@ export interface IdentityDerivedDetailProps {
   onBack: () => void;
   onCancelCreate: () => void;
   onDraftChange: (updater: (prev: IdentityDraft) => IdentityDraft) => void;
-  onSaveAll?: () => void;
+  onSaveAll?: () => Promise<IdentityWorkbenchItem | null>;
   onResetAll?: () => void;
   onCreateSave: () => void;
   onJumpBase: (harnessId: string, subTab?: "install" | "accounts") => void;
@@ -196,7 +197,7 @@ export interface IdentityDerivedDetailProps {
   onOpenGateKeygen?: (gatewayId?: string) => void;
   onReloadAccounts: () => void;
   onRefreshCatalog: () => Promise<void> | void;
-  onCopy: () => void;
+  onCopy: (savedIdentity?: IdentityWorkbenchItem) => void;
   onRemove: () => void;
   onLaunch: (request: IdentityLaunchRequest) => void;
   onOpenDesktop: () => void;
@@ -273,12 +274,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const [gatewayFocusPulse, setGatewayFocusPulse] = useState(false);
   const [createSubmitted, setCreateSubmitted] = useState(false);
   const [configToolTarget, setConfigToolTarget] = useState<InlineToolGetInput | null>(null);
+  const [confirmSaveBeforeCopy, setConfirmSaveBeforeCopy] = useState(false);
   const supplyBoxRef = useRef<HTMLDivElement | null>(null);
   const lastRequestedSubTabSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
     setCreateSubmitted(false);
     setConfigToolTarget(null);
+    setConfirmSaveBeforeCopy(false);
   }, [creating, createSessionKey, selected?.ref.identity]);
 
   useEffect(() => {
@@ -990,14 +993,25 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   ]);
   const basicIssueCount = creating ? 0 : validationIssues.filter((issue) => issue.tabId === "basic").length;
 
-  const handlePageSave = () => {
-    if (avatarUploading || saving) return;
+  const handlePageSave = (): Promise<IdentityWorkbenchItem | null> | null => {
+    if (avatarUploading || saving) return null;
     setBasicSubmitted(true);
     if (!validateBasicFields()) {
       setSubTab("basic");
+      return null;
+    }
+    return onSaveAll?.() ?? null;
+  };
+
+  const handleConfirmSaveBeforeCopy = async () => {
+    const pending = handlePageSave();
+    if (!pending) {
+      setConfirmSaveBeforeCopy(false);
       return;
     }
-    onSaveAll?.();
+    const saved = await pending;
+    setConfirmSaveBeforeCopy(false);
+    if (saved) onCopy(saved);
   };
 
   const handlePageReset = () => {
@@ -2107,31 +2121,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }
           effortValue={draft.reasoningEffort}
           onEffortChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
-          onPairChange={(model, reasoningEffort) =>
-            onDraftChange((prev) => {
-              const trimmedNext = reasoningEffort.trim();
-              if (trimmedNext) {
-                return { ...prev, model, reasoningEffort: clampDraftEffortForModel(trimmedNext, model) };
-              }
-              if (model === prev.model || !prev.reasoningEffort.trim()) {
-                return { ...prev, model, reasoningEffort: "" };
-              }
-              const supported = supportedEffortsFor(model);
-              const prevClamp = clampReasoningEffort(prev.reasoningEffort, supported);
-              if (prevClamp.reason === "exact") {
-                return { ...prev, model, reasoningEffort: "" };
-              }
-              return {
-                ...prev,
-                model,
-                reasoningEffort:
-                  prevClamp.reason === "unsupported-empty"
-                    ? ""
-                    : prevClamp.clamped && prevClamp.value
-                      ? prevClamp.value
-                      : "",
-              };
-            })
+          onPairChange={(model, reasoningEffort, meta) =>
+            onDraftChange((prev) => ({
+              ...prev,
+              ...resolveDerivedModelEffortPair({
+                prevModel: prev.model,
+                prevEffort: prev.reasoningEffort,
+                nextModel: model,
+                nextEffort: reasoningEffort,
+                effortSource: meta?.effortSource,
+                supportedEfforts: supportedEffortsFor(model),
+                clampEffort: clampDraftEffortForModel,
+              }),
+            }))
           }
           effortInheritLabel={
             inheritedBaseEffort
@@ -2353,7 +2355,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   {
                     id: "copy",
                     label: tr("shared.identity.copyBtn", "复制"),
-                    onSelect: onCopy,
+                    onSelect: () => {
+                      if (pageDraftState.dirty) {
+                        setConfirmSaveBeforeCopy(true);
+                        return;
+                      }
+                      onCopy();
+                    },
                   },
                   ...(getIdentityMoreActions?.(selected) ?? []),
                   ...(!renderIdentityActions && !getIdentityMoreActions && onOpenPublish
@@ -2706,7 +2714,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             validationIssues={validationIssues}
             onSwitchTab={(tabId) => setSubTab(tabId as DerivedSubTab)}
             changeToken={draftChangeToken ?? pageDraftState.changeToken}
-            onSave={handlePageSave}
+            onSave={() => { void handlePageSave(); }}
             onReset={handlePageReset}
           />
         )
@@ -2739,6 +2747,23 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         allToolTags={allToolTags}
         onClose={() => setConfigToolTarget(null)}
         onRefreshCatalog={onRefreshCatalog}
+      />
+      <ConfirmDialog
+        open={confirmSaveBeforeCopy}
+        title={tr("shared.identity.copyUnsavedTitle", "先保存当前修改再复制？")}
+        text={tr(
+          "shared.identity.copyUnsavedText",
+          "当前身份存在未保存的改动，复制会以已保存配置为准。是否先保存当前改动，再继续复制？",
+        )}
+        confirmLabel={tr("shared.identity.copyUnsavedConfirm", "保存后继续")}
+        cancelLabel={tr("shared.feedback.cancel", "取消")}
+        busy={saving}
+        onCancel={() => {
+          if (!saving) setConfirmSaveBeforeCopy(false);
+        }}
+        onConfirm={() => {
+          void handleConfirmSaveBeforeCopy();
+        }}
       />
     </div>
   );

@@ -85,6 +85,9 @@ test("createShellUiBridge degrades cleanly when absent and strips Electron views
   const bridge = createShellUiBridge(raw)!;
   assert.equal(bridge.nodeId, "local");
   assert.equal(bridge.platform, "darwin");
+  assert.equal("nativePreviewView" in bridge, false);
+  assert.equal(createShellUiBridge({ ...raw, nativePreviewView: false })?.nativePreviewView, false);
+  assert.equal(createShellUiBridge({ ...raw, nativePreviewView: true })?.nativePreviewView, true);
   assert.equal("views" in bridge, false);
   assert.deepEqual(await bridge.invoke("ping"), { method: "ping" });
   assert.equal(await bridge.chooseDirectory?.(), "/tmp/project");

@@ -232,7 +232,7 @@ test("AcpTurnStream merges text, reasoning, and tool updates", () => {
   assert.deepEqual(stream.toAssistantParts().map(({ type }) => type), ["reasoning", "tool", "text"]);
 });
 
-function promptSession(t: TestContext, promptIdleTimeoutMs?: number) {
+function promptSession(t: TestContext, promptIdleTimeoutMs?: number, steering = false) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const input = new PassThrough(), output = new PassThrough();
   const peer = new JsonRpcPeer(new LineTransport({ input, output }));
@@ -242,7 +242,7 @@ function promptSession(t: TestContext, promptIdleTimeoutMs?: number) {
   const cancel = t.mock.fn();
   remote.onNotification("session/cancel", cancel);
   const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", blockingToolWarnDelayMs: 20, promptIdleTimeoutMs,
-    connection: { peer, agentCapabilities: {}, steering: false, closeSession: false, failureContext: () => undefined,
+    connection: { peer, agentCapabilities: {}, steering, closeSession: false, failureContext: () => undefined,
       stop: async () => peer.close() } });
   const events: HarnessTurnEvent[] = [];
   session.onEvent(event => events.push(event));
@@ -328,6 +328,14 @@ test("ACP prompt stays connected beyond 15 minutes with session updates and perm
   assert.equal(result.complete, true);
   assert.equal(result.text, "still working");
   assert.equal(f.peer.isClosed, false);
+});
+
+test("ACP disposes the prompt observer once when the turn ends", async t => {
+  const f = promptSession(t), dispose = t.mock.fn();
+  const turn = f.session.send("finish", { watchPromptActivity: () => dispose });
+  f.finish();
+  await turn;
+  assert.equal(dispose.mock.callCount(), 1);
 });
 
 test("ACP prompt times out and disconnects after sustained silence in its own session", async t => {
@@ -760,4 +768,179 @@ test("session metrics resolve windows, enforce accounting rules, and extract ACP
   assert.deepEqual([extractAcpUsageUpdate({ sessionUpdate: "usage_update", used: 1200, size: 200_000 }), extractAcpUsageUpdate({ sessionUpdate: "other", used: 1 })], [{ contextUsedTokens: 1200, contextWindowTokens: 200_000 }, undefined]);
   const [pSep, pInc, pAmb] = [{ inputTokens: 200, outputTokens: 150, thoughtTokens: 50, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 1000, outputTokens: 200, thoughtTokens: 150, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 4000, outputTokens: 200, thoughtTokens: 100, cachedReadTokens: 100, totalTokens: 4300 }].map((usage) => extractAcpPromptUsage({ usage }));
   assert.deepEqual([pSep?.reasoningAccounting, pSep?.cacheAccounting, pInc?.reasoningAccounting, pInc?.cacheAccounting, pAmb?.reasoningAccounting, pAmb?.cacheAccounting], ["separate", undefined, "included", "inclusive", "separate", "inclusive"]);
+});
+
+function localAcp(t: TestContext) {
+  const input = new PassThrough(), output = new PassThrough();
+  const peer = new JsonRpcPeer(new LineTransport({ input, output }));
+  const remote = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+  t.after(() => { peer.close(); remote.close(); });
+  const connection = { peer, agentCapabilities: {}, steering: false, closeSession: false,
+    failureContext: () => undefined, stop: async () => peer.close() };
+  return { connection, remote };
+}
+
+test("W5-31 ACP verifies advertised models on open and resume and tolerates missing options or echo", async t => {
+  for (const scenario of ["missing", "stale", "legacy", "no-echo", "matched", "optional"]) {
+    await t.test(scenario, async t => {
+      const { connection, remote } = localAcp(t);
+      const options = [{ value: "auto" }, { options: [{ value: "vendor/selected-high" }] }];
+      const model = (currentValue: string) => [{ id: "model", currentValue, options }];
+      const resume = scenario === "stale";
+      remote.onRequest(resume ? "session/resume" : "session/new", () => ({
+        sessionId: "native", configOptions: scenario === "legacy" ? [] : model("auto"),
+      }));
+      const applied: unknown[] = [];
+      remote.onRequest("session/set_config_option", ({ value }) => {
+        applied.push(value);
+        return scenario === "no-echo" ? {} : { configOptions: model(resume ? "auto" : String(value)) };
+      });
+      const prompt = t.mock.fn(() => ({ stopReason: "end_turn" }));
+      remote.onRequest("session/prompt", prompt);
+      const config = { ...agent, cwd: process.cwd(), resume, nativeSessionId: resume ? "native" : undefined,
+        model: { model: ["missing", "optional"].includes(scenario) ? "absent" : "selected-high" },
+        requireAdvertisedModel: scenario !== "optional" };
+      const opening = openAcpSession(connection, config);
+      if (scenario === "missing" || resume) {
+        await assert.rejects(opening, { code: "FAILED_PRECONDITION", message: /refresh.*model/i });
+        assert.ok(connection.peer.isClosed);
+        assert.equal(prompt.mock.callCount(), 0);
+      } else {
+        const session = await opening;
+        assert.equal((await session.send("ok")).complete, true);
+        await session.close();
+      }
+      assert.deepEqual(applied, ["stale", "matched", "no-echo"].includes(scenario) ? ["vendor/selected-high"] : []);
+    });
+  }
+});
+
+for (const stopReason of ["max_tokens", "max_turn_requests"]) {
+  test("W5-35 ACP keeps partial history and usage and fails once on " + stopReason, async t => {
+    const { connection, remote } = localAcp(t);
+    const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", connection,
+      configOptions: [{ id: "model", currentValue: "selected" }] });
+    const events: HarnessTurnEvent[] = [];
+    session.onEvent(event => events.push(event));
+    const cases = [
+      { usage: { inputTokens: 20, outputTokens: 10, thoughtTokens: 3, cachedReadTokens: 5, cachedWriteTokens: 2, totalTokens: 40 },
+        expected: [27, 13, 40, 5, 2, 3] },
+      { usage: { inputTokens: 20, outputTokens: 10, thoughtTokens: 3, cachedReadTokens: 5, totalTokens: 30 },
+        expected: [20, 10, 30, 5, undefined, 3] },
+      { usage: { total_tokens: 12 }, expected: [undefined, undefined, 12, undefined, undefined, undefined] },
+      { usage: { used: 91, size: 100 } }, {}, { contextOnly: true },
+    ];
+    let reason = stopReason, usage: unknown, contextOnly = false;
+    remote.onRequest("session/prompt", async () => {
+      await Promise.resolve();
+      if (contextOnly) remote.notify("session/update", { sessionId: "fixture", update: { sessionUpdate: "usage_update", used: 91, size: 100 } });
+      remote.notify("session/update", { sessionId: "fixture", update: chunk("agent_message", "partial") });
+      return { stopReason: reason, usage };
+    });
+    for (const row of cases) {
+      events.length = 0;
+      usage = row.usage;
+      contextOnly = row.contextOnly === true;
+      const result = await session.send("next");
+      assert.deepEqual([result.accepted, result.complete, result.text, result.servedModel], [true, false, "partial", "selected"]);
+      assert.equal("stopReason" in result && result.stopReason, stopReason);
+      assert.match(result.error!, new RegExp(stopReason));
+      assert.match(result.error!, /incomplete/i);
+      const terminal = events.filter(e => e.type === "turn-failed" || e.type === "turn-completed");
+      assert.equal(terminal.length, 1);
+      const event = terminal[0];
+      assert.ok(event.type === "turn-failed" && "stopReason" in event && event.stopReason === stopReason);
+      assert.deepEqual(event.turnUsage, result.turnUsage);
+      const u = result.turnUsage;
+      assert.deepEqual(u && [u.inputTokens, u.outputTokens, u.totalTokens, u.cachedInputTokens, u.cacheWriteInputTokens,
+        u.reasoningOutputTokens], row.expected);
+      assert.equal((await session.status()).metrics?.tokensPerSec, undefined);
+      if (contextOnly) assert.ok(events.some(e => e.type === "metrics" && e.metrics.contextUsedTokens === 91));
+      assert.equal(textOf((await session.history()).messages.at(-1)!.parts[0]), "partial");
+    }
+    assert.equal((await session.status()).metrics?.contextUsedTokens, 91);
+    for (reason of ["end_turn", "refusal", "cancelled", "unknown"]) {
+      const result = await session.send("again");
+      assert.equal(result.complete, ["end_turn", "refusal"].includes(reason));
+      assert.equal("stopReason" in result, false);
+    }
+    await session.close();
+  });
+}
+
+test("W5-31 checks already received model updates before the first prompt only", async t => {
+  for (const scenario of ["stale", "only-auto", "during-open", "only-current", "matched", "other-session", "legacy", "after-first"]) {
+    await t.test(scenario, async t => {
+      const { connection, remote } = localAcp(t);
+      const choices = [{ value: "auto" }, { value: "vendor/selected" }];
+      const notify = () => remote.notify("session/update", {
+        sessionId: scenario === "other-session" ? "other" : "native",
+        update: { sessionUpdate: "config_option_update", configOptions: [{
+          id: "model",
+          currentValue: scenario === "only-auto" ? undefined : scenario === "matched" ? "vendor/selected" : "auto",
+          options: scenario === "only-current" ? [] : scenario === "only-auto" ? choices.slice(0, 1) : choices,
+        }] },
+      });
+      remote.onRequest("session/new", () => ({
+        sessionId: "native", configOptions: scenario === "only-auto" ? [] : [{ id: "model", currentValue: "auto", options: choices }],
+      }));
+      remote.onRequest("session/set_config_option", () => {
+        if (scenario === "during-open") notify();
+        return {};
+      });
+      const prompt = t.mock.fn(() => ({ stopReason: "end_turn" }));
+      remote.onRequest("session/prompt", prompt);
+      const session = await openAcpSession(connection, { ...agent, cwd: process.cwd(),
+        model: { model: "selected" }, requireAdvertisedModel: scenario !== "legacy" });
+      if (scenario === "after-first") await session.send("first");
+      if (scenario !== "during-open") notify();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (["stale", "only-auto", "during-open", "only-current"].includes(scenario)) {
+        await assert.rejects(session.send("blocked"), { code: "FAILED_PRECONDITION", message: /refresh.*model/i });
+        assert.equal(prompt.mock.callCount(), 0);
+        assert.ok(connection.peer.isClosed);
+      } else {
+        assert.equal((await session.send("ok")).complete, true);
+        await session.close();
+      }
+    });
+  }
+});
+
+test("ACP retains the current provider for ambiguous bare model names", () => {
+  const currentValue = "same(anthropic)", options = ["same(openai)", currentValue].map(value => ({ value, name: "same" }));
+  assert.equal(findAcpModelOptionValue([{ id: "model", currentValue, options }], { model: "same" }), currentValue);
+});
+
+test("ACP records only confirmed steering once per message in live history and bytes", async t => {
+  const f = promptSession(t, undefined, true);
+  let outcome = "injected";
+  f.remote.onRequest("_session/steering", () => ({ outcome }));
+  const turn = f.session.send("Q");
+  for (let i = 0; i < 2; i++) assert.ok((await f.session.steer(" 追加 ", { messageId: "one" })).accepted);
+  outcome = "promptRequired";
+  assert.equal((await f.session.steer("late", { messageId: "two" })).accepted, false);
+  const { messages } = await f.session.history(), bytes = await f.session.fileSize();
+  f.finish();
+  await turn;
+  assert.deepEqual(messages.map(m => [m.role, textOf(m.parts[0])]), [["user", "Q"], ["user", "追加"]]);
+  assert.equal(bytes, Buffer.byteLength("Q追加"));
+});
+
+for (const text of ["分片", ""]) test("ACP prompt failure retains only received output: " + (text || "empty"), async t => {
+  const f = promptSession(t);
+  f.remote.onRequest("session/prompt", async ({ sessionId }) => {
+    await Promise.resolve(); // Let send() register the active turn before the in-memory peer replies.
+    if (text) f.remote.notify("session/update", { sessionId, update: chunk("agent_message", text) });
+    throw new Error("prompt interrupted");
+  });
+  await assert.rejects(f.session.send("Q"));
+  assert.deepEqual(f.events.map(e => e.type), ["turn-started", ...(text ? ["text-delta"] : []), "turn-failed"]);
+  const { messages } = await f.session.history();
+  assert.deepEqual(messages.map(m => m.role), text ? ["user", "assistant"] : ["user"]);
+  if (text) {
+    assert.deepEqual(messages[1].parts.map(part => part.type), ["text", "notice"]);
+    assert.equal(textOf(messages[1].parts[0]), text);
+  }
+  assert.equal(await f.session.fileSize(), Buffer.byteLength("Q" + text));
 });

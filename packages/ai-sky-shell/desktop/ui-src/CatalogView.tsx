@@ -27,6 +27,7 @@ import { CatalogEmblem, CatalogMarginPillar } from "./CatalogEmblems.js";
 import { CatalogOnboardingWizard } from "./CatalogOnboardingWizard.js";
 import { invokeSharedHarnessesList } from "./book-shell-perf.js";
 import {
+  MAIN_APP_PLUGIN_ID,
   SHELL_SLOTS,
   isSlotComingSoon,
   isSlotInstalled,
@@ -57,7 +58,7 @@ export interface CatalogViewProps {
   cliRunningCount?: number;
   onRefresh: () => void;
   onGotoPage: (pageId: string, focus?: Omit<ShellFocusPayload, "pageId">) => void;
-  onOpenMarketInstalled: () => void;
+  onOpenMarketInstalled: (itemId?: string) => void;
   onOpenSettingsHarness: () => void;
   onOpenTool: (targetId: string) => void;
 }
@@ -227,7 +228,7 @@ export function CatalogView({
 
   const installedAdapterCount = useMemo(() => {
     const fromInventory = (pluginInventory?.plugins ?? []).filter(
-      (item) => item.kind === "harness-adapter" && item.enabled !== false,
+      (item) => item.source !== "available" && item.kind === "harness-adapter" && item.enabled !== false,
     ).length;
     return Math.max(fromInventory, harnessOverview.adapters.length);
   }, [pluginInventory, harnessOverview.adapters.length]);
@@ -316,7 +317,7 @@ export function CatalogView({
       setStoredOnboarding(next);
       setManualOpen(false);
       if (target.requiresPluginInstall) {
-        onOpenMarketInstalled();
+        onOpenMarketInstalled(MAIN_APP_PLUGIN_ID);
         return;
       }
       onGotoPage(target.pageId, target.focus);
@@ -358,10 +359,12 @@ export function CatalogView({
     setManualOpen(false);
     if (installedPageIds.has("plugin-hikoo-gate-of-ai")) {
       onGotoPage("plugin-hikoo-gate-of-ai");
+    } else if (installedPageIds.has("market")) {
+      onOpenMarketInstalled("hikoo.gate-of-ai");
     } else {
       handleOpenPlugins();
     }
-  }, [handleOpenPlugins, installedPageIds, onGotoPage]);
+  }, [handleOpenPlugins, installedPageIds, onGotoPage, onOpenMarketInstalled]);
 
   const catalogLoading = !toolsLoaded;
   const totalVolumes = SHELL_SLOTS.length;
@@ -522,7 +525,7 @@ export function CatalogView({
                   }}
                   onClick={() => {
                     if (item.installed || item.comingSoon || slot.pageId === "market") onGotoPage(slot.pageId);
-                    else onOpenMarketInstalled();
+                    else onOpenMarketInstalled(slot.pluginId);
                   }}
                 >
                   <span className="hikoo-codex-frame">

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { constants, statSync } from "node:fs";
 import { access, lstat, mkdir, readlink, realpath, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, join, posix, relative, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { failedPrecondition, invalidArgument, type ResolvedSandboxPolicy, type SandboxPolicy } from "@hikoo-core/ai-law-contracts";
 import { checkId } from "./model.js";
@@ -14,7 +14,7 @@ export const workspaceTmpLinkBase = "/tmp/sk";
 const execute = promisify(execFile);
 
 export function resolveSandboxPolicy(raw?: SandboxPolicy,
-  defaults: Pick<ResolvedSandboxPolicy, "fileScope" | "localPortMode"> = { fileScope: "workspace", localPortMode: "restricted" },
+  defaults: Pick<ResolvedSandboxPolicy, "fileScope" | "localPortMode"> = { fileScope: "workspace", localPortMode: "all-local" },
 ): ResolvedSandboxPolicy {
   const fileScope = raw?.fileScope ?? (raw?.enabled === false ? "full-machine"
     : raw?.extraWritePaths?.length ? "workspace-plus" : defaults.fileScope);
@@ -32,19 +32,25 @@ function missing(error: NodeJS.ErrnoException) {
   if (error.code !== "ENOENT") throw error;
 }
 
-function within(root: string, path: string) {
-  if (process.platform === "darwin") {
-    root = root.normalize("NFC").toLowerCase();
-    path = path.normalize("NFC").toLowerCase();
+function within(root: string, path: string, platform: NodeJS.Platform) {
+  const paths = platform === "win32" ? win32 : posix;
+  if (platform === "darwin" || platform === "win32") {
+    root = paths.resolve(root).normalize("NFC").toLowerCase();
+    path = paths.resolve(path).normalize("NFC").toLowerCase();
   }
-  const rel = relative(root, path);
-  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+  const rel = paths.relative(root, path);
+  return rel !== ".." && !rel.startsWith(".." + paths.sep) && !paths.isAbsolute(rel);
 }
 
 export function isWorkspaceVolumeRoot(path: string) {
+  return isVolumeRoot(path, process.platform);
+}
+
+function isVolumeRoot(path: string, platform: NodeJS.Platform) {
   const lower = path.toLowerCase();
-  if (path === parse(path).root || (process.platform === "darwin" && (lower === "/volumes" || dirname(lower) === "/volumes"))) return true;
-  if (process.platform !== "linux") return false;
+  const paths = platform === "win32" ? win32 : posix;
+  if (path === paths.parse(path).root || (platform === "darwin" && (lower === "/volumes" || dirname(lower) === "/volumes"))) return true;
+  if (platform !== "linux") return false;
   try {
     return statSync(path).dev !== statSync(dirname(path)).dev;
   } catch (error) {
@@ -59,8 +65,22 @@ export async function existingSandboxDirectory(path: string) {
   if (actual && (await stat(actual).catch(missing))?.isDirectory()) return actual;
 }
 
-export function workspaceSandboxProtectedPaths(hikooHome: string) {
-  return [hikooHome, ...[".hikoo", ".ssh", ".aws"].map(name => join(homedir(), name))];
+interface SandboxPathEnvironment {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}
+
+export function workspaceSandboxProtectedPaths(hikooHome: string, {
+  platform = process.platform, env = process.env, homeDir = homedir(),
+}: SandboxPathEnvironment = {}) {
+  const paths = platform === "win32" ? win32 : posix;
+  const protectedPaths = [hikooHome, ...[".hikoo", ".ssh", ".aws"].map(name => paths.join(homeDir, name))];
+  if (env.HIKOO_PRIVATE_HOME) protectedPaths.push(env.HIKOO_PRIVATE_HOME);
+  if (platform === "win32") protectedPaths.push(win32.join(env.LOCALAPPDATA || homeDir, "Hikoo"));
+  else if (platform === "darwin") protectedPaths.push(join(homeDir, "Library", "Application Support", "Hikoo"));
+  else if (platform === "linux") protectedPaths.push(join(env.XDG_STATE_HOME || join(homeDir, ".local", "state"), "hikoo"));
+  return protectedPaths;
 }
 
 export async function canonicalSandboxPath(path: string): Promise<string> {
@@ -70,21 +90,37 @@ export async function canonicalSandboxPath(path: string): Promise<string> {
   return ancestor === path ? path : join(await canonicalSandboxPath(ancestor), relative(ancestor, path));
 }
 
-export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome: string): Promise<string[]> {
-  const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome),
-    workspaceTmpLinkBase].map(canonicalSandboxPath));
+export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome: string, {
+  platform = process.platform, canonicalize = canonicalSandboxPath, existingDirectory = existingSandboxDirectory,
+  allowMissing = false, ...environment
+}: SandboxPathEnvironment & {
+  canonicalize?: typeof canonicalSandboxPath;
+  existingDirectory?: typeof existingSandboxDirectory;
+  allowMissing?: boolean;
+} = {}): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome, { ...environment, platform }),
+    ...(platform === "win32" ? [] : [workspaceTmpLinkBase])].map(canonicalize));
   const resolved = await Promise.all(paths.map(async path => {
-    const actual = await existingSandboxDirectory(path).catch((error: NodeJS.ErrnoException) => {
+    const actual = await existingDirectory(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOTDIR") throw error;
     });
-    if (!actual) throw invalidArgument("Sandbox write path must be an existing directory.", { code: "SANDBOX_WRITE_PATH_MISSING", path });
-    if (isWorkspaceVolumeRoot(actual) ||
-        protectedPaths.some(protectedPath => within(protectedPath, actual) || within(actual, protectedPath))) {
+    if (!actual) {
+      const absent = allowMissing && await lstat(path).then(() => false, (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return true;
+        if (error.code !== "ENOTDIR") throw error;
+        return false;
+      });
+      if (!absent) throw invalidArgument("Sandbox write path must be an existing directory.", { code: "SANDBOX_WRITE_PATH_MISSING", path });
+    }
+    const candidate = actual ?? await canonicalize(path);
+    if (isVolumeRoot(candidate, platform) ||
+        protectedPaths.some(protectedPath => within(protectedPath, candidate, platform) || within(candidate, protectedPath, platform))) {
       throw invalidArgument("Sandbox write path overlaps a protected location.", { code: "SANDBOX_WRITE_PATH_PROTECTED", path });
     }
     return actual;
   }));
-  return [...new Set(resolved)];
+  return [...new Set(resolved.filter(path => path !== undefined))];
 }
 
 export async function workspaceSandboxWriteRoots(root: string, repos: WorkspaceRepo[]) {
@@ -145,13 +181,28 @@ async function probeLinuxWorkspaceSandbox() {
 
 let linuxProbe: ReturnType<typeof probeLinuxWorkspaceSandbox> | undefined;
 let seatbeltProbe: ReturnType<typeof probeWorkspaceSeatbelt> | undefined;
-export async function probeWorkspaceSandbox() {
-  if (process.platform === "linux") return linuxProbe ??= probeLinuxWorkspaceSandbox();
-  if (process.platform === "darwin") return { platform: "darwin" as const, proxyEnforced: true,
-    ...await (seatbeltProbe ??= probeWorkspaceSeatbelt()) };
-  return { platform: process.platform, supported: false, proxyEnforced: true,
-    reason: process.platform === "win32" ? "当前 Windows 环境由底层引擎原生权限与本机代理层约束。"
-      : "当前平台由底层引擎权限与本机代理层约束。" };
+export async function probeWorkspaceSandbox(platform = process.platform) {
+  if (platform === "linux") {
+    const probe = await (linuxProbe ??= probeLinuxWorkspaceSandbox());
+    return { ...probe, processTreeIsolated: false, writeBoundaryLevel: probe.supported ? "os-kernel" as const : "none" as const };
+  }
+  if (platform === "darwin") {
+    const probe = await (seatbeltProbe ??= probeWorkspaceSeatbelt());
+    return { ...probe, platform, proxyEnforced: true, processTreeIsolated: false,
+      writeBoundaryLevel: probe.supported ? "os-kernel" as const : "none" as const };
+  }
+  const base = { platform, supported: false, proxyEnforced: true, writeBoundaryLevel: "none" as const };
+  if (platform === "win32") {
+    const helper = process.env.HIKOO_WIN_JOB_HELPER;
+    let processTreeIsolated = false;
+    if (helper && win32.isAbsolute(helper)) {
+      try { processTreeIsolated = statSync(helper, { throwIfNoEntry: false })?.isFile() === true; }
+      catch { /* A helper that cannot be read is unavailable. */ }
+    }
+    return { ...base, processTreeIsolated,
+      reason: "Windows 暂不支持系统级目录写锁定；Hikoo 会配置本机代理与独立临时目录（但不阻止程序绕过代理直接联网），并在运行条件就绪时自动回收子进程树。" };
+  }
+  return { ...base, processTreeIsolated: false, reason: "当前平台由底层引擎权限与本机代理层约束。" };
 }
 
 function tmpLinkForCanonicalRoot(root: string) {

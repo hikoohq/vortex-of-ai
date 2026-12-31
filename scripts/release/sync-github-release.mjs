@@ -97,7 +97,9 @@ export function collectGitHubReleaseEntries({ release, latest, sums, allowPartia
         return { ...artifact, bytes: artifact.sizeBytes, downloadUrl: asset.browser_download_url, releaseUrl: source.releaseUrl };
       });
       const { releaseUrl, ...primary } = selectPrimaryArtifact(os, artifacts);
-      entries.push({ appCode, os, arch, version, primary, releaseUrl });
+      entries.push({ appCode, os, arch, version, primary, releaseUrl,
+        artifacts: artifacts.map(({ releaseUrl: _releaseUrl, ...artifact }) => artifact),
+      });
     }
   }
   if (latest && Object.values(latest.apps).flatMap(({ artifacts }) => artifacts)

@@ -60,7 +60,10 @@ const MARKET_LABELS: Readonly<Record<string, readonly [string, string]>> = {
   not_installed: ["未安装", "Not installed"],
   official: ["官方", "Official"],
   community: ["社区", "Community"],
-  bundled: ["随壳内置", "Bundled"],
+  bundled: ["随应用提供", "Bundled"],
+  available: ["待安装", "Available"],
+  disabled: ["已停用", "Disabled"],
+  error: ["加载异常", "Load error"],
 };
 
 export function marketTypeName(type: string, english = false): string {
@@ -195,58 +198,44 @@ export function filterMarketItems<T extends MarketCatalogRow>(items: readonly T[
   return filterMarketItemsExcluding(items, filter, undefined, true);
 }
 
-function keepValidFacets<T extends MarketCatalogRow>(
+function filterValidFacets<T extends MarketCatalogRow>(
   items: readonly T[],
-  source: Readonly<Record<string, readonly string[]>>,
-  orderedFields: readonly string[],
-  kept: Record<string, readonly string[]>,
-): void {
-  for (const field of orderedFields) {
-    const selected = source[field];
+  filter: FilterState,
+  lockedFields: readonly string[] = [],
+): FilterState {
+  const kept: Record<string, readonly string[]> = {};
+  for (const field of lockedFields) {
+    if (filter.values[field]?.length) kept[field] = [...filter.values[field]];
+  }
+  const fields = [...new Set([...MARKET_FILTER_FIELD_ORDER, ...Object.keys(filter.values)])]
+    .filter(field => !lockedFields.includes(field));
+  for (const field of fields) {
+    const selected = filter.values[field];
     if (!selected?.length) continue;
-    const candidates = filterMarketItemsExcluding(items, { query: "", values: kept }, undefined, false);
-    const available = new Set<string>();
-    for (const item of candidates) {
-      for (const value of values(item)[field] ?? []) available.add(value);
-    }
+    const available = new Set(
+      filterMarketItemsExcluding(items, { query: "", values: kept }, undefined, false)
+        .flatMap(item => values(item)[field] ?? []),
+    );
     const valid = selected.filter(value => available.has(value));
     if (valid.length > 0) kept[field] = valid;
   }
+  return sameFilterValues(filter.values, kept) ? filter : { ...filter, values: kept };
 }
 
 export function reconcileMarketFilter<T extends MarketCatalogRow>(
-  items: readonly T[],
-  previous: FilterState,
-  next: FilterState,
+  items: readonly T[], previous: FilterState, next: FilterState,
 ): FilterState {
-  const changedFields = [...new Set([...Object.keys(previous.values), ...Object.keys(next.values)])]
+  const changed = [...new Set([...Object.keys(previous.values), ...Object.keys(next.values)])]
     .filter(field => !sameStringList(previous.values[field], next.values[field]));
-  if (changedFields.length === 0) return next;
-  const kept: Record<string, readonly string[]> = {};
-  for (const field of changedFields) {
-    if (next.values[field]?.length) kept[field] = [...next.values[field]];
-  }
-  const orderedOthers = [
-    ...MARKET_FILTER_FIELD_ORDER.filter(f => !changedFields.includes(f)),
-    ...Object.keys(next.values).filter(f => !changedFields.includes(f) && !(MARKET_FILTER_FIELD_ORDER as readonly string[]).includes(f)),
-  ];
-  keepValidFacets(items, next.values, orderedOthers, kept);
-  return sameFilterValues(next.values, kept) ? next : { ...next, values: kept };
+  return changed.length === 0 ? next : filterValidFacets(items, next, changed);
 }
 
 export function pruneStaleMarketFilter<T extends MarketCatalogRow>(
-  items: readonly T[],
-  filter: FilterState,
+  items: readonly T[], filter: FilterState,
 ): FilterState {
-  const entries = Object.entries(filter.values).filter(([, selected]) => selected.length > 0);
-  if (entries.length === 0) return filter;
-  const kept: Record<string, readonly string[]> = {};
-  const orderedFields = [
-    ...MARKET_FILTER_FIELD_ORDER,
-    ...entries.map(([f]) => f).filter(f => !(MARKET_FILTER_FIELD_ORDER as readonly string[]).includes(f)),
-  ];
-  keepValidFacets(items, filter.values, orderedFields, kept);
-  return sameFilterValues(filter.values, kept) ? filter : { ...filter, values: kept };
+  return Object.values(filter.values).some(selected => selected.length > 0)
+    ? filterValidFacets(items, filter)
+    : filter;
 }
 
 export function marketPin(item: Pick<MarketCatalogRow, "id" | "version" | "commit_sha">) {

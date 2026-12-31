@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, win32 } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
 import {
   failedPrecondition, invalidArgument, isExecutionPermissionMode, isReservedGroupLaneId, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
   SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
@@ -628,17 +628,36 @@ async function read<T>(file: string, validate: (value: unknown) => T): Promise<T
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
 }
 async function write<T>(file: string, value: T, validate: (value: unknown) => T): Promise<void> {
-  validate(value);
+  const document = validate(value);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   if (!(await lstat(dirname(file))).isDirectory()) throw failedPrecondition("Expected a workspace directory");
   const temp = join(dirname(file), "." + randomUUID() + ".tmp");
   try {
-    await writeFile(temp, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await writeFile(temp, JSON.stringify(document, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     await rename(temp, file);
   } finally { await rm(temp, { force: true }); }
 }
-export const readWorkspaceFile = (root: string) => read(workspacePaths(root).workspace, validateWorkspaceFile);
-export const writeWorkspaceFile = (root: string, value: WorkspaceFile) => write(workspacePaths(root).workspace, value, validateWorkspaceFile);
+// Only the on-disk document uses relative repo paths. RPCs and Git keep absolute paths.
+export function workspaceFileForStorage(root: string, value: unknown): WorkspaceFile {
+  const doc = validateWorkspaceFile(value);
+  const repos = doc.repos.map(repo => {
+    const path = relative(root, repo.path);
+    if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) return repo;
+    return { ...repo, path: path ? workspaceRelativePath(path.split(sep).join("/")) : "." };
+  });
+  return { ...doc, repos };
+}
+export const readWorkspaceFile = (root: string) => read(workspacePaths(root).workspace, value => {
+  const doc = versioned(value);
+  for (const entry of array(doc.repos, "repos")) {
+    const repo = object(entry, "repo");
+    const path = string(repo.path, "repo.path");
+    if (!isAbsolute(path)) repo.path = path === "." ? root : join(root, workspaceRelativePath(path));
+  }
+  return validateWorkspaceFile(doc);
+});
+export const writeWorkspaceFile = (root: string, value: WorkspaceFile) =>
+  write(workspacePaths(root).workspace, value, document => workspaceFileForStorage(root, document));
 export const readGroup = (root: string) => read(workspacePaths(root).group, validateGroup);
 export const writeGroup = (root: string, value: Group) => write(workspacePaths(root).group, value, validateGroup);
 export const readSessionIndex = (root: string, memberId: string) => read(memberPaths(root, memberId).sessionIndex, validateSessionIndex);

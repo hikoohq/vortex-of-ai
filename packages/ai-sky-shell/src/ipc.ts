@@ -82,14 +82,20 @@ export function sameDocument(expected: URL, target: string): boolean {
   } catch { return false; }
 }
 
-export function guardNavigation(contents: WebContents, expected: URL): void {
+export function guardNavigation(contents: WebContents, expected: URL | (() => URL)): void {
+  const resolveExpected = typeof expected === "function" ? expected : () => expected;
   contents.on("will-navigate", (event, url) => {
-    if (!sameDocument(expected, url)) event.preventDefault();
+    if (!sameDocument(resolveExpected(), url)) event.preventDefault();
   });
   contents.on("will-redirect", (event, url, _inPlace, mainFrame) => {
-    if (mainFrame && !sameDocument(expected, url)) event.preventDefault();
+    if (mainFrame && !sameDocument(resolveExpected(), url)) event.preventDefault();
   });
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
+}
+
+export function updateWindowIpcDocumentUrl(ipc: IpcMain, webContentsId: number, url: URL): void {
+  const route = routes.get(ipc)?.table.get(webContentsId);
+  if (route) route.url = url;
 }
 
 export function bindWindowIpc(ipc: IpcMain, contents: WebContents, url: URL, handlers: WindowHandlers): void {

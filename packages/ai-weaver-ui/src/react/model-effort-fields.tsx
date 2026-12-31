@@ -384,9 +384,10 @@ export function ContextWindowOverrideField({
   const fieldLabel = label ?? tr("shared.identity.fieldContextWindow", "上下文窗口覆写（可选）");
   const inheritedLabel = formatContextWindowTokens(state.inheritedTokens);
   const unsupportedText = tr("shared.identity.contextWindowUnsupported", "当前引擎不支持客户端覆写上下文窗口");
+  const unsupportedShortText = tr("shared.identity.contextWindowUnsupportedShort", "不支持覆写");
 
   const resolvedPlaceholder = !state.supported
-    ? unsupportedText
+    ? unsupportedShortText
     : inheritedLabel
       ? tr("shared.identity.contextWindowInheritValue", "留空继承默认（当前 {value}）", { value: inheritedLabel })
       : tr("shared.identity.contextWindowInherit", "留空继承网关模型/引擎默认");

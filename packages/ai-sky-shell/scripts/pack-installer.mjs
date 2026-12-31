@@ -398,6 +398,9 @@ async function main() {
       const stagedApp = join(stage, "win-app");
       await cp(input, stagedApp, { recursive: true, verbatimSymlinks: true });
       await signWindowsBinary(join(stagedApp, executable), stage, signing);
+      const ptyHelper = join(stagedApp, "resources", "app.asar.unpacked", "node_modules", "@hikoo-core",
+        "ai-throne-runtime", "dist", "hikoo-pty-helper.exe");
+      if (existsSync(ptyHelper)) await signWindowsBinary(ptyHelper, stage, signing);
       const artifact = `${basename(input)}-setup.exe`;
       const stagedArtifact = join(stage, artifact);
       const winIcon = resolveInstallerIconPath(meta, values.icon);

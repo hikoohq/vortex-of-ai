@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   appendDesktopSoftConstraint,
   busy,
+  callerKey,
   conflict,
   DESKTOP_APPROVAL_STALL_CODE,
   DESKTOP_STALL_DEFAULT_MS,
@@ -139,14 +140,16 @@ function mergeBufferedUsage(prev: BufferedTurnUsage | undefined, next: {
   };
 }
 function turnFailedEvent(messageId: string, error: string, meta?: {
+  stopReason?: HarnessTurnResult["stopReason"];
   nativeSessionId?: string; nativeTurnId?: string; servedModel?: string; turnUsage?: HarnessTurnUsage;
 }, sessionId?: string): Extract<HarnessTurnEvent, { type: "turn-failed" }> {
   const nativeSessionId = meta?.nativeSessionId && meta.nativeSessionId !== sessionId ? meta.nativeSessionId : undefined;
   return {
     type: "turn-failed", messageId, error: error || "Turn did not complete.",
+    ...(meta?.stopReason && { stopReason: meta.stopReason }),
     ...(nativeSessionId && { nativeSessionId }), ...(meta?.nativeTurnId && { nativeTurnId: meta.nativeTurnId }),
     ...(meta?.servedModel && { servedModel: meta.servedModel }),
-    ...(hasMeasurableUsage(meta?.turnUsage) && { turnUsage: meta.turnUsage }),
+    ...((hasMeasurableUsage(meta?.turnUsage) || (meta?.stopReason && meta.turnUsage)) && { turnUsage: meta.turnUsage }),
   };
 }
 
@@ -178,6 +181,7 @@ interface SessionEntry {
   bindNative?: SessionPlan["bindNative"];
   rollbackOpen?: SessionPlan["rollbackOpen"];
   prepareNextTurn?: SessionPlan["prepareNextTurn"];
+  tuiLauncher?: SessionPlan["tuiLauncher"];
   continuation?: string;
   boundNativeId?: string;
   binding?: { nativeId: string; done: Promise<string | undefined> };
@@ -306,6 +310,16 @@ export class ChaseRuntime {
   listAdapters() {
     return this.adapters.summarize();
   }
+  getPluginSwitchActivity(pluginId: string, adapterTargets: ReadonlySet<string>) {
+    const owner = callerKey({ callerKind: "plugin", callerId: pluginId });
+    let activeTurn = false;
+    let boundSession = false;
+    for (const session of this.sessions.values()) {
+      activeTurn ||= session.sending !== undefined;
+      boundSession ||= session.owner === owner || adapterTargets.has(session.session.targetId);
+    }
+    return { activeTurn, openingSession: this.opening.size > 0, boundSession };
+  }
   async discoverInstallations(targetId?: string, { force = true }: { force?: boolean } = {}) {
     const adapters = targetId ? [this.adapters.require(targetId)] : this.adapters.list();
     await this.options.refreshDiscoveryPath?.({ force });
@@ -371,7 +385,7 @@ export class ChaseRuntime {
   }
 
   async readActiveSessionQuota(scope: "account" | "harness", scopeId: string, bucket?: string,
-    expectedFingerprint?: string): Promise<HarnessQuotaUpdate | null> {
+    expectedFingerprint?: string, manual = false): Promise<HarnessQuotaUpdate | null> {
     for (const [id, entry] of this.sessions) {
       const quotaScope = entry.quotaScope;
       if (quotaScope?.scope !== scope || quotaScope.scopeId !== scopeId || !entry.session.readQuota) continue;
@@ -381,7 +395,7 @@ export class ChaseRuntime {
       const activeBucket = bucketed ? normalizeModelFamilyBucket(this.sessionModel(id)) ?? quotaScope.bucket : undefined;
       if (activeBucket !== bucket) continue;
       try {
-        const quota = await entry.session.readQuota();
+        const quota = await entry.session.readQuota({ manual });
         const fingerprint = quotaScope.accountFingerprint ?? expectedFingerprint;
         if (!quota || this.sessions.get(id) !== entry || entry.quotaScope !== quotaScope ||
             (fingerprint !== undefined && quota.accountFingerprint !== fingerprint)) continue;
@@ -482,7 +496,7 @@ export class ChaseRuntime {
     options: HarnessSessionOptions,
     owner: string,
     { release, bindNative, rollbackOpen, onInvalidated, retryOnLaunchError, recordId, serializeOpen, quotaScope, initialPrompt,
-      usageAttribution, configuredContextWindowTokens, prepareNextTurn, continuation }: SessionMeta,
+      usageAttribution, configuredContextWindowTokens, prepareNextTurn, continuation, tuiLauncher }: SessionMeta,
     replacement?: { id: string; previous: SessionEntry },
   ) {
     let cleanup: Promise<void> | undefined;
@@ -781,7 +795,7 @@ export class ChaseRuntime {
           ...(!omitTools && !assessmentWorkspace && permissionMode !== undefined && { permissionMode }),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }) },
         release: releaseOnce, bindNative, rollbackOpen, boundNativeId, off, offInvalidated,
-        prepareNextTurn, continuation, sending: replacement?.previous.sending,
+        prepareNextTurn, continuation, tuiLauncher, sending: replacement?.previous.sending,
         lastMetrics: commitTurnMetrics(undefined, initialMetrics, configuredContextWindowTokens) });
       offNative = s.onNativeSession?.((nativeId) => {
         if (this.sessions.get(id)?.session === s) void this.syncNativeId(id, nativeId).catch(() => {});
@@ -836,6 +850,7 @@ export class ChaseRuntime {
     const entry = this.sessions.get(id);
     if (entry?.owner !== owner || !entry.session.nativeSessionId) return;
     return { targetId: entry.session.targetId, recordId: entry.recordId,
+      ...(entry.tuiLauncher && { tuiLauncher: entry.tuiLauncher }),
       options: { ...entry.launch, action: "resume", nativeSessionId: entry.session.nativeSessionId } };
   }
   reserveTui(targetId: string, nativeSessionId: string) {

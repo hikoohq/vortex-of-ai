@@ -1,5 +1,6 @@
 import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { formatTargetDisplayLabel } from "./readable-label.js";
 
 export interface VortexErrorIssue {
   readonly path?: string | readonly (string | number)[];
@@ -70,6 +71,31 @@ const HAS_HAN_RE = /\p{Script=Han}/u;
 const NAMED_CREDENTIAL_RE =
   /(\\"|["']?)\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|app_secret|bot_token|auth_token|token|secret|password|passwd|pwd)\1(\s*[=:]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;)}\]]+)/gi;
 
+function formatMissingCapabilityMessage(capability: string, zh: boolean): string {
+  const knownZh: Record<string, string> = {
+    identities: "「身份」插件",
+    groups: "「项目组与秘书」插件",
+    gateways: "「模型网关」插件",
+    tools: "「工具」插件",
+    workspaces: "「工作区」插件",
+    market: "「插件与市场」插件",
+  };
+  const knownEn: Record<string, string> = {
+    identities: "the Identities plugin",
+    groups: "the Groups & Secretaries plugin",
+    gateways: "the Gateway plugin",
+    tools: "the Tools plugin",
+    workspaces: "the Workspaces plugin",
+    market: "the Plugins & Market plugin",
+  };
+  if (zh) {
+    const label = knownZh[capability] ?? "所需系统插件";
+    return `尚未安装或启用${label}，当前无法执行此操作。请先前往「插件与市场」安装或启用后再试。`;
+  }
+  const label = knownEn[capability] ?? "a required plugin";
+  return `This action requires ${label}, which is not installed or enabled yet. Install or enable it in Plugins & Market first.`;
+}
+
 function readDetailLabel(err: VortexErrorLike, ...keys: string[]): string {
   const details = err.details;
   if (!details) return "";
@@ -103,6 +129,191 @@ function readReferencedBy(err: VortexErrorLike): string[] {
   const raw = err.details?.referencedBy;
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+}
+
+function readGatewayModelReferences(err: VortexErrorLike): Array<{ modelId: string; identityId: string; name: string }> {
+  const raw = err.details?.references;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ modelId: string; identityId: string; name: string }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const modelId = typeof rec.modelId === "string" ? rec.modelId.trim() : "";
+    const identityId = typeof rec.identityId === "string" ? rec.identityId.trim() : "";
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : identityId;
+    if (modelId && (identityId || name)) out.push({ modelId, identityId: identityId || name, name });
+  }
+  return out;
+}
+
+function readSecretaryIdentityRefs(
+  err: VortexErrorLike,
+): Array<{ id: string; name: string; match: "primary" | "fallback" | "both" }> {
+  const raw = err.details?.secretaries;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ id: string; name: string; match: "primary" | "fallback" | "both" }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) continue;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : id;
+    const match = rec.match === "primary" || rec.match === "fallback" || rec.match === "both" ? rec.match : "primary";
+    out.push({ id, name, match });
+  }
+  return out;
+}
+
+function formatSecretaryMatchLabel(match: "primary" | "fallback" | "both", en: boolean): string {
+  if (match === "both") return en ? "Primary & fallback" : "主身份与替补";
+  if (match === "fallback") return en ? "Fallback" : "替补身份";
+  return en ? "Primary" : "主身份";
+}
+
+function formatToolTargetLabel(raw: string, en: boolean): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("/")) {
+    return trimmed
+      .split("/")
+      .map((part) => formatToolTargetLabel(part, en))
+      .join(" / ");
+  }
+  if (trimmed.startsWith("skill:")) {
+    const id = trimmed.slice("skill:".length).trim();
+    return en ? `Skill "${id}"` : `Skill「${id}」`;
+  }
+  if (trimmed.startsWith("mcp:")) {
+    const id = trimmed.slice("mcp:".length).trim();
+    return en ? `MCP "${id}"` : `MCP「${id}」`;
+  }
+  if (trimmed.startsWith("combination:")) {
+    const id = trimmed.slice("combination:".length).trim();
+    return en ? `Combination "${id}"` : `工具组合「${id}」`;
+  }
+  return en ? `"${trimmed}"` : `「${trimmed}」`;
+}
+
+function readToolConflictDetails(err: VortexErrorLike): { target: string; sources: string[] } {
+  const target = readDetailLabel(err, "target");
+  const rawSources = err.details?.sources;
+  const sources = Array.isArray(rawSources)
+    ? rawSources
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => item.trim())
+    : [];
+  return { target, sources };
+}
+
+function readToolInUseDetails(err: VortexErrorLike): {
+  kind: string;
+  id: string;
+  users: Array<{ ref: string; label: string; name: string }>;
+  combinations: Array<{ id: string; name: string }>;
+} {
+  const kind = readDetailLabel(err, "kind");
+  const id = readDetailLabel(err, "id");
+  const users: Array<{ ref: string; label: string; name: string }> = [];
+  if (Array.isArray(err.details?.users)) {
+    for (const raw of err.details.users) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const ref = typeof rec.ref === "string" ? rec.ref.trim() : "";
+      const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : ref;
+      const label = typeof rec.label === "string" ? rec.label.trim() : "";
+      if (name) users.push({ ref, label, name });
+    }
+  }
+  const combinations: Array<{ id: string; name: string }> = [];
+  if (Array.isArray(err.details?.combinations)) {
+    for (const raw of err.details.combinations) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const cid = typeof rec.id === "string" ? rec.id.trim() : "";
+      const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : cid;
+      if (cid || name) combinations.push({ id: cid || name, name: name || cid });
+    }
+  }
+  return { kind, id, users, combinations };
+}
+
+function localizeToolUserLabel(ref: string, fallback: string, en: boolean): string {
+  if (ref.startsWith("identity:")) return en ? "Identity" : "身份";
+  if (ref.startsWith("secretary:")) return en ? "Secretary" : "秘书";
+  if (ref.startsWith("member:")) return en ? "Group seat" : "项目组席位";
+  if (ref.startsWith("template:")) return en ? "Group template" : "项目组模板";
+  if (!en && fallback) return fallback;
+  return en ? "Consumer" : "使用方";
+}
+
+function readGroupIdentitySeats(
+  err: VortexErrorLike,
+): Array<{ workspaceId: string; groupName: string; memberId: string; memberName: string; match: "primary" | "fallback" | "both" }> {
+  const raw = err.details?.seats;
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ workspaceId: string; groupName: string; memberId: string; memberName: string; match: "primary" | "fallback" | "both" }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const workspaceId = typeof rec.workspaceId === "string" ? rec.workspaceId.trim() : "";
+    const memberId = typeof rec.memberId === "string" ? rec.memberId.trim() : "";
+    const groupName = typeof rec.groupName === "string" && rec.groupName.trim() ? rec.groupName.trim() : workspaceId;
+    const memberName = typeof rec.memberName === "string" && rec.memberName.trim() ? rec.memberName.trim() : memberId;
+    if (!groupName && !memberName) continue;
+    const match = rec.match === "primary" || rec.match === "fallback" || rec.match === "both" ? rec.match : "primary";
+    out.push({ workspaceId, groupName, memberId, memberName, match });
+  }
+  return out;
+}
+
+function readSecretaryChannelConfirmation(err: VortexErrorLike): {
+  secretaryName: string;
+  takeoverName: string;
+  transfers: string[];
+  unbinds: string[];
+  chatOnly: string[];
+} | null {
+  const raw = err.details?.affectedChannels;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const transfers: string[] = [];
+  const unbinds: string[] = [];
+  const chatOnly: string[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const accountId = typeof rec.accountId === "string" ? rec.accountId.trim() : "";
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    const name = label || accountId;
+    if (!name) continue;
+    if (rec.chatBindingsOnly === true) {
+      chatOnly.push(name);
+    } else if (typeof rec.reassignedToSecretaryId === "string" && rec.reassignedToSecretaryId.trim()) {
+      transfers.push(name);
+    } else {
+      unbinds.push(name);
+    }
+  }
+  if (transfers.length + unbinds.length + chatOnly.length === 0) return null;
+  const rawTakeover = err.details?.takeoverSecretary;
+  let takeoverName = "";
+  if (rawTakeover && typeof rawTakeover === "object" && !Array.isArray(rawTakeover)) {
+    const rec = rawTakeover as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    takeoverName = name || id;
+  }
+  return {
+    secretaryName: readDetailLabel(err, "secretaryName"),
+    takeoverName,
+    transfers,
+    unbinds,
+    chatOnly,
+  };
+}
+
+function formatChannelBucketList(items: readonly string[], zh: boolean): string {
+  const listed = items.slice(0, 3).map((a) => (zh ? `「${a}」` : `"${a}"`)).join(zh ? "、" : ", ");
+  if (items.length <= 3) return listed;
+  return zh ? `${listed} 等 ${items.length} 个` : `${listed} (+${items.length - 3} more)`;
 }
 
 function readExportConflicts(err: VortexErrorLike): string[] {
@@ -289,6 +500,24 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「身份」检查可执行路径与状态后再试。",
   HARNESS_UNCONFIGURED: "该身份尚未配置 AI 引擎（待配置），请先前往「身份」为其绑定本机 AI 引擎后再试。",
+  ADAPTER_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} 当前不支持挂载 MCP 工具（包含群聊等宿主工具），因此无法启动需要 MCP 的会话；无 MCP 的独立会话仍可正常使用。`
+      : "当前所选 AI 引擎不支持挂载 MCP 工具（包含群聊等宿主工具），因此无法启动需要 MCP 的会话；无 MCP 的独立会话仍可正常使用。";
+  },
+  TUI_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} 隔离终端当前不支持挂载 MCP 工具（包含宿主工具），请移除 MCP 配置或改用支持 MCP 的 AI 引擎。`
+      : "当前隔离终端不支持挂载 MCP 工具（包含宿主工具），请移除 MCP 配置或改用支持 MCP 的 AI 引擎。";
+  },
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -357,11 +586,94 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   API_KEY_MISSING: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   GATEWAY_KEY_MISSING: "该模型网关尚未配置 API 密钥，请前往桌面壳「设置 → 凭据与授权」或网关设置录入密钥后再试。",
+  GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
+    const modelId = readDetailLabel(err, "modelId");
+    return modelId
+      ? `公开虚拟模型「${modelId}」已无可用启用路线，请至少启用一条有效路线，或取消勾选「对外展示」下架该模型。`
+      : "模型组中存在已对外展示但无可用启用路线的虚拟模型，请先恢复至少一条有效路线或下架该模型。";
+  },
   GATEWAY_IN_USE: (err) => {
+    const modelRefs = readGatewayModelReferences(err);
+    if (modelRefs.length > 0) {
+      const models = [...new Set(modelRefs.map((r) => r.modelId))].join("、");
+      const identities = [...new Set(modelRefs.map((r) => r.name))].join("、");
+      return `无法保存：公开模型「${models}」仍被身份「${identities}」直接绑定，请先前往「身份」为相关身份改绑其他模型后再重试。`;
+    }
     const refs = readReferencedBy(err);
     return refs.length > 0
       ? `该供应商正被模型组「${refs.join("、")}」引用，无法卸载或删除。请先前往「模型组」移除该路线后再重试。`
       : "该供应商正被模型组引用，无法卸载或删除。请先前往「模型组」移除对应路线后再重试。";
+  },
+  SECRETARY_IDENTITY_IN_USE: (err) => {
+    const refs = readSecretaryIdentityRefs(err);
+    if (refs.length > 0) {
+      const list = refs
+        .map((s) => `「${s.name}」（${formatSecretaryMatchLabel(s.match, false)}）`)
+        .join("、");
+      return `无法卸载该身份：秘书 ${list} 正在使用此身份。请先前往「我的秘书」改绑其他身份后再重试卸载。`;
+    }
+    return "无法卸载该身份：仍有秘书正在使用此身份。请先前往「我的秘书」为相关秘书改绑其他身份后再重试。";
+  },
+  GROUP_IDENTITY_IN_USE: (err) => {
+    const seats = readGroupIdentitySeats(err);
+    if (seats.length > 0) {
+      const list = seats
+        .map((s) => `「${s.groupName}」· ${s.memberName}（${formatSecretaryMatchLabel(s.match, false)}）`)
+        .join("、");
+      return `无法卸载该身份：项目组席位${list}正在使用此身份。请先前往「项目组」为相关席位改绑其他身份后再重试卸载。`;
+    }
+    return "无法卸载该身份：仍有项目组席位正在使用此身份。请先前往「项目组」改绑相关席位后再重试。";
+  },
+  TOOL_IN_USE: (err) => {
+    const { kind, users, combinations } = readToolInUseDetails(err);
+    const subject = kind === "skill" ? "该 Skill" : kind === "mcp" ? "该 MCP" : "该工具";
+    const parts: string[] = [];
+    if (combinations.length > 0) {
+      parts.push(`工具组合${combinations.map((c) => `「${c.name}」`).join("、")}`);
+    }
+    if (users.length > 0) {
+      parts.push(
+        `使用方${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, false)}「${u.name}」`).join("、")}`,
+      );
+    }
+    return parts.length > 0
+      ? `无法卸载${subject}：仍被${parts.join("和")}引用。请先解除相关引用后再重试卸载。`
+      : `无法卸载${subject}：仍有使用方或工具组合引用它。请先解除引用后再重试。`;
+  },
+  TOOL_CONFLICT: (err) => {
+    const { target, sources } = readToolConflictDetails(err);
+    if (target) {
+      const targetLabel = formatToolTargetLabel(target, false);
+      const targetSep = /^[A-Za-z0-9]/.test(targetLabel) ? " " : "";
+      if (sources.length > 0) {
+        const sourceLabels = sources.map((source) => formatToolTargetLabel(source, false)).join("、");
+        return `无法保存：${sourceLabels}共用同一目标标识${targetSep}${targetLabel}且内容不同。请取消勾选其中一项或调整工具标识后再保存。`;
+      }
+      return `无法保存：目标标识${targetSep}${targetLabel}存在多个内容不同的来源。请取消勾选冲突项或调整工具标识后再保存。`;
+    }
+    return "无法保存：所选工具中存在共用同一目标标识且内容不同的冲突项，请取消勾选其中一项或调整工具标识后再保存。";
+  },
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
+    const info = readSecretaryChannelConfirmation(err);
+    if (info) {
+      const subject = info.secretaryName ? `秘书「${info.secretaryName}」` : "该秘书";
+      const parts: string[] = [];
+      if (info.transfers.length > 0) {
+        parts.push(
+          info.takeoverName
+            ? `${formatChannelBucketList(info.transfers, true)}将转交由「${info.takeoverName}」接管`
+            : `${formatChannelBucketList(info.transfers, true)}将转交其他秘书接管`,
+        );
+      }
+      if (info.unbinds.length > 0) {
+        parts.push(`${formatChannelBucketList(info.unbinds, true)}将解除绑定并转为未绑定状态`);
+      }
+      if (info.chatOnly.length > 0) {
+        parts.push(`${formatChannelBucketList(info.chatOnly, true)}仅清理会话级绑定（账号归属不变）`);
+      }
+      return `${subject}涉及外部渠道变更（${parts.join("；")}）。请关闭弹窗并在页面内逐项核对确认，或先前往外部渠道处理绑定。`;
+    }
+    return "该秘书仍关联外部渠道绑定，请先核对受影响账号及真实去向后再确认卸载。";
   },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "当前秘书是「秘书长」，无法直接卸载或删除。请先在「我的秘书」将秘书长移交给其他秘书后再试。",
@@ -392,7 +704,13 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   DAEMON_STOPPED: "Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。",
   TERMINAL_CWD_NOT_FOUND: "终端没能打开，因为当前工作目录已不存在。请重新选择有效目录后再开终端。",
   TERMINAL_START_FAILED: "终端启动失败，未能拉起系统命令行。请重试，或在「设置」中检查默认终端配置。",
-  TERMINAL_PLATFORM_UNSUPPORTED: "当前系统（Windows）暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）打开。",
+  TERMINAL_PLATFORM_UNSUPPORTED: "当前 Windows 环境无法启动内置终端，请改用外部终端（Windows Terminal / PowerShell）打开。",
+  WORKSPACE_SANDBOX_UNAVAILABLE: (err) => {
+    const reason = readDetailLabel(err, "reason");
+    return reason
+      ? `当前系统暂不支持系统级目录写锁定（${reason}）。请取消勾选“限制仅可写入当前目录”后再试。`
+      : "当前系统暂不支持系统级目录写锁定；Hikoo 仍会配置本机代理与独立临时目录（不阻止程序绕过代理直接联网），并在支持时自动清理残留子进程。请取消勾选“限制仅可写入当前目录”后再试。";
+  },
   SHELL_BRIDGE_UNAVAILABLE: "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。",
   COW_COPY_SPECIAL_FILE: (err) => {
     const fsCode = readDetailLabel(err, "fsCode");
@@ -425,6 +743,14 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       ? `复制工作区文件失败（${detail}）。请检查源目录与目标存放目录是否完整可访问后重试。`
       : "复制工作区文件失败。请检查源目录与目标存放目录是否完整可访问后重试。";
   },
+  OPEN_PATH_UNAVAILABLE:
+    "当前环境暂不支持调用系统默认应用打开该文件，请在文件管理器中手动查看。",
+  REVEAL_UNAVAILABLE:
+    "当前环境暂不支持在文件管理器中定位该文件。",
+  UNSAFE_OPEN_BLOCKED:
+    "出于安全保护，禁止直接用系统默认应用打开可执行程序、脚本或无后缀文件，请在文件管理器中查看。",
+  LOCAL_FILE_PROTECTED:
+    "受保护目录中的文件、敏感文件或符号链接无法直接播放、打开或在文件管理器中定位。",
 };
 
 const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
@@ -539,6 +865,24 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Identities.",
   HARNESS_UNCONFIGURED: "This identity does not have an AI engine configured yet. Configure an engine in Identities first.",
+  ADAPTER_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} does not support MCP tools (including host tools such as group chat), so sessions requiring MCP cannot start; standalone sessions without MCP still work.`
+      : "The selected AI engine does not support MCP tools (including host tools such as group chat), so sessions requiring MCP cannot start; standalone sessions without MCP still work.";
+  },
+  TUI_MCP_UNSUPPORTED: (err) => {
+    const engine = formatTargetDisplayLabel(
+      readDetailLabel(err, "targetId"),
+      readDetailLabel(err, "engineName", "targetName", "harnessName"),
+    );
+    return engine
+      ? `${engine} isolated terminal does not support MCP tools (including host tools). Remove MCP configuration or choose an engine that supports MCP.`
+      : "This isolated terminal does not support MCP tools (including host tools). Remove MCP configuration or choose an engine that supports MCP.";
+  },
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -607,11 +951,98 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   API_KEY_MISSING: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   GATEWAY_KEY_MISSING: "API key is not configured for this gateway. Add it in Desktop Settings → Credentials & Approvals and try again.",
+  GATEWAY_GROUP_NO_READY_ROUTE: (err) => {
+    const modelId = readDetailLabel(err, "modelId");
+    return modelId
+      ? `Exposed virtual model "${modelId}" has no enabled routes. Enable at least one route or uncheck "Expose" to unlist it.`
+      : "This model group has an exposed virtual model with no enabled routes. Enable at least one route or unlist that model first.";
+  },
   GATEWAY_IN_USE: (err) => {
+    const modelRefs = readGatewayModelReferences(err);
+    if (modelRefs.length > 0) {
+      const models = [...new Set(modelRefs.map((r) => r.modelId))];
+      const identities = [...new Set(modelRefs.map((r) => r.name))];
+      const modelNoun = models.length === 1 ? "public model" : "public models";
+      const verb = models.length === 1 ? "is" : "are";
+      const idNoun = identities.length === 1 ? "identity" : "identities";
+      const pronoun = identities.length === 1 ? "it" : "them";
+      return `Cannot save: ${modelNoun} "${models.join(", ")}" ${verb} still directly bound by ${idNoun} ${identities.join(", ")}. Rebind ${pronoun} in Identities first, then try again.`;
+    }
     const refs = readReferencedBy(err);
     return refs.length > 0
       ? `This provider is still referenced by model group(s) (${refs.join(", ")}). Remove its route from those model groups first, then try again.`
       : "This provider is still referenced by a model group. Remove its route from the referencing model group first, then try again.";
+  },
+  SECRETARY_IDENTITY_IN_USE: (err) => {
+    const refs = readSecretaryIdentityRefs(err);
+    if (refs.length > 0) {
+      const list = refs
+        .map((s) => `"${s.name}" (${formatSecretaryMatchLabel(s.match, true)})`)
+        .join(", ");
+      const noun = refs.length === 1 ? "secretary" : "secretaries";
+      return `Cannot uninstall this identity: still used by ${noun} ${list}. Rebind ${refs.length === 1 ? "this secretary" : "those secretaries"} in My Secretaries first, then retry uninstall.`;
+    }
+    return "Cannot uninstall this identity because one or more secretaries still reference it. Rebind those secretaries in My Secretaries first, then retry.";
+  },
+  GROUP_IDENTITY_IN_USE: (err) => {
+    const seats = readGroupIdentitySeats(err);
+    if (seats.length > 0) {
+      const list = seats
+        .map((s) => `"${s.groupName}" · ${s.memberName} (${formatSecretaryMatchLabel(s.match, true)})`)
+        .join(", ");
+      const noun = seats.length === 1 ? "group seat" : "group seats";
+      return `Cannot uninstall this identity: still used by ${noun} ${list}. Rebind ${seats.length === 1 ? "this seat" : "those seats"} in Project Groups first, then retry uninstall.`;
+    }
+    return "Cannot uninstall this identity because one or more project group seats still reference it. Rebind those seats in Project Groups first, then retry.";
+  },
+  TOOL_IN_USE: (err) => {
+    const { kind, users, combinations } = readToolInUseDetails(err);
+    const kindName = kind === "skill" ? "Skill" : kind === "mcp" ? "MCP" : "tool";
+    const parts: string[] = [];
+    if (combinations.length > 0) {
+      parts.push(`combination(s) ${combinations.map((c) => `"${c.name}"`).join(", ")}`);
+    }
+    if (users.length > 0) {
+      parts.push(
+        `consumer(s) ${users.map((u) => `${localizeToolUserLabel(u.ref, u.label, true)} "${u.name}"`).join(", ")}`,
+      );
+    }
+    return parts.length > 0
+      ? `Cannot uninstall this ${kindName}: still referenced by ${parts.join(" and ")}. Remove those references first, then retry uninstall.`
+      : `Cannot uninstall this ${kindName} because active consumers or tool combinations still reference it. Remove those references first, then retry.`;
+  },
+  TOOL_CONFLICT: (err) => {
+    const { target, sources } = readToolConflictDetails(err);
+    if (target && sources.length > 0) {
+      const sourceLabels = sources.map((source) => formatToolTargetLabel(source, true)).join(", ");
+      return `Cannot save: ${sourceLabels} share the same target ${formatToolTargetLabel(target, true)} with different contents. Uncheck one of them or change its target ID, then try again.`;
+    }
+    if (target) {
+      return `Cannot save: multiple tools with different contents share target ${formatToolTargetLabel(target, true)}. Uncheck one of them or change its target ID, then try again.`;
+    }
+    return "Cannot save: selected tools share the same target ID with different contents. Uncheck one of the conflicting tools or change its target ID, then try again.";
+  },
+  SECRETARY_CHANNEL_CONFIRMATION_REQUIRED: (err) => {
+    const info = readSecretaryChannelConfirmation(err);
+    if (info) {
+      const subject = info.secretaryName ? `Secretary "${info.secretaryName}"` : "This secretary";
+      const parts: string[] = [];
+      if (info.transfers.length > 0) {
+        parts.push(
+          info.takeoverName
+            ? `${formatChannelBucketList(info.transfers, false)} will transfer to "${info.takeoverName}"`
+            : `${formatChannelBucketList(info.transfers, false)} will transfer to another secretary`,
+        );
+      }
+      if (info.unbinds.length > 0) {
+        parts.push(`${formatChannelBucketList(info.unbinds, false)} will become unbound`);
+      }
+      if (info.chatOnly.length > 0) {
+        parts.push(`${formatChannelBucketList(info.chatOnly, false)} will clear chat bindings only (account ownership unchanged)`);
+      }
+      return `${subject} affects external channel bindings (${parts.join("; ")}). Close this dialog to review and confirm in the page, or adjust channel bindings first.`;
+    }
+    return "This secretary still has linked external channel bindings. Review each affected account's destination before confirming uninstall.";
   },
   CHIEF_SECRETARY_HANDOFF_REQUIRED:
     "This secretary is currently the Chief Secretary and cannot be removed directly. Hand off the Chief Secretary role to another secretary in My Secretaries first, then try again.",
@@ -642,7 +1073,13 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   DAEMON_STOPPED: "Hikoo's background service is not running. Reopen Hikoo and try again.",
   TERMINAL_CWD_NOT_FOUND: "Could not open terminal because the working directory no longer exists. Choose a valid folder and try again.",
   TERMINAL_START_FAILED: "Could not start the terminal shell. Try again or check your default terminal settings.",
-  TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminals are not supported on Windows yet. Open in an external terminal (Windows Terminal / PowerShell) instead.",
+  TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminal is unavailable in this Windows environment. Open in an external terminal (Windows Terminal / PowerShell) instead.",
+  WORKSPACE_SANDBOX_UNAVAILABLE: (err) => {
+    const reason = readDetailLabel(err, "reason");
+    return reason
+      ? `OS-level folder write locking is unavailable in this environment (${reason}). Uncheck "Restrict writes to workspace folder" and try again.`
+      : "OS-level folder write locking is unavailable in this environment. Hikoo still configures a local proxy and isolated temp directory (without blocking direct connections that bypass the proxy) and cleans up child processes when supported. Uncheck directory write restriction and try again.";
+  },
   SHELL_BRIDGE_UNAVAILABLE: "This page cannot connect to Hikoo's background service right now. Reopen the page or restart Hikoo.",
   COW_COPY_SPECIAL_FILE: (err) => {
     const fsCode = readDetailLabel(err, "fsCode");
@@ -675,6 +1112,14 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       ? `Failed to copy workspace files (${detail}). Verify that the source and destination folders are intact and accessible, then try again.`
       : "Failed to copy workspace files. Verify that the source and destination folders are intact and accessible, then try again.";
   },
+  OPEN_PATH_UNAVAILABLE:
+    "Opening files with the system default app is unavailable in this environment. Reveal the file in your file manager instead.",
+  REVEAL_UNAVAILABLE:
+    "Revealing files in your file manager is unavailable in this environment.",
+  UNSAFE_OPEN_BLOCKED:
+    "For safety, executables, scripts, and extensionless files cannot be opened directly with the system default app. Reveal the file in your file manager instead.",
+  LOCAL_FILE_PROTECTED:
+    "Files in protected directories, sensitive files, and symbolic links cannot be played, opened, or revealed in your file manager.",
 };
 
 const ZH_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {
@@ -1010,6 +1455,10 @@ function formatVortexErrorText(
     const sysOverride = resolveOverride(overrides, sysCode, err);
     if (sysOverride) return sysOverride;
     return (zh ? ZH_SYS_CODE_MESSAGES : EN_SYS_CODE_MESSAGES)[sysCode];
+  }
+
+  if (!customCode && !detailCode && code === "NOT_FOUND" && typeof err.details?.capability === "string" && err.details.capability.trim()) {
+    return formatMissingCapabilityMessage(err.details.capability.trim(), zh);
   }
 
   const table = zh ? ZH_MESSAGES : EN_MESSAGES;

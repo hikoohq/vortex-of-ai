@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -18,6 +18,7 @@ import {
   toDebianVersion,
 } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS } from "./release-catalog.mjs";
+import { resolveWindowsPtyHelperArtifact } from "../../packages/ai-throne-runtime/scripts/build-pty-helper.mjs";
 
 const installer = new URL("../../packages/ai-sky-shell/scripts/pack-installer.mjs", import.meta.url);
 const nsisScript = new URL("./installers/hikoo.nsi", installer);
@@ -92,7 +93,7 @@ childProcess.spawnSync = (command, args, options) => {
   } else if (command === "powershell") {
     assert.match(args.at(-1), /Get-AuthenticodeSignature -LiteralPath/);
     assert.match(args.at(-1), /-ne 'Valid'/);
-    const layer = args.at(-1).includes("-setup.exe") ? "outer" : "inner";
+    const layer = args.at(-1).includes("-setup.exe") ? "outer" : args.at(-1).includes("hikoo-pty-helper.exe") ? "helper" : "inner";
     record("auth " + layer);
     if (layer === process.env.FIXTURE_REJECT_LAYER) return { status: 1 };
   } else if (command === "makensis") {
@@ -111,8 +112,13 @@ syncBuiltinESMExports();
   const app = "Hikoo.exe", setup = "Hikoo-win32-x64-setup.exe";
   const inner = ["sign " + app, "verify " + app, "auth inner"];
   const complete = [...inner, "package", "sign " + setup, "verify " + setup, "auth outer"];
-  for (const rejected of ["inner", "outer", ""]) {
-    const out = join(root, rejected || "accepted");
+  const helper = join(input, "resources", "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "hikoo-pty-helper.exe");
+  for (const [withHelper, rejected] of [[false, "inner"], [false, "outer"], [false, ""], [true, "helper"], [true, ""]]) {
+    if (withHelper) {
+      await mkdir(dirname(helper), { recursive: true });
+      await writeFile(helper, "fixture helper");
+    }
+    const out = join(root, (withHelper ? "with-helper-" : "") + (rejected || "accepted"));
     await writeFile(trace, "");
     const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, fileURLToPath(installer),
       "--input", input, "--out", out, "--win-sign"], {
@@ -124,7 +130,11 @@ syncBuiltinESMExports();
         FIXTURE_TRACE: trace, FIXTURE_REJECT_LAYER: rejected },
     });
     assert.ifError(result.error);
-    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), rejected === "inner" ? inner : complete);
+    const helperTrace = ["sign hikoo-pty-helper.exe", "verify hikoo-pty-helper.exe", "auth helper"];
+    const expected = withHelper
+      ? rejected ? [...inner, ...helperTrace] : [...inner, ...helperTrace, ...complete.slice(inner.length)]
+      : rejected === "inner" ? inner : complete;
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), expected);
     if (rejected) {
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /powershell failed/);
@@ -134,6 +144,76 @@ syncBuiltinESMExports();
       assert.deepEqual(await readdir(out), [setup]);
     }
   }
+});
+
+test("W6-27 cross-host Linux desktop staging isolates the host and removes foreign helpers even unsigned", async t => {
+  const root = await tempFixture(t), host = join(root, "host"), helper = join(root, "linux helper");
+  const preload = join(root, "deploy.mjs"), pack = fileURLToPath(new URL("./pack-desktop.mjs", installer));
+  const mach = Buffer.alloc(32);
+  mach.writeUInt32LE(0xfeedfacf);
+  await writeFile(host, mach);
+  const elf = Buffer.alloc(20);
+  elf.set([0x7f, 69, 76, 70, 2, 1]);
+  elf.writeUInt16LE(62, 18);
+  await writeFile(helper, elf, { mode: 0o600 });
+  // Simulate a pnpm deployment with a hard-linked host binary and inspect the staged files before Electron packaging.
+  await writeFile(preload, String.raw`
+import cp from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+Object.defineProperty(process, "platform", { value: "darwin" });
+let staged;
+cp.spawn = (_, args) => {
+  const dir = join(args.at(-1), "node_modules", "@hikoo-core", "ai-throne-runtime", "dist");
+  fs.mkdirSync(dir, { recursive: true });
+  staged = join(dir, "hikoo-pty-helper");
+  fs.linkSync(process.env.HOST_FILE, staged);
+  fs.writeFileSync(staged + ".exe", "PE");
+  const child = new EventEmitter();
+  queueMicrotask(() => child.emit("exit", 0));
+  return child;
+};
+const read = fs.promises.readFile;
+fs.promises.readFile = async (file, ...args) => {
+  if (staged && String(file).endsWith(join("desktop", "package.json"))) {
+    const present = fs.existsSync(staged);
+    console.log(JSON.stringify({ exe: fs.existsSync(staged + ".exe"),
+      data: present && fs.readFileSync(staged).toString("hex"), mode: present && (fs.statSync(staged).mode & 0o777) }));
+    throw Error("fixture inspected stage");
+  }
+  return read(file, ...args);
+};
+syncBuiltinESMExports();
+`);
+  const stage = (supplied, ...extra) => spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, pack,
+    "--unsigned", "--platform", "linux", "--arch", "x64", "--out", root, ...extra], { encoding: "utf8",
+    env: { ...process.env, npm_execpath: preload, HOST_FILE: host, HIKOO_LINUX_PTY_HELPER: supplied } });
+  const supplied = stage(helper, "--require-pty-helper");
+  assert.match(supplied.stderr, /fixture inspected stage/);
+  const result = JSON.parse(supplied.stdout);
+  assert.equal(result.exe, false);
+  assert.equal(result.data, elf.toString("hex"));
+  if (process.platform !== "win32") assert.equal(result.mode, 0o755);
+  assert.deepEqual(await readFile(host), mach);
+  const optional = stage("");
+  assert.match(optional.stderr, /fixture inspected stage/);
+  assert.deepEqual(JSON.parse(optional.stdout), { exe: false, data: false, mode: false });
+  assert.match(stage(host).stderr, /Invalid Linux PTY helper/);
+});
+
+test("Windows desktop packaging preflight accepts supplied PE and rejects missing or non-PE helpers", async t => {
+  const root = await tempFixture(t), helper = join(root, "test helper.exe");
+  assert.throws(() => resolveWindowsPtyHelperArtifact(helper, true), /Missing Windows PTY helper/);
+  await writeFile(helper, Buffer.from("MZ"));
+  assert.throws(() => resolveWindowsPtyHelperArtifact(helper, true), /Invalid Windows PTY helper PE file/);
+  const image = Buffer.alloc(68);
+  image.write("MZ");
+  image.writeUInt32LE(64, 0x3c);
+  image.write("PE\0\0", 64);
+  await writeFile(helper, image);
+  assert.equal(resolveWindowsPtyHelperArtifact(helper, true), helper);
 });
 
 test("macOS disk image creation and app copies run without signing credentials", async t => {
@@ -265,6 +345,7 @@ test("NSIS uses Hikoo family install/Start Menu paths, migrates verified legacy 
   const legacyDeleteIdx = source.indexOf('RMDir /r "${LEGACY_DIR}\\app"');
   assert.ok(readOldIdx > 0 && writeNewIdx > readOldIdx, "must read old UninstallString before overwriting");
   assert.ok(legacyGuardIdx > writeNewIdx && legacyDeleteIdx > legacyGuardIdx, "legacy cleanup must be guarded by exact legacy UninstallString match");
+  assert.match(source.slice(legacyGuardIdx, legacyDeleteIdx), /-Migrate .*\n[\s\S]*Goto skip_legacy_cleanup/, "W8-37");
   assert.match(source, /StrCmp "\$INSTDIR" "\$\{LEGACY_DIR\}" skip_legacy_cleanup 0/);
   assert.match(source, /Delete "\$\{LEGACY_UNINSTALLER\}"/);
   assert.match(source, /Delete "\$\{LEGACY_SHORTCUT\}"/);
@@ -562,6 +643,32 @@ test("Debian packages and AppImage staging use /opt/hikoo/<slug> and distinct pe
   }
   t.diagnostic(hasDpkg ? "dpkg-deb -f/-c verified all six packages" : "dpkg-deb unavailable, verified all six package staging trees");
 });
+
+test("W8-37 Linux rewrites both owned autostart paths before removing the flat install", {
+  skip: process.platform === "win32" && "Requires POSIX sh.",
+}, async t => {
+  const root = await tempFixture(t);
+  const data = join(root, "data home"), old = join(data, "com.hikoohq.desktop"), current = join(data, "hikoo", "hikoo");
+  const entry = "resources/app.asar.unpacked/node_modules/@hikoo-core/ai-throne-runtime/dist/service-entry.mjs";
+  const unit = join(root, "systemd/user/com.hikoohq.throne.123456789abc.service");
+  const service = dir => '[Service]\nExecStart="' + dir + '/app/Hikoo" "' + dir + '/app/' + entry +
+    '" "--throne-service" "--hikoo-home" "' + root + '"\n';
+  await mkdir(dirname(unit), { recursive: true });
+  await mkdir(join(old, "app"), { recursive: true });
+  await mkdir(join(root, "app", dirname(entry)), { recursive: true });
+  await copyFile(linuxScript, join(root, "install.sh"));
+  await writeFile(join(old, "install.sh"), "");
+  for (const dir of [old, root]) await writeFile(join(dir, "app/Hikoo"), "", { mode: 0o755 });
+  await writeFile(join(root, "app", entry), "");
+  await writeFile(unit, service(old));
+  for (const command of ["systemctl", "xdg-mime"]) await writeFile(join(root, command), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  run("/bin/sh", [join(root, "install.sh")], {
+    env: { HOME: root, XDG_DATA_HOME: data, XDG_CONFIG_HOME: root, PATH: root + ":" + process.env.PATH },
+  });
+  assert.equal(await readFile(unit, "utf8"), service(current));
+  assert.equal(existsSync(join(old, "app/Hikoo")), false);
+});
+
 test("Linux uninstall stops and removes only systemd units owned by the installation, including without a user bus", {
   skip: process.platform === "win32",
 }, async t => {
@@ -597,6 +704,10 @@ test("NSIS stops the exact current and legacy executables before copying and rem
   const install = source.slice(source.indexOf('Section "${APP_NAME}"'), source.indexOf('Section "Uninstall"'));
   const uninstall = source.slice(source.indexOf('Section "Uninstall"'));
   assert.match(install, /StopHikooProcesses.*\$\{EXE\}.*\$\{LEGACY_DIR\}.*\n[\s\S]*File \/r/);
+  for (const pattern of ["*.tar.gz", "*.tar.gz.signature.json"]) {
+    const cleanup = install.indexOf(`Delete "$INSTDIR\\app\\resources\\bundled-plugins\\${pattern}"`);
+    assert.ok(cleanup > install.indexOf("StopHikooProcesses") && cleanup < install.indexOf("File /r"), pattern);
+  }
   assert.match(uninstall, /StopHikooProcesses.*\$\{EXE\}.*[\s\S]*RMDir \/r/);
   assert.match(source, /-ExecutionPolicy Bypass -File/);
   assert.doesNotMatch(source, /app\.asar|hikoo-stop\.mjs|ELECTRON_RUN_AS_NODE/);
@@ -606,6 +717,7 @@ test("NSIS stops the exact current and legacy executables before copying and rem
     .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n");
   assert.match(contents, /schtasks\.exe/);
   assert.match(contents, /\/Query \/TN \$name \/XML/);
+  assert.match(contents, /\.Command = \$Target[\s\S]*\.Arguments = .*\$entry[\s\S]*\/Create .*\/XML/);
   assert.match(contents, /\$owned -notcontains \$command[\s\S]*\/End \/TN \$name/);
   assert.match(contents, /\$Uninstall -and .*LogonTrigger[\s\S]*\/Delete \/TN \$name \/F/);
   assert.match(contents, /\[IO\.Path\]::GetFullPath/);

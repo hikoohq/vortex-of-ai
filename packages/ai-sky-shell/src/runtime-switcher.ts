@@ -28,7 +28,7 @@ export class SwitchableSkyThrone implements SkyThrone {
   private current: SkyThrone;
   private unsubscribe?: () => void;
 
-  constructor(private readonly local: SkyThrone) {
+  constructor(readonly local: SkyThrone) {
     this.current = local;
     this.use(local);
   }

@@ -25,6 +25,9 @@ export interface GatewayVirtualModel {
   strategy?: GatewayGroupStrategy;
   routes: GatewayGroupRoute[];
 }
+export function isAvailableVirtualModel(model: GatewayVirtualModel): boolean {
+  return model.exposed !== false && model.routes.some(route => route.enabled !== false);
+}
 export interface GatewayFailoverPolicy {
   cooldownMs?: number;
   maxAttempts?: number;
@@ -245,7 +248,7 @@ export function collectGroupModels(
   if (group.virtualModels?.length) {
     const out: GatewayCatalogModel[] = [];
     for (const vm of group.virtualModels) {
-      if (vm.exposed === false) continue;
+      if (!isAvailableVirtualModel(vm)) continue;
       const protocols: GatewayProtocol[] = [];
       let firstProvider: ProviderGateway | undefined;
       let contextLength: number | undefined;
@@ -613,7 +616,12 @@ function parseGatewayModels(raw: unknown): GatewayModelMapping[] | undefined {
 }
 
 function validateProviderEndpoint(doc: Document, gateway: Parameters<typeof effectiveGatewayAuth>[0]): ProviderProtocolEndpoint {
-  const upstreamUrl = normalizeGatewayUpstreamUrl(doc.upstreamUrl);
+  let upstreamUrl: string;
+  try { upstreamUrl = normalizeGatewayUpstreamUrl(doc.upstreamUrl); }
+  catch (error) {
+    throw invalidArgument(error instanceof Error ? error.message : "Invalid upstreamUrl",
+      { field: "upstreamUrl", protocol: gateway.protocol });
+  }
   const authHeader = effectiveGatewayAuth(gateway).authHeader;
   let headers: Record<string, string> | undefined;
   if (doc.headers !== undefined) {

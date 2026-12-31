@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, verify as cryptoVerify } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { test } from "node:test";
@@ -65,6 +67,97 @@ test("release payloads bound both requested and manifest minimum versions", () =
   assert.throws(() => buildReleasePayloads([{ ...entry, version: "0.4.1-beta.1" }], {
     ...options, minSupportedVersion: "0.4.1",
   }), /min_supported_version must be less than or equal/);
+});
+
+test("W4-15 Linux release publication includes independently signed installers in one record", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const primary = { format: "deb", filename: "Hikoo-linux-x64.deb", sha256: "a".repeat(64), bytes: 128 };
+  const archive = { format: "tar.gz", filename: "Hikoo-linux-x64-installer.tar.gz", sha256: "b".repeat(64), bytes: 192 };
+  const rows = buildReleasePayloads([{
+    appCode: "desktop-main", os: "linux", arch: "x64", version: "0.4.1", primary, artifacts: [primary, archive],
+  }], {
+    githubRepo: "hikoohq/hikoo", signingPrivateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+    signingPublicKeyPem: publicKey.export({ type: "spki", format: "pem" }),
+  });
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row.format, "deb");
+  const [deb, tar] = row.artifacts;
+  assert.equal(deb.download_url, row.download_url);
+  assert.equal(deb.signature, row.signature);
+  assert.equal(tar.filename, archive.filename);
+  assert.equal(tar.format, "tar.gz");
+  assert.equal(tar.file_size, archive.bytes);
+  assert.equal(tar.sha256, archive.sha256);
+  assert.equal(tar.download_url, `https://github.com/hikoohq/hikoo/releases/download/v0.4.1/${archive.filename}`);
+  const statement = buildReleaseSignaturePayload({ ...row, sha256: tar.sha256 });
+  assert.equal(cryptoVerify(null, statement, publicKey, Buffer.from(tar.signature, "base64")), true);
+  assert.equal(cryptoVerify(null, statement, publicKey, Buffer.from(row.signature, "base64")), false);
+});
+
+test("W6-30 historical registration reads back the receipt ID for each target and verifies the record", async t => {
+  const payloads = ["macos", "linux"].map(os => ({
+    app_code: "desktop-main", channel: "stable", os, arch: "x64", version: "0.4.1",
+    sha256: "a".repeat(64), signature: "fixture-signature", set_latest: false,
+  }));
+  let stored, wrongId = false;
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    calls.push([req.method, url.pathname, req.headers["x-internal-secret"]]);
+    if (req.method === "POST") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      stored = JSON.parse(Buffer.concat(chunks));
+      res.writeHead(201).end(JSON.stringify({ id: stored.os, version: stored.version, is_latest: false }));
+    } else if (url.pathname === "/api/releases") {
+      const { app_code, channel, os, arch } = stored;
+      assert.deepEqual(Object.fromEntries(url.searchParams), { app_code, channel, os, arch });
+      res.end(JSON.stringify({ releases: [
+        { ...stored, id: "latest", version: "0.5.0", is_latest: true },
+        { ...stored, id: wrongId ? "other" : os, is_latest: false },
+      ] }));
+    } else {
+      res.end(JSON.stringify({ ...stored, version: "0.5.0", is_latest: true }));
+    }
+  });
+  const platformOrigin = await listen(t, server);
+  const verify = () => registerAndVerifyReleases(payloads, { platformOrigin, internalSecret: "fixture" });
+  assert.deepEqual((await verify()).map(row => row.id), ["macos", "linux"]);
+  assert.deepEqual(calls, payloads.flatMap(() => [
+    ["POST", "/api/internal/releases", "fixture"], ["GET", "/api/releases", undefined],
+  ]));
+  wrongId = true;
+  await assert.rejects(verify(), /Post-publish verification failed/);
+});
+
+test("W4-15 platform readback accepts legacy responses and rejects a mismatched alternate signature", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-release-readback-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(root)}` : join(root, "http.sock");
+  const request = http.request;
+  const routed = t.mock.method(http, "request", (url, options, callback) => request(url, { ...options, socketPath, agent: false }, callback));
+  syncBuiltinESMExports();
+  t.after(() => { routed.mock.restore(); syncBuiltinESMExports(); });
+  const artifacts = [
+    { format: "deb", sha256: "a".repeat(64), signature: "primary-signature" },
+    { format: "tar.gz", sha256: "b".repeat(64), signature: "alternate-signature" },
+  ];
+  const payload = { app_code: "desktop-main", os: "linux", arch: "x64", channel: "stable", version: "0.4.1", ...artifacts[0], artifacts };
+  let remote;
+  const server = createServer((req, res) => {
+    req.resume();
+    if (req.method === "POST") res.writeHead(201).end('{"id":"release"}');
+    else res.end(JSON.stringify({ version: payload.version, ...artifacts[0], artifacts: remote }));
+  });
+  await once(server.listen(socketPath), "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const verify = () => registerAndVerifyReleases([payload], { platformOrigin: "http://127.0.0.1", internalSecret: "fixture-secret" });
+  assert.equal((await verify()).length, 1);
+  remote = [...artifacts].reverse();
+  assert.equal((await verify()).length, 1);
+  remote = [artifacts[0], { ...artifacts[1], signature: payload.signature }];
+  await assert.rejects(verify(), /Post-publish verification failed/);
 });
 
 test("release payloads accept artifact URLs only from explicitly verified entries", async (t) => {

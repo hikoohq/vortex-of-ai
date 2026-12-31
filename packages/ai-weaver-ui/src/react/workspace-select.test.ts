@@ -7,10 +7,14 @@ import {
   deriveWorkspaceNameFromPath,
   filterAndSortWorkspaces,
   findWorkspaceByRootPath,
+  isWorkspaceOptionDisabled,
   normalizeWorkspacePath,
   readRecentWorkspaceIds,
   recordRecentWorkspace,
   RECENT_WORKSPACES_STORAGE_KEY,
+  requiresExplicitUnarchiveConfirmation,
+  shouldApplyUnarchiveSelection,
+  shouldExitQuickCreateOnWorkspacePick,
   type StorageLike,
   type WorkspaceOption,
 } from "./workspace-select.js";
@@ -185,5 +189,28 @@ describe("WorkspaceSelect pure helpers", () => {
 
     const corrupt = memoryStorage({ [RECENT_WORKSPACES_STORAGE_KEY]: "{not-json" });
     assert.deepEqual(readRecentWorkspaceIds(corrupt), []);
+  });
+
+  it("W6-11 & W6-14: exits quick-create only on valid pick and blocks direct selection or silent unarchive of archived workspaces", () => {
+    const active: WorkspaceOption = { id: "ws-b", name: "Beta", rootPath: "/work/b" };
+    const disabled: WorkspaceOption = { id: "ws-bad", name: "Bad", rootPath: "/work/bad", disabled: true };
+    const archived: WorkspaceOption = { id: "ws-arch", name: "Old", rootPath: "/work/old", archived: true };
+
+    // W6-11: valid existing pick (or explicit clear) exits quick-create; disabled/undefined does not
+    assert.equal(shouldExitQuickCreateOnWorkspacePick(active, false), true);
+    assert.equal(shouldExitQuickCreateOnWorkspacePick(null, false), true);
+    assert.equal(shouldExitQuickCreateOnWorkspacePick(disabled, false), false);
+    assert.equal(shouldExitQuickCreateOnWorkspacePick(undefined, false), false);
+
+    // W6-14: when disallowArchivedSelection=true, archived items cannot be directly picked or silently unarchived
+    assert.equal(isWorkspaceOptionDisabled(archived, false), false);
+    assert.equal(isWorkspaceOptionDisabled(archived, true), true);
+    assert.equal(shouldExitQuickCreateOnWorkspacePick(archived, true), false);
+    assert.equal(requiresExplicitUnarchiveConfirmation(archived, true), true);
+    assert.equal(requiresExplicitUnarchiveConfirmation(active, true), false);
+
+    // W6-14 race: late unarchive completion only applies when no newer pick / quick-create superseded it
+    assert.equal(shouldApplyUnarchiveSelection(3, 3), true);
+    assert.equal(shouldApplyUnarchiveSelection(3, 4), false);
   });
 });

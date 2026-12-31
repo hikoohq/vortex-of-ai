@@ -493,6 +493,7 @@ export interface DirectoryPickerFieldProps {
   value: string;
   onChange: (path: string) => void;
   onPick?: (path: string) => void;
+  onEnter?: (path: string) => void;
   onBlur?: () => void;
   pickerDefaultPath?: string;
   title?: string;
@@ -534,7 +535,7 @@ export function validateDirectoryPathFormat(raw: string, homeDir?: string, platf
 }
 
 export function DirectoryPickerField({
-  id, name, ariaLabel, value, onChange, onPick, onBlur, pickerDefaultPath, title, placeholder, note,
+  id, name, ariaLabel, value, onChange, onPick, onEnter, onBlur, pickerDefaultPath, title, placeholder, note,
   invalid = false, createDirectory = false, chooseLabel = "选择目录", disabled = false,
 }: DirectoryPickerFieldProps) {
   useUiLocale();
@@ -623,7 +624,17 @@ export function DirectoryPickerField({
           onPaste={handlePaste}
           onBlur={handleBlur}
           onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-            if (e.key === "Enter" && value.trim() === "~" && homeDir) commitTyped("~", true);
+            if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+            if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+            let nextValue = value;
+            if (value.trim() === "~" && homeDir) {
+              nextValue = expandDirectoryTilde("~", homeDir, true, platform);
+              commitTyped("~", true);
+            }
+            if (onEnter) {
+              e.preventDefault();
+              onEnter(nextValue);
+            }
           }}
         />
         {canPick && (

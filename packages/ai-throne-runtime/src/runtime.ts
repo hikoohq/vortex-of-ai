@@ -13,6 +13,7 @@ import {
   alreadyExists,
   failedPrecondition,
   forbidden,
+  isHotUpdatableOfficialPluginId,
   notFound,
   notSupported,
   unavailable,
@@ -24,6 +25,7 @@ import {
   type HarnessSessionOptions,
   type OfficialPrivilege,
   type PluginContext,
+  type PluginHotUpdateBlockReason,
   type PluginHostBridge,
   type PluginInstance,
   type PluginLifecycleState,
@@ -47,7 +49,7 @@ export interface ThroneRuntimeOptions {
   loggerFactory?: (pluginId: string) => PluginLogger;
   publishEvent?: (topic: string, payload: unknown, owner?: string) => void;
   canObserveEvent?: (topic: string, pluginId: string) => boolean;
-  resolveCallerPrivileges?: (pluginId: string) => readonly OfficialPrivilege[];
+  resolveCallerPrivileges?: (pluginId: string, manifest?: PluginManifest) => readonly OfficialPrivilege[];
   isCliConnectionLive?: (callerId: string, connectionId: string) => boolean;
   beforeStart?: (manifest: PluginManifest) => Promise<void> | void;
   idleTimeoutMs?: number;
@@ -73,6 +75,7 @@ export interface ChannelReplacement {
 interface RegisteredPlugin {
   readonly manifest: PluginManifest;
   readonly baseDir?: string;
+  readonly releaseSha256?: string;
   readonly module?: PluginModule;
   readonly lifecycle: SerialQueue;
   community?: { privateRoot: string; channelFile?: string; egressHosts: string[] };
@@ -83,15 +86,43 @@ interface RegisteredPlugin {
   hostCalls: number;
   idleTimer?: NodeJS.Timeout;
   draining?: () => void;
+  retirement?: Promise<void>;
   state: PluginLifecycleState;
   instance?: PluginInstance;
   active?: ActiveInstance;
+  instanceId?: string;
   error?: string;
+  gatewayPort?: number;
 }
 
 const adapterEvent = (topic: string) =>
   topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
 export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
+const gatewayPluginId = "hikoo.gate-of-ai";
+const statefulPrivileges = new Set<OfficialPrivilege>(["gateway", "groups", "sessions-archive", "identity-auth", "market"]);
+const exclusivePlugin = (manifest: PluginManifest) =>
+  manifest.capabilities?.some(capability => capability.name === CHANNEL_PROVIDER_CAPABILITY) ||
+  (isHotUpdatableOfficialPluginId(manifest.id) && (manifest.id === WRITTEN_PLUGIN_ID ||
+    manifest.privileges?.some(privilege => statefulPrivileges.has(privilege))));
+
+type GatewayStatus = { running?: boolean; configuredPort?: number; actualPort?: number; portFallback?: boolean;
+  inFlight?: number; activeLeases?: number };
+
+export const GATEWAY_PORT_NOT_RETAINED = "PLUGIN_HOT_UPDATE_GATEWAY_PORT_NOT_RETAINED";
+
+export class PluginSwitchBlocked extends Error {
+  constructor(readonly reasons: PluginHotUpdateBlockReason[]) {
+    super("The plugin switch is waiting for activity to finish.");
+  }
+}
+
+export interface PluginReplacementOptions {
+  checkActivity?: () => PluginHotUpdateBlockReason[];
+  hotUpdate?: boolean;
+  rolledBack?: boolean;
+  restartPreviousOnFailure?: boolean;
+  releaseSha256?: string;
+}
 export { SECRETARY_REPLY_COMPLETED_EVENT };
 const SECRETARY_REPLY_OWNER = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
 export const isExternalMcpMethod = (pluginId: string | undefined, method: string) =>
@@ -103,7 +134,7 @@ export class ThroneRuntime {
 
   private readonly retired = new Set<RegisteredPlugin>();
   private readonly communitySessions = new Set<RegisteredPlugin>();
-  private readonly channelSwitches = new Set<string>();
+  private readonly switchingPlugins = new Set<string>();
   private readonly plugins = new Map<string, RegisteredPlugin>();
   private readonly eventListeners = new Map<string, Set<(payload: unknown, owner?: string) => void>>();
   private readonly loggerFactory: (pluginId: string) => PluginLogger;
@@ -144,7 +175,7 @@ export class ThroneRuntime {
     return manifest;
   }
 
-  registerManifest(manifestInput: unknown, baseDir: string, community?: RegisteredPlugin["community"]): PluginManifest {
+  registerManifest(manifestInput: unknown, baseDir: string, community?: RegisteredPlugin["community"], releaseSha256?: string): PluginManifest {
     const manifest = validatePluginManifest(manifestInput);
     if (needsCommunitySandbox(manifest) && !community) throw forbidden("Community plugins require an approved isolation policy.");
     if (this.plugins.has(manifest.id)) {
@@ -155,6 +186,7 @@ export class ThroneRuntime {
     this.plugins.set(manifest.id, {
       manifest,
       baseDir: resolve(baseDir),
+      releaseSha256,
       community,
       lifecycle: new SerialQueue(),
       users: 0, hostCalls: 0, state: "registered",
@@ -206,7 +238,7 @@ export class ThroneRuntime {
 
   async start(pluginId: string): Promise<PluginStatus> {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
-    this.rejectChannelSwitch(pluginId);
+    this.rejectSwitch(pluginId);
     const entry = this.plugins.get(pluginId);
     if (!entry) {
       throw notFound(`Plugin "${pluginId}" is not registered.`, { pluginId });
@@ -222,7 +254,7 @@ export class ThroneRuntime {
     try { return await pending; } finally { if (entry.starting === pending) entry.starting = undefined; }
   }
 
-  private async startEntry(entry: RegisteredPlugin): Promise<PluginStatus> {
+  private async startEntry(entry: RegisteredPlugin, requiredGatewayPort?: number): Promise<PluginStatus> {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     const pluginId = entry.manifest.id;
     if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
@@ -232,6 +264,7 @@ export class ThroneRuntime {
 
     entry.state = "starting";
     entry.error = undefined;
+    entry.instanceId = randomUUID();
 
     try {
       const dirs = { ...await this.layout.ensurePluginDirs(pluginId) };
@@ -251,6 +284,19 @@ export class ThroneRuntime {
       };
 
       const active = await this.activateEntry(entry, context);
+      if (pluginId === gatewayPluginId) {
+        const gateway = await this.gatewayStatus(active.instance);
+        if (requiredGatewayPort !== undefined && (!gateway?.running || gateway.configuredPort !== requiredGatewayPort ||
+            gateway.actualPort !== requiredGatewayPort || gateway.portFallback !== false)) {
+          this.notifyInstanceExit(active);
+          await Promise.resolve().then(() => active.instance.dispose?.()).catch(error => context.logger.error(String(error)));
+          throw failedPrecondition("The gateway could not retain its configured port.", {
+            code: GATEWAY_PORT_NOT_RETAINED, configuredPort: requiredGatewayPort, actualPort: gateway?.actualPort,
+          });
+        }
+        if (active.exited) throw unavailable("The gateway exited during activation.");
+        entry.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+      }
       entry.active = active;
       entry.instance = active.instance;
       entry.state = "running";
@@ -262,7 +308,7 @@ export class ThroneRuntime {
       entry.instance = undefined;
       entry.state = "error";
       entry.error = error instanceof Error ? error.message : String(error);
-      this.emitEvent("throne.plugin.error", { pluginId, error: entry.error });
+      this.emitEvent("throne.plugin.error", { pluginId, instanceId: entry.instanceId, error: entry.error });
       throw error;
     }
   }
@@ -398,7 +444,7 @@ export class ThroneRuntime {
   }
 
   async lease(pluginId: string, version?: string, signal?: AbortSignal) {
-    this.rejectChannelSwitch(pluginId);
+    this.rejectSwitch(pluginId);
     const entry = this.plugins.get(pluginId);
     if (!entry) throw notFound("Unknown plugin " + pluginId);
     if (version && version !== entry.manifest.version) throw failedPrecondition("Plugin updated. Reopen the tool before submitting.");
@@ -410,9 +456,10 @@ export class ThroneRuntime {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     entry.users++;
     this.clearIdle(entry);
+    const runtime = this;
     const releaseUse = () => {
       if (--entry.users !== 0) return;
-      entry.draining?.();
+      if (!entry.hostCalls) entry.draining?.();
       this.scheduleIdle(entry);
     };
     let released = false;
@@ -458,7 +505,11 @@ export class ThroneRuntime {
           if (!instance.methods || !Object.hasOwn(instance.methods, method)) throw notSupported("Unavailable plugin method " + method, details);
           // A session can emit its close event before the last RPC response arrives.
           entry.users++;
-          try { return await instance.methods[method](params, context) as T; } finally { releaseUse(); }
+          try {
+            const result = await instance.methods[method](params, context) as T;
+            if (plugin === gatewayPluginId && entry.active === active) runtime.recordGatewayPort(entry, method, result);
+            return result;
+          } finally { releaseUse(); }
         },
       };
     } catch (error) { release(); throw error; }
@@ -523,43 +574,71 @@ export class ThroneRuntime {
   async replace(
     manifest: PluginManifest,
     baseDir: string,
-    publish: (instance: PluginInstance) => Promise<void | (() => void)>,
+    publish: (instance: PluginInstance, instanceId: string) => Promise<void | (() => void)>,
     handoff?: ChannelReplacement,
     community?: RegisteredPlugin["community"],
+    options: PluginReplacementOptions = {},
   ) {
     const old = this.plugins.get(manifest.id);
     if (needsCommunitySandbox(manifest) && !community) throw forbidden("Community plugins require an approved isolation policy.");
-    const candidate: RegisteredPlugin = { manifest, baseDir, community, lifecycle: new SerialQueue(), users: 0, hostCalls: 0, state: "registered" };
-    const channel = old?.manifest.capabilities?.some(capability => capability.name === CHANNEL_PROVIDER_CAPABILITY) ? old : undefined;
-    this.rejectChannelSwitch(manifest.id);
-    if (channel || handoff) this.channelSwitches.add(manifest.id);
-    let restartChannel = false;
+    const candidate: RegisteredPlugin = { manifest, baseDir, community, releaseSha256: options.releaseSha256,
+      lifecycle: new SerialQueue(), users: 0, hostCalls: 0, state: "registered" };
+    const gatewayHandoff = manifest.id === gatewayPluginId && (
+      !!options.checkActivity || options.rolledBack === true || !!old?.instance?.methods?.["gateway.status"]);
+    const checkActivity = options.checkActivity ?? (gatewayHandoff && options.rolledBack ? () => [] : undefined);
+    const exclusive = old && (gatewayHandoff || exclusivePlugin(old.manifest) || exclusivePlugin(manifest)) ? old : undefined;
+    this.rejectSwitch(manifest.id);
+    const guarded = exclusive || handoff || options.checkActivity || options.rolledBack;
+    if (guarded) this.switchingPlugins.add(manifest.id);
+    if (guarded && old) this.clearIdle(old);
+    let restartOld = false;
     let staged = false;
     let finishPublish: void | (() => void);
     try {
+      // When the observed worker has exited, there is no instance left to sample.
+      let gatewayPort = gatewayHandoff && options.rolledBack ? old?.gatewayPort : undefined;
       try {
-        if (channel) {
-          await channel.lifecycle.run(async () => {
-            await this.drainChannel(channel);
-            restartChannel = Boolean(channel.active);
-            if (restartChannel) await this.stopEntry(channel);
+        const check = (gatewayBusy = false) => {
+          if (!checkActivity) return;
+          const reasons = this.switchReasons(old, checkActivity, gatewayBusy);
+          if (reasons.length) throw new PluginSwitchBlocked(reasons);
+        };
+        check();
+        if (gatewayHandoff && old?.instance) {
+          const gateway = await this.gatewayStatus(old.instance);
+          check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
+          if (!gateway) throw unavailable("Gateway status is unavailable during plugin replacement.");
+          gatewayPort = old.gatewayPort = gateway.running ? gateway.configuredPort : undefined;
+        }
+        if (exclusive) {
+          await exclusive.lifecycle.run(async () => {
+            if (checkActivity) check();
+            else await this.drainExclusive(exclusive);
+            if (gatewayHandoff && checkActivity && exclusive.instance) {
+              const gateway = await this.gatewayStatus(exclusive.instance);
+              check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
+              gatewayPort = exclusive.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+            }
+            restartOld = Boolean(exclusive.active);
+            if (restartOld) await this.stopEntry(exclusive);
           });
         }
         if (handoff) {
           staged = true;
           await handoff.stage();
         }
-        await this.startEntry(candidate);
+        await this.startEntry(candidate, gatewayPort);
+        if (!candidate.instance) throw unavailable("The candidate exited during plugin replacement.");
         if (handoff) await handoff.ready(candidate.instance!);
-        finishPublish = await publish(candidate.instance!);
+        if (!candidate.instance) throw unavailable("The candidate exited during plugin replacement.");
+        finishPublish = await publish(candidate.instance, candidate.instanceId!);
       } catch (error) {
-        try {
-          if (candidate.active) await this.stopEntry(candidate);
-          if (staged) await handoff?.restore();
-          if (channel && restartChannel) await channel.lifecycle.run(() => this.startEntry(channel));
-        } catch (recovery) {
-          throw new AggregateError([error, recovery], "Failed to activate the new channel or restore its previous version.");
-        }
+        const failures: unknown[] = [];
+        if (candidate.active) await this.stopEntry(candidate).catch(failure => failures.push(failure));
+        if (staged) await handoff?.restore().catch(failure => failures.push(failure));
+        if (exclusive && restartOld && options.restartPreviousOnFailure !== false)
+          await exclusive.lifecycle.run(() => this.startEntry(exclusive, gatewayPort)).catch(failure => failures.push(failure));
+        if (failures.length) throw new AggregateError([error, ...failures], "Failed to replace the plugin and restore its previous version.");
         throw error;
       }
       this.plugins.set(manifest.id, candidate);
@@ -567,31 +646,85 @@ export class ThroneRuntime {
       this.capabilities.register(manifest);
       finishPublish?.();
       this.emitEvent("throne.registry.changed");
-      if (old && !channel) {
+      if (old && !exclusive) {
         this.clearIdle(old);
         this.retired.add(old);
-        const retire = () => { void old.lifecycle.run(() => this.stopEntry(old)).catch(e => this.loggerFactory(manifest.id).error(String(e))).finally(() => this.retired.delete(old)); };
-        if (old.users) old.draining = retire; else retire();
+        const retire = () => {
+          old.draining = undefined;
+          old.retirement = old.lifecycle.run(() => this.stopEntry(old))
+            .catch(error => this.loggerFactory(manifest.id).error(String(error)))
+            .finally(() => this.retired.delete(old));
+        };
+        if (old.users || old.hostCalls) old.draining = retire; else retire();
       }
-      this.emitEvent("throne.plugin.updated", { pluginId: manifest.id, version: manifest.version });
+      this.emitEvent("throne.plugin.updated", { pluginId: manifest.id, version: manifest.version,
+        ...(options.rolledBack ? { rolledBack: true } : options.hotUpdate ? { hotUpdate: true } : {}) });
       if (handoff) await handoff.committed(candidate.instance!);
     } finally {
-      this.channelSwitches.delete(manifest.id);
+      if (guarded) {
+        this.switchingPlugins.delete(manifest.id);
+        this.touchIdle(manifest.id);
+      }
     }
   }
 
-  private rejectChannelSwitch(pluginId: string) {
-    if (this.channelSwitches.has(pluginId)) throw unavailable("Channel is switching versions. Retry after the switch.");
+  private rejectSwitch(pluginId: string) {
+    if (this.switchingPlugins.has(pluginId)) throw unavailable("Plugin is switching versions. Retry after the switch.");
   }
 
-  private async drainChannel(entry: RegisteredPlugin) {
-    if (!entry.users) return;
+  async checkPluginSwitchAdmission(pluginId: string, checkActivity: () => PluginHotUpdateBlockReason[]) {
+    if (this.switchingPlugins.has(pluginId)) return { idle: false, reasons: ["switching" as const] };
+    const entry = this.plugins.get(pluginId);
+    const initial = this.switchReasons(entry, checkActivity);
+    if (initial.length || pluginId !== gatewayPluginId || !entry?.instance) return { idle: !initial.length, reasons: initial };
+    const gateway = await this.gatewayStatus(entry.instance);
+    const reasons = this.switchingPlugins.has(pluginId)
+      ? ["switching" as const] : this.switchReasons(this.plugins.get(pluginId), checkActivity,
+        gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
+    return { idle: !reasons.length, reasons };
+  }
+
+  private switchReasons(entry: RegisteredPlugin | undefined, checkActivity: () => PluginHotUpdateBlockReason[], gatewayBusy = false) {
+    const reasons = new Set(checkActivity());
+    if (entry && (entry.users || entry.hostCalls || entry.starting)) reasons.add("in-flight-rpc");
+    if (gatewayBusy) reasons.add("gateway-busy");
+    return [...reasons];
+  }
+
+  private async gatewayStatus(instance?: PluginInstance): Promise<GatewayStatus | undefined> {
+    const call = instance?.methods?.["gateway.status"];
+    if (!call) return;
+    const deadline = new AbortController();
+    try {
+      return await Promise.race([
+        Promise.resolve(call({}, { callerKind: "host", callerId: "host" })) as Promise<GatewayStatus>,
+        delay(2_500, undefined, { signal: deadline.signal, ref: false }),
+      ]);
+    } catch {
+      return;
+    } finally {
+      deadline.abort();
+    }
+  }
+
+  private recordGatewayPort(entry: RegisteredPlugin, method: string, result: unknown) {
+    if (method === "gateway.status" || method === "gateway.port.set") {
+      const status = result as GatewayStatus | undefined;
+      if (typeof status?.running === "boolean") entry.gatewayPort = status.running ? status.configuredPort : undefined;
+    } else if (method === "gateway.network.routing.save") {
+      const port = (result as { listenPort?: number } | undefined)?.listenPort;
+      if (typeof port === "number") entry.gatewayPort = port;
+    }
+  }
+
+  private async drainExclusive(entry: RegisteredPlugin) {
+    if (!entry.users && !entry.hostCalls) return;
     const timeout = new AbortController();
     try {
       await Promise.race([
         new Promise<void>(resolve => { entry.draining = resolve; }),
         delay(10_000, undefined, { signal: timeout.signal, ref: false }).then(() => {
-          throw failedPrecondition("The channel still has active calls. Retry when its calls have finished.");
+          throw failedPrecondition("The plugin still has active calls. Retry when its calls have finished.");
         }),
       ]);
     } finally {
@@ -624,7 +757,8 @@ export class ThroneRuntime {
 
   getPluginDescriptor(pluginId: string) {
     const entry = this.plugins.get(pluginId);
-    return entry?.baseDir ? {manifest:entry.manifest, baseDir:entry.baseDir} : undefined;
+    return entry?.baseDir ? { manifest: entry.manifest, baseDir: entry.baseDir,
+      ...(entry.releaseSha256 && { releaseSha256: entry.releaseSha256 }) } : undefined;
   }
   getPluginBaseDir(pluginId: string): string | undefined {
     return this.plugins.get(pluginId)?.baseDir;
@@ -635,8 +769,17 @@ export class ThroneRuntime {
       entry.baseDir === baseDir && (entry.users > 0 || entry.active || this.retired.has(entry)));
   }
 
+  async waitForRetiringRelease(baseDir: string) {
+    const retiring = [...this.retired].find(entry => entry.baseDir === baseDir && entry.retirement);
+    await retiring?.retirement;
+  }
+
   getPluginManifest(pluginId: string): PluginManifest | undefined {
     return this.plugins.get(pluginId)?.manifest;
+  }
+
+  getPluginInstanceId(pluginId: string): string | undefined {
+    return this.plugins.get(pluginId)?.instanceId;
   }
 
   getPluginStatus(pluginId: string): PluginStatus | undefined {
@@ -689,7 +832,7 @@ export class ThroneRuntime {
   private createHostBridge(entry: RegisteredPlugin): PluginHostBridge {
     const callerPluginId = entry.manifest.id;
     const communitySession = entry.session?.id;
-    const callerPrivileges = this.options.resolveCallerPrivileges?.(callerPluginId);
+    const callerPrivileges = this.options.resolveCallerPrivileges?.(callerPluginId, entry.manifest);
     const callerContext: RpcCallContext = {
       callerId: callerPluginId,
       callerKind: "plugin",
@@ -699,7 +842,7 @@ export class ThroneRuntime {
       callCapability: async <T>(capability: string, method: string, params?: Record<string, unknown>, options?: { pluginId?: string }) => {
         // A worker may receive a forwarded call after its connection's disconnect event.
         if (capability === "hikoo.core" && method === "externalMcp.connectionAlive" && !options?.pluginId &&
-            callerPluginId === WRITTEN_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("groups")) {
+            callerPluginId === WRITTEN_PLUGIN_ID && callerPrivileges?.includes("groups")) {
           const { callerId, connectionId } = params ?? {};
           return (typeof callerId === "string" && typeof connectionId === "string" &&
             this.options.isCliConnectionLive?.(callerId, connectionId) === true) as T;
@@ -707,16 +850,19 @@ export class ThroneRuntime {
         entry.hostCalls++;
         this.clearIdle(entry);
         try { return await this.callCapability<T>(capability, method, params, options?.pluginId, callerContext); }
-        finally { entry.hostCalls--; this.scheduleIdle(entry); }
+        finally {
+          if (--entry.hostCalls === 0 && !entry.users) entry.draining?.();
+          this.scheduleIdle(entry);
+        }
       },
       listCapabilities: () => this.listCapabilities(),
       listCapabilityProviders: (capability) => this.capabilities.listProviders(capability),
       emitEvent: (topic, payload) => {
         this.scheduleIdle(entry);
         if (topic === MARKET_CATALOG_REFRESHED_EVENT) {
-          if (callerPluginId === MARKET_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("market"))
+          if (callerPluginId === MARKET_PLUGIN_ID && callerPrivileges?.includes("market"))
             this.emitEvent(topic, payload, callerKey(callerContext));
-        } else if (adapterEvent(topic) && this.getPluginManifest(callerPluginId)?.kind === "harness-adapter") {
+        } else if (adapterEvent(topic) && entry.manifest.kind === "harness-adapter") {
           this.emitEvent(topic, { provider: callerPluginId, payload, ...(communitySession ? { communitySession } : {}) });
         }
         else if (topic === "harness.session.event" && callerPluginId === "vortex.chase") this.emitEvent(topic, payload, (payload as { ownerCallerId?: string })?.ownerCallerId);
@@ -765,7 +911,8 @@ export class ThroneRuntime {
             }
             this.notifyInstanceExit(active);
             if (wasCurrent) {
-              this.emitEvent("throne.worker.exited", { pluginId: entry.manifest.id, version: entry.manifest.version });
+              this.emitEvent("throne.worker.exited", { pluginId: entry.manifest.id, version: entry.manifest.version,
+                instanceId: entry.instanceId });
             }
           }
         },

@@ -1,4 +1,4 @@
-import { forbidden, isLocalRemotePairingMethod, isLocalRemotePoolMethod, type OfficialPrivilege, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { forbidden, isLocalRemotePairingMethod, isLocalRemotePoolMethod, isRemoteRpcCaller, type OfficialPrivilege, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 
 export interface CoreAuthority {
   isOfficial(pluginId: string): boolean;
@@ -108,6 +108,11 @@ export const CORE_BASE_POLICY = {
   "locations.recover": hostOrOfficial,
   "locations.trashItem": { host: true, plugin: "harness" },
   "locations.revealInFileManager": hostOrOfficial,
+  "locations.openWorkspaceFile": hostOrOfficial,
+  "locations.openLocalFile": hostOrGroups,
+  "locations.revealLocalFile": hostOrGroups,
+  "media.issueWorkspaceStream": hostOrOfficial,
+  "media.issueLocalFileStream": hostOrGroups,
   "identities.list": hostOrOfficial,
   "identities.derive": identityDerive,
   "identities.deriveCatalog": identityDerive,
@@ -140,6 +145,8 @@ export const CORE_BASE_POLICY = {
   "quota.list": observabilityPolicy,
   "quota.get": observabilityPolicy,
   "quota.refresh": observabilityPolicy,
+  "quota.subscription.list": { plugin: "gateway" },
+  "quota.subscription.set": { host: true, ui: observabilityPolicy.ui },
   "usage.runtime.summary": { host: true, plugin: "groups" },
   "usage.runtime.entries": hostOrGateway,
   "usage.unified.summary": observabilityPolicy,
@@ -227,32 +234,32 @@ export function canConfirmHarness(caller: RpcCallContext | undefined, authority:
 }
 
 export function assertCorePolicy(method: CoreMethod, caller: RpcCallContext | undefined, authority: CoreAuthority): void {
-  const pairing = isLocalRemotePairingMethod(method);
-  if ((pairing || isLocalRemotePoolMethod(method)) && (
-    caller?.callerKind !== "host" || (caller.callerId !== "host" && caller.callerId !== "cli-control") ||
-    caller.windowKind === "standalone" || caller.terminalPeer?.webContentsId !== undefined
-  )) throw forbidden(pairing ? "Mutual pairing internals require the local host process." : "Local node pool writes require the local host process.");
-  if (method === "harness.confirm") {
-    if (canConfirmHarness(caller, authority)) return;
-    throw forbidden("Insufficient authority for " + method + ".");
+  if (!canCallCore(method, caller, authority)) throw forbidden("Insufficient authority for " + method + ".");
+}
+
+export function canCallCore(method: CoreMethod, caller: RpcCallContext | undefined, authority: CoreAuthority): boolean {
+  if (isLocalRemotePairingMethod(method) || isLocalRemotePoolMethod(method)) {
+    return caller?.callerKind === "host" && (caller.callerId === "host" || caller.callerId === "cli-control") &&
+      caller.windowKind !== "standalone" && caller.terminalPeer?.webContentsId === undefined && !isRemoteRpcCaller(caller);
   }
+  if (method === "harness.confirm") return canConfirmHarness(caller, authority);
   const { any, host, plugin, ui }: CoreMethodPolicy = CORE_METHOD_POLICY[method];
   if (caller) {
     const { callerKind, callerId, windowKind } = caller;
-    if (any) return;
+    if (any) return true;
     if ((method === "identities.derive" || method === "identities.deriveCatalog" || method === "harnesses.listModels" ||
         method === "identities.catalog" || method === "locations.openTerminal") &&
         callerKind === "ui" && callerId === "hikoo.as-ai-has-written" &&
-        (windowKind === "embedded" || windowKind === "standalone") && authority.hasPrivilege(callerId, "groups")) return;
+        (windowKind === "embedded" || windowKind === "standalone") && authority.hasPrivilege(callerId, "groups")) return true;
     if ((method === "identities.derive" || method === "identities.deriveCatalog" ||
         method === "harnesses.list" || method === "harnesses.listModels") &&
-        callerKind === "plugin" && callerId === "hikoo.as-ai-has-written" && authority.hasPrivilege(callerId, "groups")) return;
-    if (callerKind === "host" && (host === true || (host === "main" && windowKind !== "standalone"))) return;
+        callerKind === "plugin" && callerId === "hikoo.as-ai-has-written" && authority.hasPrivilege(callerId, "groups")) return true;
+    if (callerKind === "host" && (host === true || (host === "main" && windowKind !== "standalone"))) return true;
     const has = (privilege: OfficialPrivilege) => authority.hasPrivilege(callerId, privilege);
     if (callerKind === "plugin" && plugin && (plugin === "any" ||
-        (typeof plugin === "string" ? plugin === "official" ? authority.isOfficial(callerId) : has(plugin) : plugin.some(has)))) return;
+        (typeof plugin === "string" ? plugin === "official" ? authority.isOfficial(callerId) : has(plugin) : plugin.some(has)))) return true;
     if (callerKind === "ui" && ui && (ui === "any" || (typeof ui === "string"
-      ? has(ui) : "window" in ui ? windowKind === ui.window && has(ui.privilege) : ui.some(has)))) return;
+      ? has(ui) : "window" in ui ? windowKind === ui.window && has(ui.privilege) : ui.some(has)))) return true;
   }
-  throw forbidden("Insufficient authority for " + method + ".");
+  return false;
 }

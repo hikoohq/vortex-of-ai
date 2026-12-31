@@ -12,7 +12,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { isLiteralLoopbackHost } from "@hikoo-core/ai-scroll-spec";
 import { egressRequestOptions, openProxyConnection } from "@hikoo-core/ai-tide-core/net";
-import { openExternalBrowser } from "./launchers.js";
+import { openExternalBrowser, type BrowserOpenMonitor } from "./launchers.js";
 import { isLoopbackHost, oauthUrl } from "./oauth-http.js";
 import type { DownloadProxy } from "./public-download.js";
 import type { SecretVault } from "./vault.js";
@@ -136,7 +136,7 @@ export interface PlatformAccountGatewayOptions {
   allowedEvaluation?(caller: RpcCallContext): boolean;
   emit?(event: { state: PlatformAccountState; origin: string; user?: PlatformUser; reason?: string }): void;
   emitContributionAuth?(event: ContributionAuthEvent): void;
-  openBrowser?(url: string): Promise<void>;
+  openBrowser?(url: string, monitor: BrowserOpenMonitor): Promise<void>;
 }
 
 // Persistent Vault namespace ("market", "official") is preserved for backward compatibility so upgrades keep active logins.
@@ -266,10 +266,11 @@ import {
   writeConfinedResponseFile,
 } from "./fs-confinement.js";
 
-async function openSystemBrowser(url: string): Promise<void> {
+async function openSystemBrowser(url: string, monitor: BrowserOpenMonitor): Promise<void> {
   const checked = oauthUrl(url, true);
-  const result = await openExternalBrowser(checked.href);
+  const result = await openExternalBrowser(checked.href, { monitor });
   if (result.code !== 0) {
+    monitor.onFailure();
     throw unavailable("Failed to open the system browser for Hikoo platform login.");
   }
 }
@@ -591,7 +592,11 @@ export class PlatformAccountGateway {
 
       signal.throwIfAborted();
       this.notify("logging-in", this.readRecord()?.user);
-      await (this.options.openBrowser ?? openSystemBrowser)(startUrl.href);
+      await (this.options.openBrowser ?? openSystemBrowser)(startUrl.href, { signal, onFailure: () => {
+        if (flow.exchanging || !this.finishFlow(flow)) return;
+        const current = this.readRecord();
+        this.notify(this.currentState(current), current?.user, "LOGIN_FAILED");
+      } });
       return { flowId: flow.flowId, startedAt: flow.startedAt, origin: this.origin };
     } catch (error) {
       this.finishFlow(flow);
@@ -1041,7 +1046,9 @@ export class PlatformAccountGateway {
       }
       const checkedUrl = oauthUrl(rawUrl, this.allowLoopbackHttp);
       this.notifyContribution(flow, "authorizing");
-      await (this.options.openBrowser ?? openSystemBrowser)(checkedUrl.href);
+      await (this.options.openBrowser ?? openSystemBrowser)(checkedUrl.href, { signal: flow.controller.signal, onFailure: () => {
+        if (!flow.settled && this.finishContributionFlow(flow)) this.notifyContribution(flow, "failed", "LOGIN_FAILED");
+      } });
       return {
         status: 200,
         flowId: flow.flowId,

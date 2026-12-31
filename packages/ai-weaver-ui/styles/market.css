@@ -208,7 +208,7 @@
   justify-content: space-between;
   gap: 6px 10px;
 }
-.market-installed-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.market-installed-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .market-installed-meta small { color: var(--sp-ink-3); font-size: var(--sp-text-data-tiny); }
 .market-installed-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
 .market-setup { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 12px; }
@@ -535,6 +535,7 @@
   background: var(--sp-paper-raised);
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 .market-overwrite-head {
   display: flex;

@@ -68,6 +68,11 @@ export const WORKSPACE_SERVICES_MESSAGES: MessageBundle = {
   "shared.services.action.retry": { "zh-CN": "重试加载", en: "Retry" },
 
   "shared.services.badge.autoStart": { "zh-CN": "自动启动", en: "Auto-start" },
+  "shared.services.badge.restartRequired": { "zh-CN": "待重启生效", en: "Restart required" },
+  "shared.services.notice.restartRequired": {
+    "zh-CN": "当前仍在运行旧配置进程，上方已保存的新配置需重启服务后生效。",
+    en: "The previous process is still running; restart this service to apply the saved configuration above.",
+  },
   "shared.services.badge.managed": { "zh-CN": "托管", en: "Managed" },
   "shared.services.badge.external": { "zh-CN": "外部", en: "External" },
   "shared.services.badge.currentWs": { "zh-CN": "当前工作区", en: "Current" },
@@ -264,6 +269,10 @@ export const WORKSPACE_SERVICES_MESSAGES: MessageBundle = {
   "shared.services.toast.restarted": { "zh-CN": "正在重启服务「{name}」…", en: "Restarting “{name}”…" },
   "shared.services.toast.stoppedAll": { "zh-CN": "已停止本工作区全部托管服务。", en: "Stopped all managed services in this workspace." },
   "shared.services.toast.saved": { "zh-CN": "已保存服务配置。", en: "Saved service configuration." },
+  "shared.services.toast.savedRestartRequired": {
+    "zh-CN": "已保存「{name}」的新配置；旧进程仍在运行，重启后生效。",
+    en: "Saved updated config for “{name}”; previous process is still running—restart to apply.",
+  },
   "shared.services.toast.deleted": { "zh-CN": "已删除服务「{name}」。", en: "Deleted service “{name}”." },
   "shared.services.toast.released": { "zh-CN": "已释放外部端口租约 :{port}（未终止进程）。", en: "Released external port lease :{port} (process untouched)." },
   "shared.services.toast.urlCopied": { "zh-CN": "已复制地址：{url}", en: "Copied URL: {url}" },

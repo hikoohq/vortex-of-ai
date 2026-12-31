@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
-import { access, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, open as openFile, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, RUNTIME_ACTIVITY_CHANGED_EVENT, invalidArgument,
-  isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable,
-  type RuntimeActivityStatus } from "@hikoo-core/ai-law-contracts";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, RUNTIME_ACTIVITY_CHANGED_EVENT, forbidden, invalidArgument,
+  isUnsafeSystemOpenTarget, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable,
+  type PluginHotUpdateBlockReason, type RuntimeActivityStatus } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -37,7 +37,8 @@ export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
 export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions,
   "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" |
   "navigateHost" | "focusHostTerminal" | "throne" | "desktopRoutesSecretaryReplies" | "runtime" |
-  "openRuntimeWindow" | "runtimeWindowId" | "installAndRestart" | "quitForInstaller"> {
+  "openRuntimeWindow" | "runtimeWindowId" | "installAndRestart" | "quitForInstaller" |
+  "getExtraPluginUiActivity" | "onExtraPluginUiActivityChange" | "reportStandaloneUiActivity"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -90,6 +91,17 @@ async function desktopWorkspaceTarget(params: Record<string, unknown>, allowRoot
   if (target.path !== path) throw invalidArgument("Workspace path mismatch.");
   return target;
 }
+
+async function desktopLocalFileTarget(params: Record<string, unknown>): Promise<string> {
+  const { path, dev, ino } = params;
+  if (typeof path !== "string" || !isAbsolute(path) || typeof dev !== "string" || typeof ino !== "string")
+    throw invalidArgument("Invalid local file location request.");
+  const stat = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (!stat?.isFile() || stat.isSymbolicLink() || String(stat.dev) !== dev || String(stat.ino) !== ino)
+    throw forbidden("The local file changed before the desktop action.");
+  return path;
+}
+
 export function resolveDesktopTarget(requested: unknown, defaultTool?: string): string {
   const fallback = defaultTool ? toolId(defaultTool) : "app";
   return requested == null ? fallback : toolId(requested);
@@ -234,9 +246,13 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     }
     if (windows.has("app")) return;
     const prefs = preferences.get();
-    if (prefs.secretaryCompleteNotification === false) return;
+    if (prefs.secretaryCompleteNotification === false && prefs.secretaryCompleteSound === false) return;
     const notice = secretaryReplyNotice(payload, prefs);
     if (!notice) return;
+    if (prefs.secretaryCompleteNotification === false) {
+      electron.shell?.beep?.();
+      return;
+    }
     const { title, body, navigate } = notice;
     nativeNotifications.show({ title, body, silent: prefs.secretaryCompleteSound === false }, () => {
       void open("app").then(view => view.dispatchNavigate(navigate))
@@ -317,9 +333,62 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     });
     const offReveal = throne.onRequest?.("shell.revealInFileManager", async params => {
       const { path, relativePath } = await desktopWorkspaceTarget(params, true);
+      if (params.suppressOpen === true) return { revealed: true };
       if (relativePath) electron.shell.showItemInFolder(path);
       else if (await electron.shell.openPath(path))
         throw notSupported("Could not open the workspace directory.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
+      return { revealed: true };
+    });
+    const openPath = async (params: Record<string, unknown>, workspace: boolean) => {
+      const { dev, ino, suppressOpen } = params;
+      let appPath: string | undefined;
+      if (params.chooseApp === true) {
+        const unavailable = () => notSupported("Application selection is unavailable.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+        if (process.platform !== "darwin") throw unavailable();
+        const choice = await dialog.showOpenDialog({
+          defaultPath: "/Applications", properties: ["openFile"], filters: [{ name: "Applications", extensions: ["app"] }],
+        }).catch(() => { throw unavailable(); });
+        if (choice.canceled) return { opened: false, canceled: true };
+        appPath = choice.filePaths[0];
+        if (!appPath?.toLowerCase().endsWith(".app")) throw unavailable();
+      }
+      const target = workspace ? await desktopWorkspaceTarget(params, false) : undefined;
+      if (target && !target.info.isFile()) throw forbidden("Only regular workspace files are supported.");
+      const path = target?.path ?? await desktopLocalFileTarget(params);
+      const file = await openFile(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+        .catch(() => { throw forbidden("The local file changed before the desktop action."); });
+      try {
+        const info = await file.stat({ bigint: true });
+        if (!info.isFile() || String(info.dev) !== dev || String(info.ino) !== ino)
+          throw forbidden("The local file changed before the desktop action.");
+        const header = Buffer.alloc(16);
+        let length = 0;
+        while (length < header.length) {
+          const { bytesRead } = await file.read(header, length, header.length - length, length);
+          if (!bytesRead) break;
+          length += bytesRead;
+        }
+        if (isUnsafeSystemOpenTarget(path, header.subarray(0, length)))
+          throw forbidden("Opening an executable file or script is blocked.", { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED });
+        if (suppressOpen !== true) {
+          const error = appPath
+            ? await execFileAsync("/usr/bin/open", ["-a", appPath, path]).then(() => "", () => "open failed")
+            : await electron.shell.openPath(path).catch(() => "openPath failed");
+          if (error) throw notSupported("Could not open the file.", { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE });
+        }
+        return { opened: true };
+      } finally {
+        await file.close();
+      }
+    };
+    const offOpenWorkspaceFile = throne.onRequest?.("shell.openWorkspaceFile", params => openPath(params, true));
+    const offOpenLocalFile = throne.onRequest?.("shell.openLocalFile", params => openPath(params, false));
+    const offRevealLocalFile = throne.onRequest?.("shell.revealLocalFile", async params => {
+      const path = await desktopLocalFileTarget(params);
+      if (params.suppressOpen !== true) {
+        try { electron.shell.showItemInFolder(path); }
+        catch { throw notSupported("Could not reveal the local file.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE }); }
+      }
       return { revealed: true };
     });
     const offFeedback = options.defaultTool ? undefined : throne.onRequest?.("shell.feedback.submit", params => {
@@ -337,6 +406,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       for (const node of nodeRuntimes) node.dispose();
       runtime?.dispose(); offPowerPreferences?.(); power?.dispose();
       unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); offOpenExternal?.();
+      offOpenWorkspaceFile?.(); offOpenLocalFile?.(); offRevealLocalFile?.();
       nativeNotifications.dispose();
     });
     void refreshPower();
@@ -405,6 +475,46 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
 
   if (initialDeepLink) void handleDeepLink(initialDeepLink);
 
+  const standaloneActivity = new Map<number, {
+    pluginId: string;
+    keepAlive: boolean;
+    modalOpen: boolean;
+    blockingModalOpen: boolean;
+  }>();
+  const standaloneActivityListeners = new Set<(pluginId?: string) => void>();
+  const getStandalonePluginUiActivity = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
+    const reasons = new Set<PluginHotUpdateBlockReason>();
+    for (const entry of standaloneActivity.values()) {
+      if (entry.pluginId !== targetPluginId) continue;
+      if (entry.keepAlive) reasons.add("dirty-view");
+      if (entry.modalOpen || entry.blockingModalOpen) reasons.add("modal-open");
+    }
+    return { idle: reasons.size === 0, reasons: [...reasons] };
+  };
+  const reportStandaloneUiActivity = (
+    webContentsId: number,
+    state: { pluginId: string; keepAlive: boolean; modalOpen: boolean; blockingModalOpen: boolean } | null,
+  ) => {
+    const prev = standaloneActivity.get(webContentsId);
+    if (!state) {
+      if (!prev) return;
+      standaloneActivity.delete(webContentsId);
+      for (const listener of standaloneActivityListeners) listener(prev.pluginId);
+      return;
+    }
+    if (
+      prev &&
+      prev.pluginId === state.pluginId &&
+      prev.keepAlive === state.keepAlive &&
+      prev.modalOpen === state.modalOpen &&
+      prev.blockingModalOpen === state.blockingModalOpen
+    ) {
+      return;
+    }
+    standaloneActivity.set(webContentsId, state);
+    for (const listener of standaloneActivityListeners) listener(state.pluginId);
+  };
+
   async function create(id: string): Promise<SkyShellInstance> {
     const throne = await throneReady;
     let entry = options.entry;
@@ -449,6 +559,15 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         openTool: async (key) => { await open(toolId(key)); },
         closeTool: (key) => close(toolId(key)),
         emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
+        ...(id === "app" ? {
+          getExtraPluginUiActivity: getStandalonePluginUiActivity,
+          onExtraPluginUiActivityChange: (listener: (pluginId?: string) => void) => {
+            standaloneActivityListeners.add(listener);
+            return () => { standaloneActivityListeners.delete(listener); };
+          },
+        } : id !== "harness" && !isNodeWindow(id) ? {
+          reportStandaloneUiActivity,
+        } : {}),
         ...(!options.defaultTool && id !== "app" && {
           navigateHost: async (payload, evaluationOverlay) => (await open("app")).dispatchNavigate(payload, evaluationOverlay),
           focusHostTerminal: async (terminalId) => { (await open("app")).dispatchFocusTerminal(terminalId); },

@@ -458,3 +458,21 @@ test("dispose reaps independently spawned descendants and drops only its managed
   assert.deepEqual(data.leases.map((lease: { serviceId: string }) => lease.serviceId), ["external"]);
   await assert.rejects(rpc["workspace.services.start"](service), { code: "UNAVAILABLE" });
 });
+
+test("W17-D4-02 changed launch settings require restarting the current process", async t => {
+  const { rpc } = await fixture(t);
+  const script = 'require("node:net").createServer(s => s.end()).listen(Number(process.env.PORT), "127.0.0.1")';
+  const spec = nodeService(script, { port: { preferred: await localPort(), protocol: "tcp" } });
+  const save = async (row: WorkspaceServiceSpec) => (await rpc["workspace.services.save"]({ ...workspace, services: [row] })).services[0];
+  await save(spec);
+  const { lease } = await rpc["workspace.services.start"](service);
+  const changed = { ...spec, command: [process.execPath, "-e", script, "revised"] };
+  const saved = await save(changed), listed = (await rpc["workspace.services.list"](workspace)).services[0];
+  for (const row of [saved, listed, (await rpc["workspace.services.start"](service)).service])
+    assert.deepEqual([row.pid, row.status, row.spec.command, row.restartRequired], [lease.pid, "ready", changed.command, true]);
+  assert.equal((await save({ ...spec, name: "Renamed", autoStart: true })).restartRequired, undefined);
+  await save(changed);
+  const { service: restarted } = await rpc["workspace.services.restart"](service);
+  assert.notEqual(restarted.pid, lease.pid);
+  assert.equal(restarted.restartRequired, undefined);
+});

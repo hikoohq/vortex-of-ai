@@ -1,24 +1,46 @@
 import * as assert from "node:assert/strict";
+import type { SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { crc32 } from "node:zlib";
 import { DETAIL_CODES, XRAY_VERSION, type ProxyNode } from "@hikoo-core/ai-law-contracts";
 import { readUserTagsFile, validateNetworkRoutingConfig } from "@hikoo-core/ai-scroll-spec";
+import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { openProxyConnection, probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { NetworkService } from "../network-service.js";
 import { downloadHttps } from "../public-download.js";
+import { hostCallTimeoutMs } from "../turn-rpc.js";
 import { UserTagsService } from "../user-tags-service.js";
 import { SecretVault } from "../vault.js";
 import { extractXrayBinary, verifyXrayDigest } from "../xray-kernel.js";
 import { XrayManager } from "../xray-manager.js";
-import { temporaryDirectory } from "./daemon-fixture.js";
+import { setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
 const uuid = "00000000-0000-4000-8000-000000000001";
+
+test("W16-M26 both kernel download RPCs wait for a slow install beyond 120 seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const input = new PassThrough(), output = new PassThrough();
+  const client = new JsonRpcPeer(new LineTransport({ input, output }));
+  const server = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+  t.after(() => { client.close(); server.close(); });
+  const outer = "gateway.network.kernel.install", inner = "network.kernel.install";
+  const params = { mode: "download" };
+  server.onRequest(outer, () => server.call(inner, params, hostCallTimeoutMs(inner, params)));
+  client.onRequest(inner, () => new Promise(resolve => setTimeout(() => resolve({ installed: true }), 150_000)));
+  const result = client.call(outer, {}, hostCallTimeoutMs(outer, {}));
+  t.mock.timers.tick(150_000);
+  assert.deepEqual(await result, { installed: true });
+  assert.equal(hostCallTimeoutMs(inner, { mode: "local" }), 120_000);
+});
+
 const password = "demo-pass-placeholder";
 const realityKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -138,6 +160,39 @@ test("saving routing publishes a validated credential batch and keeps it out of 
     [undefined, { uuid }, undefined]);
   assert.deepEqual(await methods["network.nodes.setAuth"]({ nodeId: "web", ...auth }), { nodeId: "web", hasAuth: true });
   assert.deepEqual(await methods["network.nodes.clearAuth"]({ nodeId: "web" }), { nodeId: "web", hasAuth: false });
+});
+
+test("Windows Xray uses the Job helper and releases a failed start before retrying", async t => {
+  const root = await temporaryDirectory(t, "hikoo-xray-job-");
+  const runtime = join(root, "runtime"), binary = join(root, "xray.exe"), helper = join(root, "hikoo-pty-helper.exe");
+  await writeFile(helper, "fixture");
+  setTestEnv(t, "HIKOO_WIN_JOB_HELPER", helper);
+  const manager = new XrayManager(join(root, "home"), runtime, () => ({ password }), async () => undefined);
+  t.after(() => manager.dispose());
+  t.mock.method(manager["kernel"], "find", async () => ({ path: binary, version: XRAY_VERSION, source: "custom" as const }));
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const spawnFixture = childProcess.spawn;
+  const spawn = t.mock.method(childProcess, "spawn", (_file: string, _args: string[], options: SpawnOptions) =>
+    spawnFixture(process.execPath, ["-e", "process.exit(7)"], options));
+  syncBuiltinESMExports();
+  const platform = process.platform;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const node: ProxyNode = { id: "fixture", name: "Fixture", protocol: "trojan", host: "proxy.example.com", port: 443 };
+  const config = join(runtime, "node-fixture.json");
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(manager.acquireNode(node, "route:fixture"),
+        { details: { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED } });
+      assert.deepEqual(spawn.mock.calls[attempt].arguments.slice(0, 2),
+        [helper, ["--job", String(process.pid), "--", binary, "run", "-config", config]]);
+      await assert.rejects(stat(config), { code: "ENOENT" });
+    }
+    assert.equal(spawn.mock.callCount(), 2);
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("one headless kernel tracks live routes and removes private config after idle", {

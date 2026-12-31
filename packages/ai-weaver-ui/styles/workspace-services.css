@@ -151,6 +151,10 @@
   border-color: var(--sp-tone-error-border);
 }
 
+.sp-ws-card[data-restart-required="true"] {
+  border-color: var(--sp-tone-waiting-border);
+}
+
 .sp-ws-card-head {
   display: flex;
   flex-wrap: wrap;
@@ -313,6 +317,20 @@
   border-radius: var(--sp-radius-m);
   background: var(--sp-tone-error-soft);
   color: var(--sp-tone-error-ink);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-ws-warn-inline {
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--sp-tone-waiting-border);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
   font-size: var(--sp-text-data-small);
   line-height: 1.45;
   overflow-wrap: anywhere;

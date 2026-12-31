@@ -88,13 +88,15 @@ const referenceKeys = REFERENCE_MODEL_PRICES.map(row => ({ row, key: versionKey(
 const zeroPrice = price(0, 0, 0);
 const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-export function isLocalUsageFree({ adapter, authMode, upstreamUrl }: { adapter?: string; authMode?: string; upstreamUrl?: string }) {
-  return adapter === "ollama" || authMode === "none" && upstreamUrl !== undefined && URL.canParse(upstreamUrl) &&
-    loopbackHosts.has(new URL(upstreamUrl).hostname);
+export function isLocalUsageFree(
+  { authMode, upstreamUrl }: { adapter?: string; authMode?: string; upstreamUrl?: string }, model?: string,
+) {
+  return authMode === "none" && upstreamUrl !== undefined && URL.canParse(upstreamUrl) &&
+    loopbackHosts.has(new URL(upstreamUrl).hostname) && !/[:-]cloud$/i.test(model?.trim() ?? "");
 }
 
 export function resolveReferenceModelPrice(model?: string, upstreamModel?: string): ReferenceModelPricePreset | undefined {
-  for (const candidate of [model, upstreamModel]) {
+  for (const candidate of [upstreamModel, model]) {
     const name = modelKey(candidate)?.split("/").at(-1);
     if (!name) continue;
     const normalized = versionKey(name.replace(/\[1m\]$/i, ""));

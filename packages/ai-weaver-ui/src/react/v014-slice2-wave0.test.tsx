@@ -15,6 +15,13 @@ import {
   type HarnessCapabilities,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
+import {
+  type FakeElement as SharedFakeElement,
+  type FakeNode,
+  getReactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument as SharedFakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
@@ -105,213 +112,48 @@ function harnessCaps(partial: Partial<HarnessCapabilities>): HarnessCapabilities
   };
 }
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-  constructor(nodeType: number, nodeName: string, doc: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = doc;
-    this._text = text;
-  }
-  get parentElement(): FakeElement | null {
-    return this.parentNode instanceof FakeElement ? this.parentNode : null;
-  }
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(v: string) { this._text = String(v ?? ""); }
-  get textContent(): string {
-    return this.nodeType === 3 || this.nodeType === 8
-      ? this._text
-      : this.childNodes.map((c) => c.textContent).join("");
-  }
-  set textContent(v: string) {
-    this.childNodes = [];
-    if (v) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(v)));
-  }
-  contains(other: unknown): boolean {
-    if (other === this) return true;
-    return this.childNodes.some((child) => child.contains(other));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) {
-      this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-}
+type FakeElement = Omit<SharedFakeElement, "style"> & {
+  style: Record<string, string>;
+  rect: { top: number; bottom: number; left: number; right: number; width: number; height: number };
+  scrollWidth: number;
+  append(...items: Array<FakeNode | string>): void;
+};
 
-class FakeElement extends FakeNode {
-  tagName: string;
-  attributes = new Map<string, string>();
-  style: Record<string, string> = {};
-  dataset: Record<string, string> = {};
-  listeners = new Map<string, Set<(ev: unknown) => void>>();
-  rect = { top: 200, bottom: 234, left: 40, right: 240, width: 200, height: 34 };
-  scrollHeight = 0;
-  clientHeight = 0;
-  scrollWidth = 0;
-  clientWidth = 0;
-  offsetWidth = 200;
-  offsetHeight = 160;
-  hidden = false;
-  tabIndex = 0;
-  constructor(tag: string, doc: FakeDocument) {
-    super(1, tag.toUpperCase(), doc);
-    this.tagName = tag.toUpperCase();
-  }
-  get className(): string { return this.attributes.get("class") ?? ""; }
-  set className(v: string) { this.attributes.set("class", v); }
-  get children(): FakeElement[] {
-    return this.childNodes.filter((c): c is FakeElement => c instanceof FakeElement);
-  }
-  get classList() {
-    return {
-      add: (...tokens: string[]) => {
-        const set = new Set(this.className.split(/\s+/).filter(Boolean));
-        for (const t of tokens) if (t) set.add(t);
-        this.className = [...set].join(" ");
-      },
-      remove: (...tokens: string[]) => {
-        const set = new Set(this.className.split(/\s+/).filter(Boolean));
-        for (const t of tokens) set.delete(t);
-        this.className = [...set].join(" ");
-      },
-      toggle: (token: string, force?: boolean) => {
-        const has = this.className.split(/\s+/).includes(token);
-        const next = force ?? !has;
-        if (next) this.classList.add(token);
-        else this.classList.remove(token);
-        return next;
-      },
-      contains: (token: string) => this.className.split(/\s+/).includes(token),
-    };
-  }
-  append(...items: Array<FakeNode | string>) {
+type FakeDocument = Omit<SharedFakeDocument, "createElement" | "createElementNS" | "body" | "documentElement"> & {
+  body: FakeElement;
+  documentElement: FakeElement;
+  createElement(tag: string): FakeElement;
+  createElementNS(ns: string, tag: string): FakeElement;
+};
+
+function patchWave0El(el: SharedFakeElement): FakeElement {
+  const rec = el as unknown as FakeElement;
+  rec.rect = { top: 200, bottom: 234, left: 40, right: 240, width: 200, height: 34 };
+  rec.scrollHeight = 0;
+  rec.clientHeight = 0;
+  rec.scrollWidth = 0;
+  rec.clientWidth = 0;
+  rec.offsetWidth = 200;
+  rec.offsetHeight = 160;
+  rec.getBoundingClientRect = () => ({ ...rec.rect });
+  rec.append = (...items: Array<FakeNode | string>) => {
     for (const item of items) {
       if (typeof item === "string") {
-        this.appendChild(new FakeNode(3, "#text", this.ownerDocument, item));
+        if (rec.ownerDocument) rec.appendChild(rec.ownerDocument.createTextNode(item));
       } else {
-        this.appendChild(item);
+        rec.appendChild(item);
       }
     }
-  }
-  remove() {
-    this.parentNode?.removeChild(this);
-  }
-  matches(_sel: string): boolean { return false; }
-  querySelector(_sel: string): FakeElement | null { return null; }
-  querySelectorAll(_sel: string): FakeElement[] { return []; }
-  getBoundingClientRect() { return { ...this.rect }; }
-  setAttribute(k: string, v: string) {
-    this.attributes.set(k, String(v));
-    if (k === "tabindex") this.tabIndex = Number(v);
-  }
-  getAttribute(k: string) { return this.attributes.get(k) ?? null; }
-  removeAttribute(k: string) { this.attributes.delete(k); }
-  hasAttribute(k: string) { return this.attributes.has(k); }
-  closest(_sel: string): FakeElement | null { return null; }
-  focus() {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-  addEventListener(type: string, fn: (ev: unknown) => void) {
-    let set = this.listeners.get(type);
-    if (!set) { set = new Set(); this.listeners.set(type, set); }
-    set.add(fn);
-  }
-  removeEventListener(type: string, fn: (ev: unknown) => void) {
-    this.listeners.get(type)?.delete(fn);
-  }
-  dispatchEvent(ev: { type: string; target?: unknown; currentTarget?: unknown; defaultPrevented?: boolean; preventDefault?: () => void }) {
-    ev.target = ev.target ?? this;
-    ev.currentTarget = this;
-    for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
-    return true;
-  }
-  findAll(pred: (el: FakeElement) => boolean, out: FakeElement[] = []): FakeElement[] {
-    for (const child of this.childNodes) {
-      if (child instanceof FakeElement) {
-        if (pred(child)) out.push(child);
-        child.findAll(pred, out);
-      }
-    }
-    return out;
-  }
+  };
+  const origSetAttr = rec.setAttribute.bind(rec);
+  rec.setAttribute = (k: string, v: string) => {
+    origSetAttr(k, v);
+    if (k === "tabindex") rec.tabIndex = Number(v);
+  };
+  return rec;
 }
 
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  activeElement: FakeElement | null = null;
-  listeners = new Map<string, Set<(ev: unknown) => void>>();
-  defaultView: unknown = null;
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.documentElement.clientWidth = 1280;
-    this.body = new FakeElement("body", this);
-    this.appendChild(this.documentElement);
-    this.documentElement.appendChild(this.body);
-  }
-  createElement(tag: string) { return new FakeElement(tag, this); }
-  createElementNS(_ns: string, tag: string) { return new FakeElement(tag, this); }
-  createTextNode(text: string) { return new FakeNode(3, "#text", this, text); }
-  createComment(text: string) { return new FakeNode(8, "#comment", this, text); }
-  querySelector(selector: string): FakeElement | null {
-    if (selector === ".sky-utility-bar") {
-      return this.body.findAll((el) => el.className.split(/\s+/).includes("sky-utility-bar"))[0] ?? null;
-    }
-    return null;
-  }
-  querySelectorAll() { return []; }
-  getElementById() { return null; }
-  addEventListener(type: string, fn: (ev: unknown) => void) {
-    let set = this.listeners.get(type);
-    if (!set) { set = new Set(); this.listeners.set(type, set); }
-    set.add(fn);
-  }
-  removeEventListener(type: string, fn: (ev: unknown) => void) {
-    this.listeners.get(type)?.delete(fn);
-  }
-  dispatchEvent(ev: { type: string; target?: unknown }) {
-    for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
-    return true;
-  }
-}
-
-function getReactProps(el: FakeElement): Record<string, unknown> | undefined {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : undefined;
-}
-
-async function clickButton(btn: FakeElement): Promise<void> {
+async function clickButton(btn: SharedFakeElement): Promise<void> {
   const props = getReactProps(btn);
   const onClick = props?.onClick as ((event: { preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
   assert.ok(onClick, `expected onClick handler on button "${btn.textContent}"`);
@@ -322,68 +164,23 @@ async function clickButton(btn: FakeElement): Promise<void> {
 }
 
 async function withFakeDom(fn: (ctx: { document: FakeDocument; container: FakeElement }) => Promise<void>) {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) if (key in g) saved.set(key, g[key]);
-
-  class FakeIFrameElement extends FakeElement {}
-  const doc = new FakeDocument();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const storageMap = new Map<string, string>();
-  const win = {
-    document: doc,
-    innerHeight: 800,
-    innerWidth: 1280,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    localStorage: {
-      getItem: (k: string) => storageMap.get(k) ?? null,
-      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
-      removeItem: (k: string) => { storageMap.delete(k); },
-      clear: () => { storageMap.clear(); },
-    },
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    setTimeout,
-    clearTimeout,
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0) as unknown as number,
-    cancelAnimationFrame: (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
-    getComputedStyle: (el: FakeElement) => ({
+  await withSharedFakeDom(async ({ document: sharedDoc, window: win, container: sharedContainer }) => {
+    const origCreate = sharedDoc.createElement.bind(sharedDoc);
+    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
+    const doc = sharedDoc as unknown as FakeDocument;
+    doc.createElement = (tag: string) => patchWave0El(origCreate(tag));
+    doc.createElementNS = (ns: string, tag: string) => patchWave0El(origCreateNS(ns, tag));
+    patchWave0El(sharedDoc.documentElement).clientWidth = 1280;
+    patchWave0El(sharedDoc.body);
+    const container = patchWave0El(sharedContainer);
+    win.getComputedStyle = (el: FakeElement) => ({
       overflowY: el.style.overflowY ?? "visible",
       overflowX: el.style.overflowX ?? "visible",
       maxWidth: "",
       getPropertyValue: () => "",
-    }),
-  };
-  doc.defaultView = win;
-
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.document = doc;
-  g.window = win;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.requestAnimationFrame = win.requestAnimationFrame;
-  g.cancelAnimationFrame = win.cancelAnimationFrame;
-
-  try {
+    });
     await fn({ document: doc, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
+  });
 }
 
 describe("Wave 0 shared UI regressions", () => {
@@ -624,14 +421,14 @@ describe("Wave 0 shared UI regressions", () => {
 
       const bubbles = container.findAll((el) => el.className.includes("spt-bubble"));
       await act(async () => {
-        (getReactProps(bubbles[0])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[0] });
+        (getReactProps(bubbles[0])?.onClick as ((ev: { target: SharedFakeElement }) => void) | undefined)?.({ target: bubbles[0] });
       });
       assert.equal(articles[0].getAttribute("data-actions-open"), "true");
       assert.equal(articles[1].getAttribute("data-actions-open"), null);
 
       // Tapping message 2 switches open toolbar strictly to message 2 (only 1 visible at a time)
       await act(async () => {
-        (getReactProps(bubbles[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubbles[1] });
+        (getReactProps(bubbles[1])?.onClick as ((ev: { target: SharedFakeElement }) => void) | undefined)?.({ target: bubbles[1] });
       });
       assert.equal(articles[0].getAttribute("data-actions-open"), null);
       assert.equal(articles[1].getAttribute("data-actions-open"), "true");
@@ -663,7 +460,7 @@ describe("Wave 0 shared UI regressions", () => {
       // Tapping message 2 again dismisses its action bar cleanly
       const bubblesAfterRerender = container.findAll((el) => el.className.includes("spt-bubble"));
       await act(async () => {
-        (getReactProps(bubblesAfterRerender[1])?.onClick as ((ev: { target: FakeElement }) => void) | undefined)?.({ target: bubblesAfterRerender[1] });
+        (getReactProps(bubblesAfterRerender[1])?.onClick as ((ev: { target: SharedFakeElement }) => void) | undefined)?.({ target: bubblesAfterRerender[1] });
       });
       assert.equal(articlesAfterRerender[1].getAttribute("data-actions-open"), null);
 
@@ -759,9 +556,14 @@ describe("Wave 0 shared UI regressions", () => {
     }
   });
 
-  it("handles uninstalled bundled plugins without disabled badge and routes CTA to Discover", async () => {
-    const bridge = createBridge(async (method) => {
+  it("handles uninstalled bundled plugins without disabled badge and installs bundled plugins in place", async () => {
+    const installBundledCalls: Array<Record<string, unknown> | undefined> = [];
+    const bridge = createBridge(async (method, params) => {
       if (method === "market.list") return { catalog_revision: 1, items: [], releases: [] };
+      if (method === "market.plugin.installBundled") {
+        installBundledCalls.push(params);
+        return { id: params?.pluginId, installed: true };
+      }
       if (method === "market.plugin.inventory") {
         return {
           plugins: [
@@ -801,7 +603,6 @@ describe("Wave 0 shared UI regressions", () => {
 
     await withFakeDom(async ({ container }) => {
       const manageCalls: Array<{ itemId?: string; tab?: string }> = [];
-      const preview = await client.preview({ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit: "local" });
       const root = createRoot(container as unknown as Element);
       await act(async () => {
         root.render(
@@ -811,10 +612,7 @@ describe("Wave 0 shared UI regressions", () => {
                 pin={{ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit: "local" }}
                 versions={[{ id: "plugin:hikoo.channel-lark", version: "0.1.0", commit_sha: "local", content_sha256: "" }]}
                 expectedDigest=""
-                installer={{
-                  preview: async () => preview as MarketPreview,
-                  install: async () => ({ ok: false as const, error: { code: "NOT_SUPPORTED", message: "" } }),
-                }}
+                installer={client}
                 active
                 onSelect={() => {}}
                 onCancel={() => {}}
@@ -828,12 +626,81 @@ describe("Wave 0 shared UI regressions", () => {
       });
       await new Promise((r) => setTimeout(r, 20));
       await act(async () => {});
-      const discoverBtn = container.findAll((el) => el.getAttribute("data-action") === "market-goto-discover")[0];
-      assert.ok(discoverBtn, "uninstalled bundled plugin must render Discover button");
-      const btnText = discoverBtn.textContent;
-      assert.match(btnText, /发现|Discover/);
-      await clickButton(discoverBtn);
-      assert.deepEqual(manageCalls, [{ itemId: "hikoo.channel-lark", tab: "market" }]);
+      assert.equal(container.findAll((el) => el.getAttribute("data-action") === "market-goto-discover").length, 0, "must NOT kick out to Plugins & Market → Discover");
+      const installBtn = container.findAll((el) => el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(installBtn, "uninstalled bundled plugin must render in-place primary install button");
+      await clickButton(installBtn);
+      await new Promise((r) => setTimeout(r, 20));
+      await act(async () => {});
+      assert.deepEqual(installBundledCalls, [{ pluginId: "hikoo.channel-lark", expectedType: "channel" }]);
+      assert.deepEqual(manageCalls, []);
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("recovers local bundled install failure via Refresh preview and shows readable name in toggle toast", async () => {
+    let failFirst = true, inventoryReads = 0, installCalls = 0;
+    const bridge = createBridge(async (method, params) => {
+      if (method === "market.list") return { catalog_revision: 1, items: [], releases: [] };
+      if (method === "market.plugin.installBundled") {
+        installCalls += 1;
+        if (failFirst) { failFirst = false; throw new Error("temp error"); }
+        return { id: params?.pluginId, installed: true };
+      }
+      if (method === "market.plugin.setEnabled") return { id: params?.pluginId, enabled: params?.enabled };
+      if (method === "market.plugin.inventory") {
+        inventoryReads += 1;
+        return {
+          plugins: [
+            { id: "hikoo.channel-lark", name: "飞书 / Lark", source: "available", activeVersion: "0.1.0", publisher: "official" },
+            { id: "hikoo.channel-slack", name: "Slack", source: "installed", enabled: false, activeVersion: "0.1.0", publisher: "official" },
+          ],
+        };
+      }
+      return {};
+    });
+    const client = bookmarkMarketClient(bridge, "channel");
+    await client.list(false);
+    await withFakeDom(async ({ container, document: doc }) => {
+      const root = createRoot(container as unknown as Element);
+      const settle = async () => { await new Promise((r) => setTimeout(r, 20)); await act(async () => {}); };
+      const renderPanel = async (id: string) => {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge}>
+              <PaperToastProvider>
+                <MarketInstallPanel
+                  key={id} pin={{ id, version: "0.1.0", commit: "local" }}
+                  versions={[{ id, version: "0.1.0", commit_sha: "local", content_sha256: "" }]} expectedDigest=""
+                  installer={client} getPluginState={client.getPluginState}
+                  onTogglePluginEnabled={async (pid, en) => { await client.setPluginEnabled!(pid, en); }}
+                  active onSelect={() => {}} onCancel={() => {}} onInstalled={() => {}} onBusy={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await settle();
+      };
+      await renderPanel("plugin:hikoo.channel-lark");
+      await clickButton(container.findAll((el) => el.getAttribute("data-action") === "market-install-primary")[0]!);
+      await settle();
+      const retryBtn = container.findAll((el) => el.tagName === "BUTTON" && /重新预览|Refresh preview/.test(el.textContent))[0];
+      assert.ok(retryBtn, "failed local bundled install must expose Refresh preview");
+      const readsBefore = inventoryReads;
+      await clickButton(retryBtn);
+      await settle();
+      assert.ok(inventoryReads > readsBefore, "Refresh preview must re-read inventory");
+      await clickButton(container.findAll((el) => el.getAttribute("data-action") === "market-install-primary")[0]!);
+      await settle();
+      assert.equal(installCalls, 2);
+
+      await renderPanel("plugin:hikoo.channel-slack");
+      await clickButton(container.findAll((el) => el.getAttribute("data-action") === "market-toggle-plugin")[0]!);
+      await settle();
+      const bodyText = doc.body.textContent;
+      assert.match(bodyText, /已启用「Slack」|Enabled “Slack”/);
+      assert.doesNotMatch(bodyText, /已启用「hikoo\.channel-slack」|Enabled “hikoo\.channel-slack”/);
       await act(async () => { root.unmount(); });
     });
   });

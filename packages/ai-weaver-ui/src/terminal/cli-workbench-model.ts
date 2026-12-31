@@ -271,18 +271,7 @@ export function mergeWorkbenchSessionList(
   return [...byId.values()];
 }
 
-export type TerminalSeqAction = "ignore" | "apply" | "gap";
-
-export function classifyTerminalSeq(
-  prevSeq: number | null,
-  incomingSeq: number,
-  resync?: boolean,
-): TerminalSeqAction {
-  if (prevSeq === null) return "ignore";
-  if (resync) return "gap";
-  if (incomingSeq <= prevSeq) return "ignore";
-  return incomingSeq > prevSeq + 1 ? "gap" : "apply";
-}
+export { classifyTerminalSeq, type TerminalSeqAction } from "../terminal-seq.js";
 
 export function extractMigrationRetryRecordId(error: unknown, fallbackRecordId?: string): string | null {
   const details = (error as { details?: Record<string, unknown> } | null)?.details;
@@ -618,9 +607,13 @@ export type TerminalHostShortcutAction =
   | "focus-next";
 
 export function matchTerminalHostShortcut(
-  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code">,
+  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code"> & {
+    defaultPrevented?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
 ): TerminalHostShortcutAction | null {
-  if (event.type !== "keydown") return null;
+  if (event.type !== "keydown" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return null;
   const hasHostMod =
     (event.metaKey && event.altKey && !event.ctrlKey) ||
     (event.ctrlKey && event.altKey && !event.metaKey);

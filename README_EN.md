@@ -71,7 +71,7 @@ pnpm install --frozen-lockfile && pnpm run verify
 
 `pnpm desktop:dev` starts the shell, connects to the daemon for the active data directory, and shows the catalog page by default. Use `pnpm desktop:dev --open <pluginId>` to open an installed plugin that supports a standalone window.
 
-Use `node packages/ai-throne-runtime/dist/cli.js install <absolute-archive-path-or-https-url> <signature.json>` to install plugins signed by a trusted publisher. Install community plugins through Market of AI. First-time installation of a third-party native adapter requires separate confirmation.
+Use `node packages/ai-throne-runtime/dist/cli.js install <absolute-archive-path-or-https-url> <signature.json>` to install plugins signed by a trusted publisher. Use Market of AI to install community plugins, third-party native adapters and third-party messaging channels with the required isolation policy.
 
 ## License & Privacy
 

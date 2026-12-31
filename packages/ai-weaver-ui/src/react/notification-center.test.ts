@@ -10,8 +10,10 @@ import {
   type NotificationCenterSnapshot,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
+import { FakeElement, getReactProps, installFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { selectUninstalledGuideAdapters } from "./harness-install-guide.js";
 import {
   filterNotificationItems,
@@ -227,172 +229,12 @@ test("V18-33: resolveNotificationCopy resolves managed account labels and never 
   assert.doesNotMatch(`${deletedEn.title} ${deletedEn.body}`, new RegExp(uuid, "i"));
 });
 
-class MiniNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: MiniDoc | null;
-  parentNode: MiniNode | null = null;
-  childNodes: MiniNode[] = [];
-  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-  }
-  get firstChild() { return this.childNodes[0] ?? null; }
-  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
-  get nextSibling(): MiniNode | null {
-    if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-  }
-  get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
-  set textContent(v: string) {
-    for (const c of this.childNodes) c.parentNode = null;
-    this.childNodes = [];
-    if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
-  }
-  appendChild<T extends MiniNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx >= 0) this.childNodes.splice(idx, 0, child);
-    else this.childNodes.push(child);
-    return child;
-  }
-  removeChild<T extends MiniNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class MiniText extends MiniNode {
-  nodeValue: string;
-  constructor(text: string, doc: MiniDoc) {
-    super(3, "#text", doc);
-    this.nodeValue = text;
-  }
-  override get textContent() { return this.nodeValue; }
-}
-
-class MiniEl extends MiniNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attrs = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
-  disabled = false;
-  constructor(tag: string, doc: MiniDoc) {
-    super(1, tag.toUpperCase(), doc);
-    this.tagName = tag.toUpperCase();
-  }
-  get className() { return this.attrs.get("class") ?? ""; }
-  set className(v: string) { this.attrs.set("class", v); }
-  setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-  removeAttribute(k: string) { this.attrs.delete(k); }
-  addEventListener() {}
-  removeEventListener() {}
-  closest(selector: string): MiniEl | null {
-    const tags = selector.split(",").map((s) => s.trim().toUpperCase());
-    let cur: MiniNode | null = this;
-    while (cur) {
-      if (cur instanceof MiniEl && tags.includes(cur.tagName)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
-    const out: MiniEl[] = [];
-    const walk = (n: MiniNode) => {
-      if (n instanceof MiniEl && pred(n)) out.push(n);
-      for (const c of n.childNodes) walk(c);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class MiniDoc extends MiniNode {
-  defaultView: unknown = null;
-  body: MiniEl;
-  documentElement: MiniEl;
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new MiniEl("html", this);
-    this.body = new MiniEl("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createElement(tag: string) { return new MiniEl(tag, this); }
-  createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-  createTextNode(text: string) { return new MiniText(text, this); }
-  addEventListener() {}
-  removeEventListener() {}
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-}
-
-class MiniIFrame extends MiniEl {}
-
 function setupMiniDom() {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement",
-    "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of keys) if (k in g) saved.set(k, g[k]);
-
-  const doc = new MiniDoc();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-  const win = {
-    document: doc,
-    Node: MiniNode,
-    Element: MiniEl,
-    HTMLElement: MiniEl,
-    HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniEl,
-    requestAnimationFrame: raf,
-    cancelAnimationFrame: cancelRaf,
-    getSelection: () => ({ toString: () => "" }),
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  Object.assign(g, {
-    window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl,
-    HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl, requestAnimationFrame: raf,
-    cancelAnimationFrame: cancelRaf, IS_REACT_ACT_ENVIRONMENT: true,
-  });
-
-  const reactProps = (el: MiniEl) => {
-    const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-    return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
-  };
+  const { doc, window: win, container, restore } = installFakeDom();
+  win.getSelection = () => ({ toString: () => "" });
+  const reactProps = (el: FakeElement) => getReactProps(el) ?? {};
   const flush = async (n = 6) => {
     for (let i = 0; i < n; i++) await Promise.resolve();
-  };
-  const restore = () => {
-    for (const k of keys) {
-      if (saved.has(k)) g[k] = saved.get(k);
-      else delete g[k];
-    }
   };
   return { doc, container, reactProps, flush, restore };
 }
@@ -666,99 +508,7 @@ test("NotificationCenterPanel card body click & keyboard open primary navigate t
 });
 
 test("V18-33: NotificationCenterPanel renders managed account label from harnessAccounts.list instead of raw UUID", async () => {
-  class MiniNode {
-    parentNode: MiniNode | null = null;
-    childNodes: MiniNode[] = [];
-    constructor(public nodeType: number, public nodeName: string, public ownerDocument: MiniDoc | null) {}
-    get firstChild() { return this.childNodes[0] ?? null; }
-    get nextSibling(): MiniNode | null { return this.parentNode ? (this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null) : null; }
-    get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
-    set textContent(v: string) {
-      for (const c of this.childNodes) c.parentNode = null;
-      this.childNodes = [];
-      if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
-    }
-    appendChild<T extends MiniNode>(child: T): T {
-      child.parentNode?.removeChild(child);
-      child.parentNode = this;
-      this.childNodes.push(child);
-      return child;
-    }
-    insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-      if (!ref) return this.appendChild(child);
-      child.parentNode?.removeChild(child);
-      const idx = this.childNodes.indexOf(ref);
-      child.parentNode = this;
-      if (idx >= 0) this.childNodes.splice(idx, 0, child);
-      else this.childNodes.push(child);
-      return child;
-    }
-    removeChild<T extends MiniNode>(child: T): T {
-      const idx = this.childNodes.indexOf(child);
-      if (idx >= 0) this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-      return child;
-    }
-  }
-  class MiniText extends MiniNode {
-    constructor(public nodeValue: string, doc: MiniDoc) { super(3, "#text", doc); }
-    override get textContent() { return this.nodeValue; }
-  }
-  class MiniEl extends MiniNode {
-    tagName: string;
-    namespaceURI = "http://www.w3.org/1999/xhtml";
-    attrs = new Map<string, string>();
-    dataset: Record<string, string> = {};
-    style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
-    disabled = false;
-    constructor(tag: string, doc: MiniDoc) { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
-    get className() { return this.attrs.get("class") ?? ""; }
-    set className(v: string) { this.attrs.set("class", v); }
-    setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-    removeAttribute(k: string) { this.attrs.delete(k); }
-    addEventListener() {}
-    removeEventListener() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  }
-  class MiniDoc extends MiniNode {
-    defaultView: unknown = null;
-    documentElement = new MiniEl("html", this);
-    body = new MiniEl("body", this);
-    constructor() { super(9, "#document", null); this.documentElement.appendChild(this.body); this.appendChild(this.documentElement); }
-    createElement(tag: string) { return new MiniEl(tag, this); }
-    createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-    createTextNode(text: string) { return new MiniText(text, this); }
-    addEventListener() {}
-    removeEventListener() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
-  }
-
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of keys) if (k in g) saved.set(k, g[k]);
-  class MiniIFrame extends MiniEl {}
-  const doc = new MiniDoc();
-  const container = doc.createElement("div");
-  doc.body.appendChild(container);
-  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-  const win = {
-    document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl,
-    requestAnimationFrame: raf, cancelAnimationFrame: cancelRaf, addEventListener: () => {}, removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  Object.assign(g, {
-    window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl, HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniEl, requestAnimationFrame: raf, cancelAnimationFrame: cancelRaf, IS_REACT_ACT_ENVIRONMENT: true,
-  });
+  const { container, restore } = setupMiniDom();
 
   const managedUuid = "8f11b40e-90b5-4a7d-9b81-2f4c1a03f9b2";
   const deletedUuid = "11111111-2222-4333-8444-555555555555";
@@ -804,6 +554,207 @@ test("V18-33: NotificationCenterPanel renders managed account label from harness
     assert.doesNotMatch(text, new RegExp(deletedUuid, "i"));
   } finally {
     await act(async () => { root.unmount(); });
-    for (const k of keys) { if (saved.has(k)) g[k] = saved.get(k); else delete g[k]; }
+    restore();
+  }
+});
+
+test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M/windowLabel), removes 剩/remaining, hides bare balance, and separates reset countdown", () => {
+  const nowMs = Date.parse("2026-12-27T00:00:00.000Z");
+  const resetsIn2h = new Date(nowMs + 2 * 3_600_000).toISOString();
+  const cases: Array<{
+    quota: NonNullable<NotificationCenterItem["quota"]>;
+    expectZh: RegExp;
+    expectEn: RegExp;
+    forbid?: RegExp;
+  }> = [
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "5h", remainingPercent: 10, resetsAt: resetsIn2h },
+      expectZh: /网关「OpenCode Go」 · 5H 10% · 2 小时后重置/,
+      expectEn: /Gateway OpenCode Go · 5H 10% · Resets in 2h/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "7d", remainingPercent: 65 },
+      expectZh: /· 7D 65%$/,
+      expectEn: /· 7D 65%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "30d", remainingPercent: 60 },
+      expectZh: /· 30D 60%$/,
+      expectEn: /· 30D 60%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "1m", remainingPercent: 90 },
+      expectZh: /· 1M 90%$/,
+      expectEn: /· 1M 90%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "primary", windowMinutes: 43200, remainingPercent: 5 },
+      expectZh: /· 30D 5%$/,
+      expectEn: /· 30D 5%$/,
+      forbid: /\bprimary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "exhausted", windowKey: "secondary", windowMinutes: 1440, remaining: 0, remainingPercent: 0 },
+      expectZh: /· 1D 0%$/,
+      expectEn: /· 1D 0%$/,
+      forbid: /\bsecondary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-secondary", windowMinutes: 60 },
+      expectZh: /· Extra 1H$/,
+      expectEn: /· Extra 1H$/,
+      forbid: /NaN|undefined|0%/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.9, limit: 10, unit: "usd" },
+      expectZh: /· \$0\.9 \/ \$10$/,
+      expectEn: /· \$0\.9 \/ \$10$/,
+      forbid: /\bbalance\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "secondary", windowMinutes: 1, remainingPercent: 90 },
+      expectZh: /· 1M 90%$/,
+      expectEn: /· 1M 90%$/,
+      forbid: /\bsecondary\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-primary", windowMinutes: 43200, remainingPercent: 55 },
+      expectZh: /· Extra 30D 55%$/,
+      expectEn: /· Extra 30D 55%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-5h", remainingPercent: 4 },
+      expectZh: /· Extra 5H 4%$/,
+      expectEn: /· Extra 5H 4%$/,
+      forbid: /\bextra-5h\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-7d", remainingPercent: 5 },
+      expectZh: /· Extra 7D 5%$/,
+      expectEn: /· Extra 7D 5%$/,
+      forbid: /\bextra-7d\b/i,
+    },
+    {
+      quota: { scope: "account", scopeId: "acc-1", displayName: "Pro", state: "exhausted", windowKey: "3p-5h", windowLabel: "Claude 5h", remainingPercent: 0 },
+      expectZh: /· Claude 5H 0%$/,
+      expectEn: /· Claude 5H 0%$/,
+    },
+    {
+      quota: { scope: "account", scopeId: "acc-1", displayName: "Pro", state: "low", windowKey: "3p-5h", windowLabel: "3P Models 5h", remainingPercent: 20 },
+      expectZh: /· 第三方 5H 20%$/,
+      expectEn: /· 3P 5H 20%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "rpm", remainingPercent: 5 },
+      expectZh: /· RPM 5%$/,
+      expectEn: /· RPM 5%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "tpmonth", remainingPercent: 15 },
+      expectZh: /· 30D TPM 15%$/,
+      expectEn: /· 30D TPM 15%$/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.9, unit: "usd" },
+      expectZh: /· \$0\.9/,
+      expectEn: /· \$0\.9/,
+      forbid: /\bbalance\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "reset", windowKey: "30d" },
+      expectZh: /30D 额度窗口已恢复可用/,
+      expectEn: /30D quota window is available again/,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "reset", windowKey: "balance" },
+      expectZh: /网关「OpenCode Go」额度已恢复可用/,
+      expectEn: /Gateway OpenCode Go quota is available again/,
+      forbid: /\bbalance\b/i,
+    },
+  ];
+
+  for (const tc of cases) {
+    const item = baseItem({ category: "quota", severity: tc.quota.state === "reset" ? "info" : "warn", quota: tc.quota });
+    i18n.set("zh-CN");
+    const zh = resolveNotificationCopy(item, "zh-CN", nowMs);
+    assert.match(zh.body, tc.expectZh, `zh-CN mismatch for ${tc.quota.windowKey}: ${zh.body}`);
+    assert.doesNotMatch(`${zh.title} ${zh.body}`, /剩|已用|remaining|\bleft\b/i);
+    if (tc.forbid) assert.doesNotMatch(zh.body, tc.forbid);
+
+    i18n.set("en");
+    const en = resolveNotificationCopy(item, "en", nowMs);
+    assert.match(en.body, tc.expectEn, `en mismatch for ${tc.quota.windowKey}: ${en.body}`);
+    assert.doesNotMatch(`${en.title} ${en.body}`, /剩|已用|remaining|\bleft\b/i);
+    if (tc.forbid) assert.doesNotMatch(en.body, tc.forbid);
+  }
+});
+
+test("W6-15: 1st Escape cancels restart confirmation before outer overlay closes, 2nd closes overlay, and hiding clears confirm", async () => {
+  const { doc, container, reactProps, flush, restore } = setupMiniDom();
+  const docKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
+  const winKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
+  (doc as unknown as Record<string, unknown>).addEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { if (t === "keydown") docKeyHandlers.push(fn); };
+  (doc as unknown as Record<string, unknown>).removeEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { const i = docKeyHandlers.indexOf(fn); if (t === "keydown" && i >= 0) docKeyHandlers.splice(i, 1); };
+  const win = doc.defaultView as Record<string, unknown>;
+  win.addEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { if (t === "keydown") winKeyHandlers.push(fn); };
+  win.removeEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { const i = winKeyHandlers.indexOf(fn); if (t === "keydown" && i >= 0) winKeyHandlers.splice(i, 1); };
+  const dispatchEsc = async () => {
+    await act(async () => {
+      let stopped = false;
+      const ev = { key: "Escape", isComposing: false, defaultPrevented: false, preventDefault() { ev.defaultPrevented = true; }, stopImmediatePropagation() { stopped = true; } };
+      for (const fn of [...docKeyHandlers]) { fn(ev as unknown as KeyboardEvent); if (stopped) break; }
+      if (!stopped) for (const fn of [...winKeyHandlers]) fn(ev as unknown as KeyboardEvent);
+      await flush(3);
+    });
+  };
+  const snap: NotificationCenterSnapshot = {
+    items: [baseItem({
+      id: "r-1", category: "client-restart", severity: "warn",
+      clientRestart: { targetId: "antigravity", displayName: "Antigravity", recoveryAction: "reopen-desktop" },
+      actions: [{ kind: "recover-harness", targetId: "antigravity", action: "reopen-desktop", label: "重启", requiresConfirm: true }],
+    })],
+    unreadCount: 1, restartTargets: [],
+  };
+  const bridge: UiBridge = {
+    platform: "darwin", nodeId: "local",
+    invoke: async <T = unknown>(m: string) => (m === "notifications.list" ? snap : { accounts: [] }) as T,
+    onEvent: () => () => {}, getPreferences: async () => DEFAULT_UI_PREFERENCES,
+    setPreferences: async (p) => ({ ...DEFAULT_UI_PREFERENCES, ...p }), onPreferencesChange: () => () => {},
+  };
+  let overlayClosed = 0;
+  let panelClosed = 0;
+  const unregOuter = dialogStack.registerEscapeInterceptor(() => null, () => { overlayClosed += 1; return true; }, ESCAPE_PRIORITY_POPOVER);
+  const root = createRoot(container as unknown as Element);
+  const renderPanel = (visible: boolean) => createElement(UiBridgeProvider, {
+    bridge, scrollbars: "native",
+    children: createElement(PaperToastProvider, { children: createElement(NotificationCenterPanel, { visible, onClose: () => { panelClosed += 1; } }) }),
+  });
+  try {
+    await act(async () => { root.render(renderPanel(true)); await flush(); });
+    const openConfirm = async () => {
+      const actions = container.findAll((el) => el.className.includes("sp-nc-card-actions"))[0];
+      const btn = actions?.findAll((el) => el.tagName === "BUTTON")[0];
+      assert.ok(btn);
+      await act(async () => { (reactProps(btn).onClick as (() => void))?.(); await flush(3); });
+    };
+    await openConfirm();
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 1);
+
+    await dispatchEsc();
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+    assert.equal(overlayClosed, 0);
+    assert.equal(panelClosed, 0);
+
+    await dispatchEsc();
+    assert.equal(overlayClosed, 1);
+
+    await openConfirm();
+    await act(async () => { root.render(renderPanel(false)); await flush(3); });
+    await act(async () => { root.render(renderPanel(true)); await flush(3); });
+    assert.equal(container.findAll((el) => el.getAttribute("role") === "alertdialog").length, 0);
+  } finally {
+    await act(async () => { root.unmount(); });
+    unregOuter();
+    restore();
   }
 });

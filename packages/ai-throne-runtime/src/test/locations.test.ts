@@ -7,13 +7,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
   type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalExitEvent, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, probeWorkspaceSandbox, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
-import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
+import { isProcessAlive, quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { openExternalAt, writeLauncher } from "../locations.js";
 import { NetworkService } from "../network-service.js";
 import { PtyManager } from "../pty-manager.js";
 import { TerminalService } from "../terminal-service.js";
 import { WorkspaceLocations } from "../workspace-locations.js";
 import { isLegacyMiniMaxNativeLocation } from "../session-helpers.js";
+import { openAuthTerminal } from "../terminal-auth.js";
 import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, terminalAppsResult } from "../terminal-apps.js";
 import { sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, library, owner, setupSessions } from "./session-fixture.js";
@@ -208,7 +209,14 @@ test("Windows discovers launchable terminal apps in order and reports the embedd
     const result = terminalAppsResult(apps, "win32");
     assert.deepEqual(result.apps.map(app => [app.id, app.launchable]), ids.map(id => [id, true]));
     assert.equal(result.defaultApp, ids[0] ?? null);
-    assert.equal(result.embeddedSupported, false);
+    assert.equal(result.embeddedSupported, true);
+    const degraded = terminalAppsResult(apps, "win32", {
+      embeddedSupported: false, embeddedUnavailableReason: "ConPTY unavailable",
+    });
+    assert.equal(degraded.embeddedSupported, false);
+    assert.equal(degraded.embeddedUnavailableReason, "ConPTY unavailable");
+    assert.deepEqual(degraded.apps, result.apps);
+    assert.equal(degraded.defaultApp, result.defaultApp);
     const powerShell = apps.find(app => app.id === "powershell");
     if (powerShell) assert.equal(powerShell.executable, available.includes("pwsh.exe") ? paths["pwsh.exe"] : paths["powershell.exe"]);
   }
@@ -223,16 +231,17 @@ test("terminal app RPC shares discovery, expires it after 30 seconds and retries
     if (fail) throw new Error("Probe failed");
     return [];
   });
-  const service = new TerminalService({ pty: new PtyManager(), shellOnline: () => true, publish() {},
+  const pty = new PtyManager(undefined, "linux");
+  const service = new TerminalService({ pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
-  }, { plan: async () => assert.fail("Unexpected plan"), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
+  }, { plan: async () => assert.fail("Unexpected plan"), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
   root, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
   t.after(() => service.dispose());
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const rpc = service.methods()["locations.terminalApps"], list = () => rpc({}, host);
 
   const [first, concurrent] = await Promise.all([list(), list()]);
-  assert.deepEqual(first, terminalAppsResult([]));
+  assert.deepEqual(first, terminalAppsResult([], pty.platform));
   assert.deepEqual(concurrent, first);
   assert.equal(discover.mock.callCount(), 1);
   t.mock.timers.tick(29_999);
@@ -589,3 +598,31 @@ test("macOS quit requires an observed exit and uses the graceful request", async
     assert.deepEqual([await quitMacApp("example.fixture", { timeoutMs: 0, run }), quit], [after === "false", before === "true"]);
   }
 });
+
+test("Linux standalone auth starts an isolated login, cancels and reports missing terminals",
+  { skip: process.platform === "win32", timeout: 12_000 }, async t => {
+    const root = await temporaryDirectory(t, "auth terminal "), terminal = join(root, "gnome-terminal");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    t.after(() => Object.defineProperty(process, "platform", platform));
+    setTestEnv(t, "PATH", root);
+    setTestEnv(t, "HOME", root);
+    await writeFile(terminal, '#!/bin/sh\nexec "$3"\n', { mode: 0o700 });
+    const env = { GEMINI_CLI_HOME: root }, out = join(root, "login result");
+    let complete!: (success: boolean) => void;
+    const done = new Promise<boolean>(resolve => { complete = resolve; }), exited = t.mock.fn(complete);
+    const stop = await openAuthTerminal(root, process.execPath, env, exited, undefined,
+      ["-e", 'require("node:fs").writeFileSync(process.argv[1], process.env.GEMINI_CLI_HOME)', out]);
+    assert.equal(await done, true);
+    await stop(false);
+    assert.equal(await readFile(out, "utf8"), root);
+    const cancel = await openAuthTerminal(root, process.execPath, env, exited, undefined, ["-e", "setInterval(() => {}, 1000)"]);
+    const launchers = join(root, "launchers"), dir = (await readdir(launchers)).find(name => name.startsWith("tui-"))!;
+    const { childPid } = JSON.parse(await readFile(join(launchers, dir, "ready"), "utf8"));
+    assert.ok(isProcessAlive(childPid));
+    await cancel(true);
+    assert.equal(isProcessAlive(childPid), false);
+    assert.equal(exited.mock.callCount(), 1);
+    await rm(terminal);
+    await assert.rejects(openAuthTerminal(root, process.execPath, env, exited), { code: "UNAVAILABLE" });
+  });

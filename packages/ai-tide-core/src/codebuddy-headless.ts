@@ -22,7 +22,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import type { GatewayConfigureOptions } from "./adapter-rpc.js";
 import { gatewayBaseUrl, reserveGatewayProfile } from "./gateway-profile.js";
-import { cachedFileSize, checkNativeSessionId } from "./history.js";
+import { cachedFileSize, checkNativeSessionId, pageHistory } from "./history.js";
 import { mountHarnessSkills } from "./native-assets.js";
 import { buildIsolatedEnv, spawnOwned, stopOwned } from "./process.js";
 import { ensureDir, writeJsonAtomic } from "./storage.js";
@@ -240,6 +240,12 @@ export interface CodebuddyHeadlessSessionOptions {
   endpoint: HarnessModelEndpoint;
 }
 
+export function codebuddyEndpointModel(endpoint: HarnessModelEndpoint, modelId: string) {
+  const { selectedModelId, models } = endpoint;
+  return models?.find(({ id }) => id === (selectedModelId ?? modelId)) ??
+    models?.find(({ requestModel }) => requestModel === modelId);
+}
+
 /**
  * Headless `stream-json` gateway session for CodeBuddy / WorkBuddy bundled CLI.
  * Uses `${HIKOO_CODEBUDDY_GATEWAY_KEY}` env reference in `models.json` so zero plaintext key touches disk.
@@ -252,8 +258,7 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
   }
   const modelId = sessionOptions.model?.trim() || endpoint.defaultModelId?.trim() || endpoint.models?.[0]?.id?.trim();
   if (!modelId) throw failedPrecondition(`A gateway model ID is required for ${targetId}.`);
-  const matchedModel = endpoint.models?.find(({ id }) => id === modelId) ??
-    endpoint.models?.find(({ requestModel }) => requestModel === modelId);
+  const matchedModel = codebuddyEndpointModel(endpoint, modelId);
 
   const profile = resolve(profileDir);
   const releaseProfile = await reserveGatewayProfile(profile);
@@ -370,9 +375,8 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
     },
     async send(text: string, sendOptions?: HarnessSendOptions): Promise<HarnessTurnResult> {
       if (closed) throw failedPrecondition("Session is closed.");
-      if (activeChild) throw failedPrecondition("Another turn is already running.");
+      if (state === "running") throw failedPrecondition("Another turn is already running.");
       const messageId = sendOptions?.messageId ?? randomUUID();
-      transcript.push({ id: `user-${messageId}`, role: "user", createdAt: new Date().toISOString(), parts: [{ type: "text", text }] });
       state = "running";
       emit({ type: "turn-started", messageId });
 
@@ -383,14 +387,27 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
       if (sessionOptions.systemPrompt?.trim()) args.push("--append-system-prompt", sessionOptions.systemPrompt.trim());
       for (const dir of sessionOptions.extraDirs ?? []) args.push("--add-dir", resolve(dir));
       if (mcpConfigFile) args.push("--mcp-config", mcpConfigFile, "--strict-mcp-config");
-      args.push(text);
-
-      const child = await spawnOwned(entryPath, args, {
-        cwd: resolve(sessionOptions.cwd),
-        env: baseEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const multiline = /[\r\n]/.test(text);
+      if (!multiline) args.push(text);
+      let child: OwnedChild;
+      try {
+        child = await spawnOwned(entryPath, args, {
+          cwd: resolve(sessionOptions.cwd),
+          env: baseEnv,
+          stdio: [multiline ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+      } catch {
+        state = closed ? "exited" : "idle";
+        const error = "CodeBuddy 启动失败，请检查 CLI 路径和启动参数。";
+        emit({ type: "turn-failed", messageId, error, ...(nativeSessionId && { nativeSessionId }) });
+        return { messageId, nativeSessionId: nativeSessionId ?? id, accepted: false, complete: false, error };
+      }
       activeChild = child;
+      transcript.push({ id: `user-${messageId}`, role: "user", createdAt: new Date().toISOString(), parts: [{ type: "text", text }] });
+      if (multiline) {
+        child.stdin?.on("error", () => {}); // An early exit is reported by the close handler.
+        child.stdin?.end(text);
+      }
 
       const onAbort = () => { void stopOwned(child); };
       sendOptions?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -521,9 +538,7 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
       if (activeChild) await stopOwned(activeChild);
     },
     async history(options?: HarnessHistoryOptions): Promise<HarnessHistoryResult> {
-      const limit = options?.limit ?? transcript.length;
-      const messages = limit > 0 ? transcript.slice(-limit) : [];
-      return { messages, truncated: messages.length < transcript.length, oldestId: messages[0]?.id };
+      return pageHistory(transcript, options);
     },
     async fileSize() {
       if (closed) return null;

@@ -17,6 +17,12 @@ import {
   toCascadingModelOptions,
   type CascadingModelOption,
 } from "./cascading-model-select.js";
+import {
+  type FakeElement as SharedFakeElement,
+  getReactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument as SharedFakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { formatQuotaWindowLabel } from "./quota-window-labels.js";
 import { targetLabel } from "./usage/usage-format.js";
@@ -215,38 +221,38 @@ describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-5h" }), "Gemini 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly" }), "Gemini 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini 7d" }), "Gemini 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly" }), "Gemini Argon 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d" }), "Gemini Argon 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "第三方 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "第三方 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "第三方 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "第三方 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "第三方 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "第三方 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Weekly" }), "第三方 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "GPT 7d" }), "GPT 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "5h" }), "5h");
-      assert.equal(formatQuotaWindowLabel({ key: "five_hour" }), "5h");
-      assert.equal(formatQuotaWindowLabel({ key: "7d" }), "7d");
-      assert.equal(formatQuotaWindowLabel({ key: "seven_day" }), "7d");
-      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h");
-      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7d");
-      assert.equal(formatQuotaWindowLabel({ key: "7d-opus" }), "Opus 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "seven_day_opus", label: "Opus Weekly" }), "Opus 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "7d-sonnet", label: "Sonnet 7d" }), "Sonnet 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "seven_day_sonnet", label: "Sonnet Weekly" }), "Sonnet 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "spark-5h" }), "Spark 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "spark-5h", label: "Spark 5h Window" }), "Spark 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark Weekly" }), "Spark 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-5h" }), "Gemini 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly" }), "Gemini 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini 7d" }), "Gemini 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly" }), "Gemini Argon 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d" }), "Gemini Argon 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "第三方 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "第三方 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "第三方 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "第三方 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "第三方 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "第三方 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Weekly" }), "第三方 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "GPT 7d" }), "GPT 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "5h" }), "5H");
+      assert.equal(formatQuotaWindowLabel({ key: "five_hour" }), "5H");
+      assert.equal(formatQuotaWindowLabel({ key: "7d" }), "7D");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day" }), "7D");
+      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5H");
+      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7D");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-opus" }), "Opus 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day_opus", label: "Opus Weekly" }), "Opus 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-sonnet", label: "Sonnet 7d" }), "Sonnet 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day_sonnet", label: "Sonnet Weekly" }), "Sonnet 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-5h" }), "Spark 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-5h", label: "Spark 5h Window" }), "Spark 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark Weekly" }), "Spark 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7D");
       assert.equal(formatQuotaWindowLabel({ key: "30d", label: "Monthly" }), "月额度");
       assert.equal(formatQuotaWindowLabel({ key: "daily" }), "日额度");
       assert.equal(formatQuotaWindowLabel({ key: "weekly" }), "周额度");
@@ -254,21 +260,21 @@ describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
       assert.equal(formatQuotaWindowLabel({ key: "gemini-5h", label: "Custom Gemini Window" }), "Custom Gemini Window");
 
       i18n.set("en");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "3P 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "3P 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "3P 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "3P 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "3P 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "3P 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h");
-      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7d");
-      assert.equal(formatQuotaWindowLabel({ key: "7d-opus", label: "Opus Weekly" }), "Opus 7d");
-      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "3P 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "3P 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "3P 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "3P 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "3P 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "3P 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5H");
+      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5H");
+      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7D");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-opus", label: "Opus Weekly" }), "Opus 7D");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7D");
       assert.equal(formatQuotaWindowLabel({ key: "30d", label: "Monthly" }), "Monthly");
       assert.equal(formatQuotaWindowLabel({ key: "daily" }), "Daily");
       assert.equal(formatQuotaWindowLabel({ key: "weekly" }), "Weekly");
@@ -528,392 +534,91 @@ describe("CascadingModelSelect static CSS craft gates", () => {
 
 /* ---- Interactive DOM Harness for B1 / B4 / B10 Real Event Regressions ---- */
 
-class CModelFakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: CModelFakeDocument | null;
-  parentNode: CModelFakeNode | null = null;
-  childNodes: CModelFakeNode[] = [];
-  private _text = "";
+type CModelFakeElement = Omit<SharedFakeElement, "parentElement" | "findAll" | "querySelector" | "querySelectorAll" | "closest"> & {
+  selectionStart: number;
+  selectionEnd: number;
+  readonly parentElement: CModelFakeElement | null;
+  findAll(predicate: (el: CModelFakeElement) => boolean): CModelFakeElement[];
+  querySelector(selector: string): CModelFakeElement | null;
+  querySelectorAll(selector: string): CModelFakeElement[];
+  closest(selector: string): CModelFakeElement | null;
+};
 
-  constructor(nodeType: number, nodeName: string, ownerDocument: CModelFakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): CModelFakeNode | null {
-    return this.childNodes[0] ?? null;
-  }
-  get lastChild(): CModelFakeNode | null {
-    return this.childNodes[this.childNodes.length - 1] ?? null;
-  }
-  get nextSibling(): CModelFakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get previousSibling(): CModelFakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
-  }
-  get parentElement(): CModelFakeElement | null {
-    return this.parentNode instanceof CModelFakeElement ? this.parentNode : null;
-  }
-  get nodeValue(): string {
-    return this._text;
-  }
-  set nodeValue(val: string) {
-    this._text = String(val ?? "");
-  }
-  get textContent(): string {
-    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) {
-      this._text = String(val ?? "");
-      return;
-    }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new CModelFakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends CModelFakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends CModelFakeNode>(child: T, ref: CModelFakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends CModelFakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-  contains(other: CModelFakeNode | null): boolean {
-    let cur: CModelFakeNode | null = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-}
-
-class CModelFakeElement extends CModelFakeNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attributes = new Map<string, string>();
-  style: Record<string, unknown> = {
-    setProperty: () => {},
-    removeProperty: () => {},
-    getPropertyValue: () => "",
-  };
-  dataset: Record<string, string> = {};
-  value = "";
-  selectionStart = 0;
-  selectionEnd = 0;
-  disabled = false;
-  readOnly = false;
-  tabIndex = 0;
-  inert = false;
-  offsetWidth = 360;
-  offsetHeight = 280;
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor(tagName: string, ownerDocument: CModelFakeDocument, namespaceURI?: string) {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    if (namespaceURI) this.namespaceURI = namespaceURI;
-  }
-
-  get children(): CModelFakeElement[] {
-    return this.childNodes.filter((n): n is CModelFakeElement => n instanceof CModelFakeElement);
-  }
-  get isConnected(): boolean {
-    let cur: CModelFakeNode | null = this;
-    while (cur) {
-      if (cur === this.ownerDocument) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  get className(): string {
-    return this.attributes.get("class") ?? "";
-  }
-  set className(val: string) {
-    this.attributes.set("class", val);
-  }
-  get classList() {
-    const read = () => new Set((this.attributes.get("class") ?? "").split(/\s+/).filter(Boolean));
-    const write = (set: Set<string>) => {
-      if (set.size === 0) this.attributes.delete("class");
-      else this.attributes.set("class", [...set].join(" "));
-    };
-    return {
-      contains: (name: string) => read().has(name),
-      add: (...names: string[]) => {
-        const set = read();
-        for (const n of names) if (n) set.add(n);
-        write(set);
-      },
-      remove: (...names: string[]) => {
-        const set = read();
-        for (const n of names) set.delete(n);
-        write(set);
-      },
-    };
-  }
-  get id(): string {
-    return this.attributes.get("id") ?? "";
-  }
-  set id(val: string) {
-    this.attributes.set("id", val);
-  }
-  get name(): string {
-    return this.attributes.get("name") ?? "";
-  }
-  set name(val: string) {
-    this.attributes.set("name", String(val ?? ""));
-  }
-  setAttribute(name: string, val: string): void {
-    const str = String(val);
-    this.attributes.set(name, str);
-    if (name === "disabled") this.disabled = true;
-    if (name === "readonly") this.readOnly = true;
-    if (name === "tabindex") this.tabIndex = Number(str);
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name === "disabled") this.disabled = false;
-    if (name === "readonly") this.readOnly = false;
-    if (name === "tabindex") this.tabIndex = 0;
-  }
-  getAttribute(name: string): string | null {
-    return this.attributes.get(name) ?? null;
-  }
-  hasAttribute(name: string): boolean {
-    return this.attributes.has(name);
-  }
-  matchesSingle(part: string): boolean {
-    const s = part.trim();
-    if (!s) return false;
-    if (s.startsWith(".")) {
-      return s
-        .slice(1)
-        .split(".")
-        .filter(Boolean)
-        .every((cls) => this.classList.contains(cls));
-    }
-    if (s.startsWith("#")) return this.id === s.slice(1);
-    const attrEq = /^\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]$/.exec(s);
-    if (attrEq) return this.getAttribute(attrEq[1]!) === attrEq[2];
-    const attrHas = /^\[([^\]]+)\]$/.exec(s);
-    if (attrHas) return this.hasAttribute(attrHas[1]!);
-    if (s === "button:not(:disabled)") return this.tagName === "BUTTON" && !this.disabled;
-    if (s === 'input:not(:disabled):not([type="hidden"])') {
-      return this.tagName === "INPUT" && !this.disabled && this.getAttribute("type") !== "hidden";
-    }
-    if (s === "select:not(:disabled)") return this.tagName === "SELECT" && !this.disabled;
-    if (s === "textarea:not(:disabled)") return this.tagName === "TEXTAREA" && !this.disabled;
-    if (s === '[tabindex]:not([tabindex="-1"])') {
-      return this.hasAttribute("tabindex") && this.getAttribute("tabindex") !== "-1";
-    }
-    return this.tagName === s.toUpperCase();
-  }
-  matches(selector: string): boolean {
-    return selector.split(",").some((part) => this.matchesSingle(part));
-  }
-  closest(selector: string): CModelFakeElement | null {
-    let cur: CModelFakeNode | null = this;
-    while (cur) {
-      if (cur instanceof CModelFakeElement && cur.matches(selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchEvent(event: { type: string }): boolean {
-    for (const listener of this.listeners.get(event.type) ?? []) listener(event);
-    return true;
-  }
-  focus(): void {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-  blur(): void {
-    if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
-  }
-  scrollIntoView(opts?: unknown): void {
-    this.ownerDocument?.scrollCalls.push({ el: this, id: this.id, opts });
-  }
-  getBoundingClientRect() {
-    return { top: 40, left: 20, right: 320, bottom: 72, width: 300, height: 32, x: 20, y: 40, toJSON: () => ({}) };
-  }
-  findAll(predicate: (el: CModelFakeElement) => boolean): CModelFakeElement[] {
-    const out: CModelFakeElement[] = [];
-    const walk = (node: CModelFakeNode) => {
-      for (const child of node.childNodes) {
-        if (child instanceof CModelFakeElement) {
-          if (predicate(child)) out.push(child);
-          walk(child);
-        }
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(selector: string): CModelFakeElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-  querySelectorAll(selector: string): CModelFakeElement[] {
-    return this.findAll((el) => el.matches(selector));
-  }
-}
-
-class CModelFakeDocument extends CModelFakeNode {
-  documentElement: CModelFakeElement;
+type CModelFakeDocument = Omit<
+  SharedFakeDocument,
+  "createElement" | "createElementNS" | "getElementById" | "querySelector" | "querySelectorAll" | "body" | "documentElement"
+> & {
   body: CModelFakeElement;
-  activeElement: CModelFakeElement | null = null;
-  defaultView: Record<string, unknown> | null = null;
-  scrollCalls: Array<{ el: CModelFakeElement; id: string; opts: unknown }> = [];
-  private listeners = new Map<string, Set<(event: unknown) => void>>();
+  documentElement: CModelFakeElement;
+  scrollCalls: Array<{ el: CModelFakeElement; id: string; opts: unknown }>;
+  createElement(tag: string): CModelFakeElement;
+  createElementNS(ns: string, tag: string): CModelFakeElement;
+  getElementById(id: string): CModelFakeElement | null;
+  querySelector(selector: string): CModelFakeElement | null;
+  querySelectorAll(selector: string): CModelFakeElement[];
+  dispatchDocumentEvent(type: string, event: Record<string, unknown>): void;
+};
 
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new CModelFakeElement("html", this);
-    this.documentElement.offsetWidth = 1280;
-    (this.documentElement as unknown as { clientWidth: number }).clientWidth = 1280;
-    this.body = new CModelFakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-    this.activeElement = this.body;
-  }
-  createElement(tag: string): CModelFakeElement {
-    return new CModelFakeElement(tag, this);
-  }
-  createElementNS(ns: string, tag: string): CModelFakeElement {
-    return new CModelFakeElement(tag, this, ns);
-  }
-  createTextNode(text: string): CModelFakeNode {
-    return new CModelFakeNode(3, "#text", this, String(text));
-  }
-  createComment(text: string): CModelFakeNode {
-    return new CModelFakeNode(8, "#comment", this, String(text));
-  }
-  getElementById(id: string): CModelFakeElement | null {
-    return this.documentElement.findAll((el) => el.id === id)[0] ?? null;
-  }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatchDocumentEvent(type: string, event: Record<string, unknown>): void {
-    for (const listener of [...(this.listeners.get(type) ?? [])]) {
-      listener({ type, ...event });
-    }
-  }
-  querySelector(selector: string): CModelFakeElement | null {
-    return this.documentElement.querySelector(selector);
-  }
-  querySelectorAll(selector: string): CModelFakeElement[] {
-    return this.documentElement.querySelectorAll(selector);
-  }
+function patchCModelEl(el: SharedFakeElement, doc: CModelFakeDocument): CModelFakeElement {
+  const rec = el as CModelFakeElement;
+  rec.selectionStart = 0;
+  rec.selectionEnd = 0;
+  rec.offsetWidth = 360;
+  rec.offsetHeight = 280;
+  const origSetAttr = rec.setAttribute.bind(rec);
+  const origRemoveAttr = rec.removeAttribute.bind(rec);
+  rec.setAttribute = (name: string, val: string) => {
+    origSetAttr(name, val);
+    if (name === "tabindex") rec.tabIndex = Number(val);
+  };
+  rec.removeAttribute = (name: string) => {
+    origRemoveAttr(name);
+    if (name === "tabindex") rec.tabIndex = 0;
+  };
+  const origMatches = rec.matches.bind(rec);
+  rec.matches = (selector: string): boolean =>
+    selector.split(",").some((raw) => {
+      const s = raw.trim();
+      if (!s) return false;
+      if (s === "button:not(:disabled)") return rec.tagName === "BUTTON" && !rec.disabled;
+      if (s === 'input:not(:disabled):not([type="hidden"])') {
+        return rec.tagName === "INPUT" && !rec.disabled && rec.getAttribute("type") !== "hidden";
+      }
+      if (s === "select:not(:disabled)") return rec.tagName === "SELECT" && !rec.disabled;
+      if (s === "textarea:not(:disabled)") return rec.tagName === "TEXTAREA" && !rec.disabled;
+      if (s === '[tabindex]:not([tabindex="-1"])') {
+        return rec.hasAttribute("tabindex") && rec.getAttribute("tabindex") !== "-1";
+      }
+      return origMatches(s);
+    });
+  rec.scrollIntoView = (opts?: unknown) => {
+    doc.scrollCalls.push({ el: rec, id: rec.id, opts });
+  };
+  rec.getBoundingClientRect = () => ({ top: 40, left: 20, right: 320, bottom: 72, width: 300, height: 32 });
+  return rec;
 }
 
 async function withCModelFakeDom<T>(
   fn: (env: { document: CModelFakeDocument; container: CModelFakeElement }) => Promise<T>,
 ): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window",
-    "document",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "HTMLIFrameElement",
-    "SVGElement",
-    "IS_REACT_ACT_ENVIRONMENT",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) {
-    if (key in g) saved.set(key, g[key]);
-  }
-  class FakeIFrameElement extends CModelFakeElement {}
-  const document = new CModelFakeDocument();
-  const fakeWindow: Record<string, unknown> = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    Node: CModelFakeNode,
-    Element: CModelFakeElement,
-    HTMLElement: CModelFakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: CModelFakeElement,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
-    getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-  };
-  document.defaultView = fakeWindow;
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = CModelFakeNode;
-  g.Element = CModelFakeElement;
-  g.HTMLElement = CModelFakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = CModelFakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
-  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
-    return await fn({ document, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
-}
-
-function getReactProps(el: CModelFakeElement): Record<string, unknown> | undefined {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? (el as unknown as Record<string, Record<string, unknown>>)[key] : undefined;
+  return withSharedFakeDom(async ({ document: sharedDoc, window: win, container: sharedContainer }) => {
+    const doc = sharedDoc as CModelFakeDocument;
+    doc.scrollCalls = [];
+    doc.dispatchDocumentEvent = (type: string, event: Record<string, unknown>) => {
+      sharedDoc.dispatchEvent({ type, ...event });
+    };
+    const origCreate = sharedDoc.createElement.bind(sharedDoc);
+    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
+    doc.createElement = (tag: string) => patchCModelEl(origCreate(tag), doc);
+    doc.createElementNS = (ns: string, tag: string) => patchCModelEl(origCreateNS(ns, tag), doc);
+    const html = patchCModelEl(sharedDoc.documentElement, doc);
+    html.offsetWidth = 1280;
+    html.clientWidth = 1280;
+    patchCModelEl(sharedDoc.body, doc);
+    const container = patchCModelEl(sharedContainer, doc);
+    win.getComputedStyle = () => ({ maxWidth: "", getPropertyValue: () => "" });
+    return await fn({ document: doc, container });
+  });
 }
 
 function fireClick(document: CModelFakeDocument, el: CModelFakeElement) {

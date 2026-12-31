@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./egress-route": {
+      "types": "./dist/egress-route.d.ts",
+      "import": "./dist/egress-route.js"
+    },
     "./schema.json": "./schema.json"
   },
   "files": [

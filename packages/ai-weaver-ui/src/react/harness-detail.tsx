@@ -43,7 +43,7 @@ import {
   recordQuotaOverlay,
   resolveFreshQuota,
 } from "./quota-display.js";
-import { resolveHarnessAutoRefreshTier } from "./quota-components/index.js";
+import { resolveHarnessAutoRefreshTier, SubscriptionExpiryControl } from "./quota-components/index.js";
 import type {
   DiscoveredHarnessItem,
   HarnessAdapterSummary,
@@ -711,6 +711,20 @@ export function HarnessDetailPane({
               refreshing={busyId === `quota:${selected.id}`}
               onRefresh={onRefreshQuota ? () => onRefreshQuota(selected) : undefined}
             />
+            <div className="sp-sub-exp-strip" data-harness-subscription-strip={selected.id}>
+              <span className="sp-sub-exp-strip-label">
+                {tr("shared.quotaSub.sectionTitle", "订阅到期")}
+              </span>
+              <SubscriptionExpiryControl
+                scope="harness"
+                scopeId={selected.id}
+                subjectName={selected.name}
+                subscriptionExpiresAt={selected.quota?.subscriptionExpiresAt}
+                subscriptionOverride={selected.quota?.subscriptionOverride}
+                variant="compact"
+                showShortDate
+              />
+            </div>
             <div className="sp-form">
               {(() => {
                 const entryMeta = resolveHarnessEntryHint(selectedAdapter);
@@ -1529,6 +1543,7 @@ export function HarnessCreatePane({
         dirty={isDirty}
         saving={saving}
         validationIssues={createValidationIssues}
+        onValidationBlocked={() => setSubmitted(true)}
         saveLabel={tr("shared.harness.submitRegister", "登记并信任")}
         cancelLabel={tr("shared.action.cancel", "取消")}
         onCancel={onCancel}

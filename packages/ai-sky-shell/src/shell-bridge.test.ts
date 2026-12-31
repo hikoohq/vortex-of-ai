@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,7 +9,7 @@ import type * as Electron from "electron";
 import { RemoteThroneClient, type PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import { generateMobileSigningKey, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import {
-  callerKey, CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, SECRETARY_REPLY_COMPLETED_EVENT,
+  callerKey, CHANNEL_PROVIDER_CAPABILITY, DETAIL_CODES, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_MOBILE_DETAIL_CHANGED_EVENT, SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
   VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences, unavailable,
   type BoundHostProfile, type RuntimeTargetSnapshot, type ShellRuntimeState,
@@ -17,22 +17,61 @@ import {
   type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
+import { inspectWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { SKY_IPC } from "./channels.js";
 import { launchSkyDesktop, VERSION_HANDOFF_FLAG } from "./desktop.js";
 import { FeedbackService } from "./feedback-service.js";
 import { MACOS_PRIVACY_PANE_URLS, type MacosPermissionsOpenResult, type MacosPermissionsStatus } from "./macos-permissions.js";
 import type { ShellOverlayState } from "./overlay-views.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
+import { registerStaticProtocol } from "./protocol.js";
 import { PreferencesStore } from "./preferences.js";
 import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
 import { electronShellCapabilities, RuntimeSwitcher } from "./runtime-switcher.js";
-import { launchSkyShell } from "./shell.js";
+import { canMainWindowReceiveEvent, launchSkyShell } from "./shell.js";
 
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
 const official = "hikoo.path-of-ai";
 const community = "example.community";
 const mobileDetailMethod = "shell.setMobileDetailState";
 const mobileDetailEvent = SHELL_MOBILE_DETAIL_CHANGED_EVENT;
+
+test("the main shell accepts quota changes only from the Gate plugin owner", () => {
+  const topic = "hikoo.gate-of-ai.quota.changed";
+  const gate = "hikoo.gate-of-ai";
+  const owner = callerKey({ callerKind: "plugin", callerId: gate });
+  assert.equal(canMainWindowReceiveEvent(topic, owner, false), true);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, true, gate), true);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, true), false);
+  assert.equal(canMainWindowReceiveEvent(topic, owner, false, official), false);
+  assert.equal(canMainWindowReceiveEvent(topic, undefined, false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "host:host", false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "plugin:example.community", false), false);
+  assert.equal(canMainWindowReceiveEvent(topic, "plugin:hikoo.gate-of-ai-copy", false), false);
+  assert.equal(canMainWindowReceiveEvent("hikoo.gate-of-ai.other.changed", owner, false), false);
+});
+
+test("forecast preferences persist under desktop and serialize consecutive patches", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-forecast-preferences-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const filePath = join(root, "desktop", "ui-preferences.json");
+  await mkdir(join(root, "desktop"));
+  await writeFile(filePath, JSON.stringify({ locale: "en" }), { mode: 0o600 });
+  const store = new PreferencesStore({ filePath });
+  const changes: Array<string | undefined> = [];
+  store.subscribe(prefs => changes.push(prefs.quotaForecastPinnedItemId));
+  const first = store.update({ quotaForecastLookback: "4h", quotaForecastCapsuleVisible: false, quotaForecastPinnedItemId: "gate" });
+  const second = store.update({ quotaForecastPinnedItemId: "", quotaForecastDisabledItemIds: ["gate"], quotaForecastWindowPolicy: "5h" });
+  await Promise.all([first, second]);
+  assert.deepEqual(changes, ["gate", undefined]);
+  assert.equal((await lstat(filePath)).mode & 0o777, 0o600);
+  const reopened = new PreferencesStore({ filePath });
+  const prefs = await reopened.load();
+  assert.deepEqual([
+    prefs.locale, prefs.quotaForecastLookback, prefs.quotaForecastCapsuleVisible, prefs.quotaForecastPinnedItemId,
+    prefs.quotaForecastDisabledItemIds, prefs.quotaForecastWindowPolicy,
+  ], ["en", "4h", false, undefined, ["gate"], "5h"]);
+});
 
 function setEnv(t: TestContext, key: string, value?: string) {
   const before = process.env[key];
@@ -243,6 +282,7 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
 
   const payload = { pageId: "written-chat", section: "chat", quickSwitchIndex: 9 };
   assert.deepEqual(emitted().at(-1), [SKY_IPC.EVENT, "shell.navigate", payload]);
+  await host.invoke("shell.setBookmarkPage", { pageId: payload.pageId });
   await host.invoke("shell.dispatchFocus", payload);
   const writtenId = "plugin-hikoo-as-ai-has-written", pluginId = "hikoo.as-ai-has-written";
   const written = await pluginPage(f.throne, pluginId);
@@ -253,6 +293,15 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
   assert.equal(press(writtenContents), 0);
   assert.equal(emitted().length, 2);
   assert.deepEqual(writtenContents.sent.find(([, topic]) => topic === "shell.focus"), [SKY_IPC.EVENT, "shell.focus", payload]);
+
+  for (const pageId of ["written-secretary", "written-groups", "written-templates", "written-usage", "written-historian"]) {
+    await t.test(`quick switch from ${pageId} with the Written view focused`, async () => {
+      await host.invoke("shell.setBookmarkPage", { pageId });
+      const before = emitted().length;
+      assert.equal(press(writtenContents), 1);
+      assert.deepEqual(emitted().slice(before), [[SKY_IPC.EVENT, "shell.navigate", { ...payload, quickSwitchIndex: 4 }]]);
+    });
+  }
 
   const standalone = await launch({ ...entry, mode: "standalone", builtinTarget: "harness" });
   t.after(() => standalone.close());
@@ -273,6 +322,20 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.deepEqual(await host.getPreferences(), before);
   const saved = await host.setPreferencesEnvelope!({ defaultWorkspacesDir: join(f.root, "workspaces") });
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
+});
+
+test("registered standalone Path reads references without host navigation", async t => {
+  const f = await fixture(t);
+  f.throne.call = async (_, method) => method === "groups.list"
+    ? { secretaries: [{ id: "sec", name: "Writer", identity: "neko" }] } : {};
+  const shell = await launchSkyShell({ entry: { ...entry, mode: "standalone", pluginId: official },
+    electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const bridge = f.bridge(f.asWindow(shell.window));
+  assert.deepEqual(await bridge.invoke("shell.identityReferences", { identityId: "neko" }), {
+    available: true, items: [{ kind: "secretary", targetId: "sec", name: "Writer", match: "primary" }],
+  });
+  await assert.rejects(bridge.invoke("shell.navigate", { pageId: "written-chat" }), { code: "FORBIDDEN" });
 });
 
 test("host quick switch consumes Option digits and respects live preferences and blocking input", async t => {
@@ -624,6 +687,8 @@ test("tray-only secretary notification opens the chat and hands events during la
   t.after(() => rm(home, { recursive: true, force: true }));
   setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const beep = t.mock.fn();
+  Object.assign(f.electron.shell, { beep });
   const notifications: NativeNotification[] = [];
   class NativeNotification extends EventEmitter {
     static isSupported() { return true; }
@@ -655,9 +720,9 @@ test("tray-only secretary notification opens the chat and hands events during la
   t.after(() => { release(); f.electron.app.emit("before-quit"); });
   const topic = "hikoo.as-ai-has-written.secretary.replyCompleted";
   const owner = callerKey({ callerKind: "plugin", callerId: "hikoo.as-ai-has-written" });
-  const emit = (autoPatrolRoutine = false) => {
+  const emit = (autoPatrolRoutine = false, secretaryId = "sec-a") => {
     for (const listener of listeners) listener(topic, {
-      secretaryId: "sec-a", secretaryName: "Secretary", text: "Done", autoPatrolRoutine,
+      secretaryId, secretaryName: "Secretary", text: "Done", autoPatrolRoutine,
     }, owner);
   };
   emit(true);
@@ -687,6 +752,26 @@ test("tray-only secretary notification opens the chat and hands events during la
   emit();
   assert.deepEqual(notifications.map(({ options }) => options.silent), [false, true, true]);
   assert.equal(launchShell.mock.callCount(), 1);
+  assert.equal(beep.mock.callCount(), 0);
+
+  for (const [mode, sound, expectedBeeps] of [["sound only", true, 1], ["sound and notifications off", false, 0]] as const) {
+    await t.test(`${mode} after closing the main window`, async () => {
+      const view = await desktop.openMain();
+      await f.bridge(f.asWindow(view.window)).setPreferences({ secretaryCompleteSound: sound, secretaryCompleteNotification: false });
+      await view.close();
+
+      const launches = launchShell.mock.callCount();
+      const beeps = beep.mock.callCount();
+      emit(true);
+      emit(false, "");
+      assert.equal(beep.mock.callCount(), beeps);
+      emit();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(beep.mock.callCount() - beeps, expectedBeeps);
+      assert.equal(notifications.length, 3);
+      assert.equal(launchShell.mock.callCount(), launches);
+    });
+  }
 });
 
 function boundNode(hex: string, hostAlias: string): BoundHostProfile {
@@ -902,6 +987,10 @@ test("desktop scoped IPC isolates an offline target, cancels a deselected retry 
 
   main.views.dispose(writtenId);
   await host.invoke("shell.runtime.switch", { target: a.hostId, keepMultiSelection: true });
+  assert.equal((await host.invoke<{ status: string }>("shell.update.status")).status, "unavailable");
+  assert.equal(await host.invoke("shell.pluginHotUpdate.status"), null);
+  assert.deepEqual(await host.invoke("shell.update.marketStatus"), { items: [] });
+  await assert.rejects(host.invoke("shell.pluginHotUpdate.apply"), { code: "FORBIDDEN" });
   const remoteWritten = await mountWritten();
   remoteEvents.emit("event", SECRETARY_REPLY_COMPLETED_EVENT, reply, owner);
   assert.deepEqual(completions(remoteWritten), [[SKY_IPC.EVENT, SECRETARY_REPLY_COMPLETED_EVENT, reply]]);
@@ -1150,6 +1239,102 @@ test("first-launch system locale and secretary feedback use the main desktop con
       assert.equal(handlers.has("shell.feedback.submit"), false);
     });
   }
+});
+
+test("file actions in Electron recheck the daemon's identity before invoking the operating system", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const handlers = new Map<string, RpcHandler>();
+  f.throne.onRequest = (method, handler) => {
+    handlers.set(method, handler);
+    return () => { handlers.delete(method); };
+  };
+  let failure = "";
+  const open = t.mock.fn(async (_path: string) => failure);
+  const reveal = t.mock.fn((_path: string) => {});
+  Object.assign(f.electron.shell, { openPath: open, showItemInFolder: reveal });
+  const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"),
+    electron: f.electron, throne: f.throne, argv: ["Hikoo", "--background"] });
+  assert.ok(desktop);
+  t.after(() => { f.electron.app.emit("before-quit"); });
+  const invoke = (method: string, params: Record<string, unknown>) => handlers.get("shell." + method)!(params);
+  const relativePath = "本地 # %.mp4";
+  const path = join(f.root, relativePath);
+  await writeFile(path, "fixture");
+  const { dev, ino } = await lstat(path, { bigint: true });
+  const local = { path, dev: String(dev), ino: String(ino) };
+  const target = await inspectWorkspacePath(f.root, relativePath);
+  const workspace = { ...local, root: f.root, relativePath, identity: target.identity };
+
+  assert.deepEqual(await invoke("openLocalFile", local), { opened: true });
+  assert.deepEqual(await invoke("openWorkspaceFile", workspace), { opened: true });
+  assert.deepEqual(await invoke("revealLocalFile", local), { revealed: true });
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[path], [path]]);
+  assert.deepEqual(reveal.mock.calls.map(call => call.arguments), [[path]]);
+  failure = "system returned an error";
+  await assert.rejects(async () => invoke("openLocalFile", local),
+    { code: "NOT_SUPPORTED", details: { code: DETAIL_CODES.OPEN_PATH_UNAVAILABLE } });
+  assert.deepEqual(await invoke("openLocalFile", { ...local, suppressOpen: true }), { opened: true });
+  assert.deepEqual(await invoke("revealLocalFile", { ...local, suppressOpen: true }), { revealed: true });
+  assert.equal(open.mock.callCount(), 3);
+  assert.equal(reveal.mock.callCount(), 1);
+  const choose = { ...local, chooseApp: true, suppressOpen: true };
+  if (process.platform === "darwin") {
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: false, canceled: true });
+    let rewrite = false;
+    t.mock.method(f.electron.dialog, "showOpenDialog", async () => {
+      if (rewrite) await writeFile(path, "#!/bin/sh\n");
+      return { canceled: false, filePaths: ["/Applications/Preview.app"] };
+    });
+    assert.deepEqual(await invoke("openLocalFile", choose), { opened: true });
+    rewrite = true;
+    await assert.rejects(async () => invoke("openWorkspaceFile", { ...workspace, ...choose }),
+      { code: "FORBIDDEN", details: { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED } });
+  } else await assert.rejects(async () => invoke("openLocalFile", choose), { code: "NOT_SUPPORTED" });
+  await t.test("rejects executable content rewritten in place before desktop dispatch", async () => {
+    const cases = [
+      Buffer.from("#!/bin/sh\n"),
+      Buffer.from("7f454c46020101000000000000000000", "hex"),
+      Buffer.from("feedfacf000000000000000000000000", "hex"),
+    ];
+    const attempts = [];
+    for (const content of cases) {
+      await writeFile(path, content);
+      const current = await lstat(path, { bigint: true });
+      assert.deepEqual([current.dev, current.ino], [dev, ino]);
+      attempts.push(...await Promise.allSettled([
+        Promise.resolve().then(() => invoke("openLocalFile", local)),
+        Promise.resolve().then(() => invoke("openWorkspaceFile", workspace)),
+      ]));
+    }
+    assert.deepEqual(attempts.map(result => result.status === "rejected"
+      ? [result.reason.code, result.reason.details?.code] : result.status),
+    cases.flatMap(() => Array.from({ length: 2 }, () => ["FORBIDDEN", DETAIL_CODES.UNSAFE_OPEN_BLOCKED])));
+    assert.equal(open.mock.callCount(), 3);
+    await assert.rejects(async () => invoke("openLocalFile", { ...local, suppressOpen: true }),
+      { code: "FORBIDDEN", details: { code: DETAIL_CODES.UNSAFE_OPEN_BLOCKED } });
+  });
+  await rename(path, path + ".prior");
+  await writeFile(path, "replacement");
+  await assert.rejects(async () => invoke("openLocalFile", local), { code: "FORBIDDEN" });
+  await assert.rejects(async () => invoke("openWorkspaceFile", workspace), { code: "FAILED_PRECONDITION" });
+  await unlink(path);
+  await symlink(path + ".prior", path, "file");
+  await assert.rejects(async () => invoke("revealLocalFile", { ...local, suppressOpen: true }), { code: "FORBIDDEN" });
+  await assert.rejects(async () => invoke("openWorkspaceFile", workspace), { code: "FORBIDDEN" });
+  assert.equal(open.mock.callCount(), 3);
+  assert.equal(reveal.mock.callCount(), 1);
+});
+
+test("the static desktop protocol permits media from IPv4 loopback", async t => {
+  const f = await fixture(t);
+  let serve: ((request: Request) => Promise<Response>) | undefined;
+  const protocol = { handle: (_scheme: string, handler: typeof serve) => { serve = handler; } };
+  registerStaticProtocol(protocol as unknown as Electron.Protocol, { rootDir: join(f.root, "ui") });
+  const response = await serve!(new Request("vortex://app/"));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-security-policy") ?? "", /(?:^|; )media-src 'self' http:\/\/127\.0\.0\.1:\*;/);
 });
 
 test("secretary openExternal only opens validated HTTP URLs in the background desktop", async t => {
@@ -1426,6 +1611,14 @@ test("adopted copies are delegated using the visible single-type bookmark", asyn
   shell.views.hide(official);
   await assert.rejects(path.invoke("market.adopted.list", {}), { code: "FORBIDDEN" });
   assert.equal(call.mock.callCount(), 4);
+  const hand = await f.mount(shell, "hikoo.hand-of-ai");
+  await host.invoke("shell.setBookmarkPage", { pageId: "plugin-hikoo-hand-of-ai" });
+  for (const type of ["skill", "mcp"]) {
+    assert.deepEqual(await hand.invoke("market.adopted.list", { type, refresh: true }), {
+      id: MARKET_PLUGIN_ID, method: "market.adopted.list", params: { refresh: true }, page: type,
+    });
+  }
+  await assert.rejects(hand.invoke("market.adopted.list", { type: "group_template" }), { code: "FORBIDDEN" });
   await host.invoke("shell.setBookmarkPage", { pageId: "market" });
   assert.deepEqual(await market.invoke("market.adopted.list"), {
     id: MARKET_PLUGIN_ID, method: "market.adopted.list", params: {}, page: undefined,
@@ -1575,6 +1768,15 @@ test("business inventory projects one plugin type and rechecks the bookmark afte
   await assert.rejects(list(written, "harness_adapter"), { code: "FORBIDDEN" });
   await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
   await assert.rejects(written.invoke("market.plugin.uninstall", { pluginId: shipped, expectedType: "channel" }), { code: "NOT_FOUND" });
+  const calls: unknown[] = [];
+  Object.assign(f.throne, {
+    installBundledPlugin: async (params: unknown) => calls.push(params),
+    setPluginEnabled: async (params: unknown) => calls.push(params),
+  });
+  const pending = { pluginId: shipped, expectedType: "channel" };
+  await assert.rejects(written.invoke("market.plugin.setEnabled", { ...pending, enabled: true }), { code: "NOT_FOUND" });
+  assert.deepEqual(await written.invoke("market.plugin.installBundled", { ...pending, allowRecoveryDowngrade: true }),
+    { id: shipped, installed: true });
 
   await select("plugin-hikoo-path-of-ai");
   assert.deepEqual((await list(path, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
@@ -1587,6 +1789,9 @@ test("business inventory projects one plugin type and rechecks the bookmark afte
   const harness = f.bridge(f.asWindow(harnessShell.window));
   assert.deepEqual((await list(harness, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
   await assert.rejects(list(harness, "channel"), { code: "FORBIDDEN" });
+  assert.deepEqual(await harness.invoke("market.plugin.setEnabled", { pluginId: adapter, expectedType: "harness_adapter", enabled: false }),
+    { id: adapter, enabled: false });
+  assert.deepEqual(calls, [{ id: shipped }, { id: adapter, enabled: false }]);
 
   await select("written-secretary");
   let entered!: () => void, release!: () => void;
@@ -1729,6 +1934,19 @@ test("desktop pop-outs route through the main shell and preserve its drawer beha
   const terminal = f.createdViews.find(view => view.webContents.getURL().endsWith("/terminal-drawer.html"));
   assert.ok(terminal?.webContents.sent.some(([, topic, payload]) =>
     topic === "shell.terminal.focus" && (payload as { terminalId?: string }).terminalId === "shell-1"));
+
+  assert.ok(terminal);
+  const releases: unknown[] = [];
+  f.throne.call = async (_, method, input) => {
+    if (method === "terminal.ack") releases.push(input);
+    return undefined;
+  };
+  const navigate = () => terminal.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  navigate();
+  assert.deepEqual(releases, []);
+  await f.bridge(terminal).invoke("throne.call", { pluginId: "vortex.core", method: "terminal.attach", params: { terminalId: "shell-1" } });
+  navigate();
+  assert.deepEqual(releases, [{ terminalId: "shell-1", release: true }]);
 
   const path = asBridge(await desktop.openTool(official));
   const publish = { pageId: "market", tab: "publish" };

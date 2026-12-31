@@ -242,9 +242,9 @@ export class RemoteMemberHost {
   }
 
   private async workspace(seat: Seat) {
-    const config = await readJsonFile<WorkspaceFile>(join(seat.root, ".hikoo", "workspace.json"));
+    const config = await readWorkspaceFile(seat.root);
     if (!config) throw notFound("Remote seat workspace has been removed.");
-    return validateWorkspaceFile(config);
+    return config;
   }
 
   private async member(seat: Seat) {

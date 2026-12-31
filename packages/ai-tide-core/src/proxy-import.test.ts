@@ -7,6 +7,51 @@ const fakeKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const password = "demo-pass-placeholder";
 const b64 = (value: string) => Buffer.from(value).toString("base64url");
 
+test("W2-30 YAML and JSON report TLS SOCKS5 and retain plaintext entries", t => {
+  const endpoint = { server: "proxy.example.test", port: 1080, username: "demo", password };
+  const options = [{ tls: true }, { tls: "tls" }, { security: "tls" }, { "reality-opts": {} }];
+  const documents = [
+    "proxies:\n  - {type: socks5, server: proxy.example.test, port: 1080, tls: true}\n"
+      + "  - {name: Plain, type: socks5, server: proxy.example.test, port: 1080, tls: false, udp: true, skip-cert-verify: false}",
+    JSON.stringify({ nodes: [...options.map(option => ({ ...endpoint, protocol: "socks5h", ...option })),
+      { ...endpoint, protocol: "socks5h", name: "Plain" }] }),
+    JSON.stringify({ listeners: [{ ...endpoint, type: "socks", tls: true }, { ...endpoint, type: "socks", name: "Plain", tls: false }] }),
+  ];
+  for (const [index, document] of documents.entries()) {
+    const { nodes, skippedUnsupported: skipped } = parseProxyImport(document);
+    t.diagnostic(JSON.stringify({ names: nodes.map(({ node }) => node.name), skipped }));
+    assert.deepEqual(nodes.map(({ node }) => node.name), ["Plain"]);
+    assert.deepEqual(skipped.map(row => row.reasonCode), Array(index === 1 ? options.length : 1).fill("KERNEL_PROTOCOL_UNSUPPORTED"));
+    assert.ok(skipped.every(row => /TLS over SOCKS5/.test(row.reason)));
+    assert.doesNotMatch(JSON.stringify(skipped), new RegExp(password));
+  }
+});
+
+test("W2-30 URI aliases and transport parameters report unsupported TLS SOCKS5", t => {
+  const endpoint = "demo:" + password + "@proxy.example.test:1080";
+  const aliases = ["socks5s", "socks5+tls", "socks5h+tls", "socks+tls"].map(scheme => scheme + "://" + endpoint);
+  const result = parseProxyImport([...aliases, ...["tls=1", "tls=true", "tls=tls", "security=reality"]
+    .map(query => "socks5://" + endpoint + "?" + query), "socks5://" + endpoint + "?tls=false&security=none#Plain"].join("\n"));
+  t.diagnostic(JSON.stringify({ names: result.nodes.map(({ node }) => node.name), skipped: result.skippedUnsupported }));
+  assert.deepEqual(result.nodes.map(({ node }) => node.name), ["Plain"]);
+  assert.deepEqual(result.skippedUnsupported.map(row => row.reasonCode), Array(8).fill("KERNEL_PROTOCOL_UNSUPPORTED"));
+  assert.ok(result.skippedUnsupported.every(row => /TLS over SOCKS5/.test(row.reason)));
+  assert.doesNotMatch(JSON.stringify(result.skippedUnsupported), new RegExp(password));
+});
+
+test("W2-30 B7 TLS flags have the same result in structured SOCKS and SOCKS URIs", () => {
+  const options = ["yes", "ON", "false", undefined];
+  const structured = parseProxyImport(JSON.stringify({ proxies: options.map((tls, index) => ({
+    type: "socks5", server: "proxy.example.test", port: 1080 + index, tls,
+  })) }));
+  const uri = parseProxyImport(options.map((tls, index) => "socks5://proxy.example.test:" + (1080 + index)
+    + (tls === undefined ? "" : "?tls=" + tls)).join("\n"));
+  for (const result of [structured, uri]) {
+    assert.deepEqual(result.skippedUnsupported.map(row => row.reasonCode), ["KERNEL_PROTOCOL_UNSUPPORTED", "KERNEL_PROTOCOL_UNSUPPORTED"]);
+    assert.deepEqual(result.nodes.map(({ node }) => node.port), [1082, 1083]);
+  }
+});
+
 test("mixed proxy lines retain the selected default and separate all encrypted credentials", () => {
   const result = parseProxyImport([
     "198.51.100.10:6011:demo:with:colon",
@@ -109,6 +154,17 @@ test("plaintext exceptions and ciphers follow the locked kernel matrix", () => {
     "TLS allowInsecure is not supported by Xray-core v26.",
     "Plaintext VLESS or Trojan requires TLS or REALITY for public hosts in Xray-core v26.",
   ]);
+});
+
+test("share link mode follows the selected transport", () => {
+  const base = "trojan://" + password + "@proxy.example.com:443?type=";
+  const vmess = { id: uuid, add: "proxy.example.com", port: 443, net: "grpc", path: "rpc", mode: "multi" };
+  const result = parseProxyImport([base + "grpc&mode=gun&serviceName=rpc", base + "grpc&mode=multi",
+    "vmess://" + b64(JSON.stringify(vmess)), base + "splithttp&mode=packet-up"].join("\n"));
+  assert.deepEqual(result.nodes.map(({ node }) => node.xray), [
+    { network: "grpc", serviceName: "rpc" }, { network: "xhttp", xhttpMode: "packet-up" },
+  ]);
+  assert.deepEqual(result.skippedUnsupported.map(row => row.reasonCode), ["INVALID_NODE_OPTIONS", "INVALID_NODE_OPTIONS"]);
 });
 
 test("share links omit empty transport fields and filter blank ALPN entries", () => {

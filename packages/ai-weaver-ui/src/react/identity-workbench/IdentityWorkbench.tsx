@@ -39,6 +39,7 @@ export interface IdentityWorkbenchFocusRequest {
   derivedSubTab?: DerivedSubTab;
   tab?: string;
   scan?: boolean;
+  openMarket?: boolean;
   returnPageId?: ShellBookmarkPageId;
 }
 
@@ -47,6 +48,7 @@ export interface IdentityWorkbenchProps {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
   focusRequest?: IdentityWorkbenchFocusRequest | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   refreshKey?: number;
   /** Host-injected in-flight-shared catalog loader; defaults to direct `core.identities.catalog` invoke. */
   loadCatalog?: (opts?: { forceFresh?: boolean }) => Promise<IdentityCatalogResponse>;
@@ -68,6 +70,7 @@ export function IdentityWorkbench({
   active = true,
   initialRef,
   focusRequest,
+  onConsumeFocusRequest,
   refreshKey = 0,
   loadCatalog,
   onCatalogLoaded,
@@ -127,6 +130,10 @@ export function IdentityWorkbench({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const subTabSeqRef = useRef(0);
   const lastFocusSeqRef = useRef<number | null>(null);
+  const onOpenMarketRef = useRef(onOpenMarket);
+  onOpenMarketRef.current = onOpenMarket;
+  const onConsumeFocusRequestRef = useRef(onConsumeFocusRequest);
+  onConsumeFocusRequestRef.current = onConsumeFocusRequest;
   const pendingReturnPageRef = useRef<ShellBookmarkPageId | null>(null);
   pendingReturnPageRef.current = pendingReturnPageId;
 
@@ -194,6 +201,17 @@ export function IdentityWorkbench({
   useEffect(() => {
     if (!focusRequest || focusRequest.seq === lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = focusRequest.seq;
+    if (focusRequest.openMarket) {
+      onConsumeFocusRequestRef.current?.(focusRequest.seq);
+      const openMarket = onOpenMarketRef.current;
+      if (openMarket) {
+        ctrl.guardNavigation(() => {
+          setMatrixOpen(false);
+          openMarket();
+        });
+      }
+      return;
+    }
     setMatrixOpen(false);
     if (focusRequest.scan) {
       setPendingReturnPageId(focusRequest.returnPageId ?? null);
@@ -460,7 +478,7 @@ export function IdentityWorkbench({
             else ctrl.setSelection(null);
           }}
           onDraftChange={ctrl.updateDraft}
-          onSaveAll={() => void ctrl.saveDerivedIdentity()}
+          onSaveAll={() => ctrl.saveDerivedIdentity()}
           onResetAll={ctrl.resetDerivedIdentity}
           onCreateSave={() => void ctrl.createDerivedIdentity()}
           onJumpBase={(harnessId, subTab) => {
@@ -475,10 +493,11 @@ export function IdentityWorkbench({
           onOpenGateKeygen={surface === "embedded" ? handleOpenGateKeygen : undefined}
           onReloadAccounts={() => void ctrl.loadAll()}
           onRefreshCatalog={() => ctrl.loadAll({ throwOnCatalogError: true })}
-          onCopy={() => {
-            if (ctrl.selectedIdentity) {
+          onCopy={(savedIdentity) => {
+            const target = savedIdentity ?? ctrl.selectedIdentity;
+            if (target) {
               ctrl.setCopyError(null);
-              ctrl.setCopyTarget(ctrl.selectedIdentity);
+              ctrl.setCopyTarget(target);
             }
           }}
           onRemove={() => {
@@ -653,6 +672,7 @@ export function IdentityWorkbench({
 
       <SharedRemoveIdentityDrawer
         target={ctrl.removeTarget}
+        surface={surface}
         busy={ctrl.removeBusy}
         error={ctrl.removeError}
         onClose={() => {

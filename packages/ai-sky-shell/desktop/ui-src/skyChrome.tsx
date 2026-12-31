@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { useEffect, useState } from "react";
+import { supportsEmbeddedTerminal, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { theme, tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
@@ -13,25 +13,42 @@ import type { TerminalDockSummary } from "./TerminalDock.js";
 import {
   fullPageTitle,
   isSlotInstalled,
+  resolveMarketRecoveryPlan,
   slotDescription,
   slotForPageId,
   slotTitle,
   toolForSlot,
+  type MarketRecoveryPlan,
+  type PluginInventoryItem,
   type ShellBookmarkSlot,
   type ToolEntry,
 } from "./types.js";
 
 const SKELETON_LINES = ["title", "", "mid", "", "short"];
 
-export interface SkyUpdateChromeSummary {
-  status: "update-available" | "update-required";
-  version: string;
-  downloadState: "idle" | "downloading" | "verified" | "error";
-  downloadedBytes: number;
-  totalBytes: number;
-  installState: "idle" | "installing" | "error";
-  canAutoInstall?: boolean;
-}
+export type SkyUpdateChromeSummary =
+  | {
+      kind?: "desktop";
+      status: "update-available" | "update-required";
+      version: string;
+      downloadState: "idle" | "downloading" | "verified" | "error";
+      downloadedBytes: number;
+      totalBytes: number;
+      installState: "idle" | "installing" | "error";
+      canAutoInstall?: boolean;
+      installFormat?: string;
+      manualChannelUpgradeOnly?: boolean;
+    }
+  | {
+      kind: "plugin-hot-update";
+      phase: "ready" | "queued" | "applying" | "rollback";
+      count: number;
+      summary: string;
+    }
+  | {
+      kind: "market-subtle";
+      count: number;
+    };
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
   if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
@@ -53,6 +70,7 @@ export function useSkyChrome({
   terminalSummary,
   notificationSummary,
   updateSummary = null,
+  updateCenterOpen = false,
   serviceOffline = false,
   nativeWindowControls = true,
   onToggleNotifications,
@@ -73,6 +91,7 @@ export function useSkyChrome({
   terminalSummary?: TerminalDockSummary;
   notificationSummary?: { open: boolean; unreadCount: number };
   updateSummary?: SkyUpdateChromeSummary | null;
+  updateCenterOpen?: boolean;
   /** True while the shell has lost its connection to the background service and is retrying. */
   serviceOffline?: boolean;
   nativeWindowControls?: boolean;
@@ -142,11 +161,115 @@ export function useSkyChrome({
         updateBtn.disabled = false;
         updateBtn.removeAttribute("disabled");
         updateBtn.removeAttribute("data-update-phase");
+        updateBtn.removeAttribute("data-update-kind");
+        updateBtn.removeAttribute("data-update-tier");
+        updateBtn.setAttribute("aria-expanded", "false");
         updateBtn.setAttribute("aria-busy", "false");
-        updateBtn.classList.remove("is-available", "is-required", "is-downloading", "is-ready", "is-installing", "is-error");
+        updateBtn.classList.remove(
+          "is-available",
+          "is-required",
+          "is-downloading",
+          "is-ready",
+          "is-installing",
+          "is-error",
+          "is-hot-update",
+          "is-market-subtle",
+        );
+      } else if (updateSummary.kind === "market-subtle") {
+        const count = Math.max(1, updateSummary.count);
+        const fullText = tr("sky.updateCenter.pillMarketSubtle", "更新 · {count}", { count });
+        const shortText = tr("sky.updateCenter.pillMarketSubtleShort", "更新 {count}", { count });
+        const titleText = tr(
+          "sky.updateCenter.pillMarketSubtleTitle",
+          "有 {count} 项市场已装扩展可更新，点击打开更新中心",
+          { count },
+        );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "market-subtle");
+        updateBtn.setAttribute("data-update-tier", "subtle");
+        updateBtn.setAttribute("data-update-phase", "market");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", true);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
+      } else if (updateSummary.kind === "plugin-hot-update") {
+        let phase: "ready" | "downloading" | "installing" | "available";
+        let fullText: string;
+        let shortText: string;
+        let titleText: string;
+        if (updateSummary.phase === "rollback") {
+          phase = "available";
+          fullText = tr("sky.updateCenter.pillRollback", "插件已自动回退 · 查看");
+          shortText = tr("sky.updateCenter.pillRollbackShort", "已回退");
+          titleText = tr("sky.updateCenter.pillRollbackTitle", "官方插件热更新触发自动回退，点击打开更新中心查看详情");
+        } else if (updateSummary.phase === "applying") {
+          phase = "installing";
+          fullText = tr("sky.hotUpdate.pillApplying", "正在应用插件热更新…");
+          shortText = tr("sky.hotUpdate.pillApplyingShort", "应用中…");
+          titleText = fullText;
+        } else if (updateSummary.phase === "queued") {
+          phase = "downloading";
+          fullText = tr("sky.hotUpdate.pillQueued", "热更新已排队 · 空闲后生效");
+          shortText = tr("sky.hotUpdate.pillQueuedShort", "等待生效");
+          titleText = tr(
+            "sky.hotUpdate.pillQueuedTitle",
+            "已准备应用插件热更新，待当前回合结束或保存草稿后自动生效（点击查看详情）",
+          );
+        } else {
+          phase = "ready";
+          fullText = updateSummary.count > 1
+            ? tr("sky.hotUpdate.pillReadyCount", "{count} 项插件热更新就绪 · 点击应用", { count: updateSummary.count })
+            : tr("sky.hotUpdate.pillReady", "有插件热更新就绪 · 点击应用");
+          shortText = tr("sky.hotUpdate.pillReadyShort", "应用热更新");
+          titleText = tr(
+            "sky.hotUpdate.pillReadyTitle",
+            "官方插件热更新已校验就绪（{summary}），点击应用，无需重启应用",
+            { summary: updateSummary.summary },
+          );
+        }
+        const busy = updateSummary.phase === "applying";
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "plugin-hot-update");
+        updateBtn.setAttribute("data-update-tier", "medium");
+        updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", String(busy));
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", phase === "available");
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", phase === "downloading");
+        updateBtn.classList.toggle("is-ready", phase === "ready");
+        updateBtn.classList.toggle("is-installing", phase === "installing");
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", true);
+        updateBtn.classList.toggle("is-market-subtle", false);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else {
+        updateBtn.setAttribute("data-update-kind", "desktop");
+        updateBtn.setAttribute("data-update-tier", "strong");
         const ver = updateSummary.version.replace(/^v/i, "");
         const isRequired = updateSummary.status === "update-required";
+        const isManualChannel = Boolean(updateSummary.manualChannelUpgradeOnly);
         const isError = updateSummary.downloadState === "error" || updateSummary.installState === "error";
         const isInstalling = updateSummary.installState === "installing";
         const isReady = !isError && !isInstalling && updateSummary.downloadState === "verified";
@@ -158,21 +281,52 @@ export function useSkyChrome({
         let shortText: string;
         let titleText: string;
 
-        if (isError) {
+        if (isManualChannel) {
+          phase = isRequired ? "required" : "available";
+          fullText = isRequired
+            ? tr("sky.update.pillManualChannelRequired", "强制更新 v{version} · 查看升级指引", { version: ver })
+            : tr("sky.update.pillManualChannel", "发现新版本 v{version} · 查看升级指引", { version: ver });
+          shortText = isRequired
+            ? tr("sky.update.pillRequiredShort", "强制更新 v{version}", { version: ver })
+            : tr("sky.update.pillAvailableShort", "更新 v{version}", { version: ver });
+          titleText = tr("sky.update.pillManualChannelTitle", "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）", {
+            version: ver,
+          });
+        } else if (isError) {
           phase = "error";
           fullText = tr("sky.update.pillError", "更新失败 · 查看详情");
           shortText = tr("sky.update.pillErrorShort", "更新失败");
           titleText = tr("sky.update.pillErrorTitle", "更新失败，点击前往「设置 → 系统与更新」查看详情并重试");
         } else if (isInstalling) {
           phase = "installing";
-          fullText = tr("sky.update.pillInstalling", "正在安装…");
+          fullText = updateSummary.canAutoInstall
+            ? tr("sky.update.pillInstalling", "正在安装…")
+            : tr("sky.update.pillOpening", "正在打开…");
           shortText = fullText;
           titleText = fullText;
         } else if (isReady) {
           phase = "ready";
-          fullText = tr("sky.update.pillRestart", "重启更新");
-          shortText = tr("sky.update.pillRestartShort", "重启更新");
-          titleText = tr("sky.update.pillRestartTitle", "Hikoo v{version} 已校验完成，点击立即重启更新", { version: ver });
+          if (updateSummary.canAutoInstall) {
+            fullText = tr("sky.update.pillRestart", "重启更新");
+            shortText = tr("sky.update.pillRestartShort", "重启更新");
+            titleText = tr("sky.update.pillRestartTitle", "Hikoo v{version} 已校验完成，点击立即重启更新", { version: ver });
+          } else if (updateSummary.installFormat === "tar.gz") {
+            fullText = tr("sky.update.pillOpenArchive", "打开更新包 · 运行 install.sh");
+            shortText = tr("sky.update.pillOpenInstallerShort", "打开安装包");
+            titleText = tr(
+              "sky.update.pillOpenArchiveTitle",
+              "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级",
+              { version: ver },
+            );
+          } else {
+            fullText = tr("sky.update.pillOpenInstaller", "打开安装包");
+            shortText = tr("sky.update.pillOpenInstallerShort", "打开安装包");
+            titleText = tr(
+              "sky.update.pillOpenInstallerTitle",
+              "Hikoo v{version} 已校验完成，点击打开安装包并退出完成升级",
+              { version: ver },
+            );
+          }
         } else if (isDownloading) {
           phase = "downloading";
           fullText = pct !== null
@@ -195,13 +349,14 @@ export function useSkyChrome({
             : tr("sky.update.pillAvailableTitle", "点击立即下载并校验 Hikoo v{version}", { version: ver });
         }
 
-        const busy = isDownloading || isInstalling;
+        const busy = !isManualChannel && (isDownloading || isInstalling);
         updateBtn.hidden = false;
         updateBtn.removeAttribute("hidden");
-        updateBtn.disabled = busy;
-        if (busy) updateBtn.setAttribute("disabled", "");
-        else updateBtn.removeAttribute("disabled");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
         updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
         updateBtn.setAttribute("aria-busy", String(busy));
         updateBtn.setAttribute("aria-label", fullText);
         updateBtn.title = titleText;
@@ -211,6 +366,8 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-ready", phase === "ready");
         updateBtn.classList.toggle("is-installing", phase === "installing");
         updateBtn.classList.toggle("is-error", phase === "error");
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       }
@@ -241,7 +398,9 @@ export function useSkyChrome({
     if (termLabel) termLabel.textContent = tr("sky.chrome.terminalLabel", "终端");
     if (termBtn) {
       const open = Boolean(terminalSummary?.open);
-      const externalOnly = bridge?.platform === "win32";
+      const externalOnly =
+        terminalSummary?.embeddedSupported === false ||
+        (terminalSummary?.embeddedSupported === undefined && !supportsEmbeddedTerminal(bridge?.platform));
       termBtn.setAttribute("aria-pressed", String(open));
       termBtn.setAttribute(
         "aria-label",
@@ -296,7 +455,7 @@ export function useSkyChrome({
       themeBtn.title = themeTip;
       themeBtn.setAttribute("aria-label", themeTip);
     }
-  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, serviceOffline, nativeWindowControls]);
+  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, updateCenterOpen, serviceOffline, nativeWindowControls]);
 
   useEffect(() => {
     const popoutBtn = document.getElementById("btn-popout-tool");
@@ -353,8 +512,12 @@ export function EmbeddedPlaceholder({
   hasViews,
   catalogLoading = false,
   loadError,
+  marketPlugin,
+  availableBundled = false,
   onOpenTool,
   onOpenPlugins,
+  onInstallBundled,
+  installingBundled = false,
   onRecoverMarket,
   recoveringMarket = false,
   onRetry,
@@ -364,16 +527,97 @@ export function EmbeddedPlaceholder({
   hasViews: boolean;
   catalogLoading?: boolean;
   loadError?: string;
+  marketPlugin?: PluginInventoryItem;
+  availableBundled?: boolean;
   onOpenTool: (targetId: string) => void;
   onOpenPlugins: () => void;
-  onRecoverMarket?: () => void;
+  onInstallBundled?: () => void;
+  installingBundled?: boolean;
+  onRecoverMarket?: (plan: MarketRecoveryPlan) => void;
   recoveringMarket?: boolean;
   onRetry?: () => void;
 }) {
   useUiLocale();
+  const [confirmingRecovery, setConfirmingRecovery] = useState(false);
   const title = slotTitle(slot);
   const desc = slotDescription(slot);
   const isMarketSlot = slot.pageId === "market";
+  const recoveryPlan = isMarketSlot ? resolveMarketRecoveryPlan(marketPlugin) : null;
+
+  useEffect(() => {
+    setConfirmingRecovery(false);
+  }, [slot.pageId, recoveryPlan?.kind, recoveryPlan?.targetVersion, installed, loadError]);
+
+  const recoveryVersionMeta =
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? tr("sky.chrome.marketRecoverVersionMeta", "当前版本：v{current} → 恢复目标：v{target}", {
+          current: recoveryPlan.currentVersion,
+          target: recoveryPlan.targetVersion,
+        })
+      : null;
+
+  const recoveryTriggerLabel =
+    recoveryPlan?.kind === "rollback" && recoveryPlan.targetVersion
+      ? tr("sky.chrome.marketRollbackBtn", "回滚至已验证版本 v{version}", { version: recoveryPlan.targetVersion })
+      : recoveryPlan?.kind === "bundled-downgrade" && recoveryPlan.targetVersion
+        ? tr("sky.chrome.marketRestoreBundledVersionBtn", "恢复随壳内置市场 (v{version})", { version: recoveryPlan.targetVersion })
+        : tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场");
+
+  const recoveryConfirmText =
+    recoveryPlan?.currentVersion && recoveryPlan?.targetVersion
+      ? recoveryPlan.kind === "rollback"
+        ? tr(
+            "sky.chrome.marketRollbackConfirmDesc",
+            "确认将「插件与市场」从 v{current} 回滚至已验证历史版本 v{target}？确认后将切换版本并重新载入。",
+            { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
+          )
+        : tr(
+            "sky.chrome.marketBundledDowngradeConfirmDesc",
+            "当前无可用历史版本。确认将「插件与市场」从 v{current} 恢复为随壳内置官方版本 v{target}？",
+            { current: recoveryPlan.currentVersion, target: recoveryPlan.targetVersion },
+          )
+      : "";
+
+  const handleRecoveryClick = () => {
+    if (!onRecoverMarket || !recoveryPlan || recoveringMarket) return;
+    if (recoveryPlan.kind !== "bundled") {
+      setConfirmingRecovery(true);
+      return;
+    }
+    onRecoverMarket(recoveryPlan);
+  };
+
+  const renderRecoveryConfirmBox = () => {
+    if (!confirmingRecovery || !recoveryPlan || recoveryPlan.kind === "bundled" || !onRecoverMarket) return null;
+    return (
+      <div className="sky-market-recovery-confirm" role="alert">
+        <p className="sky-market-recovery-confirm-text">{recoveryConfirmText}</p>
+        <div className="sky-market-recovery-confirm-actions">
+          <Button
+            size="small"
+            variant="primary"
+            data-action="confirm-recover-market"
+            busy={recoveringMarket}
+            disabled={recoveringMarket}
+            onClick={() => onRecoverMarket(recoveryPlan)}
+          >
+            {recoveryPlan.kind === "rollback"
+              ? tr("sky.chrome.confirmRollbackMarket", "确认回滚")
+              : tr("sky.chrome.confirmRestoreMarket", "确认恢复")}
+          </Button>
+          <Button
+            size="small"
+            variant="quiet"
+            data-action="cancel-recover-market"
+            disabled={recoveringMarket}
+            onClick={() => setConfirmingRecovery(false)}
+          >
+            {tr("sky.chrome.cancelRecovery", "取消")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="hikoo-embed-placeholder">
@@ -392,40 +636,66 @@ export function EmbeddedPlaceholder({
           </div>
         ) : !installed ? (
           isMarketSlot ? (
-            <EmptyState
-              center
-              title={tr("sky.chrome.marketUnavailableTitle", "「插件与市场」中心暂不可用")}
-              text={tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")}
-              actions={
-                <>
-                  {onRecoverMarket && (
-                    <Button
-                      size="small"
-                      variant="primary"
-                      data-action="recover-bundled-market"
-                      busy={recoveringMarket}
-                      onClick={onRecoverMarket}
-                    >
-                      {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
-                    </Button>
-                  )}
-                  {onRetry && (
-                    <Button size="small" disabled={recoveringMarket} onClick={onRetry}>
-                      {tr("sky.chrome.reload", "重新载入")}
-                    </Button>
-                  )}
-                </>
-              }
-            />
+            <>
+              <EmptyState
+                center
+                title={tr("sky.chrome.marketUnavailableTitle", "「插件与市场」中心暂不可用")}
+                text={
+                  recoveryVersionMeta
+                    ? `${tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")} ${recoveryVersionMeta}`
+                    : tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")
+                }
+                actions={
+                  <>
+                    {onRecoverMarket && !confirmingRecovery && (
+                      <Button
+                        size="small"
+                        variant="primary"
+                        data-action="recover-bundled-market"
+                        busy={recoveringMarket}
+                        onClick={handleRecoveryClick}
+                      >
+                        {recoveryTriggerLabel}
+                      </Button>
+                    )}
+                    {onRetry && (
+                      <Button size="small" disabled={recoveringMarket} onClick={onRetry}>
+                        {tr("sky.chrome.reload", "重新载入")}
+                      </Button>
+                    )}
+                  </>
+                }
+              />
+              {renderRecoveryConfirmBox()}
+            </>
           ) : (
             <EmptyState
               center
               title={tr("sky.chrome.notInstalledTitle", "尚未安装「{title}」", { title })}
               text={desc}
               actions={
-                <Button size="small" variant="primary" onClick={onOpenPlugins}>
-                  {tr("sky.chrome.installInPlugins", "前往插件与市场安装")}
-                </Button>
+                <>
+                  {availableBundled && onInstallBundled && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="install-bundled-slot"
+                      busy={installingBundled}
+                      disabled={installingBundled}
+                      onClick={onInstallBundled}
+                    >
+                      {tr("sky.chrome.installBundledPlugin", "一键安装随壳内置")}
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    variant={availableBundled && onInstallBundled ? "quiet" : "primary"}
+                    disabled={installingBundled}
+                    onClick={onOpenPlugins}
+                  >
+                    {tr("sky.chrome.installInPlugins", "前往插件与市场安装")}
+                  </Button>
+                </>
               }
             />
           )
@@ -436,35 +706,38 @@ export function EmbeddedPlaceholder({
             text={tr("sky.chrome.desktopOnly", "嵌入视图需要在 Hikoo 桌面壳内运行。")}
           />
         ) : loadError ? (
-          <Notice
-            tone="error"
-            title={tr("sky.chrome.loadFailed", "无法加载插件页面")}
-            text={loadError}
-            actions={
-              <>
-                {onRetry && (
-                  <Button size="small" variant="primary" disabled={recoveringMarket} onClick={onRetry}>
-                    {tr("sky.chrome.reload", "重新载入")}
-                  </Button>
-                )}
-                {isMarketSlot && onRecoverMarket && (
-                  <Button
-                    size="small"
-                    data-action="recover-bundled-market"
-                    busy={recoveringMarket}
-                    onClick={onRecoverMarket}
-                  >
-                    {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
-                  </Button>
-                )}
-                {slot.canStandalone && slot.standaloneTarget && (
-                  <Button size="small" onClick={() => onOpenTool(slot.standaloneTarget!)}>
-                    {tr("sky.chrome.tryStandalone", "尝试独立窗口打开")}
-                  </Button>
-                )}
-              </>
-            }
-          />
+          <>
+            <Notice
+              tone="error"
+              title={tr("sky.chrome.loadFailed", "无法加载插件页面")}
+              text={recoveryVersionMeta ? `${loadError} · ${recoveryVersionMeta}` : loadError}
+              actions={
+                <>
+                  {onRetry && (
+                    <Button size="small" variant="primary" disabled={recoveringMarket} onClick={onRetry}>
+                      {tr("sky.chrome.reload", "重新载入")}
+                    </Button>
+                  )}
+                  {isMarketSlot && onRecoverMarket && !confirmingRecovery && (
+                    <Button
+                      size="small"
+                      data-action="recover-bundled-market"
+                      busy={recoveringMarket}
+                      onClick={handleRecoveryClick}
+                    >
+                      {recoveryTriggerLabel}
+                    </Button>
+                  )}
+                  {slot.canStandalone && slot.standaloneTarget && (
+                    <Button size="small" onClick={() => onOpenTool(slot.standaloneTarget!)}>
+                      {tr("sky.chrome.tryStandalone", "尝试独立窗口打开")}
+                    </Button>
+                  )}
+                </>
+              }
+            />
+            {renderRecoveryConfirmBox()}
+          </>
         ) : (
           <div
             className="sp-skeleton"

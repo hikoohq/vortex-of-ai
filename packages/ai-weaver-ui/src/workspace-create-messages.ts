@@ -251,6 +251,10 @@ const WORKSPACE_CREATE_MESSAGES: Record<string, MsgEntry> = {
     "zh-CN": "请先移除或修正不可用的目标目录后再创建。",
     en: "Remove or fix invalid target folders before creating.",
   },
+  "targets.err.protected": {
+    "zh-CN": "目标与受保护的位置重叠。",
+    en: "Target overlaps a protected location.",
+  },
   "targets.err.waitInspect": {
     "zh-CN": "正在检查目标目录，请稍候片刻再创建。",
     en: "Still inspecting target folders. Please wait a moment.",

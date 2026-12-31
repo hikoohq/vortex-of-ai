@@ -1,6 +1,7 @@
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import type { QuickSwitchShortcut } from "@hikoo-core/ai-law-contracts";
 import {
   XTERM_MIN_COLS,
   XTERM_MIN_ROWS,
@@ -44,6 +45,7 @@ export interface CreateXtermOptions {
   scrollback?: number;
   cursorBlink?: boolean;
   getFontSize(): number;
+  getQuickSwitchShortcut?(): QuickSwitchShortcut | undefined;
   onFontSizeChange(size: number): void;
   onData(data: string): void;
   onOpenExternalUrl?(url: string): void;
@@ -59,6 +61,7 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
     scrollback,
     cursorBlink = true,
     getFontSize,
+    getQuickSwitchShortcut,
     onFontSizeChange,
     onData,
     onOpenExternalUrl,
@@ -101,6 +104,7 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
     const hostAction = onHostShortcut ? matchTerminalHostShortcut(event) : null;
     if (hostAction && onHostShortcut?.(hostAction)) {
       event.preventDefault();
+      event.stopPropagation();
       return false;
     }
     const isMacMod = event.metaKey && !event.ctrlKey && !event.altKey;
@@ -115,8 +119,8 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
       return false;
     }
 
-    // Workbench quick-switch shortcuts (Cmd+1..9 on macOS, Ctrl+1..9 on Win/Linux): let host/window handle
-    if (isTerminalWorkbenchQuickSwitchShortcut(event)) {
+    // Workbench quick-switch shortcuts (respects user quickSwitchShortcut preference): let host/window handle
+    if (isTerminalWorkbenchQuickSwitchShortcut(event, undefined, getQuickSwitchShortcut?.())) {
       return false;
     }
 

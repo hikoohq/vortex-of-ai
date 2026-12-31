@@ -33,7 +33,7 @@ test("a real Relay to LAN upgrade reattaches the same terminal once and keeps in
     pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected session plan"),
-    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
   privateRoot, () => assert.fail("Unexpected adapter lookup"), caller => caller?.callerKind === "host").methods();
   const events = new EventEmitter();
   const attachments: TerminalPeer[] = [];

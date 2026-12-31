@@ -13,6 +13,20 @@ import { buildReleasePayloads } from "./publish-release.mjs";
 import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, CORE_PLUGIN_REPOS, normalizeArtifactFilename, releaseRepositories, RELEASE_TARGETS } from "./release-catalog.mjs";
 import { collectGitHubReleaseEntries } from "./sync-github-release.mjs";
 
+test("W4-15 GitHub backfill keeps both Linux installers after checking their release assets", () => {
+  const names = ["Hikoo-linux-x64.deb", "Hikoo-linux-x64-installer.tar.gz"];
+  const sums = names.map((name, i) => `${String(i + 1).repeat(64)}  ${name}`).join("\n");
+  const release = {
+    tag_name: "v0.4.1", html_url: "https://github.com/hikoohq/hikoo/releases/tag/v0.4.1",
+    assets: names.map(name => ({ name, size: 50, browser_download_url: `https://github.com/hikoohq/hikoo/releases/download/v0.4.1/${name}` })),
+  };
+  const [entry] = collectGitHubReleaseEntries({ release, sums, allowPartial: true });
+  assert.equal(entry.primary.format, "deb");
+  assert.deepEqual(entry.artifacts.map(({ format, filename, downloadUrl, releaseUrl }) => [format, filename, downloadUrl, releaseUrl]),
+    release.assets.map(({ name, browser_download_url }, i) => [i === 0 ? "deb" : "tar.gz", name, browser_download_url, undefined]));
+  assert.throws(() => collectGitHubReleaseEntries({ release, sums: sums.split("\n")[0], allowPartial: true }), /does not match release metadata/);
+});
+
 const pins = { schemaVersion: 1, repos: Object.fromEntries(ALL_PINNED_REPOS.map((repo) => [repo, "a".repeat(40)])) };
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const publicPem = publicKey.export({ type: "spki", format: "pem" });
@@ -114,7 +128,8 @@ test("assemble-release forwards installer identity for the main app and all five
   await writeFile(pub, publicPem);
   const fixtures = join(root, "signed-plugins");
   const pluginDirs = new Map();
-  for (const { appCode, pluginId } of APPS) {
+  const channels = ["wechat", "discord"].map(appCode => ({ appCode, pluginId: "hikoo.channel-" + appCode }));
+  for (const { appCode, pluginId } of [...APPS, ...channels]) {
     if (!pluginId) continue;
     const pluginDir = join(root, "plugins", appCode);
     await mkdir(pluginDir, { recursive: true });
@@ -142,7 +157,7 @@ test("assemble-release forwards installer identity for the main app and all five
   await writeFile(preload, String.raw`
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 
@@ -155,6 +170,11 @@ childProcess.execFileSync = (command, args, options) => {
     assert.equal(command, process.execPath);
     assert.equal(args[0], process.env.npm_execpath);
     assert.ok(!options.shell);
+    if (!args.includes("--standalone-plugin")) {
+      const channels = readdirSync(value("--bundled")).filter(name => name.startsWith("hikoo.channel-"));
+      assert.ok(channels.some(name => name.startsWith("hikoo.channel-wechat-")));
+      assert.ok(!channels.some(name => name.startsWith("hikoo.channel-discord-")));
+    }
     const name = value("--name");
     writeFileSync(join(value("--out"), "..", "desktop-args.json"), JSON.stringify(args));
     const directory = join(value("--out"), [name, value("--platform"), value("--arch")].join("-"));

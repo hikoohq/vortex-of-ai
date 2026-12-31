@@ -825,6 +825,44 @@ export function matchHarnessNativeAssets(
   return nativeAssets.id === harnessId ? nativeAssets : null;
 }
 
+/**
+ * Resolves a `(model, reasoningEffort)` pair selection on a derived identity draft:
+ * - Explicit effort choices (including choosing "Follow default" / clearing effort -> `""`)
+ *   are always respected verbatim with zero silent clamping from the previous effort.
+ * - Automatic model-only switches preserve the existing nearest-supported effort migration rule.
+ */
+export function resolveDerivedModelEffortPair(params: {
+  prevModel: string;
+  prevEffort: string;
+  nextModel: string;
+  nextEffort: string;
+  effortSource?: "explicit" | "auto";
+  supportedEfforts?: readonly string[];
+  clampEffort: (requested: string, model: string) => string;
+}): { model: string; reasoningEffort: string } {
+  const trimmedNext = params.nextEffort.trim();
+  if (trimmedNext) {
+    return {
+      model: params.nextModel,
+      reasoningEffort: params.clampEffort(trimmedNext, params.nextModel),
+    };
+  }
+  if (params.effortSource === "explicit") {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  if (params.nextModel === params.prevModel || !params.prevEffort.trim()) {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  const prevClamp = clampReasoningEffort(params.prevEffort, params.supportedEfforts);
+  if (prevClamp.reason === "unsupported-empty") {
+    return { model: params.nextModel, reasoningEffort: "" };
+  }
+  return {
+    model: params.nextModel,
+    reasoningEffort: prevClamp.value ?? "",
+  };
+}
+
 /** Builds the complete identity document combining basic + tools/prompt fields for single-RPC `identities.save`. */
 export function buildIdentityFullDocument(
   draft: IdentityDraft,
@@ -899,6 +937,52 @@ export function shouldApplyIdentitySaveToDraft(input: {
   if (input.currentSelection?.kind !== "derived") return false;
   if (input.currentSelection.identityId !== input.submittedIdentityId) return false;
   return JSON.stringify(input.currentDraft) === JSON.stringify(input.submittedDraft);
+}
+
+/**
+ * Reconciles edits typed while a derived-identity creation RPC and its follow-up catalog refresh
+ * were in flight, carrying post-submit edits onto the newly created derived identity draft while
+ * keeping the persisted identity ID immutable.
+ */
+export function reconcileIdentityDraftAfterCreate(
+  currentDraft: IdentityDraft,
+  submittedDraft: IdentityDraft,
+  savedBaseDraft: IdentityDraft,
+): IdentityDraft {
+  const supplyEdited =
+    currentDraft.supplyMode !== submittedDraft.supplyMode ||
+    currentDraft.accountPool !== submittedDraft.accountPool ||
+    currentDraft.accountId !== submittedDraft.accountId ||
+    currentDraft.gateway !== submittedDraft.gateway;
+  const tagsEdited = JSON.stringify(currentDraft.draftUserTags) !== JSON.stringify(submittedDraft.draftUserTags);
+  const toolsEdited =
+    JSON.stringify(normalizeToolsList(currentDraft.tools)) !==
+    JSON.stringify(normalizeToolsList(submittedDraft.tools));
+  return {
+    id: savedBaseDraft.id,
+    name: currentDraft.name !== submittedDraft.name ? currentDraft.name : savedBaseDraft.name,
+    avatar: currentDraft.avatar !== submittedDraft.avatar ? currentDraft.avatar : savedBaseDraft.avatar,
+    harness: currentDraft.harness !== submittedDraft.harness ? currentDraft.harness : savedBaseDraft.harness,
+    model: currentDraft.model !== submittedDraft.model ? currentDraft.model : savedBaseDraft.model,
+    reasoningEffort:
+      currentDraft.reasoningEffort !== submittedDraft.reasoningEffort
+        ? currentDraft.reasoningEffort
+        : savedBaseDraft.reasoningEffort,
+    contextWindowTokens:
+      currentDraft.contextWindowTokens !== submittedDraft.contextWindowTokens
+        ? currentDraft.contextWindowTokens
+        : savedBaseDraft.contextWindowTokens,
+    supplyMode: supplyEdited ? currentDraft.supplyMode : savedBaseDraft.supplyMode,
+    accountPool: supplyEdited ? currentDraft.accountPool : savedBaseDraft.accountPool,
+    accountId: supplyEdited ? currentDraft.accountId : savedBaseDraft.accountId,
+    gateway: supplyEdited ? currentDraft.gateway : savedBaseDraft.gateway,
+    systemPrompt:
+      currentDraft.systemPrompt !== submittedDraft.systemPrompt
+        ? currentDraft.systemPrompt
+        : savedBaseDraft.systemPrompt,
+    draftUserTags: tagsEdited ? [...currentDraft.draftUserTags] : [...savedBaseDraft.draftUserTags],
+    tools: toolsEdited ? [...currentDraft.tools] : [...savedBaseDraft.tools],
+  };
 }
 
 export function buildIdentityCreateDocument(

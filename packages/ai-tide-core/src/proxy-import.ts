@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import { parseDocument } from "yaml";
 import {
-  isEncryptedProxyProtocol, isVortexError, PROXY_NODE_PROTOCOLS, validateProxyNodeXrayOptions,
+  invalidArgument, isEncryptedProxyProtocol, isVortexError, PROXY_NODE_PROTOCOLS, validateProxyNodeXrayOptions,
   type EncryptedProxyProtocol, type ProxyImportSkipped, type ProxyImportSkipReasonCode, type ProxyNode, type ProxyNodeProtocol,
   type ProxyNodeSecret,
 } from "@hikoo-core/ai-law-contracts";
@@ -25,7 +25,9 @@ type Candidate = Omit<ProxyImportItem, "node"> & { node: Omit<ProxyNode, "id"> }
 const uriScheme = /^([a-z][a-z0-9+.-]*):\/\//i;
 const fourPart = /^(\[[^\]\s]+\]|[^:\s/\\@#?]+):(\d{1,5}):([^:]*):(.*)$/;
 const control = /[\x00-\x1f\x7f]/;
-const unsupported = new Set(["hysteria", "hysteria2", "hy2", "tuic", "anytls", "wireguard", "ssr", "snell"]);
+const tlsSocks = new Set(["socks5s", "socks5+tls", "socks5h+tls", "socks+tls"]);
+const unsupported = new Set(["hysteria", "hysteria2", "hy2", "tuic", "anytls", "wireguard", "ssr", "snell", ...tlsSocks]);
+const isSocks = (protocol: ProxyNodeProtocol) => protocol === "socks5" || protocol === "socks5h";
 
 function record(input: unknown): Row {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error();
@@ -176,6 +178,12 @@ function normalizeAlpn(value: unknown): unknown {
   return entries.length ? entries : undefined;
 }
 
+function shareLinkXhttpMode(network: unknown, mode: unknown) {
+  if (network === "grpc" && mode !== undefined && mode !== "gun")
+    throw new ImportSkip("INVALID_NODE_OPTIONS", "Unsupported gRPC mode.");
+  return network === "xhttp" || network === "splithttp" ? mode : undefined;
+}
+
 function vmessUri(raw: string): Candidate {
   const row = record(JSON.parse(decode64(raw.slice(8))));
   return encrypted("vmess", {
@@ -187,7 +195,7 @@ function vmessUri(raw: string): Candidate {
     alpn: normalizeAlpn(row.alpn),
     path: row.net === "grpc" ? undefined : omitEmpty(row.path), hostHeader: omitEmpty(row.host),
     serviceName: row.net === "grpc" ? omitEmpty(row.path) : undefined,
-    xhttpMode: row.net === "splithttp" || row.net === "xhttp" ? omitEmpty(row.mode) : undefined,
+    xhttpMode: shareLinkXhttpMode(row.net, omitEmpty(row.mode)),
   });
 }
 
@@ -199,24 +207,45 @@ function encryptedUri(protocol: EncryptedProxyProtocol, raw: string): Candidate 
   const get = (key: string) => omitEmpty(query.get(key) ?? undefined);
   const publicKey = get("pbk"), shortId = get("sid"), spiderX = get("spx");
   const value = decodeURIComponent(url.username);
+  const network = get("type");
   return encrypted(protocol, {
     name: decodeURIComponent(url.hash.slice(1)), server: url.hostname, port: url.port,
     uuid: protocol === "vless" ? value : undefined, password: protocol === "trojan" ? value : undefined,
-    network: get("type"), security: get("security"), flow: get("flow"), encryption: get("encryption"),
+    network, security: get("security"), flow: get("flow"), encryption: get("encryption"),
     sni: get("sni") ?? get("peer"), "client-fingerprint": get("fp"), alpn: normalizeAlpn(get("alpn")),
     "skip-cert-verify": query.has("allowInsecure") ? ["1", "true"].includes(get("allowInsecure") ?? "") : undefined,
     "reality-opts": publicKey || shortId || spiderX ? {
       "public-key": publicKey, "short-id": shortId, "spider-x": spiderX,
     } : undefined,
-    path: get("path"), hostHeader: get("host"), serviceName: get("serviceName"), xhttpMode: get("mode"),
+    path: get("path"), hostHeader: get("host"), serviceName: get("serviceName"),
+    xhttpMode: shareLinkXhttpMode(network, get("mode")),
   });
 }
 
 class ImportSkip extends Error {
   constructor(readonly reasonCode: ProxyImportSkipReasonCode, message: string) { super(message); }
 }
+const unsupportedSocksTls = () => new ImportSkip("KERNEL_PROTOCOL_UNSUPPORTED", "TLS over SOCKS5 is not supported by the built-in proxy tunnel.");
+const securityEnabled = (value: unknown) => typeof value === "string" && !["", "none", "false"].includes(value.trim().toLowerCase());
+const tlsEnabled = (value: unknown) => value === true || value === 1 ||
+  typeof value === "string" && !["", "0", "false", "none"].includes(value.trim().toLowerCase());
+
+function checkSocksOptions(row: Row) {
+  const { tls, security } = row;
+  if (tlsEnabled(tls) || securityEnabled(security) || row["reality-opts"] !== undefined) throw unsupportedSocksTls();
+  if (tls !== null && typeof tls === "object") throw invalidArgument("Invalid SOCKS5 TLS option.");
+}
+
+function checkStandardQuery(protocol: ProxyNodeProtocol, query: URLSearchParams) {
+  const params = [...query];
+  if (isSocks(protocol) && params.some(([key, value]) => key === "tls" && tlsEnabled(value) ||
+    key === "security" && securityEnabled(value))) throw unsupportedSocksTls();
+  if (params.some(([key]) => !isSocks(protocol) || key !== "security" && key !== "tls")) throw new Error();
+}
+
 function checkProtocol(type: string): ProxyNodeProtocol {
   if (PROXY_NODE_PROTOCOLS.includes(type as ProxyNodeProtocol)) return type as ProxyNodeProtocol;
+  if (tlsSocks.has(type)) throw unsupportedSocksTls();
   if (unsupported.has(type)) throw new ImportSkip("KERNEL_PROTOCOL_UNSUPPORTED", "Protocol is not supported by the built-in Xray-core kernel.");
   throw new ImportSkip("PROTOCOL_UNSUPPORTED", "Unsupported proxy protocol.");
 }
@@ -273,7 +302,8 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
           if (isEncryptedProxyProtocol(protocol)) candidate = encryptedUri(protocol, line);
           else {
             const url = new URL(line);
-            if ((url.pathname && url.pathname !== "/") || url.search) throw new Error();
+            checkStandardQuery(protocol, url.searchParams);
+            if (url.pathname && url.pathname !== "/") throw new Error();
             const address = hostAndPort(url.hostname, url.port || (type === "http" ? 80 : type === "https" ? 443 : 1080));
             let name = url.hash.slice(1);
             try { name = decodeURIComponent(name); }
@@ -290,6 +320,7 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
         if (listener && type === "socks") type = "socks5";
         if (type === "http" && row.tls === true) type = "https";
         const protocol = checkProtocol(type);
+        if (isSocks(protocol)) checkSocksOptions(row);
         if (typeof row.name === "string" && control.test(row.name)) throw new Error();
         if (isEncryptedProxyProtocol(protocol)) {
           if (protocol === "ss" && row.plugin !== undefined)

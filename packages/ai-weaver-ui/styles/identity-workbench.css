@@ -2316,6 +2316,22 @@
   transform: scale(0.97);
 }
 
+.sp-idw-ref-chip.is-readonly {
+  cursor: default;
+  padding-right: 8px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-idw-ref-chip.is-readonly:hover {
+    border-color: var(--sp-line);
+    background: var(--sp-paper-deep);
+  }
+}
+
+.sp-idw-ref-chip.is-readonly:active {
+  transform: none;
+}
+
 .sp-idw-ref-chip:focus-visible,
 .sp-idw-ref-toggle:focus-visible {
   outline: 2px solid var(--sp-focus);

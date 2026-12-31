@@ -31,17 +31,33 @@ const NOOP: OverlayScrollbarsController = { refresh() {}, destroy() {} };
 const EDGE = 14;
 let shared: { users: number; controller: OverlayScrollbarsController } | null = null;
 
+function isDocumentHidden(): boolean {
+  return document.visibilityState === "hidden";
+}
+
+function hasLayoutBox(el: Element): boolean {
+  if (!el.isConnected) return false;
+  if (el === document.scrollingElement) return true;
+  return el.getClientRects().length > 0;
+}
+
 function scrollableOn(el: Element, axis: Axis): boolean {
+  if (isDocumentHidden() || !el.isConnected) return false;
   const root = document.scrollingElement;
   if (el === root) {
     return axis === "y"
       ? root.scrollHeight > root.clientHeight + 1
       : root.scrollWidth > root.clientWidth + 1;
   }
+  if (el.getClientRects().length === 0) return false;
+  const hasOverflow =
+    axis === "y"
+      ? el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1
+      : el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
+  if (!hasOverflow) return false;
   const style = getComputedStyle(el);
   const overflow = axis === "y" ? style.overflowY : style.overflowX;
-  if (overflow !== "auto" && overflow !== "scroll") return false;
-  return axis === "y" ? el.scrollHeight > el.clientHeight + 1 : el.scrollWidth > el.clientWidth + 1;
+  return overflow === "auto" || overflow === "scroll";
 }
 
 function viewportRect(el: Element): DOMRect {
@@ -105,13 +121,16 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
   };
 
   const findScrollable = (start: EventTarget | null): Element | null => {
+    if (isDocumentHidden()) return null;
     const hasPaperIndicator = paperIndicator();
     let el = start instanceof Element ? start : null;
     for (; el; el = el.parentElement) {
+      if (!el.isConnected) return null;
       if (!candidate(el, hasPaperIndicator)) {
         if (el.closest('[data-sp-scrollbar="none"], .sp-scrollbar')) return null;
         continue;
       }
+      if (!hasLayoutBox(el)) continue;
       if (scrollableOn(el, "y") || (scrollableOn(el, "x") && el.clientHeight >= 48)) return el;
     }
     const root = document.scrollingElement;
@@ -127,7 +146,7 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
 
   const place = () => {
     frame = 0;
-    if (!target || !target.isConnected) {
+    if (isDocumentHidden() || !target || !hasLayoutBox(target)) {
       hide(true);
       return;
     }
@@ -156,6 +175,7 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
   };
 
   const schedule = () => {
+    if (isDocumentHidden()) return;
     if (!frame) frame = requestAnimationFrame(place);
   };
 
@@ -171,6 +191,10 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
   }
 
   const show = (el: Element) => {
+    if (isDocumentHidden() || !hasLayoutBox(el)) {
+      hide(true);
+      return;
+    }
     target = el;
     place();
     bars.y.track.classList.add("is-visible");
@@ -180,9 +204,11 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
 
   const onScroll = (event: Event) => {
     lastHoverNode = null;
+    lastHoverScrollable = null;
+    if (isDocumentHidden()) return;
     if (drag && event.target !== target && event.target !== document) return;
     const el = event.target === document ? document.scrollingElement : (event.target as Element);
-    if (!el || !(el instanceof Element) || !candidate(el, paperIndicator())) return;
+    if (!el || !(el instanceof Element) || !hasLayoutBox(el) || !candidate(el, paperIndicator())) return;
     if (el === target) {
       schedule();
       bars.y.track.classList.add("is-visible");
@@ -191,25 +217,28 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
     } else if (scrollableOn(el, "y") || scrollableOn(el, "x")) show(el);
   };
 
-  let lastMove: EventTarget | null = null;
-  let lastHoverNode: EventTarget | null = null;
+  let lastHoverNode: Element | null = null;
   let lastHoverScrollable: Element | null = null;
   let moveFrame = 0;
   let movePoint = { x: 0, y: 0 };
   const onPointerMove = (event: PointerEvent) => {
-    if (drag || event.pointerType === "touch") return;
-    lastMove = event.target;
+    if (drag || event.pointerType === "touch" || isDocumentHidden()) return;
     movePoint = { x: event.clientX, y: event.clientY };
     if (moveFrame) return;
     moveFrame = requestAnimationFrame(() => {
       moveFrame = 0;
-      if (lastMove instanceof Element && lastMove.closest(".sp-scrollbar")) return;
+      if (drag || isDocumentHidden()) return;
+      const hit =
+        typeof document.elementFromPoint === "function"
+          ? document.elementFromPoint(movePoint.x, movePoint.y)
+          : null;
+      if (!hit || hit.closest(".sp-scrollbar")) return;
       let el: Element | null;
-      if (lastMove === lastHoverNode && lastHoverScrollable !== null && lastHoverScrollable.isConnected) {
+      if (hit === lastHoverNode && lastHoverScrollable !== null && hasLayoutBox(lastHoverScrollable)) {
         el = lastHoverScrollable;
       } else {
-        el = findScrollable(lastMove);
-        lastHoverNode = lastMove;
+        el = findScrollable(hit);
+        lastHoverNode = hit;
         lastHoverScrollable = el;
       }
       if (!el) return;
@@ -287,8 +316,28 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
     listeners.push(() => on.removeEventListener(type, fn as EventListener, opts));
   };
 
+  const clearPendingOnHide = () => {
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    if (moveFrame) {
+      cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
+    }
+    lastHoverNode = null;
+    lastHoverScrollable = null;
+    if (!drag) {
+      pinned = false;
+      hide(true);
+    }
+  };
+
   listen(document, "scroll", onScroll, { capture: true, passive: true });
   listen(document, "pointermove", onPointerMove, { passive: true });
+  listen(document, "visibilitychange", () => {
+    if (isDocumentHidden()) clearPendingOnHide();
+  });
   listen(window, "resize", () => {
     lastHoverNode = null;
     lastHoverScrollable = null;
@@ -317,7 +366,6 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
       window.clearTimeout(hideTimer);
       if (frame) cancelAnimationFrame(frame);
       if (moveFrame) cancelAnimationFrame(moveFrame);
-      lastMove = null;
       lastHoverNode = null;
       lastHoverScrollable = null;
       bars.y.track.remove();

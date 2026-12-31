@@ -11,6 +11,23 @@ import { Harnesses } from "../harnesses.js";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, setupSessions, written } from "./session-fixture.js";
 
+test("W5-12 deriving on the same account pool inherits the model while explicit native routing leaves the pool", async t => {
+  const { home, core } = await setupSessions(t);
+  await writeResource(home, "identity", "pool", { name: "Pool", harness: "local", accountPool: true, model: "pool-model" });
+  const { sources } = await core<{ sources: CoreIdentityDocumentItem[] }>("identities.deriveCatalog", {});
+  const pool = sources.find(item => item.id === "pool");
+  assert.deepEqual([pool?.accountPool, pool?.model], [true, "pool-model"]);
+  for (const mode of ["account-pool", "native"]) {
+    const result = await core<CoreIdentityDocumentItem>("identities.derive", {
+      source: { kind: "identity", identityId: "pool" }, route: { mode }, id: mode, name: mode,
+    });
+    const { document } = await readResource(home, "identity", mode);
+    const expected = mode === "account-pool" ? [true, "pool-model"] : [undefined, undefined];
+    assert.deepEqual([result.accountPool, result.model], expected);
+    assert.deepEqual([document.accountPool, document.model], expected);
+  }
+});
+
 test("pending market identities can be edited, but require a Harness for routing and derivation", async t => {
   const { core, home, runtime } = await setupSessions(t);
   const id = "downloaded";
@@ -70,6 +87,24 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
   const { openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota } = catalog.adapterCapabilities![adapter.targetId];
   assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota },
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
+});
+
+test("deriveCatalog only adds nativeExtensions for an isolated Harness", async t => {
+  const { home, entryPath, adapter, core } = await setupSessions(t);
+  const registration = { entryPath, targetId: adapter.targetId };
+  await writeResource(home, "harness", "isolated", { ...registration, id: "isolated", nativeExtensions: false });
+  await writeResource(home, "harness", "explicit-native", { ...registration, id: "explicit-native", nativeExtensions: true });
+
+  const { harnesses } = await core<{ harnesses: Array<{ id: string; nativeExtensions?: boolean }> }>("identities.deriveCatalog", {});
+  const byId = new Map(harnesses.map(harness => [harness.id, harness]));
+  const isolated = byId.get("isolated");
+  const native = byId.get("explicit-native");
+  const legacy = byId.get("local");
+  assert.ok(isolated && native && legacy);
+  assert.deepEqual(
+    [isolated, native, legacy].map(harness => [Object.hasOwn(harness, "nativeExtensions"), harness.nativeExtensions]),
+    [[true, false], [false, undefined], [false, undefined]],
+  );
 });
 
 test("identity save inspects only its bound Harness and projects the same identity as get", async t => {
@@ -140,6 +175,9 @@ test("inline identity tools require an official provider and refresh catalog sec
     { callerKind: "ui", callerId, expectedPluginVersion: "1.0.0", windowKind: "embedded" });
   const currentCatalog = await catalog();
   assert.equal(currentCatalog.toolingConfigAvailable, true);
+  const limited = await shell.call("vortex.core", "identities.catalog", {},
+    { callerKind: "ui", callerId: harness, expectedPluginVersion: "1.0.0", windowKind: "standalone" }) as IdentitiesCatalogResult;
+  assert.equal(limited.toolingConfigAvailable, false, "W8-13 a standalone harness-only window cannot configure tools");
   assert.equal(currentCatalog.tools.find(row => row.id === id)?.missingSecretCount, 1);
   assert.deepEqual(await fromUi(path, "identities.tool.get", tool), { ...tool, name: save.name });
   assert.deepEqual(await fromUi(hand, "identities.tool.get", tool), { ...tool, name: save.name });

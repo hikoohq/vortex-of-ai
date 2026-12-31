@@ -68,6 +68,7 @@ import {
   isIdentityUserTagsDirty,
   normalizeWorkbenchItem,
   readIdentityUserTags,
+  reconcileIdentityDraftAfterCreate,
   resolveEffectiveHarnessCapabilities,
   seedHarnessEntryFromCatalog,
   shouldApplyIdentitySaveToDraft,
@@ -201,6 +202,44 @@ export function selectBatchRefreshQuotaScopes(input: {
   return { gatewayIds, accountIds, harnessIds };
 }
 
+export function runIdentityNavigationGuard(
+  dirty: boolean,
+  action: () => void,
+  onRequireConfirm: (pending: () => void) => void,
+): void {
+  if (dirty) {
+    onRequireConfirm(action);
+    return;
+  }
+  action();
+}
+
+/**
+ * Restores the active derived/create draft back to its persisted baseline once the user
+ * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix or Market).
+ */
+export function resolveDraftAfterConfirmedDiscard(input: {
+  selection: WorkbenchSelection;
+  identities: readonly IdentityWorkbenchItem[];
+  harnesses: readonly HarnessEntry[];
+  currentDraft: IdentityDraft;
+}): IdentityDraft {
+  const { selection, identities, harnesses, currentDraft } = input;
+  const fallbackHarness = harnesses[0]?.id ?? "";
+  if (selection?.kind === "derived") {
+    const saved = identities.find((item) => !item.default && item.ref.identity === selection.identityId);
+    if (saved) return createDraftFromIdentity(fallbackHarness, saved);
+  }
+  if (selection?.kind === "create-derived") {
+    const parent =
+      selection.parentHarnessId && harnesses.some((h) => h.id === selection.parentHarnessId)
+        ? selection.parentHarnessId
+        : fallbackHarness;
+    return createDraftFromIdentity(parent);
+  }
+  return currentDraft;
+}
+
 export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
@@ -306,6 +345,7 @@ export function useIdentityWorkbenchController(options: {
   const quotaOverlayRef = useRef(createQuotaOverlayTracker());
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
+  const selectionVersionRef = useRef(0);
   const harnessesRef = useRef(harnesses);
   harnessesRef.current = harnesses;
   const identitiesRef = useRef(identities);
@@ -774,25 +814,39 @@ export function useIdentityWorkbenchController(options: {
   });
 
   const guardNavigation = useCallback((action: () => void) => {
-    if (anyDirtyRef.current) {
-      setPendingNav(() => action);
-      return;
-    }
-    action();
+    runIdentityNavigationGuard(anyDirtyRef.current, action, (pending) => setPendingNav(() => pending));
   }, []);
 
   const confirmPendingNav = useCallback(() => {
     const fn = pendingNav;
     setPendingNav(null);
+    const sel = selectionRef.current;
+    if (sel?.kind === "derived" || sel?.kind === "create-derived") {
+      const nextDraft = resolveDraftAfterConfirmedDiscard({
+        selection: sel,
+        identities: identitiesRef.current,
+        harnesses: harnessesRef.current,
+        currentDraft: draftRef.current,
+      });
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      setDraftChangeToken((n) => n + 1);
+      if (sel.kind === "create-derived") {
+        createSeqRef.current += 1;
+        setCreateSeq(createSeqRef.current);
+      }
+    }
     setCreateDirty(false);
     setHarnessPaneDirty(false);
+    setNotice(null);
     fn?.();
-  }, [pendingNav]);
+  }, [pendingNav, setNotice]);
 
   const selectBase = useCallback(
     (harnessId: string) => {
       if (selectionRef.current?.kind === "base" && selectionRef.current.harnessId === harnessId) return;
       guardNavigation(() => {
+        selectionVersionRef.current += 1;
         setNotice(null);
         setHarnessPaneDirty(false);
         setCreateDirty(false);
@@ -807,6 +861,7 @@ export function useIdentityWorkbenchController(options: {
       if (selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId) return;
       guardNavigation(() => {
         const target = identitiesRef.current.find((item) => !item.default && item.ref.identity === identityId);
+        selectionVersionRef.current += 1;
         setNotice(null);
         setHarnessPaneDirty(false);
         setCreateDirty(false);
@@ -830,11 +885,13 @@ export function useIdentityWorkbenchController(options: {
           parentHarnessId && harnessesRef.current.some((h) => h.id === parentHarnessId)
             ? parentHarnessId
             : harnessesRef.current[0]?.id ?? "";
+        selectionVersionRef.current += 1;
+        createSeqRef.current += 1;
         setNotice(null);
         setHarnessPaneDirty(false);
         setCreateDirty(false);
         setDraft(createDraftFromIdentity(fallbackHarness));
-        setCreateSeq((n) => n + 1);
+        setCreateSeq(createSeqRef.current);
         setDraftChangeToken((n) => n + 1);
         setSelection({ kind: "create-derived", parentHarnessId: fallbackHarness || undefined });
       });
@@ -848,6 +905,7 @@ export function useIdentityWorkbenchController(options: {
       return;
     }
     guardNavigation(() => {
+      selectionVersionRef.current += 1;
       setNotice(null);
       setHarnessPaneDirty(false);
       setCreateDirty(false);
@@ -859,6 +917,7 @@ export function useIdentityWorkbenchController(options: {
   const startRegisterHarness = useCallback(() => {
     if (selectionRef.current?.kind === "register-harness") return;
     guardNavigation(() => {
+      selectionVersionRef.current += 1;
       setNotice(null);
       setCreateHarnessLabelDraft("");
       setHarnessPaneDirty(false);
@@ -903,10 +962,10 @@ export function useIdentityWorkbenchController(options: {
     setNotice(null);
   }, []);
 
-  const saveDerivedIdentity = useCallback(async () => {
-    if (!bridge || !selectedIdentity || selectedIdentity.default || savingRef.current) return;
+  const saveDerivedIdentity = useCallback(async (): Promise<IdentityWorkbenchItem | null> => {
+    if (!bridge || !selectedIdentity || selectedIdentity.default || savingRef.current) return null;
     const identityId = selectedIdentity.ref.identity;
-    if (!identityId) return;
+    if (!identityId) return null;
     const submittedIdentity = selectedIdentity;
     const submittedName = selectedIdentity.name || identityId;
     const submittedDraft = draftRef.current;
@@ -956,6 +1015,7 @@ export function useIdentityWorkbenchController(options: {
         });
       }
       onChanged?.({ savedIdentity: saved });
+      return stillViewingSame ? saved : null;
     } catch (error) {
       const stillViewingSame =
         selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;
@@ -964,6 +1024,7 @@ export function useIdentityWorkbenchController(options: {
         tone: "error",
         text: stillViewingSame ? errText : `${submittedName}: ${errText}`,
       });
+      return null;
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -976,32 +1037,56 @@ export function useIdentityWorkbenchController(options: {
     const id = submittedDraft.id.trim();
     if (!id) return;
     const submittedCreateSeq = createSeqRef.current;
+    const submittedSelVersion = selectionVersionRef.current;
+    const isStillSameCreate = () =>
+      selectionRef.current?.kind === "create-derived" &&
+      createSeqRef.current === submittedCreateSeq &&
+      selectionVersionRef.current === submittedSelVersion;
     savingRef.current = true;
     setSaving(true);
     setNotice(null);
     try {
       const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(submittedDraft.harness);
+      const identityTokenKey = `identity:${id}`;
+      const tagTokenKey = submittedDraft.draftUserTags.length > 0 ? `user-tags:identity:${id}` : "";
+      markSelfToken(selfEventsRef.current, identityTokenKey);
+      if (tagTokenKey) markSelfToken(selfEventsRef.current, tagTokenKey);
       const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", {
         id,
         document: buildIdentityCreateDocument(submittedDraft, { supportsContextWindowOverride }),
         create: true,
         ...(submittedDraft.draftUserTags.length > 0 ? { userTags: submittedDraft.draftUserTags } : {}),
       });
+      markSelfToken(selfEventsRef.current, identityTokenKey, SELF_WATCH_ECHO_TTL_MS);
+      if (tagTokenKey) markSelfToken(selfEventsRef.current, "user-tags:file", SELF_TAG_FILE_ECHO_TTL_MS);
       const saved = normalizeWorkbenchItem(savedRaw);
-      const stillInCreate =
-        selectionRef.current?.kind === "create-derived" && createSeqRef.current === submittedCreateSeq;
-      if (stillInCreate) setCreateDirty(false);
+      setIdentities((prev) => {
+        const key = identityRefKey(saved.ref);
+        const next = prev.some((item) => identityRefKey(item.ref) === key)
+          ? prev.map((item) => (identityRefKey(item.ref) === key ? saved : item))
+          : [...prev, saved];
+        identitiesRef.current = next;
+        return next;
+      });
+      if (isStillSameCreate() && JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) {
+        setCreateDirty(false);
+      }
       await loadAll();
-      if (stillInCreate && saved.ref.identity) {
+      if (isStillSameCreate() && saved.ref.identity) {
+        const latestSaved =
+          identitiesRef.current.find((item) => !item.default && item.ref.identity === saved.ref.identity) ?? saved;
+        const savedBaseDraft = createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", latestSaved);
+        selectionVersionRef.current += 1;
+        setCreateDirty(false);
         setSelection({ kind: "derived", identityId: saved.ref.identity });
-        setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved));
+        setDraft((prev) => reconcileIdentityDraftAfterCreate(prev, submittedDraft, savedBaseDraft));
         setDraftChangeToken((n) => n + 1);
       }
       setNotice({
         tone: "ok",
         text: tr("shared.identity.created", "已创建派生身份「{name}」。", { name: saved.name }),
       });
-      onChanged?.();
+      onChanged?.({ savedIdentity: saved });
     } catch (error) {
       setNotice({ tone: "error", text: formatIdentityError(error) });
     } finally {

@@ -52,7 +52,7 @@ import {
   recordQuotaOverlay,
   resolveFreshQuota,
 } from "../quota-display.js";
-import { QuotaMetricGrid } from "../quota-components/index.js";
+import { QuotaMetricGrid, SubscriptionExpiryControl } from "../quota-components/index.js";
 import {
   supportsDesktopDirectory,
   unifiedLaunchUnsupportedHint,
@@ -283,7 +283,26 @@ export function HarnessBaseDetail({
     busyKey === `quota:harness:${harness.id}` || busyKey === `quota:${harness.id}`;
   const nativeQuotaNode = useMemo(() => {
     void locale;
-    if (!showNativeQuotaCard) return null;
+    const rawQuota: UnifiedQuotaSnapshot | null =
+      harnessQuota !== undefined ? harnessQuota : (harness.quota ?? null);
+    if (!showNativeQuotaCard) {
+      return (
+        <div className="sp-sub-exp-strip" data-harness-subscription-strip={harness.id}>
+          <span className="sp-sub-exp-strip-label">
+            {tr("shared.quotaSub.sectionTitle", "订阅到期")}
+          </span>
+          <SubscriptionExpiryControl
+            scope="harness"
+            scopeId={harness.id}
+            subjectName={harness.name}
+            subscriptionExpiresAt={rawQuota?.subscriptionExpiresAt}
+            subscriptionOverride={rawQuota?.subscriptionOverride}
+            variant="compact"
+            showShortDate
+          />
+        </div>
+      );
+    }
     const quotaPending = (!quotasLoaded || !harnessesLoaded) && !hasNativeQuota;
     return (
       <QuotaMetricGrid
@@ -291,15 +310,28 @@ export function HarnessBaseDetail({
         title={tr("shared.quota.slotTitle", "剩余额度")}
         snapshot={
           hasNativeQuota
-            ? quotaToDisplaySnapshot(resolvedQuota)
+            ? quotaToDisplaySnapshot(rawQuota)
             : quotaPending
               ? {
                   state: "unknown",
                   statusLabel: tr("shared.quota.loadingShort", "额度载入中…"),
                   message: tr("shared.quota.loadingHint", "正在载入额度与账号信息…"),
+                  ...(rawQuota?.subscriptionExpiresAt
+                    ? { subscriptionExpiresAt: rawQuota.subscriptionExpiresAt }
+                    : {}),
+                  ...(rawQuota?.subscriptionOverride
+                    ? { subscriptionOverride: rawQuota.subscriptionOverride }
+                    : {}),
                 }
-              : null
+              : rawQuota
+                ? quotaToDisplaySnapshot(rawQuota)
+                : null
         }
+        subscriptionTarget={{
+          scope: "harness",
+          scopeId: harness.id,
+          subjectName: harness.name,
+        }}
         unsupportedReason={hasNativeQuota || quotaPending ? undefined : "not-queried"}
         showSourceBadge
         sourceKind="harness"
@@ -309,7 +341,7 @@ export function HarnessBaseDetail({
         onRefresh={() => onRefreshQuota(harness)}
       />
     );
-  }, [harness, harnessesLoaded, hasNativeQuota, locale, nativeQuotaRefreshing, onRefreshQuota, quotasLoaded, resolvedQuota, showNativeQuotaCard]);
+  }, [harness, harnessQuota, harnessesLoaded, hasNativeQuota, locale, nativeQuotaRefreshing, onRefreshQuota, quotasLoaded, showNativeQuotaCard]);
 
   const loadAccounts = useCallback(async () => {
     if (!bridge || !supportsAccounts) {

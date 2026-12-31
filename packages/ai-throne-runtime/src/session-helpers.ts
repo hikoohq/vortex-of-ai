@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument,
   type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
   type RpcCallContext, type SessionSandboxSpec, type WorkspacePortLease } from "@hikoo-core/ai-law-contracts";
-import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayGroup, memberPaths, object, parseSessionRoute,
+import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isAvailableVirtualModel, isGatewayGroup, memberPaths, object, parseSessionRoute,
   resolveSandboxPolicy, sameSessionRoute, validateWorkspaceSandboxPolicy, workspacePaths,
   type ExternalGateway, type Gateway, type GatewayProtocol, type Harness, type IdentityExtra, type IdentityRef, type ResolvedTool,
   type Resource, type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
@@ -199,7 +199,7 @@ export function validateIssuedGatewayEndpoint(gateway: Gateway, raw: unknown, ex
     throw invalid("Gateway endpoint baseUrl does not match the expected loopback proxy route.");
   }
   const models = isGatewayGroup(gateway) && gateway.virtualModels?.length
-    ? gateway.virtualModels.filter((model) => model.exposed !== false).map(({ id }) => ep.models?.find(model => model.id === id) ?? { id })
+    ? gateway.virtualModels.filter(isAvailableVirtualModel).map(({ id }) => ep.models?.find(model => model.id === id) ?? { id })
     : ep.models;
   return {
     ...(ep.providerId ? { providerId: ep.providerId } : {}),

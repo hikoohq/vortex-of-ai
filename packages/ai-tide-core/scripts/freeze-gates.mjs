@@ -148,7 +148,10 @@ export async function checkFreezeGates(root) {
     "packages/ai-weaver-ui/src/react/market-release-notice.tsx",
   ]);
   // TODO #S: seat/secretary permission badges & elevated install opt-in checkboxes (honest LOC after reverting line compression).
-  const FROZEN_L1_MARKET_UI_MAX_LINES = 5005;
+  // B9 stage 5 (W10-17): baseline 467879d = 5004 -> 5098 (+94 honest LOC: market-install-panel.tsx +72, market-preview-model.ts +22 for
+  // dangling-combination restore confirmation card, security modal isolation, and P1-2 result page feedback); reverted unrelated stage-2
+  // market-dialogs.tsx compression (631 lines, byte-identical to 467879d). Authorized per dual judges docs/015 & docs/016 and secretary seq 718.
+  const FROZEN_L1_MARKET_UI_MAX_LINES = 5098;
   // Ratchet 2: legacy "path-evaluation" pageId is only permitted in the two read/route compatibility shims.
   const ALLOWED_LEGACY_EVAL_PAGE_FILES = new Set([
     "packages/ai-law-contracts/src/shell.ts",

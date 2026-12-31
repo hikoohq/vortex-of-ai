@@ -425,7 +425,7 @@ test("remote terminal output stays with its attachment and detaches on disconnec
     pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected session plan"),
-    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
   f.privateRoot, () => assert.fail("Unexpected adapter lookup"), () => true).methods();
   let attachedPeer: TerminalPeer | undefined;
   const gateway = await f.open(async (method, params, connectionId) => {

@@ -3,6 +3,11 @@ import { describe, it } from "node:test";
 import { act, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  FakeElement as SharedFakeElement,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument as SharedFakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import {
   DraftFlipGhost,
   isReducedMotionActive,
   measureCardTargetRect,
@@ -12,62 +17,6 @@ import {
   type FlipRect,
 } from "./draft-motion.js";
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(val: string) { this._text = String(val ?? ""); }
-  get textContent(): string {
-    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
-    return this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
 interface AnimateCall {
   keyframes: Keyframe[];
   options: KeyframeAnimationOptions;
@@ -75,133 +24,38 @@ interface AnimateCall {
   cancelled: boolean;
 }
 
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI: string;
-  attributes = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  style: Record<string, unknown> = {
-    setProperty(name: string, val: string) { this[name] = val; },
-    removeProperty(name: string) { delete this[name]; return ""; },
-  };
-  rect: FlipRect = { left: 0, top: 0, width: 200, height: 60 };
+type FakeElement = Omit<SharedFakeElement, "findAll"> & {
+  rect: FlipRect;
   animate?: (keyframes: Keyframe[], options: KeyframeAnimationOptions) => { finished: Promise<void>; cancel: () => void };
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[];
+};
 
-  constructor(tagName: string, ownerDocument: FakeDocument, ns = "http://www.w3.org/1999/xhtml") {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    this.namespaceURI = ns;
-  }
+type FakeDocument = Omit<SharedFakeDocument, "createElement" | "createElementNS" | "body" | "documentElement"> & {
+  body: FakeElement;
+  documentElement: FakeElement;
+  createElement(tag: string): FakeElement;
+  createElementNS(ns: string, tag: string): FakeElement;
+};
 
-  get className(): string { return this.attributes.get("class") ?? ""; }
-  set className(val: string) { this.attributes.set("class", val); }
-  get hidden(): boolean { return this.hasAttribute("hidden"); }
-  set hidden(val: boolean) {
-    if (val) this.setAttribute("hidden", "");
-    else this.removeAttribute("hidden");
-  }
-  get inert(): boolean { return this.hasAttribute("inert"); }
-  set inert(val: boolean) {
-    if (val) this.setAttribute("inert", "");
-    else this.removeAttribute("inert");
-  }
-
-  setAttribute(name: string, val: string): void {
-    const str = String(val);
-    this.attributes.set(name, str);
-    if (name.startsWith("data-")) {
-      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-      this.dataset[camel] = str;
-    }
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name.startsWith("data-")) {
-      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-      delete this.dataset[camel];
-    }
-  }
-  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
-  hasAttribute(name: string): boolean { return this.attributes.has(name); }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  getBoundingClientRect() {
-    const { left, top, width, height } = this.rect;
-    return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) };
-  }
-  matches(selector: string): boolean {
-    return selector.split(",").some((raw) => {
-      const part = raw.trim();
-      if (!part) return false;
-      const clsAttr = /^\.([A-Za-z0-9_-]+)\[([^\]]+)\]$/.exec(part);
-      if (clsAttr) {
-        return this.className.split(/\s+/).includes(clsAttr[1]) && this.hasAttribute(clsAttr[2]);
-      }
-      const multiAttr = /^\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]$/.exec(part);
-      if (multiAttr) {
-        return this.getAttribute(multiAttr[1]) === multiAttr[2] && this.getAttribute(multiAttr[3]) === multiAttr[4];
-      }
-      const attrEq = /^\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]$/.exec(part);
-      if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
-      const attrOnly = /^\[([^\]]+)\]$/.exec(part);
-      if (attrOnly) return this.hasAttribute(attrOnly[1]);
-      if (part.startsWith(".")) return this.className.split(/\s+/).includes(part.slice(1));
-      return this.tagName === part.toUpperCase();
+function patchMotionEl(el: SharedFakeElement, onAnimate?: (el: FakeElement) => void): FakeElement {
+  const rec = el as FakeElement;
+  rec.rect = { left: 0, top: 0, width: 200, height: 60 };
+  rec.getBoundingClientRect = () => {
+    const { left, top, width, height } = rec.rect;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  };
+  for (const attr of ["hidden", "inert"] as const) {
+    Object.defineProperty(rec, attr, {
+      get: () => rec.attributes.has(attr),
+      set: (val: boolean) => {
+        if (val) rec.attributes.set(attr, "");
+        else rec.attributes.delete(attr);
+      },
+      configurable: true,
     });
   }
-  closest(selector: string): FakeElement | null {
-    let cur: FakeNode | null = this;
-    while (cur) {
-      if (cur instanceof FakeElement && cur.matches(selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
-    const out: FakeElement[] = [];
-    const walk = (node: FakeNode) => {
-      for (const child of node.childNodes) {
-        if (child instanceof FakeElement) {
-          if (predicate(child)) out.push(child);
-          walk(child);
-        }
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(selector: string): FakeElement | null { return this.querySelectorAll(selector)[0] ?? null; }
-  querySelectorAll(selector: string): FakeElement[] {
-    return this.findAll((el) => el.matches(selector));
-  }
-}
-
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  defaultView: Record<string, unknown> | null = null;
-  onCreateElement?: (el: FakeElement) => void;
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-
-  createElement(tag: string): FakeElement {
-    const el = new FakeElement(tag, this);
-    this.onCreateElement?.(el);
-    return el;
-  }
-  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
-  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
-  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  querySelector(selector: string): FakeElement | null { return this.documentElement.querySelector(selector); }
-  querySelectorAll(selector: string): FakeElement[] { return this.documentElement.querySelectorAll(selector); }
+  onAnimate?.(rec);
+  return rec;
 }
 
 async function withFakeDom<T>(
@@ -213,73 +67,44 @@ async function withFakeDom<T>(
     enableAnimate: (enabled: boolean) => void;
   }) => Promise<T>,
 ): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "IS_REACT_ACT_ENVIRONMENT",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) if (key in g) saved.set(key, g[key]);
-
-  let matchMediaReduced = false;
-  let animateEnabled = true;
-  const animateCalls: AnimateCall[] = [];
-  const document = new FakeDocument();
-  document.onCreateElement = (el) => {
-    if (!animateEnabled) return;
-    el.animate = (keyframes, options) => {
-      let resolve!: () => void;
-      const finished = new Promise<void>((res) => { resolve = res; });
-      const call: AnimateCall = { keyframes, options, resolve, cancelled: false };
-      animateCalls.push(call);
-      return {
-        finished,
-        cancel: () => { call.cancelled = true; },
+  return withSharedFakeDom(async ({ document: sharedDoc, window: win, container: sharedContainer }) => {
+    let matchMediaReduced = false;
+    let animateEnabled = true;
+    const animateCalls: AnimateCall[] = [];
+    const attachAnimate = (el: FakeElement) => {
+      if (!animateEnabled) return;
+      el.animate = (keyframes, options) => {
+        let resolve!: () => void;
+        const finished = new Promise<void>((res) => { resolve = res; });
+        const call: AnimateCall = { keyframes, options, resolve, cancelled: false };
+        animateCalls.push(call);
+        return {
+          finished,
+          cancel: () => { call.cancelled = true; },
+        };
       };
     };
-  };
-
-  class FakeIFrameElement extends FakeElement {}
-  const fakeWindow: Record<string, unknown> = {
-    document,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    matchMedia: (query: string) => ({
+    win.matchMedia = (query: string) => ({
       matches: query.includes("prefers-reduced-motion: reduce") ? matchMediaReduced : false,
       addEventListener: () => {},
       removeEventListener: () => {},
-    }),
-  };
-  document.defaultView = fakeWindow;
-
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+    });
+    const origCreate = sharedDoc.createElement.bind(sharedDoc);
+    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
+    const doc = sharedDoc as FakeDocument;
+    doc.createElement = (tag: string) => patchMotionEl(origCreate(tag), attachAnimate);
+    doc.createElementNS = (ns: string, tag: string) => patchMotionEl(origCreateNS(ns, tag));
+    patchMotionEl(sharedDoc.documentElement);
+    patchMotionEl(sharedDoc.body);
+    const container = patchMotionEl(sharedContainer, attachAnimate);
     return await fn({
-      document,
+      document: doc,
       container,
       setMatchMediaReduced: (v) => { matchMediaReduced = v; },
       animateCalls,
       enableAnimate: (v) => { animateEnabled = v; },
     });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
+  });
 }
 
 describe("draft-motion shared primitives & FLIP controller", () => {

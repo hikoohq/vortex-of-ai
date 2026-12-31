@@ -73,7 +73,7 @@ function systemSettings(platform: NodeJS.Platform, run: Command): Promise<ProxyS
   return result;
 }
 
-function bypasses(target: URL, raw: string): boolean {
+function bypasses(target: URL, raw: string, windowsOverride = false): boolean {
   const host = stripIpv6Brackets(target.hostname).toLowerCase();
   const port = target.port || (target.protocol === "https:" ? "443" : "80");
   return raw.split(/[,;]/).some((value) => {
@@ -90,6 +90,8 @@ function bypasses(target: URL, raw: string): boolean {
     }
     const [, domain, expectedPort] = /^(\[[^\]]+\]|[^:]+?)(?::(\d+))?$/.exec(pattern) ?? [];
     if (!domain || (expectedPort && expectedPort !== port)) return false;
+    if (windowsOverride && /^(?:\d{1,3}\.){1,3}\*$/.test(domain))
+      return isIP(host) === 4 && host.startsWith(domain.slice(0, -1));
     const suffix = stripIpv6Brackets(domain).replace(/^\*?\./, "");
     return host === suffix || (domain !== suffix && host.endsWith("." + suffix));
   });
@@ -111,7 +113,7 @@ export async function systemProxyFor(target: URL, { env = process.env, platform 
   const value = env[protocol] || env[protocol.toUpperCase()] || env.all_proxy || env.ALL_PROXY;
   if (value) return systemConfiguration(value);
   const settings = await systemSettings(platform, run);
-  if (bypasses(target, settings.bypass ?? "")) return;
+  if (bypasses(target, settings.bypass ?? "", platform === "win32")) return;
   const address = (target.protocol === "https:" ? settings.https : undefined) || settings.http || settings.socks;
   if (address) return systemConfiguration(address);
 }

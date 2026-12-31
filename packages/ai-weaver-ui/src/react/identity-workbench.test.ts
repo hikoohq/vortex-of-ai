@@ -38,8 +38,11 @@ import {
   partitionSidebarOverrideChips,
   permissionModeBadgeLabel,
   permissionModeLabel,
+  readIdentityUserTags,
+  reconcileIdentityDraftAfterCreate,
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
+  resolveDerivedModelEffortPair,
   resolveEffectiveContextSpec,
   resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
@@ -50,6 +53,7 @@ import {
   type IdentityGatewaySummary,
   type IdentityWorkbenchItem,
 } from "./identity-workbench/model.js";
+import { resolveDraftAfterConfirmedDiscard } from "./identity-workbench/use-identity-workbench.js";
 import {
   buildMigrationRecoveryRequest,
   classifyTerminalSeq,
@@ -828,6 +832,8 @@ describe("CliWorkbench pure session state", () => {
       "shared.launch.windowsExternalNoticeGeneric",
       "shared.launch.windowsNoTerminalBlock",
       "shared.launch.shellDebugExternal",
+      "shared.launch.workspaceIsolationLabelWin",
+      "shared.launch.workspaceIsolationHintWin",
       "shared.cli.externalModePill",
       "shared.cli.windowsExternalBanner",
       "shared.cli.windowsExternalBannerGeneric",
@@ -867,11 +873,19 @@ describe("CliWorkbench pure session state", () => {
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*外部终端/,
       );
+      const sandboxErrZh = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } });
+      assert.match(sandboxErrZh, /系统级目录写锁定/);
+      assert.match(sandboxErrZh, /绕过代理|直接联网/);
+      assert.doesNotMatch(sandboxErrZh, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
       i18n.set("en");
       assert.match(
         formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
         /Windows.*external terminal/i,
       );
+      const sandboxErrEn = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } });
+      assert.match(sandboxErrEn, /OS-level folder write locking/i);
+      assert.match(sandboxErrEn, /without blocking direct connections/i);
+      assert.doesNotMatch(sandboxErrEn, /ConPTY|Job Object|direct sockets|\bhelper\b/i);
     } finally {
       i18n.set(prevLocale);
     }
@@ -1901,5 +1915,120 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("W6-12: explicit Follow default clears reasoningEffort while auto model switch clamps, and empty effort omits reasoningEffort on save", () => {
+    const clamp = (requested: string) => requested;
+    // Explicit inherit on model-b (supports only low/medium while prev was high) -> must NOT clamp to medium
+    assert.deepEqual(
+      resolveDerivedModelEffortPair({
+        prevModel: "model-a",
+        prevEffort: "high",
+        nextModel: "model-b",
+        nextEffort: "",
+        effortSource: "explicit",
+        supportedEfforts: ["low", "medium"],
+        clampEffort: clamp,
+      }),
+      { model: "model-b", reasoningEffort: "" },
+    );
+    // Auto model-only switch from high to low/medium -> preserves downward clamp to medium
+    assert.deepEqual(
+      resolveDerivedModelEffortPair({
+        prevModel: "model-a",
+        prevEffort: "high",
+        nextModel: "model-b",
+        nextEffort: "",
+        effortSource: "auto",
+        supportedEfforts: ["low", "medium"],
+        clampEffort: clamp,
+      }),
+      { model: "model-b", reasoningEffort: "medium" },
+    );
+    // Saved identity document omits reasoningEffort when empty
+    const saved = buildIdentityFullDocument(
+      {
+        id: "d1", name: "D1", avatar: "", harness: "codex", model: "model-b", reasoningEffort: "",
+        contextWindowTokens: "", supplyMode: "native", accountPool: false, accountId: "", gateway: "",
+        tools: [], systemPrompt: "", draftUserTags: [],
+      } as Parameters<typeof buildIdentityFullDocument>[0],
+      {
+        id: "d1", ref: { identity: "d1" }, default: false,
+        document: { specVersion: "1", harness: "codex", model: "model-a", reasoningEffort: "high" },
+      } as unknown as Parameters<typeof buildIdentityFullDocument>[1],
+    );
+    assert.equal(saved.model, "model-b");
+    assert.equal("reasoningEffort" in saved, false);
+  });
+
+  it("W7-20: reconcileIdentityDraftAfterCreate carries post-submit edits while keeping saved id immutable and supply fields atomic", () => {
+    const submitted = {
+      ...createDraftFromIdentity("codex-main"),
+      id: "arch-1",
+      name: "Arch v1",
+      systemPrompt: "v1",
+      supplyMode: "native" as const,
+    };
+    const savedBase = {
+      ...submitted,
+      name: "Arch v1",
+      model: "gpt-5",
+      draftUserTags: ["base"],
+    };
+    const current = {
+      ...submitted,
+      id: "mutated-id-ignored",
+      name: "Arch v2",
+      systemPrompt: "follow-up rules",
+      supplyMode: "gateway" as const,
+      gateway: "gw-1",
+    };
+    const merged = reconcileIdentityDraftAfterCreate(current, submitted, savedBase);
+    assert.equal(merged.id, "arch-1");
+    assert.equal(merged.name, "Arch v2");
+    assert.equal(merged.systemPrompt, "follow-up rules");
+    assert.equal(merged.model, "gpt-5");
+    assert.deepEqual(merged.draftUserTags, ["base"]);
+    assert.equal(merged.supplyMode, "gateway");
+    assert.equal(merged.gateway, "gw-1");
+    assert.equal(merged.accountId, "");
+  });
+
+  it("W17-D5-04: confirmed discard restores derived draft from saved document so subsequent rename never submits discarded prompt", () => {
+    const savedIdentity = {
+      id: "dev-1",
+      name: "Dev",
+      ref: { identity: "dev-1" },
+      default: false,
+      harnessId: "codex-main",
+      document: { specVersion: "1", name: "Dev", harness: "codex-main", systemPrompt: "saved prompt" },
+    } as unknown as IdentityWorkbenchItem;
+    const harnesses = [{ id: "codex-main", name: "Codex" }] as unknown as HarnessEntry[];
+    const dirtyDraft = {
+      ...createDraftFromIdentity("codex-main", savedIdentity),
+      systemPrompt: "discarded prompt edit",
+    };
+
+    const restored = resolveDraftAfterConfirmedDiscard({
+      selection: { kind: "derived", identityId: "dev-1" },
+      identities: [savedIdentity],
+      harnesses,
+      currentDraft: dirtyDraft,
+    });
+    assert.equal(restored.systemPrompt, "saved prompt");
+    const renamedSave = buildDerivedIdentitySaveRequest({ ...restored, name: "Dev Renamed" }, savedIdentity);
+    assert.equal(renamedSave.document.name, "Dev Renamed");
+    assert.equal(renamedSave.document.systemPrompt, "saved prompt");
+
+    // Canceling discard keeps currentDraft untouched (only confirm calls resolveDraftAfterConfirmedDiscard);
+    // creating-derived discard resets to blank draft for parent harness.
+    const resetCreate = resolveDraftAfterConfirmedDiscard({
+      selection: { kind: "create-derived", parentHarnessId: "codex-main" },
+      identities: [savedIdentity],
+      harnesses,
+      currentDraft: { ...dirtyDraft, name: "Unsaved New" },
+    });
+    assert.equal(resetCreate.name, "");
+    assert.equal(resetCreate.systemPrompt, "");
   });
 });

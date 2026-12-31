@@ -3,8 +3,14 @@ import { describe, it } from "node:test";
 import {
   ACCOUNT_ENGINE_NAMES,
   formatAccountStatusRefresh,
+  harnessAccountStateMeta,
   resolveAccountEngineName,
+  resolveAuthCancelFallbackOutcome,
+  resolveAuthStatusRefreshOutcome,
+  resolvePendingResumeOutcome,
 } from "./account-auth-dialog.js";
+import { formatVortexError } from "./errors.js";
+import { i18n } from "../i18n.js";
 import { resolveDesktopLoginCardMeta } from "./identity-workbench/HarnessBaseDetail.js";
 import type { IdentityToolSummary } from "./identity-workbench/model.js";
 import {
@@ -372,5 +378,65 @@ describe("§1.4 Hierarchical mounted tool picker model", () => {
     assert.equal(skillGroups.sections[0]?.sourceGroups[0]?.sourceKey, HIKOO_MANAGED_SOURCE_KEY);
     assert.equal(skillGroups.sections[0]?.sourceGroups.length, 9); // Hikoo + 8 engines
     assert.equal(skillGroups.sections[0]?.selectedCount, 2);
+  });
+});
+
+describe("W10-35 & W10-33 pure auth state and MCP error formatting", () => {
+  it("W10-35: separates preserved logged-in cache from pending re-login across refresh, cancel, resume, and feedback", () => {
+    const pending = { flowId: "flow-re-1", kind: "browser" as const, startedAt: "2026-12-27T12:00:00Z" };
+    const pendingRefresh = resolveAuthStatusRefreshOutcome(
+      { state: "logged-in", pendingFlow: pending },
+      { flowKind: "browser" },
+    );
+    assert.equal(pendingRefresh.kind, "still-pending");
+    assert.equal(
+      resolveAuthStatusRefreshOutcome(
+        { state: "logged-in" },
+        { flowKind: "browser" },
+      ).kind,
+      "logged-in",
+    );
+    assert.equal(
+      resolveAuthCancelFallbackOutcome({ state: "logged-in" }, { startedFromLoggedIn: true }).kind,
+      "cancelled",
+    );
+    assert.equal(
+      resolveAuthCancelFallbackOutcome({ state: "logged-in" }, { startedFromLoggedIn: false }).kind,
+      "logged-in",
+    );
+    assert.equal(
+      resolvePendingResumeOutcome({ state: "logged-in" }, { startedFromLoggedIn: true }).kind,
+      "ready",
+    );
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(harnessAccountStateMeta("logged-in", true).label, "重新登录中");
+      assert.match(formatAccountStatusRefresh({ targetId: "dsh-cli", state: "logged-in", supported: true, pendingFlow: pending }, "主力").text, /重新登录/);
+      i18n.set("en");
+      assert.equal(harnessAccountStateMeta("logged-in", true).label, "Re-signing in");
+      assert.match(formatAccountStatusRefresh({ targetId: "dsh-cli", state: "logged-in", supported: true, pendingFlow: pending }, "Main").text, /re-login/i);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("W10-33: formats ADAPTER_MCP_UNSUPPORTED and TUI_MCP_UNSUPPORTED with friendly engine names in zh-CN and en", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const rpcZh = formatVortexError({ code: "NOT_SUPPORTED", details: { code: "ADAPTER_MCP_UNSUPPORTED", targetId: "pi-cli" } });
+      assert.match(rpcZh, /Pi.*MCP.*HN-1010/);
+      assert.doesNotMatch(rpcZh, /pi-cli/);
+      const tuiZh = formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TUI_MCP_UNSUPPORTED", targetId: "pi-cli" } });
+      assert.match(tuiZh, /Pi.*终端.*MCP/);
+      i18n.set("en");
+      const rpcEn = formatVortexError({ code: "NOT_SUPPORTED", details: { code: "ADAPTER_MCP_UNSUPPORTED", targetId: "pi-cli" } });
+      assert.match(rpcEn, /Pi.*MCP.*HN-1010/i);
+      const tuiEn = formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TUI_MCP_UNSUPPORTED", targetId: "pi-cli" } });
+      assert.match(tuiEn, /Pi.*terminal.*MCP/i);
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

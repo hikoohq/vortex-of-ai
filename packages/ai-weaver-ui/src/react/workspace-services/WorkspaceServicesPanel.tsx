@@ -634,12 +634,22 @@ export function WorkspaceServicesPanel({
       });
       if (!isCurrentContext(gen, wsId)) return;
       const updatedServices = Array.isArray(res?.services) ? res.services : [];
+      const savedSnapshot = updatedServices.find((row) => row.spec.id === spec.id);
       setServices(updatedServices);
       setModalOpen(false);
       setEditingSpec(null);
       setModalSubmitError(null);
       setModalDirty(false);
-      onStatusRef.current?.(tr("shared.services.toast.saved", "已保存服务配置。"), false);
+      onStatusRef.current?.(
+        savedSnapshot?.restartRequired
+          ? tr(
+              "shared.services.toast.savedRestartRequired",
+              "已保存「{name}」的新配置；旧进程仍在运行，重启后生效。",
+              { name: spec.name },
+            )
+          : tr("shared.services.toast.saved", "已保存服务配置。"),
+        false,
+      );
       reportSummary(wsId, updatedServices, portsRef.current);
     } catch (err) {
       if (!isCurrentContext(gen, wsId)) return;

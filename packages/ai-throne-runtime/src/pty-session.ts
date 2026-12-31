@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { constants, homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, resolve, win32 } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -10,7 +10,7 @@ import {
   type TerminalActivityState, type TerminalDataEvent, type TerminalExitEvent,
   type TerminalOpenOptions, type TerminalSessionInfo, type TerminalSignal, type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { buildIsolatedEnv } from "@hikoo-core/ai-tide-core";
+import { buildIsolatedEnv, findWindowsExecutable, planWindowsProcess, windowsEnvValue } from "@hikoo-core/ai-tide-core";
 
 const BATCH_BYTES = 16 * 1024;
 const REPLAY_BYTES = 128 * 1024;
@@ -24,8 +24,17 @@ export type TerminalPeer = NonNullable<RpcCallContext["terminalPeer"]>;
 type Attachment = { owner: TerminalPeer; bytes: number; lastSeq?: number };
 type ActivityEscape = "escape" | "csi" | "osc" | "osc-escape";
 
-export function defaultTerminalShell() {
-  return process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+export function defaultTerminalShell(platform = process.platform, env = process.env, find = findWindowsExecutable) {
+  if (platform !== "win32") return env.SHELL || (platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+  const system = windowsEnvValue(env, "SystemRoot") ?? windowsEnvValue(env, "WINDIR");
+  return find("pwsh.exe", { env }) ?? find("powershell.exe", {
+    env, extraDirs: system ? [win32.join(system, "System32", "WindowsPowerShell", "v1.0")] : [],
+  }) ?? (windowsEnvValue(env, "COMSPEC") || "cmd.exe");
+}
+
+export function defaultTerminalShellArgs(command: string, platform = process.platform) {
+  if (platform !== "win32") return ["-l"];
+  return /^(?:pwsh|powershell)(?:\.exe)?$/i.test(win32.basename(command)) ? ["-NoLogo"] : [];
 }
 
 function dimension(value: number | undefined, fallback: number, min: number, max: number) {
@@ -41,9 +50,9 @@ const terminalStartFailed = () => unavailable(
   { code: "TERMINAL_START_FAILED" },
 );
 
-export const terminalPlatformUnsupported = () => notSupported(
-  "当前系统暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）。",
-  { code: DETAIL_CODES.TERMINAL_PLATFORM_UNSUPPORTED },
+export const terminalPlatformUnsupported = (reason?: string, conptyDegraded = false) => notSupported(
+  reason ?? "当前系统暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）。",
+  { code: DETAIL_CODES.TERMINAL_PLATFORM_UNSUPPORTED, ...(conptyDegraded && { conptyDegraded }) },
 );
 
 function cwdError(cwd: string) {
@@ -69,6 +78,9 @@ export class PtySession {
   private readonly input: Writable;
   private readonly output: Readable;
   private readonly control: Writable;
+  private readonly child: ReturnType<typeof spawn>;
+  private readonly windows: boolean;
+  private shutdownTimer?: ReturnType<typeof setTimeout>;
   private readonly decoder = new StringDecoder("utf8");
   private readonly replay: Buffer[] = [];
   private replaySize = 0;
@@ -97,52 +109,75 @@ export class PtySession {
     private readonly onState?: (event: TerminalStateEvent) => void,
   ) {
     if (!supportsEmbeddedTerminal(platform)) throw terminalPlatformUnsupported();
+    this.windows = platform === "win32";
     const terminalId = randomUUID(), dims = size(options.cols, options.rows);
-    const command = options.command ?? defaultTerminalShell();
     const cwd = resolve(options.cwd ?? homedir());
     const directoryError = cwdError(cwd);
     if (directoryError) throw directoryError;
+    const command = options.command ?? defaultTerminalShell(platform);
+    const args = options.args ?? (options.command ? [] : defaultTerminalShellArgs(command, platform));
     const env = buildIsolatedEnv(process.env, {
       HOME: process.env.HOME || homedir(), USER: process.env.USER, LOGNAME: process.env.LOGNAME,
       TERM: "xterm-256color", COLORTERM: "truecolor", LANG: process.env.LANG || "en_US.UTF-8",
       ...options.env,
-    });
+    }, platform);
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(helper, [String(dims.cols), String(dims.rows), "3", "--", command,
-        ...(options.args ?? (options.command ? [] : ["-l"]))], { cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+      const dimensions = [String(dims.cols), String(dims.rows)];
+      if (this.windows) {
+        const launch = planWindowsProcess(command, args, { cwd, env, extraDirs: [cwd] });
+        child = spawn(helper, ["--pty", ...dimensions, ...(launch.verbatim ? ["--verbatim"] : []),
+          "--", launch.command, ...launch.args], {
+          cwd, env: { ...env, HIKOO_PTY_PARENT_PID: String(process.pid) }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+        });
+      } else {
+        child = spawn(helper, [...dimensions, "3", "--", command, ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+      }
     } catch {
       throw terminalStartFailed();
     }
     this.session = {
-      terminalId, kind: options.kind ?? "shell", title: options.title ?? basename(command), cwd, command,
+      terminalId, kind: options.kind ?? "shell", title: options.title ?? (this.windows ? win32.basename(command) : basename(command)), cwd, command,
       ...dims, status: "running", pid: child.pid, createdAt: new Date().toISOString(),
       ...(options.meta && { meta: { ...options.meta } }),
       ...(options.meta?.workbench && { activity: "starting" }),
     };
+    this.child = child;
     this.input = child.stdin!;
     this.output = child.stdout!;
-    this.control = child.stdio[3] as Writable;
+    this.control = this.windows ? this.input : child.stdio[3] as Writable;
     // Closing a terminal can race an in-flight pipe write.
     this.input.on("error", () => {});
-    this.control.on("error", () => {});
+    if (!this.windows) this.control.on("error", () => {});
     this.output.on("data", (chunk: Buffer) => this.append(this.decoder.write(chunk)));
     child.once("exit", () => {
       this.unackedBytes = 0;
       this.resumeOutput();
     });
     let started = false;
+    let failStartup: (() => void) | undefined;
     this.ready = new Promise<void>((resolve, reject) => {
       let failed = false;
+      let diagnostic = "";
+      const timeout = this.windows ? setTimeout(() => onFailure(), 8_000) : undefined;
       const onFailure = () => {
         if (started || failed) return;
         failed = true;
-        reject(cwdError(cwd) ?? terminalStartFailed());
+        clearTimeout(timeout);
+        reject(this.windows && diagnostic.startsWith("!CONPTY:")
+          ? terminalPlatformUnsupported("当前 Windows 的内置终端不可用，会自动切换到外部终端（Windows Terminal 或 PowerShell）。", true)
+          : cwdError(cwd) ?? terminalStartFailed());
       };
+      failStartup = onFailure;
       child.on("error", onFailure);
-      child.stderr!.once("data", onFailure);
+      if (this.windows) child.stderr!.on("data", (chunk: Buffer) => {
+        diagnostic = (diagnostic + chunk.toString("utf8")).slice(0, 256);
+      });
+      else child.stderr!.once("data", onFailure);
       child.stderr!.once("end", () => {
         if (failed) return;
+        if (diagnostic || (this.windows && this.control.writableEnded)) return onFailure();
+        clearTimeout(timeout);
         started = true;
         resolve();
         if (this.workbench && !this.activityStopped) {
@@ -154,6 +189,8 @@ export class PtySession {
     });
     this.closed = new Promise<void>((resolve) => {
       child.once("close", (exitCode, signal) => {
+        failStartup?.();
+        clearTimeout(this.shutdownTimer);
         this.stopActivity();
         this.append(this.decoder.end());
         this.flush();
@@ -247,22 +284,41 @@ export class PtySession {
       this.resumeOutput();
       if (this.pendingSize > 0) this.flush();
     }
-    return new Promise<void>((resolve, reject) => this.input.write(data, error => error ? reject(error) : resolve()));
+    let payload: string | Buffer = data;
+    if (this.windows) {
+      const bytes = Buffer.from(data), header = Buffer.alloc(5);
+      header.writeUInt32LE(bytes.length, 1);
+      payload = Buffer.concat([header, bytes]);
+    }
+    return new Promise<void>((resolve, reject) => this.input.write(payload, error => error ? reject(error) : resolve()));
   }
 
   resize(cols: number, rows: number): void {
     this.requireRunning();
     const next = size(cols, rows);
     if (next.cols === this.session.cols && next.rows === this.session.rows) return;
-    this.control.write("R " + next.cols + " " + next.rows + "\n");
+    if (this.windows) {
+      const frame = Buffer.alloc(5);
+      frame[0] = 1;
+      frame.writeUInt16LE(next.cols, 1);
+      frame.writeUInt16LE(next.rows, 3);
+      this.control.write(frame);
+    } else this.control.write("R " + next.cols + " " + next.rows + "\n");
     Object.assign(this.session, next);
   }
 
   kill(signal?: TerminalSignal): Promise<void> {
     this.stopActivity();
     if (!this.control.destroyed && !this.control.writableEnded) {
-      if (signal) this.control.end("K " + constants.signals[signal] + "\n");
+      if (this.windows) {
+        this.control.end(Buffer.from([2, constants.signals[signal ?? "SIGHUP"]]));
+      } else if (signal) this.control.end("K " + constants.signals[signal] + "\n");
       else this.control.end();
+    }
+    if (this.windows && this.session.status === "running" && !this.shutdownTimer) {
+      // Closing ConPTY can wait on synchronous I/O. Terminating the helper closes its job handle.
+      this.shutdownTimer = setTimeout(() => this.child.kill("SIGKILL"), 2_000);
+      this.shutdownTimer.unref();
     }
     this.peers.clear();
     this.detach();

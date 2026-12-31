@@ -1,6 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  classifyTerminalSeq,
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
   fitXtermLocal,
@@ -342,5 +343,64 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
       assert.equal(isTerminalWorkbenchQuickSwitchShortcut(ignored, "MacIntel"), false);
     }
     assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), "Win32"), false);
+  });
+
+  it("respects quickSwitchShortcut preference (default, off, alt, ctrl) with strict single-modifier matching", () => {
+    const mkKey = (patch: Partial<Parameters<typeof isTerminalWorkbenchQuickSwitchShortcut>[0]> = {}) => ({
+      type: "keydown",
+      code: "Digit2",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 50,
+      ...patch,
+    });
+
+    // "off": disables all quick-switch modifiers on both macOS and Win/Linux
+    for (const platform of ["MacIntel", "Win32", "Linux x86_64"]) {
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true }), platform, "off"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true }), platform, "off"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true }), platform, "off"), null);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), platform, "off"), false);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true }), platform, "off"), false);
+    }
+
+    // "alt": Option/Alt+Digit1..9 matches on all platforms; old default Cmd/Ctrl and combo modifiers rejected
+    for (const platform of ["MacIntel", "Win32", "Linux x86_64"]) {
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, code: "Digit5" }), platform, "alt"), 5);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ altKey: true, code: "Digit5" }), platform, "alt"), true);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, shiftKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, metaKey: true }), platform, "alt"), null);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ altKey: true, ctrlKey: true }), platform, "alt"), null);
+    }
+
+    // "ctrl": Ctrl+Digit1..9 matches even on macOS; Cmd+Digit rejected on macOS
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit3" }), "MacIntel", "ctrl"), 3);
+    assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true, code: "Digit3" }), "MacIntel", "ctrl"), true);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit3" }), "MacIntel", "ctrl"), null);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, altKey: true, code: "Digit3" }), "MacIntel", "ctrl"), null);
+
+    // "default": matches platform primary modifier only
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "MacIntel", "default"), 9);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "MacIntel", "default"), null);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: "Digit9" }), "Win32", "default"), 9);
+    assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: "Digit9" }), "Win32", "default"), null);
+  });
+
+  it("M-23: classifies sequential apply, sequence gap, and unattached ignore", () => {
+    assert.equal(classifyTerminalSeq(null, 1), "ignore");
+    assert.equal(classifyTerminalSeq(4, 5), "apply");
+    assert.equal(classifyTerminalSeq(5, 8), "gap");
+  });
+
+  it("M-23: treats empty resync signal as gap and ignores duplicate chunks", () => {
+    assert.equal(classifyTerminalSeq(5, 5, false), "ignore");
+    assert.equal(classifyTerminalSeq(5, 4), "ignore");
+    assert.equal(classifyTerminalSeq(5, 5, true), "gap");
+    assert.equal(classifyTerminalSeq(5, 8, true), "gap");
   });
 });

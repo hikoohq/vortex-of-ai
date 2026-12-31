@@ -3,9 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { isLiteralLoopbackHost, matchesDomainPattern, parsePattern, readNetworkRoutingConfig, writeNetworkRoutingConfig } from "./network.js";
+import { resolveEgressRoute, resolveEgressNode, isLiteralLoopbackHost, matchesDomainPattern, parsePattern, readNetworkRoutingConfig, writeNetworkRoutingConfig } from "./network.js";
 import { resolveSandboxPolicy } from "./workspace-sandbox.js";
 import { validateWorkspaceSandboxPolicy } from "./workspace.js";
+
+test("workspaces default to loopback access without widening file scope", () => {
+  const { fileScope, localPortMode } = resolveSandboxPolicy();
+  assert.deepEqual([fileScope, localPortMode], ["workspace", "all-local"]);
+  assert.equal(resolveSandboxPolicy({ localPortMode: "restricted" }).localPortMode, "restricted");
+});
 
 test("legacy sandbox settings retain full-machine and extra paths with explicit scope taking precedence", () => {
   const dir = join(tmpdir(), "extra");
@@ -38,4 +44,15 @@ test("network routing round trips legacy lockdown, new overrides and clearing li
   for (const literal of ["locale.localhost", "127.3.2.1", "[::1]", "[::ffff:7f00:1]", "0.0.0.0", "[::]"])
     assert.ok(isLiteralLoopbackHost(literal), literal);
   assert.equal(isLiteralLoopbackHost("name.example.invalid"), false);
+});
+
+test("egress route preview and actual node agree for wildcards and IPv4 CIDR", () => {
+  const rule = { kind: "custom" as const, id: "r", label: "Proxy", nodeId: "proxy", domains: ["*.example.org", "192.0.2.0/24"] };
+  const config = { specVersion: "1" as const, defaultNodeId: "direct", rules: [rule], nodes: [] };
+  for (const host of ["example.org", "sub.example.org", "192.0.2.4"]) {
+    const preview = resolveEgressRoute("https://" + host + ":8443/v1", config);
+    assert.deepEqual(preview, host === "example.org" ? { nodeId: "direct", reason: "default" }
+      : { nodeId: "proxy", reason: "rule", ruleId: "r", ruleLabel: "Proxy" });
+    assert.equal(preview.nodeId, resolveEgressNode(host, config));
+  }
 });

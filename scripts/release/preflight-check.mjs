@@ -10,6 +10,7 @@ import {
   GITHUB_REPO_RE,
   isStrictSemver,
   MAIN_REPO,
+  resolveReleaseChannel,
   SHA40_RE,
   validatePinsDoc,
 } from "./release-catalog.mjs";
@@ -154,10 +155,7 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
 
   const appsMode = manual ? env.APPS || "all" : "all";
   if (appsMode !== "all" && appsMode !== "main-only") throw new Error("apps must be all or main-only.");
-  const prerelease = version.split("+")[0].includes("-");
-  const channel = tagPush ? (prerelease ? "beta" : "stable") : env.CHANNEL || "stable";
-  if (channel !== "stable" && channel !== "beta") throw new Error("channel must be stable or beta.");
-  if (prerelease && channel === "stable") throw new Error("Prerelease versions cannot be published to the stable channel.");
+  const channel = resolveReleaseChannel(version, tagPush ? undefined : env.CHANNEL || "stable");
   const minSupportedVersion = env.MIN_SUPPORTED_VERSION ?? "";
   if (minSupportedVersion !== "" && !isStrictSemver(minSupportedVersion)) {
     throw new Error("min_supported_version must be strict SemVer.");

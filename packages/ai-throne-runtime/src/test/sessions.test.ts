@@ -4,7 +4,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
+import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessLocationOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, putSkill, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, worktreePath, writeGroup, writeResource, writeSessionIndex, writeWorkspaceFile, type Mcp } from "@hikoo-core/ai-scroll-spec";
 import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
@@ -509,6 +509,9 @@ test("history locators cannot cross callers or take an offline member read outsi
   await assert.rejects(f.call("sessions.history", native, outsider), denied);
   await assert.rejects(f.call("sessions.history", { ...locator, recordId, cwd: f.root }, archive), { code: "INVALID_ARGUMENT" });
   const index = (await readSessionIndex(f.workspace, locator.memberId))!, [record] = index.records;
+  assert.equal((record["x-vortex"] as { cwd: string }).cwd, ".");
+  assert.equal((await f.call<SessionsListRecordsResult>("sessions.listRecords", {}, archive)).items
+    .find(item => item.recordId === recordId)?.cwd, f.workspace);
   record["x-vortex"] = { ...record["x-vortex"] as object, cwd: f.root };
   await writeSessionIndex(f.workspace, locator.memberId, index);
   await assert.rejects(f.call("sessions.history", native, archive),
@@ -858,6 +861,65 @@ test("batch session lookup preserves cwd and member ownership across aliases and
     workspaces: { project: [], alias: [], other: [outsideRow] },
   });
   assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: "project" }, owner), [memberRow, insideRow]);
+});
+
+test("parallel member cold starts release the artifact lock during login and protect pending workspaces", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  const group = (await readGroup(f.workspace))!;
+  const helper = { ...group.members[0], id: "helper", name: "Helper" };
+  await writeGroup(f.workspace, { ...group, members: [...group.members, helper] });
+  await f.confirm();
+
+  let entered!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const login = f.adapter.loginStatus.bind(f.adapter);
+  t.mock.method(f.adapter, "loginStatus", async (options: Parameters<typeof login>[0]) => {
+    entered();
+    await waiting;
+    return login(options);
+  }, { times: 1 });
+
+  const { workspaceId } = locator;
+  const active = (includePending = false) => f.resources.activeInWorkspace({ workspaceId, includePending }, owner);
+  const first = f.call<Opened>("sessions.openMember", locator);
+  let second: Opened;
+  try {
+    await Promise.race([started, first.then(() => assert.fail("Expected a pending login"))]);
+    second = await f.call<Opened>("sessions.openMember", { workspaceId, memberId: helper.id });
+    const activeRow = { memberId: helper.id, recordId: second.recordId, cwd: f.workspace };
+    assert.deepEqual(await active(), [activeRow]);
+    const rows = await active(true);
+    assert.deepEqual(rows, [{ memberId: locator.memberId, recordId: rows[0].recordId, cwd: f.workspace }, activeRow]);
+    assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds: [workspaceId], includePending: true }, owner),
+      { workspaces: { [workspaceId]: rows } });
+    await assert.rejects(lstat(join(workspacePaths(f.workspace).hikoo, ".workspace-artifacts.lock")), { code: "ENOENT" });
+  } finally {
+    finish();
+    await first;
+  }
+  const opened = await first;
+  assert.deepEqual((await active()).map(row => row.recordId), [opened.recordId, second.recordId]);
+  for (const { id } of [opened, second]) await f.call("harness.closeSession", { sessionId: id });
+  assert.deepEqual(await active(true), []);
+});
+
+test("a failed member login clears its pending record and permits another cold start", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  await f.confirm();
+  const visible = () => f.resources.activeInWorkspace({ workspaceId: locator.workspaceId, includePending: true }, owner);
+  const login = t.mock.method(f.adapter, "loginStatus", async () => {
+    assert.deepEqual((await visible()).map(row => row.memberId), [locator.memberId]);
+    throw new Error("fixture login unavailable");
+  }, { times: 1 });
+  await assert.rejects(f.call("sessions.openMember", locator), /fixture login unavailable/);
+  assert.equal(login.mock.callCount(), 1);
+  assert.deepEqual(await visible(), []);
+  const opened = await f.call<Opened>("sessions.openMember", locator);
+  assert.deepEqual(await visible(), [{ memberId: locator.memberId, recordId: opened.recordId, cwd: f.workspace }]);
+  await f.call("harness.closeSession", { sessionId: opened.id });
 });
 
 test("batch session lookup includes a waiting handoff only when requested", async t => {
@@ -1227,4 +1289,47 @@ test("sessions and locations accept an executable CLI with a slow version probe 
   await assert.rejects(call("sessions.open", input), { code: "FAILED_PRECONDITION", message: reason });
   await assert.rejects(core("locations.recover", location), { code: "FAILED_PRECONDITION" });
   assert.equal(adapter.opened.length, 1);
+});
+
+test("native offline history and archive honor the original isolated profile after a settings change", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  await f.confirm();
+  const { adapter, call, core, workspace } = f;
+  t.mock.method(adapter, "resolveLocation", async ({ harnessDir, isolatedConfig }: HarnessLocationOptions) =>
+    ({ nativeDir: adapter.nativeDir, environment: { configDir: isolatedConfig ? harnessDir! : adapter.nativeDir } }));
+  const history = t.mock.method(adapter, "readHistory");
+  const archiveSession = t.mock.fn(async (_input: HarnessArchiveSessionOptions) => ({ archived: true }));
+  Object.assign(adapter.capabilities, { archiveSession: true });
+  Object.assign(adapter, { archiveSession });
+  await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: false });
+  const member = await call<Opened>("sessions.openMember", locator, host);
+  const direct = await call<Opened>("sessions.open", { harness: "local", cwd: workspace }, host);
+  for (const { id } of [member, direct]) await call("harness.closeSession", { sessionId: id }, host);
+  await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: true });
+  const target = { ...locator, recordId: member.recordId }, expected = harnessPath(workspace, locator.memberId, adapter.targetId);
+  const read = async (params: Record<string, unknown>) => {
+    await call("sessions.history", params, archive);
+    return history.mock.calls.at(-1)!.arguments[0].environment?.configDir;
+  };
+  assert.equal(await read(target), expected);
+  await core("sessions.archive", target);
+  assert.equal(archiveSession.mock.calls[0].arguments[0].environment?.configDir, expected);
+  const file = join(f.privateRoot, "session-records.json"), records = JSON.parse(await readFile(file, "utf8"));
+  delete records[0]["x-vortex"].isolatedNative;
+  await writeFile(file, JSON.stringify(records));
+  assert.equal(await read({ recordId: direct.recordId }), join(f.home, "runtime", "clean-profiles", adapter.targetId, "local"));
+  const index = (await readSessionIndex(workspace, locator.memberId))!;
+  delete (index.records[0]["x-vortex"] as Record<string, unknown>).isolatedNative;
+  await writeSessionIndex(workspace, locator.memberId, index);
+  assert.equal(await read(target), adapter.nativeDir);
+});
+
+test("CLI pane worktree RPC leaves time for the inner checkout and rollback", async t => {
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  for (const method of ["cliGroups.createPaneWorktree", "cliGroups.list"]) await client.call("hikoo.as-ai-has-written", method, {});
+  assert.deepEqual(rpc.mock.calls.map(c => c.arguments[2]), [720_000, 120_000]);
+  assert.ok(720_000 > hostCallTimeoutMs("worktrees.create", {}));
 });

@@ -90,7 +90,7 @@ export function PaperToastViewport({
     const measure = (): HTMLElement[] => {
       const bars =
         typeof document.querySelectorAll === "function"
-          ? Array.from(document.querySelectorAll<HTMLElement>(".sp-page-save-bar"))
+          ? Array.from(document.querySelectorAll<HTMLElement>('.sp-page-save-bar, [data-sp-toast-avoid="true"]'))
           : [];
       const computedBottom =
         typeof window.getComputedStyle === "function"

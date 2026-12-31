@@ -4,6 +4,12 @@ import {
   classifyQuotaConsumptionWindow, projectQuotaForBuckets, projectQuotaForModel, projectQuotaSnapshot, resolveHarnessAccountPool,
 } from "../dist/index.js";
 
+test("W8-01 a hard gateway rejection outlives the default runtime cooldown", () => {
+  const now = Date.UTC(2026, 0, 1);
+  const hard = { scope: "gateway", scopeId: "budget", state: "exhausted", source: "runtime-error", checkedAt: new Date(now).toISOString() };
+  assert.equal(projectQuotaSnapshot(hard, now + 121_000).state, "exhausted");
+});
+
 test("consumption identifies the two periodic spans and excludes minute limits and cooldowns", () => {
   for (const [window, kind] of [
     [{ key: "primary", windowMinutes: 300 }, "5h"],

@@ -174,9 +174,20 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.chrome.reload": { "zh-CN": "重新载入", en: "Reload" },
   "sky.chrome.notInstalledTitle": { "zh-CN": "尚未安装「{title}」", en: "“{title}” is not installed" },
   "sky.chrome.installInPlugins": { "zh-CN": "前往插件与市场安装", en: "Install in Plugins & Market" },
+  "sky.chrome.installBundledPlugin": { "zh-CN": "一键安装随壳内置", en: "Install bundled plugin" },
+  "sky.chrome.installBundledOk": { "zh-CN": "已重新安装随壳内置插件「{title}」，正在载入…", en: "Reinstalled bundled plugin “{title}”; loading…" },
   "sky.chrome.marketUnavailableTitle": { "zh-CN": "「插件与市场」中心暂不可用", en: "Plugins & Market is unavailable" },
   "sky.chrome.marketRecoverDesc": { "zh-CN": "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。", en: "The core market plugin is not loaded. Restore the bundled version or retry loading." },
+  "sky.chrome.marketRecoverVersionMeta": { "zh-CN": "当前版本：v{current} → 恢复目标：v{target}", en: "Current version: v{current} → Recovery target: v{target}" },
+  "sky.chrome.marketRollbackBtn": { "zh-CN": "回滚至已验证版本 v{version}", en: "Roll back to verified v{version}" },
+  "sky.chrome.marketRestoreBundledVersionBtn": { "zh-CN": "恢复随壳内置市场 (v{version})", en: "Restore bundled market (v{version})" },
+  "sky.chrome.marketRollbackConfirmDesc": { "zh-CN": "确认将「插件与市场」从 v{current} 回滚至已验证历史版本 v{target}？确认后将切换版本并重新载入。", en: "Roll back Plugins & Market from v{current} to verified previous version v{target}? The market view will reload after switching." },
+  "sky.chrome.marketBundledDowngradeConfirmDesc": { "zh-CN": "当前无可用历史版本。确认将「插件与市场」从 v{current} 恢复为随壳内置官方版本 v{target}？", en: "No verified previous version is available. Restore Plugins & Market from v{current} to the bundled official version v{target}?" },
+  "sky.chrome.confirmRollbackMarket": { "zh-CN": "确认回滚", en: "Confirm rollback" },
+  "sky.chrome.confirmRestoreMarket": { "zh-CN": "确认恢复", en: "Confirm restore" },
+  "sky.chrome.cancelRecovery": { "zh-CN": "取消", en: "Cancel" },
   "sky.chrome.restoreBundledMarket": { "zh-CN": "恢复随壳内置市场", en: "Restore bundled market" },
+  "sky.chrome.rollbackMarketOk": { "zh-CN": "已将「插件与市场」回滚至 v{version}，正在重新载入…", en: "Rolled back Plugins & Market to v{version}; reloading…" },
   "sky.chrome.restoreMarketOk": { "zh-CN": "已恢复随壳内置「插件与市场」中心，正在重新载入…", en: "Restored bundled Plugins & Market hub; reloading…" },
   "sky.chrome.desktopOnly": { "zh-CN": "嵌入视图需要在 Hikoo 桌面壳内运行。", en: "Embedded plugin views run inside the Hikoo desktop shell." },
   "sky.chrome.loadFailed": { "zh-CN": "无法加载插件页面", en: "Could not load plugin view" },
@@ -582,6 +593,26 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "发现新版本 v{version}，可一键下载并自动校验后安装。",
     en: "Version v{version} is available. Download and verify it automatically before installing.",
   },
+  "sky.settings.updateManualChannelNoticeTarGz": {
+    "zh-CN": "发现新版本 v{version}。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级，避免安装 .deb 导致原快捷方式仍启动旧版。",
+    en: "Version v{version} is available. This app was installed via the Linux tar.gz script and no matching tar.gz package was returned. Download the -installer.tar.gz archive from the download page and run install.sh to upgrade in place (installing .deb separately will leave your existing shortcut launching the old version).",
+  },
+  "sky.settings.updateManualChannelRequiredTarGz": {
+    "zh-CN": "当前版本低于服务端最低兼容版本（v{min}）。当前应用通过 Linux tar.gz 脚本安装，暂未匹配到同格式直下包，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}). Because it was installed via the Linux tar.gz script and no matching tar.gz package was returned, download -installer.tar.gz from the download page and run install.sh to upgrade in place to v{version}.",
+  },
+  "sky.settings.updateManualChannelNoticeGeneric": {
+    "zh-CN": "发现新版本 v{version}。当前发布未提供与本机安装格式（{format}）一致的直下包，请前往下载页按原安装渠道升级。",
+    en: "Version v{version} is available, but no direct package matching your install format ({format}) was provided. Use the download page to upgrade via your original install channel.",
+  },
+  "sky.settings.updateManualChannelRequiredGeneric": {
+    "zh-CN": "当前版本低于服务端最低兼容版本（v{min}），且未匹配到本机安装格式（{format}）的直下包，请前往下载页按原安装渠道升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}), and no direct package matching your install format ({format}) was provided. Use the download page to upgrade to v{version} via your original install channel.",
+  },
+  "sky.settings.updateOpenDownloadPageUpgrade": {
+    "zh-CN": "前往下载页升级",
+    en: "Open Download Page to Upgrade",
+  },
   "sky.settings.updateAvailableDownloadFailed": {
     "zh-CN": "更新至 v{version} 失败：{reason}",
     en: "Updating to v{version} failed: {reason}",
@@ -600,6 +631,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateInstallRestart": { "zh-CN": "一键安装并重启", en: "Install & Restart" },
   "sky.settings.updateInstalling": { "zh-CN": "正在安装更新并重启…", en: "Installing update & restarting…" },
   "sky.settings.updateOpenAndQuit": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
+  "sky.settings.updateOpenArchiveAndQuit": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
   "sky.settings.updateOpeningAndQuitting": { "zh-CN": "正在打开安装包并退出…", en: "Opening installer & quitting…" },
   "sky.settings.updateOpenInstallerOnly": { "zh-CN": "仅打开安装包", en: "Open Installer Only" },
   "sky.settings.updateInstallErrorFallback": { "zh-CN": "自动安装更新失败，可重试或改点「打开安装包」手动安装。", en: "Automatic update install failed. Retry or open the installer manually." },
@@ -610,6 +642,10 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateVerifiedHint": {
     "zh-CN": "SHA-256 校验通过：{path}",
     en: "SHA-256 verified: {path}",
+  },
+  "sky.settings.updateVerifiedTarGzHint": {
+    "zh-CN": "SHA-256 校验通过：{path}（打开后请解压并运行 install.sh 原地升级）",
+    en: "SHA-256 verified: {path} (extract the archive and run install.sh to upgrade in place)",
   },
   "sky.update.bannerGoSettings": { "zh-CN": "前往更新", en: "Open Updates" },
   "sky.update.bannerDownloadPage": { "zh-CN": "下载页", en: "Download Page" },
@@ -625,6 +661,22 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "发现新版本 v{version}，点击立即下载并自动校验更新。",
     en: "Hikoo v{version} is available. Click to download and verify automatically.",
   },
+  "sky.update.bannerManualChannelAvailable": {
+    "zh-CN": "发现新版本 v{version}，请按原安装渠道（{format}）前往下载页原地升级。",
+    en: "Hikoo v{version} is available. Upgrade via the download page using your original install channel ({format}).",
+  },
+  "sky.update.bannerManualChannelTarGz": {
+    "zh-CN": "发现新版本 v{version}，当前为 Linux tar.gz 安装，请前往下载页获取 -installer.tar.gz 并运行 install.sh 原地升级。",
+    en: "Hikoo v{version} is available. Download -installer.tar.gz from the download page and run install.sh to upgrade your tar.gz install in place.",
+  },
+  "sky.update.bannerManualChannelRequired": {
+    "zh-CN": "当前客户端低于最低兼容版本（v{min}），请按原安装渠道前往下载页升级至 v{version}。",
+    en: "This client is below the minimum supported version (v{min}). Upgrade to v{version} via the download page using your original install channel.",
+  },
+  "sky.update.bannerManualChannelBtn": {
+    "zh-CN": "查看升级指引",
+    en: "Upgrade Guide",
+  },
   "sky.update.bannerDownloading": {
     "zh-CN": "正在下载 Hikoo v{version}{progress}…",
     en: "Downloading Hikoo v{version}{progress}…",
@@ -632,6 +684,14 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.bannerReady": {
     "zh-CN": "Hikoo v{version} 已准备就绪，点击立即重启更新。",
     en: "Hikoo v{version} is ready. Click to restart and update.",
+  },
+  "sky.update.bannerReadyTarGz": {
+    "zh-CN": "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级。",
+    en: "Hikoo v{version} archive is verified. Click to open it and quit, then extract and run install.sh to upgrade in place.",
+  },
+  "sky.update.bannerReadyManual": {
+    "zh-CN": "Hikoo v{version} 安装包已校验完成，点击打开安装包并退出完成升级。",
+    en: "Hikoo v{version} installer is verified. Click to open it and quit to finish upgrading.",
   },
   "sky.update.bannerFailed": {
     "zh-CN": "Hikoo v{version} 更新失败：{reason}",
@@ -659,6 +719,8 @@ export const SKY_MESSAGES: MessageBundle = {
   },
   "sky.update.bannerUpdateNow": { "zh-CN": "立即更新", en: "Update Now" },
   "sky.update.bannerRestartNow": { "zh-CN": "重启更新", en: "Restart to Update" },
+  "sky.update.bannerOpenArchiveNow": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
+  "sky.update.bannerOpenInstallerNow": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
   "sky.update.bannerNotesSettings": { "zh-CN": "更新说明", en: "Release Notes" },
   "sky.update.bannerLater": { "zh-CN": "稍后", en: "Later" },
   "sky.update.bannerDismissAria": {
@@ -674,7 +736,11 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.update.pillDownloading": { "zh-CN": "下载中…", en: "Downloading…" },
   "sky.update.pillRestart": { "zh-CN": "重启更新", en: "Restart to Update" },
   "sky.update.pillRestartShort": { "zh-CN": "重启更新", en: "Restart" },
+  "sky.update.pillOpenArchive": { "zh-CN": "打开更新包 · 运行 install.sh", en: "Open Archive · Run install.sh" },
+  "sky.update.pillOpenInstaller": { "zh-CN": "打开安装包", en: "Open Installer" },
+  "sky.update.pillOpenInstallerShort": { "zh-CN": "打开安装包", en: "Open Installer" },
   "sky.update.pillInstalling": { "zh-CN": "正在安装…", en: "Installing…" },
+  "sky.update.pillOpening": { "zh-CN": "正在打开…", en: "Opening…" },
   "sky.update.pillError": { "zh-CN": "更新失败 · 查看详情", en: "Update Failed · Details" },
   "sky.update.pillErrorShort": { "zh-CN": "更新失败", en: "Update Failed" },
   "sky.update.pillAvailableTitle": {
@@ -693,9 +759,346 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "Hikoo v{version} 已校验完成，点击立即重启更新",
     en: "Hikoo v{version} is verified; click to install and restart",
   },
+  "sky.update.pillOpenArchiveTitle": {
+    "zh-CN": "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级",
+    en: "Hikoo v{version} archive is verified; click to open it and quit, then extract and run install.sh to upgrade in place",
+  },
+  "sky.update.pillOpenInstallerTitle": {
+    "zh-CN": "Hikoo v{version} 已校验完成，点击打开安装包并退出完成升级",
+    en: "Hikoo v{version} installer is verified; click to open it and quit to finish upgrading",
+  },
   "sky.update.pillErrorTitle": {
     "zh-CN": "更新失败，点击前往「设置 → 系统与更新」查看详情并重试",
     en: "Update failed; open Settings → System & Updates for details and retry",
+  },
+  "sky.update.pillManualChannel": {
+    "zh-CN": "发现新版本 v{version} · 查看升级指引",
+    en: "New v{version} · Upgrade Guide",
+  },
+  "sky.update.pillManualChannelRequired": {
+    "zh-CN": "强制更新 v{version} · 查看升级指引",
+    en: "Required v{version} · Upgrade Guide",
+  },
+  "sky.update.pillManualChannelTitle": {
+    "zh-CN": "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）",
+    en: "Open Settings → System & Updates for original-channel upgrade instructions (v{version})",
+  },
+  // Official Plugin Hot Updates
+  "sky.hotUpdate.pillReady": {
+    "zh-CN": "有插件热更新就绪 · 点击应用",
+    en: "Plugin update ready · Apply",
+  },
+  "sky.hotUpdate.pillReadyCount": {
+    "zh-CN": "{count} 项插件热更新就绪 · 点击应用",
+    en: "{count} plugin updates ready · Apply",
+  },
+  "sky.hotUpdate.pillReadyShort": {
+    "zh-CN": "应用热更新",
+    en: "Apply update",
+  },
+  "sky.hotUpdate.pillReadyTitle": {
+    "zh-CN": "官方插件热更新已校验就绪（{summary}），点击应用，无需重启应用",
+    en: "Official plugin hot updates verified ({summary}). Click to apply without restarting.",
+  },
+  "sky.hotUpdate.pillQueued": {
+    "zh-CN": "热更新已排队 · 空闲后生效",
+    en: "Update queued · Auto-apply",
+  },
+  "sky.hotUpdate.pillQueuedShort": {
+    "zh-CN": "等待生效",
+    en: "Queued",
+  },
+  "sky.hotUpdate.pillQueuedTitle": {
+    "zh-CN": "已准备应用插件热更新，待当前回合结束或保存草稿后自动生效（点击查看详情）",
+    en: "Plugin hot update queued; will apply automatically once the active task or draft finishes.",
+  },
+  "sky.hotUpdate.pillApplying": {
+    "zh-CN": "正在应用插件热更新…",
+    en: "Applying plugin update…",
+  },
+  "sky.hotUpdate.pillApplyingShort": {
+    "zh-CN": "应用中…",
+    en: "Applying…",
+  },
+  "sky.hotUpdate.bannerQueued": {
+    "zh-CN": "已准备应用热更新，待当前回合结束或保存草稿后自动生效。",
+    en: "Update queued · Will apply once active task or draft finishes.",
+  },
+  "sky.hotUpdate.bannerReady": {
+    "zh-CN": "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。",
+    en: "Plugin hot update ready ({summary}). Click Apply to update without restarting.",
+  },
+  "sky.hotUpdate.bannerApplyBtn": {
+    "zh-CN": "点击应用",
+    en: "Apply Now",
+  },
+  "sky.hotUpdate.bannerDetailsBtn": {
+    "zh-CN": "查看详情",
+    en: "Details",
+  },
+  "sky.hotUpdate.bannerDismissBtn": {
+    "zh-CN": "知道了",
+    en: "Got it",
+  },
+  "sky.hotUpdate.bannerLaterAria": {
+    "zh-CN": "稍后应用插件热更新（顶栏入口仍保留）",
+    en: "Remind later about plugin hot updates (top bar button stays available)",
+  },
+  "sky.hotUpdate.rollbackWatchdog": {
+    "zh-CN": "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",
+    en: "\"{pluginTitle}\" failed its startup health check and was automatically rolled back to v{rollbackVersion}. Your current work is unaffected.",
+  },
+  "sky.hotUpdate.rollbackWithdrawn": {
+    "zh-CN": "官方已撤回「{pluginTitle}」v{failedVersion}，已自动安全回退至 v{rollbackVersion}，当前工作不受影响。",
+    en: "Official release \"{pluginTitle}\" v{failedVersion} was withdrawn and safely rolled back to v{rollbackVersion}. Your current work is unaffected.",
+  },
+  "sky.hotUpdate.settingsTitle": {
+    "zh-CN": "官方插件热更新",
+    en: "Official Plugin Hot Updates",
+  },
+  "sky.hotUpdate.settingsDesc": {
+    "zh-CN": "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+    en: "Official plugins download and verify signatures in the background and update without restarting. Updates wait automatically while a task or unsaved draft is active.",
+  },
+  "sky.hotUpdate.applyAllBtn": {
+    "zh-CN": "应用全部就绪更新",
+    en: "Apply All Ready",
+  },
+  "sky.hotUpdate.applyOneBtn": {
+    "zh-CN": "点击应用",
+    en: "Apply",
+  },
+  "sky.hotUpdate.upToDate": {
+    "zh-CN": "所有已安装的官方插件均为最新版本。",
+    en: "All installed official plugins are up to date.",
+  },
+  "sky.hotUpdate.lastChecked": {
+    "zh-CN": "最近检查：{time}",
+    en: "Last checked: {time}",
+  },
+  "sky.hotUpdate.checkError": {
+    "zh-CN": "检查官方插件热更新失败，请检查网络连接或代理设置后重试。",
+    en: "Failed to check official plugin hot updates. Check your network or proxy settings and try again.",
+  },
+  "sky.hotUpdate.phaseDownloading": {
+    "zh-CN": "正在静默下载并校验…",
+    en: "Downloading & verifying…",
+  },
+  "sky.hotUpdate.phaseStaged": {
+    "zh-CN": "已验签暂存，等待准入检查",
+    en: "Verified & staged",
+  },
+  "sky.hotUpdate.phaseReady": {
+    "zh-CN": "已校验就绪 · 可免重启应用",
+    en: "Verified & ready to apply",
+  },
+  "sky.hotUpdate.phaseQueued": {
+    "zh-CN": "已排队 · 等待空闲自动生效（{reasons}）",
+    en: "Queued · Will auto-apply when idle ({reasons})",
+  },
+  "sky.hotUpdate.phaseQueuedGeneric": {
+    "zh-CN": "已排队 · 待当前任务或草稿完成后自动生效",
+    en: "Queued · Will apply once active task or draft finishes",
+  },
+  "sky.hotUpdate.phaseApplying": {
+    "zh-CN": "正在免重启切换版本…",
+    en: "Switching plugin version…",
+  },
+  "sky.hotUpdate.phaseObserving": {
+    "zh-CN": "新版本健康自检观察中（异常将自动回退）",
+    en: "Observing startup health (auto-rollback if unhealthy)",
+  },
+  "sky.hotUpdate.phaseQuarantined": {
+    "zh-CN": "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。",
+    en: "Quarantined after a failed startup check. Waiting for a fixed release.",
+  },
+  "sky.hotUpdate.phaseError": {
+    "zh-CN": "热更新校验或切换未完成，稍后将自动重试。",
+    en: "Hot update verification or switch did not complete; will retry later.",
+  },
+  "sky.hotUpdate.blockActiveTurn": {
+    "zh-CN": "有进行中的对话回合",
+    en: "active conversation turn",
+  },
+  "sky.hotUpdate.blockOpeningSession": {
+    "zh-CN": "会话正在启动",
+    en: "session starting",
+  },
+  "sky.hotUpdate.blockActiveSession": {
+    "zh-CN": "存在活跃会话",
+    en: "active session",
+  },
+  "sky.hotUpdate.blockInFlightRpc": {
+    "zh-CN": "有进行中的插件调用",
+    en: "in-flight plugin call",
+  },
+  "sky.hotUpdate.blockGatewayBusy": {
+    "zh-CN": "网关有在途请求或活跃租约",
+    en: "active gateway request or lease",
+  },
+  "sky.hotUpdate.blockActiveTerminal": {
+    "zh-CN": "有运行中的终端任务",
+    en: "active terminal task",
+  },
+  "sky.hotUpdate.blockDirtyView": {
+    "zh-CN": "页面存在未保存草稿",
+    en: "unsaved draft",
+  },
+  "sky.hotUpdate.blockModalOpen": {
+    "zh-CN": "有打开的弹窗或抽屉",
+    en: "open dialog or drawer",
+  },
+  "sky.hotUpdate.blockPageTurn": {
+    "zh-CN": "正在切换页面",
+    en: "page transition",
+  },
+  "sky.hotUpdate.blockSwitching": {
+    "zh-CN": "插件正在切换中",
+    en: "plugin switch in progress",
+  },
+  "sky.hotUpdate.recentRollbacksTitle": {
+    "zh-CN": "最近自动回退记录",
+    en: "Recent Automatic Rollbacks",
+  },
+  // Unified Update Center & Tiered Capsule
+  "sky.updateCenter.title": {
+    "zh-CN": "更新中心",
+    en: "Update Center",
+  },
+  "sky.updateCenter.closeAria": {
+    "zh-CN": "关闭更新中心",
+    en: "Close Update Center",
+  },
+  "sky.updateCenter.checkAllBtn": {
+    "zh-CN": "检查更新",
+    en: "Check for Updates",
+  },
+  "sky.updateCenter.checkingBtn": {
+    "zh-CN": "检查中…",
+    en: "Checking…",
+  },
+  "sky.updateCenter.coreSectionTitle": {
+    "zh-CN": "软件本体与官方插件",
+    en: "App & Official Plugins",
+  },
+  "sky.updateCenter.desktopHeading": {
+    "zh-CN": "Hikoo 桌面端",
+    en: "Hikoo Desktop",
+  },
+  "sky.updateCenter.desktopUpToDate": {
+    "zh-CN": "桌面端本体当前已是最新版本。",
+    en: "Hikoo Desktop is up to date.",
+  },
+  "sky.updateCenter.openSettingsBtn": {
+    "zh-CN": "前往设置详情",
+    en: "Open in Settings",
+  },
+  "sky.updateCenter.hotPluginsHeading": {
+    "zh-CN": "官方插件热更新",
+    en: "Official Plugin Hot Updates",
+  },
+  "sky.updateCenter.hotPluginsIdle": {
+    "zh-CN": "官方插件已保持最新；新版本将在空闲时自动静默应用。",
+    en: "Official plugins are up to date; new releases apply silently when idle.",
+  },
+  "sky.updateCenter.hotPluginsChecking": {
+    "zh-CN": "正在检查官方插件热更新…",
+    en: "Checking official plugin hot updates…",
+  },
+  "sky.updateCenter.hotPluginsUnavailable": {
+    "zh-CN": "暂无法确认官方插件更新，请稍后点击「检查更新」重试。",
+    en: "Unable to verify official plugin updates right now. Click \"Check for Updates\" to retry.",
+  },
+  "sky.updateCenter.marketSectionTitle": {
+    "zh-CN": "市场已装扩展",
+    en: "Installed Market Extensions",
+  },
+  "sky.updateCenter.marketEmpty": {
+    "zh-CN": "已安装的市场扩展当前均为最新版本。",
+    en: "All installed Market extensions are up to date.",
+  },
+  "sky.updateCenter.marketUnavailable": {
+    "zh-CN": "暂无法读取市场目录，请稍后点击「检查更新」重试。",
+    en: "Market catalog is temporarily unavailable. Click Check for Updates to retry.",
+  },
+  "sky.updateCenter.marketBatchBtn": {
+    "zh-CN": "一键更新 ({count})",
+    en: "Update All ({count})",
+  },
+  "sky.updateCenter.marketBatchBusy": {
+    "zh-CN": "正在更新…",
+    en: "Updating…",
+  },
+  "sky.updateCenter.marketUpdateOneBtn": {
+    "zh-CN": "更新",
+    en: "Update",
+  },
+  "sky.updateCenter.marketReviewBtn": {
+    "zh-CN": "查看合并",
+    en: "Review",
+  },
+  "sky.updateCenter.modifiedBadge": {
+    "zh-CN": "本地已修改",
+    en: "Modified locally",
+  },
+  "sky.updateCenter.modifiedHint": {
+    "zh-CN": "已默认排除在一键更新外，点击「查看合并」安全核对改动。",
+    en: "Excluded from Update All to protect your changes. Click Review to merge safely.",
+  },
+  "sky.updateCenter.manualConfirmHint": {
+    "zh-CN": "需在市场页确认依赖或权限后更新。",
+    en: "Requires review in Market before updating.",
+  },
+  "sky.updateCenter.batchSummaryDone": {
+    "zh-CN": "已更新 {updated} 项市场扩展。",
+    en: "Updated {updated} Market extensions.",
+  },
+  "sky.updateCenter.batchSummarySkipped": {
+    "zh-CN": "已更新 {updated} 项，已跳过 {skipped} 项本地已修改或需确认扩展。",
+    en: "Updated {updated}, skipped {skipped} locally modified or manual-review extensions.",
+  },
+  "sky.updateCenter.batchSummaryFailed": {
+    "zh-CN": "已更新 {updated} 项，{failed} 项更新未完成，请稍后重试。",
+    en: "Updated {updated}; {failed} failed. Please retry later.",
+  },
+  "sky.updateCenter.singleUpdatedToast": {
+    "zh-CN": "「{name}」已更新至 v{version}。",
+    en: "\"{name}\" updated to v{version}.",
+  },
+  "sky.updateCenter.pillMarketSubtle": {
+    "zh-CN": "更新 · {count}",
+    en: "Updates · {count}",
+  },
+  "sky.updateCenter.pillMarketSubtleShort": {
+    "zh-CN": "更新 {count}",
+    en: "{count} upd",
+  },
+  "sky.updateCenter.pillMarketSubtleTitle": {
+    "zh-CN": "有 {count} 项市场已装扩展可更新，点击打开更新中心",
+    en: "{count} installed Market extensions have updates available. Click to open Update Center.",
+  },
+  "sky.updateCenter.pillRollback": {
+    "zh-CN": "插件已自动回退 · 查看",
+    en: "Plugin rolled back · View",
+  },
+  "sky.updateCenter.pillRollbackShort": {
+    "zh-CN": "已回退",
+    en: "Rolled back",
+  },
+  "sky.updateCenter.pillRollbackTitle": {
+    "zh-CN": "官方插件热更新触发自动回退，点击打开更新中心查看详情",
+    en: "An official plugin update rolled back automatically. Click to view details.",
+  },
+  "sky.updateCenter.typeSkill": { "zh-CN": "技能", en: "Skill" },
+  "sky.updateCenter.typeMcp": { "zh-CN": "MCP", en: "MCP" },
+  "sky.updateCenter.typeIdentity": { "zh-CN": "身份模板", en: "Identity" },
+  "sky.updateCenter.typeGroup": { "zh-CN": "项目组模板", en: "Group" },
+  "sky.updateCenter.typeSecretary": { "zh-CN": "秘书模板", en: "Secretary" },
+  "sky.updateCenter.typeProvider": { "zh-CN": "模型商预设", en: "Provider" },
+  "sky.updateCenter.typeOther": { "zh-CN": "扩展", en: "Extension" },
+  "sky.hotUpdate.unifiedCheckHint": {
+    "zh-CN": "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
+    en: "Clicking Check for Updates above checks desktop releases, official plugin hot updates, and Market extensions together.",
   },
   "sky.settings.tabHarnessFallback": { "zh-CN": "本机引擎兜底", en: "Local Engines Fallback" },
   "sky.settings.harnessFallbackTitle": { "zh-CN": "本机 AI 引擎", en: "Local AI Engines" },
@@ -743,8 +1146,8 @@ export const SKY_MESSAGES: MessageBundle = {
     en: "Allow local external MCP clients to dispatch tasks to Hikoo identities",
   },
   "sky.settings.extMcpDesc": {
-    "zh-CN": "仅授权本机 Claude Desktop / Claude Code CLI 等外部 MCP 客户端向 Hikoo 独立工作区派发任务并在界面实时旁观，不读取外部客户端账号或密钥；关闭后立即拒绝外部调用。",
-    en: "Authorizes local MCP clients (Claude Desktop, Claude Code CLI) to dispatch tasks to standalone Hikoo workspaces with live in-app visibility. Never reads external client accounts or keys; turning off immediately rejects external calls.",
+    "zh-CN": "仅授权本机 Cursor / Windsurf / VS Code / Antigravity / Claude Desktop / Claude Code CLI 等外部 MCP 客户端向 Hikoo 独立工作区派发任务并在界面实时旁观，不读取外部客户端账号或密钥；关闭后立即拒绝外部调用。",
+    en: "Authorizes local MCP clients (Cursor, Windsurf, VS Code, Antigravity, Claude Desktop, Claude Code CLI) to dispatch tasks to standalone Hikoo workspaces with live in-app visibility. Never reads external client accounts or keys; turning off immediately rejects external calls.",
   },
   "sky.settings.extMcpBadgeOff": { "zh-CN": "未开启", en: "Off" },
   "sky.settings.extMcpBadgeChecking": { "zh-CN": "检测中…", en: "Checking…" },
@@ -786,10 +1189,49 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "本机 MCP 启动脚本未能写入用户目录，请检查目录写权限后点击刷新重试。",
     en: "Could not write the local MCP launcher script to your Hikoo home directory. Check directory permissions and refresh.",
   },
-  "sky.settings.extMcpDesktopLabel": { "zh-CN": "Claude Desktop（JSON 配置）", en: "Claude Desktop (JSON Config)" },
+  "sky.settings.extMcpGuideTitle": { "zh-CN": "3 步接入与用法", en: "3-Step Setup & Usage" },
+  "sky.settings.extMcpGuideReadyHint": {
+    "zh-CN": "查看配置与示例话术",
+    en: "View config & example prompt",
+  },
+  "sky.settings.extMcpGuideCollapse": { "zh-CN": "收起", en: "Collapse" },
+  "sky.settings.extMcpGuideExpand": { "zh-CN": "展开", en: "Expand" },
+  "sky.settings.extMcpStep1Title": { "zh-CN": "开启接入开关", en: "Enable access" },
+  "sky.settings.extMcpStep1Desc": {
+    "zh-CN": "开启上方开关并确认徽章显示「已就绪」。",
+    en: "Turn on the switch above and confirm the badge shows “Ready”.",
+  },
+  "sky.settings.extMcpStep1Offline": {
+    "zh-CN": "待后台服务恢复连接后，开启上方开关并确认连接正常。",
+    en: "Once the background service reconnects, turn on the switch above to enable access.",
+  },
+  "sky.settings.extMcpStep2Title": { "zh-CN": "配置外部 IDE / 客户端", en: "Configure your external IDE or client" },
+  "sky.settings.extMcpStep2Desc": {
+    "zh-CN": "将下方配置粘贴到外部工具的 MCP 配置中并重载 MCP。",
+    en: "Paste the config below into your external tool's MCP settings and reload MCP.",
+  },
+  "sky.settings.extMcpDesktopLabel": {
+    "zh-CN": "通用 MCP JSON（Cursor / Windsurf / VS Code / Antigravity / Claude Desktop）",
+    en: "Universal MCP JSON (Cursor / Windsurf / VS Code / Antigravity / Claude Desktop)",
+  },
+  "sky.settings.extMcpDesktopLocation": {
+    "zh-CN": "常见位置：IDE 的 MCP 设置（如 mcp.json / mcp_config.json）或 claude_desktop_config.json。",
+    en: "Typical location: your IDE's MCP config (e.g. mcp.json / mcp_config.json) or claude_desktop_config.json.",
+  },
   "sky.settings.extMcpCliLabel": { "zh-CN": "Claude Code CLI（命令行）", en: "Claude Code CLI (Command)" },
+  "sky.settings.extMcpStep3Title": { "zh-CN": "在外部工具中直接派活", en: "Dispatch tasks in plain language" },
+  "sky.settings.extMcpPromptLabel": { "zh-CN": "示例话术（可直接试用）", en: "Example prompt (ready to try)" },
+  "sky.settings.extMcpPromptExample": {
+    "zh-CN": "查看 Hikoo 中可用的身份和独立工作区，将当前任务派给指定身份执行。",
+    en: "List available Hikoo identities and standalone workspaces, then dispatch this task to the chosen identity.",
+  },
+  "sky.settings.extMcpPrereq": {
+    "zh-CN": "核心前提：仅支持派往「未绑定项目组的独立工作区」；派发后回到主工作台左侧「外部派发」即可实时旁观、回复提问、审批或叫停。",
+    en: "Prerequisite: Only standalone workspaces (not bound to a project group) are supported. Once dispatched, monitor progress, reply, approve, or stop live under External Dispatch in the sidebar.",
+  },
   "sky.settings.extMcpCopyJson": { "zh-CN": "复制 JSON", en: "Copy JSON" },
   "sky.settings.extMcpCopyCmd": { "zh-CN": "复制命令", en: "Copy Command" },
+  "sky.settings.extMcpCopyPrompt": { "zh-CN": "复制话术", en: "Copy Prompt" },
   "sky.settings.extMcpCopied": { "zh-CN": "已复制", en: "Copied" },
   "sky.settings.extMcpCopyFailed": {
     "zh-CN": "无法写入剪贴板，请手动选中上方配置复制。",
@@ -810,11 +1252,11 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.terminal.resizeAria": { "zh-CN": "拖拽调整终端面板大小", en: "Resize terminal panel" },
   "sky.terminal.dismiss": { "zh-CN": "关闭", en: "Dismiss" },
   "sky.terminal.externalHeaderTitle": { "zh-CN": "外部终端", en: "External Terminal" },
-  "sky.terminal.windowsUnsupportedBadge": { "zh-CN": "Windows 暂不支持内置终端", en: "Embedded PTY unsupported on Windows" },
-  "sky.terminal.windowsUnsupportedTitle": { "zh-CN": "当前系统暂不支持内置终端", en: "Embedded terminal is not supported on Windows yet" },
+  "sky.terminal.windowsUnsupportedBadge": { "zh-CN": "内置终端不可用", en: "Built-in terminal unavailable" },
+  "sky.terminal.windowsUnsupportedTitle": { "zh-CN": "当前环境无法启用内置终端", en: "Built-in terminal is unavailable in this environment" },
   "sky.terminal.windowsUnsupportedBody": {
-    "zh-CN": "Windows 平台暂不支持应用内 PTY 终端，你可以一键打开系统外部终端继续操作。",
-    en: "In-app PTY terminals are not supported on Windows yet. Open your system external terminal in one click to continue.",
+    "zh-CN": "当前系统环境无法启用内置终端，你可以一键打开系统外部终端（Windows Terminal / PowerShell）继续操作。",
+    en: "Built-in terminal is unavailable in this environment. Open your external terminal (Windows Terminal / PowerShell) in one click to continue.",
   },
   "sky.terminal.openExternalNamed": { "zh-CN": "在 {app} 中打开", en: "Open in {app}" },
   "sky.terminal.openExternalGeneric": { "zh-CN": "在外部终端打开", en: "Open in External Terminal" },
@@ -897,7 +1339,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.feedback.diagHideJson": { "zh-CN": "收起发送内容", en: "Hide payload" },
   "sky.feedback.diagLoading": { "zh-CN": "正在采集并脱敏诊断信息…", en: "Collecting diagnostics…" },
   "sky.feedback.diagNotReady": { "zh-CN": "诊断信息尚未就绪，请等待采集完成或取消勾选后再提交。", en: "Diagnostics preview is not ready yet. Wait for it to finish or uncheck diagnostics before continuing." },
-  "sky.feedback.diagDisabledNote": { "zh-CN": "已取消附带诊断信息：仍会发送填写内容、截图及应用版本、系统类型、CPU 架构与界面语言等基本环境信息；不含插件清单、系统版本明细与设备日志。", en: "Diagnostics excluded: your message, screenshots, and basic environment fields (app version, OS type, architecture, locale) are still sent; plugin inventory, OS build details, and logs are omitted." },
+  "sky.feedback.diagDisabledNote": { "zh-CN": "已取消附带诊断信息：本次提交或导出包含分类、来源页、问题描述、可选联系方式、已选截图与公开 Issue 选项（如勾选），不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。", en: "Diagnostics excluded: this submission or export includes your category, origin page, description, optional contact info, selected screenshots, and public Issue opt-in (if checked). App version, OS type, CPU architecture, locale, plugin inventory, and logs are omitted." },
   "sky.feedback.diagSummaryPlugins": { "zh-CN": "{count} 项插件状态", en: "{count} plugins" },
   "sky.feedback.diagSummaryShellEvents": { "zh-CN": "{count} 条外壳生命周期事件", en: "{count} shell events" },
   "sky.feedback.diagJsonLabel": { "zh-CN": "以下为将要发送 / 导出的完整脱敏诊断 JSON（只读，可划选复制）：", en: "Exact sanitized diagnostics JSON to be sent or exported (read-only, selectable):" },
@@ -942,7 +1384,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.feedback.privacyNotice": { "zh-CN": "敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开。", en: "Sensitive diagnostics, contact info, and screenshots are kept privately on our official backend for investigation and are never published." },
   "sky.feedback.publicIssueToggle": { "zh-CN": "同时将脱敏摘要发布为 hikoohq/hikoo 公开 Issue 以追踪处理进度", en: "Also publish a sanitized summary as a public hikoohq/hikoo GitHub Issue to track progress" },
   "sky.feedback.publicIssueHint": { "zh-CN": "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。", en: "Public Issues only include the ticket number, category, basic environment, server-redacted description, and sanitized shell event summary — never screenshots, contact info, plugin inventory, or local paths." },
-  "sky.feedback.publicIssueHintNoDiag": { "zh-CN": "公开 Issue 仅含工单号、分类、基础环境与服务端二次脱敏后的描述；已关闭诊断，不包含截图、联系方式、插件清单与本机路径。", en: "Public Issues only include the ticket number, category, basic environment, and server-redacted description. Diagnostics are off, so no screenshots, contact info, plugin inventory, or local paths are included." },
+  "sky.feedback.publicIssueHintNoDiag": { "zh-CN": "公开 Issue 仅含工单号、分类与服务端二次脱敏后的描述；已关闭诊断，不包含应用版本、系统环境、截图、联系方式、插件清单与本机路径。", en: "Public Issues only include the ticket number, category, and server-redacted description. Diagnostics are off, so app version, environment details, screenshots, contact info, plugin inventory, and local paths are omitted." },
   "sky.feedback.publicIssueOfflineHint": { "zh-CN": "仅在在线提交模式下可同步公开 Issue。", en: "Public Issue sync is only available in online submission mode." },
   "sky.feedback.openPublicIssueNumBtn": { "zh-CN": "查看公开 Issue #{number} ↗", en: "View public Issue #{number} ↗" },
   "sky.feedback.openPublicIssueBtn": { "zh-CN": "查看公开 Issue ↗", en: "View public Issue ↗" },
@@ -1129,6 +1571,8 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.remoteEnvBorrowDesc": { "zh-CN": "开启后对所有已配对主控下的非只读研发席位生效，在独立缓存目录运行构建、单测或真机命令；仅本机可开启或关闭，远程端不可代开。", en: "Applies globally to writable seats across paired hubs in an isolated cache directory. Local-only toggle; remote peers cannot enable it." },
   "sky.settings.remoteEnvNoSandboxHint": { "zh-CN": "当前系统暂不支持文件写沙箱隔离。借用命令将在独立工作目录中运行，受限时中止与自动清理约束，但仍拥有当前登录账户的文件访问权限；请仅对信任的自有设备开启。", en: "File-write isolation is unavailable on this computer. Borrowed commands run in a separate workspace folder with automatic timeouts and cleanup, but still share your user account's file permissions. Enable only for your own trusted devices." },
   "sky.settings.remoteEnvActiveTitle": { "zh-CN": "当前正在借用本机环境（{count} 个任务）", en: "Active Borrowed Tasks ({count})" },
+  "sky.settings.remoteEnvUnnamedWorkspace": { "zh-CN": "项目组", en: "Group" },
+  "sky.settings.remoteEnvUnnamedMember": { "zh-CN": "成员", en: "Member" },
   "sky.settings.remoteEnvCloseAllBtn": { "zh-CN": "关闭环境借用", en: "Turn Off Borrowing" },
   "sky.settings.remoteEnvTaskDevices": { "zh-CN": "占用设备：{devices}", en: "Locked devices: {devices}" },
   "sky.settings.remoteEnvInterruptBtn": { "zh-CN": "立即中断任务", en: "Interrupt Task" },

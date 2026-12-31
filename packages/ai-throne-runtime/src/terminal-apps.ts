@@ -7,7 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   failedPrecondition, supportsEmbeddedTerminal, unavailable, type ExternalTerminalAppId, type TerminalAppsResult, type TerminalOpenOptions,
 } from "@hikoo-core/ai-law-contracts";
-import { findPathExecutables, resolveElectronNodeExecPath, resolveMacMainAppExecPath, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, isProcessAlive, resolveElectronNodeExecPath, resolveMacMainAppExecPath,
+  resolveWindowsLaunch, runProcess, spawnOwned, stopOwnedPid } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 
 const terminals = [
@@ -86,11 +87,15 @@ export async function discoverTerminalApps(run = runProcess, platform = process.
 
 const canLaunch = (app: InstalledTerminal): app is LaunchableTerminal => "launch" in app;
 
-export function terminalAppsResult(apps: InstalledTerminal[], platform = process.platform): TerminalAppsResult {
+export function terminalAppsResult(
+  apps: InstalledTerminal[], platform = process.platform,
+  capabilities?: Pick<TerminalAppsResult, "embeddedSupported" | "embeddedUnavailableReason" | "workspaceSandbox">,
+): TerminalAppsResult {
   return {
     apps: apps.map(app => ({ id: app.id, name: app.name, launchable: canLaunch(app) })),
     defaultApp: apps.find(app => canLaunch(app) && app.preferred)?.id ?? apps.find(canLaunch)?.id ?? null,
     embeddedSupported: supportsEmbeddedTerminal(platform),
+    ...capabilities,
   };
 }
 
@@ -141,7 +146,9 @@ const launchOptions = { timeoutMs: 8_000 };
 
 export async function launchWindowsTerminal(app: WindowsTerminal, cwd: string, runner?: string, run?: typeof runProcess) {
   const { command, args } = buildWindowsExternalLaunch(app, cwd, runner);
-  if (app.launch === "powershell" || run) return (await (run ?? runProcess)(command, args, launchOptions)).code === 0;
+  if (app.launch === "powershell" || run) {
+    return (await (run ?? runProcess)(command, args, { ...launchOptions, independentLifecycle: true })).code === 0;
+  }
   try {
     // The wt alias can start the GUI process itself, which lives as long as the terminal.
     const child = spawn(command, args, { detached: true, stdio: "ignore", shell: false });
@@ -157,13 +164,33 @@ const exists = (file: string) => lstat(file).then(() => true, (error: NodeJS.Err
   if (error.code === "ENOENT") return false;
   throw error;
 });
+const absent = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
+const launcherPollMs = 125;
 
-// Prefer a native sibling and quote batch arguments as in cross-spawn v7.
-const windowsSpawn = String.raw`function spawnLaunch(cmd, args, options) {
-  if (/\.(?:cmd|bat)$/i.test(cmd)) {
-    const exe = cmd.replace(/\.(?:cmd|bat)$/i, ".exe");
-    if (fs.existsSync(exe)) cmd = exe;
+function registeredPid(pid: unknown): number | undefined {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid ? pid : undefined;
+}
+
+async function stopRegisteredPid(pid: number | undefined) {
+  if (pid === undefined || !isProcessAlive(pid)) return;
+  if (process.platform === "win32") {
+    await stopOwnedPid(pid);
+    return;
   }
+  const signal = (value: NodeJS.Signals) => {
+    try { process.kill(pid, value); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  signal("SIGTERM");
+  for (let i = 0; i < 4 && isProcessAlive(pid); i++) await delay(50);
+  if (isProcessAlive(pid)) {
+    signal("SIGKILL");
+    for (let i = 0; i < 4 && isProcessAlive(pid); i++) await delay(50);
+  }
+}
+
+// Quote remaining batch arguments as in cross-spawn v7.
+const windowsSpawn = String.raw`function spawnLaunch(cmd, args, options) {
   if (cmd === process.execPath && process.versions.electron) options.env.ELECTRON_RUN_AS_NODE = "1";
   if (!/\.(?:cmd|bat)$/i.test(cmd)) return spawn(cmd, args, options);
   if ([cmd, ...args].some(arg => /[\r\n]/.test(arg))) throw new Error("Windows command scripts require single-line arguments.");
@@ -195,7 +222,10 @@ export async function openExternalTui(privateRoot: string, app: LaunchableTermin
     const runAsNode = launch.env?.ELECTRON_RUN_AS_NODE === "1" &&
       (launch.command === process.execPath || launch.command === resolveMacMainAppExecPath());
     const command = runAsNode ? resolveElectronNodeExecPath() : launch.command;
-    await writeFile(payload, JSON.stringify({ command, args: launch.args, cwd: launch.cwd, env: launch.env }),
+    const input = windows && command
+      ? await resolveWindowsLaunch(command, launch.args ?? [], { cwd: launch.cwd, env: launch.env, platform: "win32" })
+      : { command, args: launch.args, env: launch.env };
+    await writeFile(payload, JSON.stringify({ ...input, cwd: launch.cwd }),
       { flag: "wx", mode: 0o600 });
     // The command file carries only a path to the private, one-use launch data.
     launcher = await writeLauncher(privateRoot, `const fs = require("node:fs");
@@ -221,14 +251,25 @@ try {
 }
 function signalChild(signal) { try { child.kill(signal); } catch {} }
 let stopping = false;
+let cycles = 0;
 const timer = setInterval(() => {
   if (!stopping && (fs.existsSync(cancel) || !fs.existsSync(require("node:path").dirname(ready)))) {
     stopping = true;
     signalChild("SIGTERM");
     setTimeout(() => signalChild("SIGKILL"), 500).unref();
   }
-}, 125);
-child.once("spawn", () => { try { fs.writeFileSync(ready, "", { flag: "wx", mode: 0o600 }); } catch {} });
+  if (++cycles % 4 === 0) {
+    const now = new Date();
+    try { fs.utimesSync(ready, now, now); } catch {}
+  }
+}, ${launcherPollMs});
+child.once("spawn", () => {
+  const temp = ready + ".tmp";
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, childPid: child.pid }), { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, ready);
+  } catch {}
+});
 child.once("error", () => {});
 child.once("close", code => { clearInterval(timer); finish(code ?? 1); });
 for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) process.on(signal, () => signalChild(signal));`, windows ? "win32" : process.platform);
@@ -254,28 +295,47 @@ end run`, "--", launcher], launchOptions)
     const deadline = Date.now() + 8_000;
     while (!(await exists(ready))) {
       if (await exists(doneFile) || Date.now() >= deadline) throw unavailable("The external terminal did not start the AI CLI.");
-      await delay(125);
+      await delay(launcherPollMs);
     }
+    const readyText = await readFile(ready, "utf8");
+    let registration: { pid?: unknown; childPid?: unknown } | undefined;
+    try { registration = JSON.parse(readyText); } catch { /* Older launchers leave an empty ready file. */ }
+    const launcherPid = registeredPid(registration?.pid);
+    const childPid = registeredPid(registration?.childPid);
+    let childStop: Promise<void> | undefined;
+    const stopChild = () => childStop ??= stopRegisteredPid(childPid).catch(() => undefined);
+    const readDone = () => readFile(doneFile, "utf8").then(Number, absent);
     const done = (async () => {
+      let previousMtime: number | undefined, quietPolls = 0;
       try {
         while (!cleaned) {
-          try { return Number(await readFile(doneFile, "utf8")); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-          await delay(125);
+          const code = await readDone();
+          if (code !== undefined) return code;
+          const mtime = (await lstat(ready).catch(absent))?.mtimeMs;
+          quietPolls = mtime === previousMtime ? quietPolls + 1 : 0;
+          previousMtime = mtime;
+          if (launcherPid !== undefined && (!isProcessAlive(launcherPid) ||
+            quietPolls >= 24 && (childPid === undefined || !isProcessAlive(childPid)))) {
+            const finalCode = await readDone();
+            if (finalCode !== undefined) return finalCode;
+            await stopChild();
+            return 1;
+          }
+          await delay(launcherPollMs);
         }
         return 1;
       } finally {
         await cleanup();
       }
     })();
-    const stop = async () => {
-      if (!cleaned) await writeFile(cancel, "", { mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      await Promise.race([done, delay(1_500, undefined, { ref: false })]);
+    let stopPending: Promise<void> | undefined;
+    const stop = () => stopPending ??= (async () => {
+      if (!cleaned) await writeFile(cancel, "", { mode: 0o600 }).catch(absent);
+      const ended = await Promise.race([done.then(() => true), delay(1_500, false, { ref: false })]);
+      if (!ended) await Promise.all([stopChild(), stopRegisteredPid(launcherPid).catch(() => undefined)]);
       await cleanup();
       await done;
-    };
+    })();
     return { done, stop };
   } catch (error) {
     await cleanup();

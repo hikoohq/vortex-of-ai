@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { HOST_MCP_STALE_EVENT, type HarnessInstallation, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessTargetKind,
-  type HostMcpStaleStatus, type HostMcpSyncResult, type NotificationCenterSnapshot, type QuotaGetResult,
+  type HostMcpStaleStatus, type HostMcpSyncResult, type NotificationCenterSnapshot, type QuotaGetResult, type QuotaWindow,
   type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { invalidateHarnessCapabilities } from "../harness-capabilities.js";
@@ -332,6 +332,69 @@ test("only a real recovery replaces a quota warning with one reset notice", asyn
   await store.quota(recovered);
   await store.quota(recovered);
   assert.deepEqual((await list()).items.map(row => row.quota?.state), ["reset"]);
+
+  await store.quota({ ...snapshot, scopeId: "mm", windows: [
+    { key: "text-5h", group: "text", usedPercent: 90 }, { key: "video-7d", group: "video", usedPercent: 100 },
+  ] });
+  assert.deepEqual((await list()).items.filter(row => row.quota?.scopeId === "mm").map(row => row.quota?.windowKey), ["text-5h"], "W8-05");
+});
+
+test("quota alerts and recovery expose the provider window label", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "notifications-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Notifications(join(dir, "notification-state.json"), async () => [], () => {});
+  const list = store.methods()["notifications.list"];
+  const snapshot = { scope: "gateway", scopeId: "go", source: "response-header", checkedAt: "2026-12-07T00:00:00Z" } as const;
+  const window = { key: "5h", label: "Claude 5h", windowMinutes: 300 };
+
+  for (const [state, usedPercent] of [["low", 90], ["exhausted", 100]] as const) {
+    await t.test(state, async () => {
+      await store.quota({ ...snapshot, state, windows: [{ ...window, usedPercent }] });
+      assert.partialDeepStrictEqual((await list()).items, [{ body: "Check quota status.",
+        quota: { state, windowKey: "5h", windowLabel: "Claude 5h", windowMinutes: 300, remainingPercent: 100 - usedPercent } }]);
+    });
+  }
+
+  await t.test("reset", async () => {
+    await store.quota({ ...snapshot, state: "ok", windows: [{ ...window, label: "Claude 5H", usedPercent: 0 }] });
+    assert.partialDeepStrictEqual((await list()).items, [{ quota: { state: "reset", windowKey: "5h", windowLabel: "Claude 5H", windowMinutes: 300 } }]);
+  });
+
+  await t.test("reset after a window disappears", async () => {
+    const another = { ...snapshot, scopeId: "other" };
+    await store.quota({ ...another, state: "low", windows: [{ ...window, usedPercent: 90 }] });
+    await store.quota({ ...another, state: "ok", windows: [] });
+    const item = (await list()).items.find(row => row.quota?.scopeId === another.scopeId);
+    assert.partialDeepStrictEqual(item, { quota: { state: "reset", windowKey: "5h", windowLabel: "Claude 5h", windowMinutes: 300 } });
+  });
+});
+
+test("quota notifications prefer window ratios and preserve absolute balances", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "notifications-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Notifications(join(dir, "notification-state.json"), async () => [], () => {});
+  const scenarios: { window: QuotaWindow; percent?: number }[] = [
+    { window: { key: "7d", remaining: 5, limit: 100 }, percent: 5 },
+    { window: { key: "primary", remaining: 5, limit: 100, usedPercent: 90, unit: "requests" }, percent: 5 },
+    { window: { key: "usd", remaining: 0.9, limit: 10, unit: "usd" } },
+    { window: { key: "cny", remaining: 0.9, limit: 10, unit: "cny" } },
+    { window: { key: "credits", remaining: 120, limit: 1000, unit: "credits" } },
+    { window: { key: "fallback", remaining: 2, limit: 0, usedPercent: 85 }, percent: 15 },
+    { window: { key: "absolute", status: "low", remaining: 12, unit: "requests" } },
+    { window: { key: "zero", remaining: 0, limit: 100, usedPercent: 95 }, percent: 0 },
+    { window: { key: "unreported", status: "low" } },
+  ];
+  await store.quota({ scope: "gateway", scopeId: "go", state: "low", source: "response-header",
+    checkedAt: "2026-12-07T00:00:00Z", windows: scenarios.map(({ window }) => window) });
+  const { items } = await store.methods()["notifications.list"]();
+
+  for (const { window, percent } of scenarios) await t.test(window.key, () => {
+    const quota = items.find(item => item.quota?.windowKey === window.key)?.quota;
+    assert.ok(quota);
+    assert.equal(quota.remainingPercent, percent);
+    assert.equal(Object.hasOwn(quota, "remainingPercent"), percent !== undefined);
+    assert.deepEqual([quota.remaining, quota.limit, quota.unit], [window.remaining, window.limit, window.unit]);
+  });
 });
 
 test("shared and model family quota recovery touch only their own notifications", async t => {

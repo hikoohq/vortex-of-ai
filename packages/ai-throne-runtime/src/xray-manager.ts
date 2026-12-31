@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { chmod, mkdir, rm, rmdir, writeFile } from "node:fs/promises";
@@ -10,7 +10,7 @@ import {
   type NetworkRoutingConfig, type ProxyKernelInstallParams, type ProxyKernelStatus, type ProxyNode, type ProxyNodeSecret,
 } from "@hikoo-core/ai-law-contracts";
 import { configDigest } from "@hikoo-core/ai-scroll-spec";
-import { redactSecrets, SerialQueue } from "@hikoo-core/ai-tide-core";
+import { redactSecrets, SerialQueue, spawnOwned } from "@hikoo-core/ai-tide-core";
 import type { ProxyAuthCredentials, ResolvedProxyConfig } from "@hikoo-core/ai-tide-core/net";
 import { XRAY_REPOSITORY, XrayKernel, type XrayBinary } from "./xray-kernel.js";
 import type { DownloadProxy } from "./public-download.js";
@@ -391,15 +391,19 @@ export class XrayManager {
       await chmod(this.runtimeDir, 0o700);
       const config = this.configPath(id);
       await writeFile(config, JSON.stringify(buildConfig(entry)), { flag: "wx", mode: 0o600 });
-      const child = spawn(binary.path, ["run", "-config", config], {
+      const args = ["run", "-config", config];
+      const options: SpawnOptions = {
         stdio: ["ignore", "pipe", "pipe"], detached: false, windowsHide: true, shell: false,
-      });
+      };
+      const child = process.platform === "win32"
+        ? await spawnOwned(binary.path, args, options)
+        : spawn(binary.path, args, options);
       if (!this.processes.size) process.once("exit", this.killOnExit);
       this.processes.set(id, { child, binary });
-      child.stdout.resume();
+      child.stdout!.resume();
       const secrets = [secret.uuid, secret.password, auth.username, auth.password];
       let tail = "";
-      child.stderr.setEncoding("utf8").on("data", (data: string) => {
+      child.stderr!.setEncoding("utf8").on("data", (data: string) => {
         tail = redactSecrets(tail + data, secrets).slice(-8192);
       });
       let failed = false;

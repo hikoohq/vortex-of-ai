@@ -15,11 +15,14 @@ import {
   FEEDBACK_PREFILL_EVENT,
   forbidden,
   MARKET_CAPABILITY,
+  MARKET_CATALOG_REFRESHED_EVENT,
   MARKET_PLUGIN_ID,
   NOTIFICATIONS_CHANGED_EVENT,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  PLUGIN_HOT_UPDATE_CHANGED_EVENT,
   PREVIEW_CHANGED_EVENT,
+  UPDATE_CENTER_MARKET_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   invalidArgument,
   unavailable,
@@ -39,6 +42,8 @@ import {
   SHELL_RUNTIME_CHANGED_EVENT,
   type MarketPage,
   type OfficialPrivilege,
+  type PluginHotUpdateBlockReason,
+  type PluginHotUpdateChannel,
   type PluginStatus,
   type DirectoryDialogOptions,
   type EmbeddedViewBounds,
@@ -66,7 +71,7 @@ import {
   type MarketExecutableType,
   type PluginInventoryItem,
 } from "@hikoo-core/ai-throne-runtime";
-import { bindWindowIpc, guardNavigation, sameDocument, type WindowHandlers } from "./ipc.js";
+import { bindWindowIpc, guardNavigation, sameDocument, updateWindowIpcDocumentUrl, type WindowHandlers } from "./ipc.js";
 import type { DesktopAutostart } from "./autostart.js";
 import { capturePageWithTimeout, createCaptureEncoder, sharedCaptureGate } from "./capture-image.js";
 import { bindContextMenu } from "./context-menu.js";
@@ -103,12 +108,24 @@ import {
   pluginHostRoute, secretaryReplyNotice, terminalFocusId,
 } from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
+import {
+  PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS,
+  PluginHotUpdatePoller,
+  PluginHotUpdateService,
+} from "./plugin-hot-update-service.js";
+import { UpdateCenterMarketService } from "./update-center-market.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
-import { defaultClientKeyPath, DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const MARKET_MUTATION_METHODS = new Set([
+  "market.install",
+  "market.uninstall",
+  "market.adopted.forget",
+  "market.adopted.forgetPlugin",
+]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
 export { SECRETARY_REPLY_COMPLETED_EVENT };
@@ -186,7 +203,7 @@ function requestedMarketPage(method: string, { types, id, type }: Record<string,
     if (!Array.isArray(types) || types.length !== 1) return;
     return MARKET_BOOKMARKS.find(entry => entry.type === types[0])?.page;
   }
-  if (method === "market.uninstall") {
+  if (method === "market.uninstall" || method === "market.adopted.list") {
     if (type === "channel" || type === "harness_adapter") return;
     return MARKET_BOOKMARKS.find(entry => entry.type === type)?.page;
   }
@@ -253,8 +270,12 @@ export interface LaunchSkyShellOptions {
   standalonePlugin?: string;
   /** Optional explicit update service override (useful for testing). */
   updateService?: DesktopUpdateService;
+  /** Optional explicit official plugin hot-update service override (useful for testing). */
+  pluginHotUpdateService?: PluginHotUpdateService;
   /** Optional update polling interval override in milliseconds (defaults to 20 minutes). */
   updatePollIntervalMs?: number;
+  /** Optional plugin hot-update polling interval override in milliseconds (defaults to 20 minutes). */
+  pluginHotUpdatePollIntervalMs?: number;
   /** Optional clock override for update polling (useful for virtual-clock tests). */
   updatePollClock?: Partial<UpdatePollerClock>;
   /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
@@ -268,6 +289,13 @@ export interface LaunchSkyShellOptions {
   electron?: typeof Electron;
   /** Optional runtime window icon (used on Windows/Linux so running windows show the open-book icon). */
   windowIcon?: string | Electron.NativeImage;
+  /** Desktop-level hook aggregating UI activity from standalone plugin windows into main host admission. */
+  getExtraPluginUiActivity?: (pluginId: string) => { idle: boolean; reasons: PluginHotUpdateBlockReason[] };
+  onExtraPluginUiActivityChange?: (listener: (pluginId?: string) => void) => () => void;
+  reportStandaloneUiActivity?: (
+    webContentsId: number,
+    state: { pluginId: string; keepAlive: boolean; modalOpen: boolean; blockingModalOpen: boolean } | null,
+  ) => void;
 }
 
 type SkyPreferences = Pick<PreferencesStore, "load" | "get" | "update" | "subscribe">;
@@ -340,6 +368,9 @@ export function canMainWindowReceiveEvent(
 ): boolean {
   const platformAccount = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
   if (topic === NOTIFICATIONS_CHANGED_EVENT) return !ownerCallerId && !standalone && !pluginId;
+  if (topic === "hikoo.gate-of-ai.quota.changed") {
+    return ownerCallerId === "plugin:hikoo.gate-of-ai" && ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai");
+  }
   if (topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT)
     return !ownerCallerId && (!pluginId || isOfficialPluginId(pluginId));
   if (!ownerCallerId) return !platformAccount;
@@ -421,6 +452,10 @@ export async function launchSkyShell(
 
   let targetUrl = options.entry.entryUrl;
   const standalone = options.entry.mode === "standalone";
+  // Updates belong to the local host, even if the desktop opens on a remote runtime.
+  const localThrone = options.runtime?.throne.local ?? options.throne;
+  const ownsUpdates = !standalone && options.runtimeWindowId === undefined;
+  const localUpdates = () => ownsUpdates && capabilities().runtimeLocation === "local";
   const builtinHarness = standalone && options.entry.builtinTarget === "harness";
   const pluginId = standalone && !builtinHarness ? options.entry.pluginId : undefined;
   if (standalone && !builtinHarness && (!isValidPluginId(pluginId) || pluginId === "app"))
@@ -512,11 +547,19 @@ export async function launchSkyShell(
   let hostDialogOpen = false, hostBlockingModalOpen = false, notificationOpen = false, evaluationOpen = false, marketPublishOpen = false, pageTurnInFlight = false, terminalDockOpen = false, nativeDialogs = 0;
   let quickFeedbackNativeDialogs = 0;
   const workbenchWindows = new Set<number>();
-  const terminalOverlayWindows = new Set<number>();
   const scopedWorkbench = new Map<number, Set<string>>();
+  const drawerTerminals = new Map<number, Set<string>>();
+  let currentDocumentUrl = documentUrl;
+  let standaloneKeepAlive = false;
+  let standaloneModalOpen = false;
+  let standaloneBlockingModalOpen = false;
+  let standalonePendingReload: PluginPage | undefined;
+  let standaloneReloadSeq = 0;
+  let standalonePendingHealth: { pluginId: string; mountKey: string; viewId: string } | undefined;
+  let marketMutationRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
   const sendMainEvent = (topic: string, payload: unknown) => {
-    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+    if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.EVENT, topic, payload);
     }
   };
@@ -558,6 +601,7 @@ export async function launchSkyShell(
       pendingTerminalFocus = undefined;
       focusMainTerminal(terminalId);
     }
+    pluginHotUpdateService?.notifyShellActivityChanged();
   };
   const bindKeyboardShortcuts = (contents: Electron.WebContents, isWrittenView = false) => {
     if (standalone) return;
@@ -570,7 +614,7 @@ export async function launchSkyShell(
       const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
       if (!quickSwitch && !terminalShortcut) return;
-      if (quickSwitch && isWrittenView && contents.isFocused()) return;
+      if (quickSwitch && isWrittenView && activeBookmark === "written-chat" && contents.isFocused()) return;
       if (isBlockingModalActive()) return;
       event.preventDefault();
       if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
@@ -587,6 +631,7 @@ export async function launchSkyShell(
     });
   };
   bindKeyboardShortcuts(mainWindow.webContents);
+  let pluginHotUpdateService: PluginHotUpdateService | undefined;
   const views = new EmbeddedViewManager({
     window: mainWindow,
     preloadPath,
@@ -600,9 +645,25 @@ export async function launchSkyShell(
       }
       sendMainEvent("shell.view.state", { id, ...event });
     },
+    onPluginUiHealth(event) {
+      if (!event.mountKey || capabilities().runtimeLocation !== "local" || !localThrone?.reportPluginUiHealth) return;
+      const healthState = event.reason === "mounting" || event.reason === "loaded" || event.reason === "cancelled"
+        ? event.reason
+        : "failed";
+      void localThrone.reportPluginUiHealth({
+        pluginId: event.pluginId,
+        mountKey: event.mountKey,
+        healthy: event.healthy,
+        state: healthState,
+        viewId: event.id,
+      }).catch(() => {});
+    },
     onActiveModalChange: () => {
       preview?.refresh();
       syncOverlayModalSuspension();
+    },
+    onActivityChange: () => {
+      pluginHotUpdateService?.notifyShellActivityChanged();
     },
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
@@ -698,7 +759,15 @@ export async function launchSkyShell(
       if (fromQuickFeedback) quickFeedbackNativeDialogs--;
       preview?.refresh();
       syncOverlayModalSuspension();
+      if (nativeDialogs === 0) pluginHotUpdateService?.notifyShellActivityChanged();
     }
+  }
+
+  function releaseDrawerTerminals(context: SkyInvokeContext) {
+    const terminals = drawerTerminals.get(context.webContentsId);
+    drawerTerminals.delete(context.webContentsId);
+    for (const terminalId of terminals ?? [])
+      void options.throne?.call("vortex.core", "terminal.ack", { terminalId, release: true }, context).catch(() => {});
   }
 
   function releaseScopedTerminals(webContentsId: number) {
@@ -717,14 +786,7 @@ export async function launchSkyShell(
       if (mobileDetailOwner === context.webContentsId) setMobileDetailOwner();
       preview?.releaseOwner(context.webContentsId);
       releaseScopedTerminals(context.webContentsId);
-      if (terminalOverlayWindows.delete(context.webContentsId)) {
-        void options.throne?.call(
-          "vortex.core",
-          "terminal.ack",
-          { release: true },
-          { callerId: "host", callerKind: "host", windowKind: "host", webContentsId: context.webContentsId } as SkyInvokeContext,
-        ).catch(() => {});
-      }
+      releaseDrawerTerminals(context);
       if (workbenchWindows.delete(context.webContentsId)) {
         void options.throne?.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
       }
@@ -748,26 +810,115 @@ export async function launchSkyShell(
     getShellLogPath: options.getShellLogPath, flushShellLog: flushProcessLog,
   });
   let updateService: DesktopUpdateService | undefined;
-  if (!standalone) {
+  const updateCenterMarket = ownsUpdates && localThrone
+    ? new UpdateCenterMarketService({
+        throne: localThrone,
+        onChange: (snapshot) => { if (localUpdates()) sendMainEvent(UPDATE_CENTER_MARKET_CHANGED_EVENT, snapshot); },
+      })
+    : undefined;
+  const smokeUpdatesEnabled = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1";
+  const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
+    const reasons = new Set<PluginHotUpdateBlockReason>();
+    if (pageTurnInFlight) reasons.add("page-turn");
+    if (hostBlockingModalOpen || nativeDialogs > 0) reasons.add("modal-open");
+    if (evaluationOpen && mountedEvaluationPluginId === targetPluginId) reasons.add("modal-open");
+    if (marketPublishOpen && mountedMarketPublishPluginId === targetPluginId) reasons.add("modal-open");
+    for (const reason of views.getPluginUiActivity(targetPluginId).reasons) reasons.add(reason);
+    for (const reason of options.getExtraPluginUiActivity?.(targetPluginId).reasons ?? []) reasons.add(reason);
+    return { idle: reasons.size === 0, reasons: [...reasons] };
+  };
+  const scheduleMarketUpdateRefresh = () => {
+    if (!localUpdates() || !updateCenterMarket) return;
+    const snap = updateCenterMarket.getSnapshot();
+    if (snap.checkedAt === undefined && !snap.catalogUnavailable) return;
+    if (marketMutationRefreshTimer) clearTimeout(marketMutationRefreshTimer);
+    marketMutationRefreshTimer = setTimeout(() => {
+      marketMutationRefreshTimer = undefined;
+      void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+    }, 120);
+    marketMutationRefreshTimer.unref?.();
+  };
+  const flushStandalonePendingHealthCancelled = () => {
+    const pending = standalonePendingHealth;
+    if (!pending) return;
+    standalonePendingHealth = undefined;
+    void options.throne?.reportPluginUiHealth?.({
+      pluginId: pending.pluginId,
+      mountKey: pending.mountKey,
+      healthy: true,
+      state: "cancelled",
+      viewId: pending.viewId,
+    }).catch(() => {});
+  };
+  const reloadStandaloneToPage = (nextPage: PluginPage) => {
+    if (!standalone || !pluginId || mainWindow.isDestroyed()) return;
+    const nextUrl = new URL(nextPage.url);
+    if (sameDocument(currentDocumentUrl, nextUrl.href)) return;
+    if (standaloneKeepAlive || standaloneBlockingModalOpen) {
+      standalonePendingReload = nextPage;
+      return;
+    }
+    standalonePendingReload = undefined;
+    flushStandalonePendingHealthCancelled();
+    const seq = ++standaloneReloadSeq;
+    currentDocumentUrl = nextUrl;
+    updateWindowIpcDocumentUrl(ipcMain, mainWindow.webContents.id, currentDocumentUrl);
+    pages.set(mainWindow.webContents.id, { id: nextPage.id, version: nextPage.version, mountKey: nextPage.mountKey, documentId: randomUUID() });
+    const standaloneViewId = `standalone-${mainWindow.webContents.id}`;
+    const reportHealth = (healthy: boolean, state: "mounting" | "loaded" | "failed" | "cancelled") => {
+      void options.throne?.reportPluginUiHealth?.({
+        pluginId: nextPage.id,
+        mountKey: nextPage.mountKey,
+        healthy,
+        state,
+        viewId: standaloneViewId,
+      }).catch(() => {});
+    };
+    standalonePendingHealth = { pluginId: nextPage.id, mountKey: nextPage.mountKey, viewId: standaloneViewId };
+    reportHealth(true, "mounting");
+    void mainWindow.loadURL(nextUrl.href).then(
+      () => {
+        if (seq !== standaloneReloadSeq) return;
+        standalonePendingHealth = undefined;
+        if (mainWindow.isDestroyed()) reportHealth(true, "cancelled");
+        else reportHealth(true, "loaded");
+      },
+      (error: unknown) => {
+        if (seq !== standaloneReloadSeq) return;
+        standalonePendingHealth = undefined;
+        const err = error as { code?: unknown; errno?: unknown; message?: unknown } | undefined;
+        const aborted = err?.code === "ERR_ABORTED" || err?.errno === -3 ||
+          (typeof err?.message === "string" && /ERR_ABORTED|\(-3\)/.test(err.message));
+        if (mainWindow.isDestroyed() || aborted) reportHealth(true, "cancelled");
+        else reportHealth(false, "failed");
+      },
+    );
+  };
+  if (ownsUpdates) {
+    const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
+    const isPackaged = Boolean(app.isPackaged);
+    const envOrigin = process.env.HIKOO_MARKET_ORIGIN?.trim();
+    const allowLoopbackHttp = smokeUpdatesEnabled && Boolean(envOrigin && /^http:\/\/127\.0\.0\.1(:\d+)?(?:\/|$)/.test(envOrigin));
+    const egressEndpoint = async () => await localThrone?.call("vortex.core", "network.egress.endpoint", {},
+      { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined;
     if (options.updateService) {
       updateService = options.updateService;
     } else {
       const resolvedVersion = options.appVersion ?? app.getVersion();
-      const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
-      const isPackaged = Boolean(app.isPackaged);
       try {
         updateService = new DesktopUpdateService({
           currentVersion: resolvedVersion,
           standalonePlugin: options.standalonePlugin,
+          linuxInstallFormat: process.platform === "linux"
+            ? detectLinuxInstallFormat({ execPath: app.getPath("exe"), env: process.env, isPackaged }) : undefined,
           downloadsDir: app.getPath("downloads"),
           clientKeyPath: defaultClientKeyPath(hikooHome),
-          egressEndpoint: async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},
-            { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined,
+          egressEndpoint,
           releasePublicKeyPem: resolvedReleasePubKey,
           requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
           verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
           requireWindowsAuthenticode: options.requireWindowsAuthenticode,
-          onChange: (state) => sendMainEvent(UPDATE_CHANGED_EVENT, state),
+          onChange: (state) => { if (localUpdates()) sendMainEvent(UPDATE_CHANGED_EVENT, state); },
           openPath: (filePath) => shell.openPath(filePath),
           showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
           installAndRestart: options.installAndRestart,
@@ -775,6 +926,46 @@ export async function launchSkyShell(
         });
       } catch (error) {
         logShell("warn", `update checker disabled: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (options.pluginHotUpdateService) {
+      pluginHotUpdateService = options.pluginHotUpdateService;
+    } else if (
+      localThrone?.syncPluginHotUpdateManifest &&
+      localThrone.stagePluginHotUpdate &&
+      localThrone.discardStagedPluginHotUpdate &&
+      localThrone.checkPluginSwitchAdmission &&
+      localThrone.updatePluginHotUpdateUiActivity &&
+      localThrone.commitPluginHotUpdate &&
+      localThrone.applyWithdrawnPluginRollback &&
+      localThrone.getPluginHotUpdateDaemonState
+    ) {
+      const hotThrone = localThrone as Required<Pick<
+        SkyThrone,
+        | "syncPluginHotUpdateManifest"
+        | "stagePluginHotUpdate"
+        | "discardStagedPluginHotUpdate"
+        | "checkPluginSwitchAdmission"
+        | "updatePluginHotUpdateUiActivity"
+        | "commitPluginHotUpdate"
+        | "applyWithdrawnPluginRollback"
+        | "getPluginHotUpdateDaemonState"
+      >>;
+      try {
+        const envChannel = process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
+        pluginHotUpdateService = new PluginHotUpdateService({
+          throne: hotThrone,
+          origin: envOrigin || undefined,
+          channel: updateService?.getState().channel ?? envChannel,
+          allowLoopbackHttp,
+          releasePublicKeyPem: resolvedReleasePubKey,
+          downloadsDir: join(hikooHome, "cache", "plugin-hot-updates"),
+          egressEndpoint,
+          checkShellUiIdle,
+          onChange: (state) => { if (localUpdates()) sendMainEvent(PLUGIN_HOT_UPDATE_CHANGED_EVENT, state); },
+        });
+      } catch (error) {
+        logShell("warn", `plugin hot-update service disabled: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
@@ -850,7 +1041,6 @@ export async function launchSkyShell(
           });
           return;
         }
-        if (layer === "terminal-drawer") terminalOverlayWindows.add(view.webContents.id);
         bindKeyboardShortcuts(view.webContents);
         forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
         bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
@@ -862,6 +1052,7 @@ export async function launchSkyShell(
         });
       },
       onStateChange(state) {
+        const drawerChanged = evaluationOpen !== state.evaluationOpen || marketPublishOpen !== state.marketPublishOpen;
         notificationOpen = state.notificationOpen;
         terminalDockOpen = state.terminalOpen;
         evaluationOpen = state.evaluationOpen;
@@ -870,6 +1061,7 @@ export async function launchSkyShell(
         if (notificationOpen || !state.quickFeedbackAvailable) pendingQuickFeedbackCapture = undefined;
         preview?.refresh();
         sendMainEvent("shell.overlay.state", state);
+        if (drawerChanged) pluginHotUpdateService?.notifyShellActivityChanged();
       },
     });
     mainWindow.on("resize", () => overlayViews?.refreshBounds());
@@ -1075,8 +1267,30 @@ export async function launchSkyShell(
       return;
     }
     if (options.throne && topic === "throne.plugin.updated") {
-      const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
+      const info = payload as { pluginId?: unknown; hotUpdate?: unknown; rolledBack?: unknown } | undefined;
+      const id = info?.pluginId;
+      const isHotOrRollback = info?.hotUpdate === true || info?.rolledBack === true;
       invalidatePluginPages(options.throne, isValidPluginId(id) ? id : undefined);
+      if (isValidPluginId(id)) {
+        const revision = runtimeRevision;
+        void pluginPage(options.throne, id)
+          .then((nextPage) => {
+            if (revision !== runtimeRevision || mainWindow.isDestroyed()) return;
+            if (nextPage) {
+              mountPlugin(nextPage.id, nextPage.mountKey, nextPage.root);
+              const keep = new Set<string>([...views.getMountedPluginMountKeys(id), nextPage.mountKey]);
+              const currentStandalonePage = standalone && pluginId === id ? pages.get(mainWindow.webContents.id)?.mountKey : undefined;
+              if (currentStandalonePage) keep.add(currentStandalonePage);
+              staticProtocol.pruneVersions(id, keep);
+              if (standalone && pluginId === id && isHotOrRollback) {
+                reloadStandaloneToPage(nextPage);
+              }
+            } else {
+              staticProtocol.pruneVersions(id, views.getMountedPluginMountKeys(id));
+            }
+          })
+          .catch(() => {});
+      }
       if (mountedEvaluationPluginId && id === mountedEvaluationPluginId) {
         mountedEvaluationPluginId = undefined;
         overlayViews?.disposeLayer("evaluation-drawer");
@@ -1085,8 +1299,16 @@ export async function launchSkyShell(
         mountedMarketPublishPluginId = undefined;
         overlayViews?.disposeLayer("market-publish-drawer");
       }
+      if (localUpdates() && updateCenterMarket?.getSnapshot().checkedAt) {
+        void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+      }
     } else if (options.throne && (topic === "throne.reconnected" || topic === "throne.registry.changed")) {
       invalidatePluginPages(options.throne);
+      if (topic === "throne.reconnected" && localUpdates() && updateCenterMarket?.getSnapshot().checkedAt) {
+        void updateCenterMarket.refresh({ refreshCatalog: false }).catch(() => undefined);
+      }
+    } else if (topic === MARKET_CATALOG_REFRESHED_EVENT && localUpdates()) {
+      void updateCenterMarket?.refresh({ refreshCatalog: false }).catch(() => undefined);
     }
     const platformAccountEvent = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
     if ((topic === "harness.session.event" || platformAccountEvent) && !ownerCallerId) return;
@@ -1134,7 +1356,7 @@ export async function launchSkyShell(
   const onPreferences = (nextPrefs: UiPreferences) => {
     if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
-    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+    if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
     }
     overlayViews?.broadcastPreferences(nextPrefs);
@@ -1226,7 +1448,8 @@ export async function launchSkyShell(
   }
 
   function marketPageForPlugin(ctx: SkyInvokeContext, method: string, params: Record<string, unknown>): MarketPage | undefined {
-    const page = method === "market.adopted.list" ? ADOPTED_MARKET_PAGES.get(activeBookmark) : requestedMarketPage(method, params);
+    const page = method === "market.adopted.list" && params.type === undefined
+      ? ADOPTED_MARKET_PAGES.get(activeBookmark) : requestedMarketPage(method, params);
     if (page && canUseMarketPage(ctx, page)) return page;
   }
 
@@ -1308,15 +1531,25 @@ export async function launchSkyShell(
     }
   }
 
-  async function uninstallMarketPlugin(params: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
-    const { pluginId, expectedType } = params;
+  async function manageMarketPlugin(method: string, params: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
+    const { pluginId, expectedType, enabled } = params;
     if (!isValidPluginId(pluginId) || (expectedType !== "channel" && expectedType !== "harness_adapter")) {
       throw invalidArgument("Expected a plugin ID and a channel or harness adapter type.");
     }
     const inventory = await readMarketPluginInventory(expectedType, canUsePage);
     const target = inventory.find(plugin => plugin.id === pluginId);
-    if (!target || target.source === "available") throw notFound("Plugin is not installed.");
+    const install = method === "market.plugin.installBundled";
+    if (!target || (target.source === "available") !== install) throw notFound(install ? "No bundled plugin available." : "Plugin is not installed.");
     if (!matchesMarketPluginType(target, expectedType)) throw forbidden("Plugin type does not match this market bookmark.");
+    if (install) {
+      await managePlugin("throne.plugins.installBundled", { id: pluginId });
+      return { id: pluginId, installed: true };
+    }
+    if (method === "market.plugin.setEnabled") {
+      if (typeof enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
+      await managePlugin("throne.plugins.setEnabled", { id: pluginId, enabled });
+      return { id: pluginId, enabled };
+    }
     await uninstallAndForgetPlugin(pluginId);
     return { id: pluginId, removed: true, dataPreserved: true };
   }
@@ -1339,6 +1572,16 @@ export async function launchSkyShell(
       } catch (error) {
         logShell("warn", `Could not clear the market receipt for identity ${params.identity}: ${String(error)}`);
       }
+    }
+    if (id === "vortex.core" && typeof params.terminalId === "string" &&
+        overlayViews?.isOverlayWebContents(context.webContentsId) === "terminal-drawer") {
+      const terminals = drawerTerminals.get(context.webContentsId);
+      if (method === "terminal.attach" && !(result as { attachId?: string } | undefined)?.attachId) {
+        if (revision === runtimeRevision && electron.webContents.fromId(context.webContentsId))
+          drawerTerminals.set(context.webContentsId, (terminals ?? new Set<string>()).add(params.terminalId));
+        else void throne.call(id, "terminal.ack", { terminalId: params.terminalId, release: true }, context).catch(() => {});
+      }
+      if (method === "terminal.kill" || (method === "terminal.ack" && params.release === true)) terminals?.delete(params.terminalId);
     }
     if (id === "vortex.core" && usesWorkbench(method, params, result)) {
       if (revision === runtimeRevision && electron.webContents.fromId(context.webContentsId)) workbenchWindows.add(context.webContentsId);
@@ -1456,7 +1699,8 @@ export async function launchSkyShell(
     }
     const isHarnessHost = isMainHost && builtinHarness;
     const marketPluginRoute = method === "market.plugin.inventory" ? listMarketPlugins
-      : method === "market.plugin.uninstall" ? uninstallMarketPlugin : undefined;
+      : method === "market.plugin.uninstall" || method === "market.plugin.installBundled" || method === "market.plugin.setEnabled"
+        ? manageMarketPlugin.bind(null, method) : undefined;
     if (method.startsWith("preview.")) {
       if (!preview || !capabilities().nativePreviewView) throw forbidden("Native preview is unavailable for this runtime.");
       const { pluginId, windowKind, webContentsId } = invokeContext;
@@ -1593,13 +1837,83 @@ export async function launchSkyShell(
         default: throw notFound("Unknown feedback method.");
       }
     }
+    if (method.startsWith("shell.pluginHotUpdate.")) {
+      if (!isMainHost || standalone) throw forbidden("Plugin hot-update actions require the main host window.");
+      if (!localUpdates()) {
+        if (method === "shell.pluginHotUpdate.status") return null;
+        if (method === "shell.pluginHotUpdate.thinShellInfo" && smokeUpdatesEnabled) return { enabled: false };
+        throw forbidden("Plugin hot-update actions require the local runtime.");
+      }
+      switch (method) {
+        case "shell.pluginHotUpdate.status":
+          return pluginHotUpdateService?.getState() ?? null;
+        case "shell.pluginHotUpdate.apply": {
+          if (!pluginHotUpdateService) return null;
+          const targetId = typeof params.pluginId === "string" && isValidPluginId(params.pluginId) ? params.pluginId : undefined;
+          return pluginHotUpdateService.requestApply(targetId);
+        }
+        case "shell.pluginHotUpdate.dismissNotice": {
+          if (!pluginHotUpdateService) return null;
+          if (typeof params.noticeId !== "string" || !params.noticeId.trim()) {
+            throw invalidArgument("Expected a non-empty noticeId.");
+          }
+          return pluginHotUpdateService.dismissRollbackNotice(params.noticeId.trim());
+        }
+        case "shell.pluginHotUpdate.thinShellInfo":
+          if (!smokeUpdatesEnabled) throw forbidden("Thin-shell info is unavailable.");
+          return (await localThrone?.getThinShellInfo?.()) ?? { enabled: false };
+        default:
+          throw notFound("Unknown plugin hot-update method.");
+      }
+    }
     if (method.startsWith("shell.update.")) {
-      if (!updateService || !isMainHost || !capabilities().nativeWindowControls) throw forbidden("Update checks require the main host window.");
+      if (!isMainHost || standalone) throw forbidden("Update checks require the main host window.");
+      if (!localUpdates()) {
+        if (method === "shell.update.marketStatus") return { items: [] };
+        if (method === "shell.update.status") return {
+          currentVersion: options.appVersion ?? app.getVersion(), appCode: "", channel: "stable", os: "", arch: "",
+          origin: "", downloadPageUrl: "", status: "unavailable", downloadState: "idle",
+          downloadedBytes: 0, totalBytes: 0, canAutoInstall: false,
+        };
+        throw forbidden("Updates require the local runtime.");
+      }
+      if (method === "shell.update.marketStatus") {
+        if (!updateCenterMarket) return { items: [] };
+        const snap = updateCenterMarket.getSnapshot();
+        return snap.checkedAt || snap.catalogUnavailable ? snap : updateCenterMarket.refresh({ refreshCatalog: false });
+      }
+      if (method === "shell.update.marketUpdateOne") {
+        if (!updateCenterMarket) throw unavailable("Market update service is unavailable.");
+        const type = typeof params.type === "string" ? params.type.trim() : "";
+        const localId = typeof params.localId === "string" ? params.localId.trim() : "";
+        const marketId = typeof params.marketId === "string" ? params.marketId.trim() : "";
+        const version = typeof params.version === "string" ? params.version.trim() : "";
+        const commit = typeof params.commit === "string" ? params.commit.trim() : "";
+        if (!type || !localId || !marketId || !version || !commit) {
+          throw invalidArgument("Missing required market extension update parameters.");
+        }
+        return updateCenterMarket.updateOne({ type, localId, marketId, version, commit });
+      }
+      if (method === "shell.update.marketUpdateAll") {
+        if (!updateCenterMarket) throw unavailable("Market update service is unavailable.");
+        return updateCenterMarket.updateAllSafe();
+      }
+      if (!updateService) throw forbidden("Update checks require the main host window.");
       switch (method) {
         case "shell.update.status": return updateService.getState();
         case "shell.update.check": {
           const channel = params.channel === "beta" ? "beta" : params.channel === "stable" ? "stable" : undefined;
-          return updateService.checkForUpdates(channel ? { channel: channel as UpdateChannel } : undefined);
+          const desktopPromise = updateService.checkForUpdates(channel ? { channel: channel as UpdateChannel } : undefined);
+          const hotPromise = pluginHotUpdateService
+            ? pluginHotUpdateService
+                .checkForUpdates({ ...(channel ? { channel: channel as PluginHotUpdateChannel } : {}), forceNoCache: true })
+                .catch(() => undefined)
+            : Promise.resolve(undefined);
+          const marketPromise = updateCenterMarket
+            ? updateCenterMarket.refresh({ refreshCatalog: true }).catch(() => undefined)
+            : Promise.resolve(undefined);
+          await Promise.all([desktopPromise, hotPromise, marketPromise]);
+          return updateService.getState();
         }
         case "shell.update.download": return updateService.downloadVerifiedUpdate();
         case "shell.update.open": return updateService.openDownloadedUpdate();
@@ -1615,10 +1929,10 @@ export async function launchSkyShell(
     if (invokeContext.pluginId) {
       const expectedPage = pages.get(invokeContext.webContentsId);
       const requestBookmarkRevision = bookmarkRevision;
-      const popOutWithHost = standalone && invokeContext.webContentsId === mainWindow.webContents.id &&
-        Boolean(expectedPage && options.navigateHost);
+      const registeredStandalone = standalone && invokeContext.webContentsId === mainWindow.webContents.id && Boolean(expectedPage);
       const hostRoute = pluginHostRoute(method, invokeContext, {
-        inMainShell: !standalone, popOutWithHost, canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai",
+        inMainShell: !standalone, popOutWithHost: registeredStandalone && Boolean(options.navigateHost),
+        canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai" && (!standalone || registeredStandalone),
       });
       let listedPluginsPromise: Promise<PluginStatus[] | undefined> | undefined;
       const resolveCapabilityProvider = async (
@@ -1730,7 +2044,9 @@ export async function launchSkyShell(
             throw forbidden("The active bookmark changed during market delegation.");
           const market = marketPageForPlugin(invokeContext, method, params);
           if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
-          return options.throne.call(marketProviderId, method, params, {
+          const payload = { ...params };
+          if (method === "market.adopted.list") delete payload.type;
+          return options.throne.call(marketProviderId, method, payload, {
             ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
           });
         }
@@ -1760,6 +2076,8 @@ export async function launchSkyShell(
     if (isMainHost && !standalone && method === "shell.identityReferences")
       return loadIdentityReferences(options.throne, identityReferenceTarget(params));
     if (isMainHost && method === "shell.syncHostContext") {
+      const prevBlocking = hostBlockingModalOpen;
+      const prevPageTurn = pageTurnInFlight;
       if (typeof params.dialogOpen === "boolean") hostDialogOpen = params.dialogOpen;
       if (typeof params.blockingModalOpen === "boolean") hostBlockingModalOpen = params.blockingModalOpen;
       if (typeof params.pageTurnInFlight === "boolean") pageTurnInFlight = params.pageTurnInFlight;
@@ -1770,6 +2088,9 @@ export async function launchSkyShell(
       }
       preview?.refresh();
       syncOverlayModalSuspension();
+      if ((prevBlocking && !hostBlockingModalOpen) || (prevPageTurn && !pageTurnInFlight)) {
+        pluginHotUpdateService?.notifyShellActivityChanged();
+      }
       return true;
     }
     if (isMainHost && method === "shell.setBookmarkPage") {
@@ -1903,6 +2224,7 @@ export async function launchSkyShell(
           params.params && typeof params.params === "object" && !Array.isArray(params.params)
             ? (params.params as Record<string, unknown>)
             : {};
+        if (pluginId === "vortex.core" && targetMethod.startsWith("terminal.")) return delegate(pluginId, targetMethod, inner, invokeContext);
         return options.throne.call(pluginId, targetMethod, inner, invokeContext);
       }
       if (method === "throne.callCapability") {
@@ -1944,7 +2266,13 @@ export async function launchSkyShell(
             : {};
         try {
           const invokeContext = resolveSenderContext(event.sender);
-          const result = await routeInvoke(method.trim(), safeParams, invokeContext);
+          const trimmedMethod = method.trim();
+          const result = await routeInvoke(trimmedMethod, safeParams, invokeContext);
+          const innerMethod = (trimmedMethod === "throne.call" || trimmedMethod === "throne.callCapability") &&
+            typeof safeParams.method === "string" ? safeParams.method.trim() : trimmedMethod;
+          if (MARKET_MUTATION_METHODS.has(innerMethod)) {
+            scheduleMarketUpdateRefresh();
+          }
           return { ok: true, result };
         } catch (error) {
           return { ok: false, error: toEnvelopeError(error) };
@@ -1953,12 +2281,30 @@ export async function launchSkyShell(
     ],
     [SKY_IPC.PREFS_GET, () => activePreferences().get()],
     [SKY_IPC.VIEW_KEEP_ALIVE, (event: Electron.IpcMainInvokeEvent, keepAlive: unknown, reason: unknown, modalOpen: unknown, blockingModalOpen?: unknown) => {
+      const nextKeepAlive = Boolean(keepAlive);
+      const nextModalOpen = Boolean(modalOpen);
+      const nextBlockingModalOpen = typeof blockingModalOpen === "boolean" ? blockingModalOpen : nextModalOpen;
+      if (standalone && pluginId && event.sender.id === mainWindow.webContents.id) {
+        standaloneKeepAlive = nextKeepAlive;
+        standaloneModalOpen = nextModalOpen;
+        standaloneBlockingModalOpen = nextBlockingModalOpen;
+        options.reportStandaloneUiActivity?.(event.sender.id, {
+          pluginId,
+          keepAlive: standaloneKeepAlive,
+          modalOpen: standaloneModalOpen,
+          blockingModalOpen: standaloneBlockingModalOpen,
+        });
+        if (!standaloneKeepAlive && !standaloneBlockingModalOpen && standalonePendingReload) {
+          reloadStandaloneToPage(standalonePendingReload);
+        }
+        return;
+      }
       views.setKeepAliveForWebContents(
         event.sender.id,
-        Boolean(keepAlive),
+        nextKeepAlive,
         typeof reason === "string" ? reason : undefined,
-        Boolean(modalOpen),
-        typeof blockingModalOpen === "boolean" ? blockingModalOpen : Boolean(modalOpen),
+        nextModalOpen,
+        nextBlockingModalOpen,
       );
     }],
     [
@@ -2135,23 +2481,44 @@ export async function launchSkyShell(
     ...ipcHandlers,
     [SKY_IPC.FEEDBACK_CAPTURE_AND_OPEN, (_event: Electron.IpcMainInvokeEvent, originOverride?: unknown) => captureAndOpenFeedback(originOverride)],
   ]);
-  guardNavigation(mainWindow.webContents, documentUrl);
+  guardNavigation(mainWindow.webContents, () => currentDocumentUrl);
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
   const updatePoller =
-    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && !process.env.HIKOO_SMOKE_READY_FILE
+    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
       ? new DesktopUpdatePoller({
           service: updateService,
           intervalMs: options.updatePollIntervalMs ?? UPDATE_POLL_INTERVAL_MS,
           powerMonitor,
-          isAlive: () => !mainWindow.isDestroyed(),
+          isAlive: () => !mainWindow.isDestroyed() && localUpdates(),
           clock: options.updatePollClock,
         })
       : undefined;
+  const envHotPollMs = Number(process.env.HIKOO_PLUGIN_HOT_UPDATE_POLL_MS);
+  const pluginHotUpdatePoller =
+    pluginHotUpdateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+      ? new PluginHotUpdatePoller({
+          service: pluginHotUpdateService,
+          intervalMs: options.pluginHotUpdatePollIntervalMs ??
+            (Number.isFinite(envHotPollMs) && envHotPollMs > 0 ? envHotPollMs : PLUGIN_HOT_UPDATE_POLL_INTERVAL_MS),
+          powerMonitor,
+          isAlive: () => !mainWindow.isDestroyed() && localUpdates(),
+          clock: options.updatePollClock,
+        })
+      : undefined;
+  if (pluginHotUpdatePoller) {
+    mainWindow.on("focus", () => pluginHotUpdatePoller.triggerFocus());
+  }
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
     updatePoller?.start();
+    pluginHotUpdatePoller?.start();
   });
+  const unsubscribeExtraActivity = !standalone
+    ? options.onExtraPluginUiActivityChange?.(() => pluginHotUpdateService?.notifyShellActivityChanged())
+    : undefined;
+  const unsubscribeHotUpdates = pluginHotUpdateService && localThrone?.onEvent?.((topic, payload) =>
+    pluginHotUpdateService.handleDaemonEvent(topic, payload));
   const unsubscribeEvents = options.throne?.onEvent?.((topic, payload, owner, terminalWebContentsId) => {
     if (topic === SECRETARY_REPLY_COMPLETED_EVENT &&
         ((options.desktopRoutesSecretaryReplies && options.runtime?.target.kind !== "remote") || options.shouldReceiveSecretaryReply?.() === false)) return;
@@ -2160,7 +2527,20 @@ export async function launchSkyShell(
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
   const cleanup = () => {
     flushRuntimeReset();
+    if (marketMutationRefreshTimer) {
+      clearTimeout(marketMutationRefreshTimer);
+      marketMutationRefreshTimer = undefined;
+    }
+    if (standalone && pluginId) {
+      standaloneReloadSeq += 1;
+      flushStandalonePendingHealthCancelled();
+      options.reportStandaloneUiActivity?.(mainWindow.webContents.id, null);
+    }
+    unsubscribeExtraActivity?.();
+    unsubscribeHotUpdates?.();
     updatePoller?.dispose();
+    pluginHotUpdatePoller?.dispose();
+    pluginHotUpdateService?.dispose();
     notifications.dispose();
     unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
     if (windowPartition) for (const id of mountedPlugins) staticProtocol.unmount(id);
@@ -2173,6 +2553,8 @@ export async function launchSkyShell(
   try { await mainWindow.loadURL(targetUrl); }
   catch (error) {
     updatePoller?.dispose();
+    pluginHotUpdatePoller?.dispose();
+    pluginHotUpdateService?.dispose();
     if (!mainWindow.isDestroyed()) mainWindow.destroy();
     throw error;
   }
@@ -2188,12 +2570,13 @@ export async function launchSkyShell(
       closeQuickFeedback();
       preview?.dispose();
       for (const id of scopedWorkbench.keys()) releaseScopedTerminals(id);
-      for (const webContentsId of [...workbenchWindows, ...terminalOverlayWindows]) {
+      for (const webContentsId of drawerTerminals.keys())
+        releaseDrawerTerminals({ callerId: "host", callerKind: "host", windowKind: "host", webContentsId });
+      for (const webContentsId of workbenchWindows) {
         const context = { callerId: "host", callerKind: "host", windowKind: "host", webContentsId } as const;
         void options.throne?.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
       }
       workbenchWindows.clear();
-      terminalOverlayWindows.clear();
       // Let the initiating IPC receive its result before destroying the replaced documents.
       pendingRuntimeReset = () => {
         overlayViews?.resetRuntime();

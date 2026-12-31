@@ -273,3 +273,121 @@ test("localizes MARKET_CATALOG_* errors in en with error ref while keeping zh-CN
     "市场目录校验未通过（摘要异常），可能是目录版本不兼容或源目录异常，请刷新或升级 Hikoo 客户端后重试。",
   );
 });
+
+test("formats gateway route/reference, missing capability, and secretary uninstall blocking errors in zh-CN and en", (t) => {
+  const previousLocale = i18n.get();
+  t.after(() => i18n.set(previousLocale));
+
+  const noRoute = failedPrecondition("请为公开模型「fast-model」至少启用一条供应商路线，或下架该模型。", {
+    code: "GATEWAY_GROUP_NO_READY_ROUTE",
+    gatewayId: "g1",
+    field: "routes",
+    virtualModelIndex: 1,
+    modelId: "fast-model",
+    reasons: ["NO_ENABLED_ROUTES"],
+  });
+  const nonModelRoute = failedPrecondition("未找到目标供应商「gone-gw」，请重新选择。", {
+    code: "GATEWAY_GROUP_NO_READY_ROUTE",
+    gatewayId: "g1",
+    field: "gatewayId",
+    reasons: ["ROUTE_TARGET_NOT_FOUND:gone-gw"],
+  });
+  const inUseModel = failedPrecondition("in use", {
+    code: "GATEWAY_IN_USE",
+    references: [{ modelId: "fast-model", identityId: "coder", name: "编码猫" }],
+  });
+  const identityInUse = failedPrecondition("identity in use", {
+    code: "SECRETARY_IDENTITY_IN_USE",
+    identityId: "neko",
+    secretaries: [
+      { id: "sec-a", name: "大秘书", match: "primary" },
+      { id: "sec-b", name: "副秘书", match: "both" },
+    ],
+  });
+  const mixedChannels = failedPrecondition("channel confirm", {
+    code: "SECRETARY_CHANNEL_CONFIRMATION_REQUIRED",
+    secretaryName: "渠道值班秘书",
+    takeoverSecretary: { id: "chief", name: "秘书长" },
+    affectedChannels: [
+      { pluginId: "hikoo.channel-telegram", accountId: "bot-1", label: "主群 Bot", reassignedToSecretaryId: "chief" },
+      { pluginId: "hikoo.channel-lark", accountId: "lark-2", label: "飞书共享", reassignedToSecretaryId: null, chatBindingsOnly: true },
+    ],
+  });
+  const chatOnlyChannel = failedPrecondition("channel confirm", {
+    code: "SECRETARY_CHANNEL_CONFIRMATION_REQUIRED",
+    secretaryName: "渠道值班秘书",
+    takeoverSecretary: null,
+    affectedChannels: [
+      { pluginId: "hikoo.channel-lark", accountId: "default", label: "飞书共享", reassignedToSecretaryId: null, chatBindingsOnly: true },
+    ],
+  });
+  const missingIdentities = Object.assign(new Error('No plugin registered for capability "identities".'), {
+    code: "NOT_FOUND",
+    details: { capability: "identities" },
+  });
+
+  i18n.set("zh-CN");
+  assert.match(formatVortexError(noRoute), /fast-model.*对外展示/);
+  assert.doesNotMatch(formatVortexError(nonModelRoute), /gone-gw/);
+  assert.match(formatVortexError(inUseModel), /fast-model.*编码猫/);
+  assert.match(formatVortexError(identityInUse), /大秘书.*主身份/);
+  assert.match(formatVortexError(identityInUse), /副秘书.*主身份与替补/);
+  const zhMixed = formatVortexError(mixedChannels);
+  assert.match(zhMixed, /渠道值班秘书.*主群 Bot.*秘书长/);
+  assert.match(zhMixed, /飞书共享.*仅清理会话级绑定/);
+  const zhChatOnly = formatVortexError(chatOnlyChannel);
+  assert.match(zhChatOnly, /飞书共享.*仅清理会话级绑定/);
+  assert.doesNotMatch(zhChatOnly, /转为未绑定|转交/);
+  const zhMissingCap = formatVortexError(missingIdentities);
+  assert.match(zhMissingCap, /身份/);
+  assert.doesNotMatch(zhMissingCap, /未找到|identities/);
+
+  i18n.set("en");
+  assert.match(formatVortexError(noRoute), /fast-model/);
+  assert.match(formatVortexError(inUseModel), /public model "fast-model" is still directly bound by identity 编码猫/);
+  assert.doesNotMatch(formatVortexError(inUseModel), /identit\(ies\)/);
+  assert.match(formatVortexError(identityInUse), /大秘书.*Primary/);
+  const enChatOnly = formatVortexError(chatOnlyChannel);
+  assert.match(enChatOnly, /chat bindings only/i);
+  assert.doesNotMatch(enChatOnly, /become unbound|transfer/i);
+  const enMissingCap = formatVortexError(missingIdentities);
+  assert.match(enMissingCap, /Identities plugin/i);
+  assert.doesNotMatch(enMissingCap, /not found|"identities"/i);
+});
+
+test("formatVortexError localizes W18 TOOL_CONFLICT, TOOL_IN_USE, and GROUP_IDENTITY_IN_USE in ZH and EN", (t) => {
+  const prev = i18n.get();
+  t.after(() => i18n.set(prev));
+  const toolConflict = {
+    code: "INVALID_ARGUMENT",
+    details: { code: "TOOL_CONFLICT", target: "skill:review-guide", sources: ["skill:review-a", "combination:kit/skill:review-b"] },
+  };
+  const toolInUse = failedPrecondition("tool in use", {
+    code: "TOOL_IN_USE",
+    kind: "skill",
+    id: "review-a",
+    users: [{ ref: "member:ws-1:lead", label: "项目组席位", name: "龙女组 · 负责人" }],
+    combinations: [{ id: "combo-dev", name: "研发组合" }],
+    complete: true,
+  });
+  const groupIdentityInUse = failedPrecondition("group identity in use", {
+    code: "GROUP_IDENTITY_IN_USE",
+    identityId: "worker",
+    seats: [{ workspaceId: "ws-1", groupName: "核心研发组", memberId: "lead", memberName: "负责人", match: "primary" }],
+  });
+
+  i18n.set("zh-CN");
+  const zhConflict = formatVortexError(toolConflict);
+  assert.match(zhConflict, /Skill「review-a」、工具组合「kit」 \/ Skill「review-b」共用同一目标标识 Skill「review-guide」且内容不同/);
+  assert.doesNotMatch(zhConflict, /skill:|combination:|」\s+且/);
+  assert.match(formatVortexError(toolInUse), /研发组合.*龙女组 · 负责人/);
+  assert.match(formatVortexError(groupIdentityInUse), /核心研发组.*负责人.*主身份/);
+
+  i18n.set("en");
+  const enConflict = formatVortexError(toolConflict);
+  assert.match(enConflict, /Skill "review-a", Combination "kit" \/ Skill "review-b".*Skill "review-guide"/);
+  assert.doesNotMatch(enConflict, /skill:|combination:/);
+  assert.match(formatVortexError(toolInUse), /combination\(s\) "研发组合".*Group seat "龙女组 · 负责人"/);
+  assert.doesNotMatch(formatVortexError(toolInUse), /项目组席位/);
+  assert.match(formatVortexError(groupIdentityInUse), /"核心研发组" · 负责人 \(Primary\)/);
+});

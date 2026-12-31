@@ -11,7 +11,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
-  assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols,
+  assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols, isAvailableVirtualModel,
   identityDocument, isExternalGateway, isGatewayGroup, isProviderGateway,
   normalizeUserTags, parseJson, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
   requireIdentityFile, resolveProviderModelEndpoint, resolveProviderProtocolEndpoints, resolveSessionRoute, resolveIdentity,
@@ -21,6 +21,7 @@ import {
 } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CatalogCache } from "./catalog-cache.js";
+import { canCallCore, type CoreAuthority } from "./core-policy.js";
 import { summarizeHarnessCapabilities } from "./harness-capabilities.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { PluginLease } from "./session-helpers.js";
@@ -107,6 +108,7 @@ function withHarnessDisplayNames(resources: Catalog["resources"], names: Readonl
 
 interface IdentityServices {
   home: string;
+  authority: CoreAuthority;
   chase: Pick<ChaseRuntime, "listAdapters">;
   accounts: Pick<HarnessAccountManager, "records">;
   inspectHarness(harness: Harness): Promise<{ resolvedEntry: string; capabilities?: AdapterCapabilitySummary }>;
@@ -125,7 +127,7 @@ function resolveGatewayNativeProtocols(row: Gateway, gatewayById: ReadonlyMap<st
   if (isExternalGateway(row)) return [row.protocol];
   if (isProviderGateway(row)) return getProviderNativeProtocols(row);
   const routes = row.virtualModels?.length
-    ? row.virtualModels.filter(vm => vm.exposed !== false).flatMap(vm => vm.routes)
+    ? row.virtualModels.filter(isAvailableVirtualModel).flatMap(vm => vm.routes)
     : row.routes;
   const out: GatewayProtocol[] = [];
   for (const route of routes) {
@@ -230,7 +232,7 @@ function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef,
   };
 }
 
-export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
+export function identityMethods({ home, authority, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
   toolingProvider, leasePlugin, pinLegacyIdentityPermission, missingSecretCount, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
 
@@ -491,6 +493,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const { identities, resources, records, adapterCapabilities, harnessCapabilities } = await read({});
       const harnesses = resources.flatMap(row => row.kind === "harness" ? [{
         id: row.id, name: row.label ?? row.name, targetId: row.targetId,
+        ...(row.nativeExtensions === false && { nativeExtensions: false as const }),
         ...(row.defaultModel !== undefined && { defaultModel: row.defaultModel }),
         ...(row.defaultReasoningEffort !== undefined && { defaultReasoningEffort: row.defaultReasoningEffort }),
       }] : []);
@@ -509,7 +512,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
           const allRoutes = row.virtualModels?.length ? row.virtualModels.flatMap(vm => vm.routes) : row.routes;
           const routeCount = allRoutes.filter(r => r.enabled !== false).length;
           const virtualModelCount = row.virtualModels?.length
-            ? row.virtualModels.filter(vm => vm.exposed !== false).length : undefined;
+            ? row.virtualModels.filter(isAvailableVirtualModel).length : undefined;
           return {
             ...base,
             routeCount,
@@ -550,7 +553,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const { identities, issues } = await read(parseWithSchema(listInput, params ?? {}, "identities.list"));
       return { identities, issues };
     },
-    "identities.catalog": async (params): Promise<IdentitiesCatalogResult> => {
+    "identities.catalog": async (params, caller): Promise<IdentitiesCatalogResult> => {
       parseWithSchema(catalogInput, params ?? {}, "identities.catalog");
       const { identities, issues, resources, adapterCapabilities, harnessCapabilities, tagStore, nativeLinks } =
         await read({ includeDocument: true }, true);
@@ -585,7 +588,8 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
         identities: identities.map(withDocument),
         harnesses: resources.filter((resource): resource is Harness => resource.kind === "harness"),
         tools,
-        toolingConfigAvailable: Boolean(toolingProvider?.()),
+        toolingConfigAvailable: Boolean(leasePlugin && toolingProvider?.()) &&
+          canCallCore("identities.tool.get", caller, authority) && canCallCore("identities.tool.save", caller, authority),
         gateways: catalogGateways,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])),
         adapterCapabilities, harnessCapabilities,

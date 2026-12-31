@@ -139,6 +139,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
   }
 
   const total = state.items.length;
+  const canNavigate = surface !== "standalone";
   const hasOverflow = total > DEFAULT_VISIBLE_LIMIT;
   const visibleItems = expanded || !hasOverflow ? state.items : state.items.slice(0, DEFAULT_VISIBLE_LIMIT);
   const hiddenCount = total - visibleItems.length;
@@ -147,6 +148,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
     <section
       className="sp-idw-refs-bar"
       data-identity-references={targetKey}
+      data-readonly={canNavigate ? undefined : "true"}
       aria-label={tr("shared.identity.refs.aria", "关联使用")}
     >
       <div className="sp-idw-refs-head">
@@ -158,6 +160,34 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
           const kLabel = kindLabel(item.kind);
           const readableName = resolveReadableName(item.name, fallbackNameForKind(item.kind));
           const roleTag = matchBadgeLabel(item.match);
+          const content = (
+            <>
+              <span className={`sp-idw-ref-kind is-${item.kind}`}>{kLabel}</span>
+              <span className="sp-idw-ref-name">{readableName}</span>
+              {roleTag && <span className="sp-idw-ref-role">{roleTag}</span>}
+              {item.archived && (
+                <span className="sp-idw-ref-role">{tr("shared.identity.refs.archived", "已归档")}</span>
+              )}
+              {canNavigate && <span className="sp-idw-ref-arrow" aria-hidden="true">↗</span>}
+            </>
+          );
+          if (!canNavigate) {
+            const readonlyLabel = tr("shared.identity.refs.readonlyTitle", "{kind}「{name}」", {
+              kind: kLabel,
+              name: readableName,
+            });
+            return (
+              <span
+                key={`${item.kind}:${item.targetId}`}
+                className={`sp-idw-ref-chip is-readonly is-${item.kind}${item.archived ? " is-archived" : ""}`}
+                data-ref-kind={item.kind}
+                data-ref-target={item.targetId}
+                title={readonlyLabel}
+              >
+                {content}
+              </span>
+            );
+          }
           const aria = tr("shared.identity.refs.jumpAria", "前往{kind}「{name}」", {
             kind: kLabel,
             name: readableName,
@@ -173,13 +203,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
               title={aria}
               onClick={() => handleJump(item)}
             >
-              <span className={`sp-idw-ref-kind is-${item.kind}`}>{kLabel}</span>
-              <span className="sp-idw-ref-name">{readableName}</span>
-              {roleTag && <span className="sp-idw-ref-role">{roleTag}</span>}
-              {item.archived && (
-                <span className="sp-idw-ref-role">{tr("shared.identity.refs.archived", "已归档")}</span>
-              )}
-              <span className="sp-idw-ref-arrow" aria-hidden="true">↗</span>
+              {content}
             </button>
           );
         })}

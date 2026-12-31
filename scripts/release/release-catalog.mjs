@@ -3,6 +3,8 @@ import { join } from "node:path";
 
 export const DEFAULT_RELEASE_REPO = "hikoohq/hikoo";
 export const MAIN_REPO = "vortex-of-ai";
+export const isMainBundledPlugin = id =>
+  !id.startsWith("hikoo.channel-") || id === "hikoo.channel-wechat" || id === "hikoo.channel-lark";
 export const CORE_PLUGIN_REPOS = Object.freeze([
   "as-ai-has-written", "gate-of-ai", "hand-of-ai", "path-of-ai", "library-of-ai", "echoes-of-ai",
 ]);
@@ -62,6 +64,15 @@ function parseSemver(value) {
 
 export function isStrictSemver(value) {
   return Boolean(parseSemver(value));
+}
+
+export function resolveReleaseChannel(version, requested) {
+  const parsed = parseSemver(version);
+  if (!parsed) throw new Error("Release version must be strict SemVer.");
+  const channel = requested === undefined ? (parsed[4] ? "beta" : "stable") : requested;
+  if (channel !== "stable" && channel !== "beta") throw new Error("channel must be stable or beta.");
+  if (parsed[4] && channel === "stable") throw new Error("Prerelease versions cannot be published to the stable channel.");
+  return channel;
 }
 
 export function compareSemver(left, right) {

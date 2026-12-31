@@ -66,11 +66,14 @@ export function useEmbeddedViews(
   layoutKey?: string,
   toolsRef?: { current: readonly ToolEntry[] },
   snapshotContextRef?: { current: PageSnapshotContext },
+  canShowView?: () => boolean,
 ): EmbeddedViewsManager {
   const [embedErrors, setEmbedErrors] = useState<Record<string, string>>({});
   const [staleViewIds, setStaleViewIds] = useState<Record<string, true>>({});
   const [loadedViewIds, setLoadedViewIds] = useState<Record<string, true>>({});
 
+  const canShowViewRef = useRef<() => boolean>(() => true);
+  canShowViewRef.current = canShowView ?? (() => true);
   const applyPatchRef = useRef<(patch: EmbeddedViewsStatePatch) => void>(() => undefined);
   applyPatchRef.current = (patch) => {
     if (patch.embedErrors !== undefined) setEmbedErrors(patch.embedErrors);
@@ -101,6 +104,7 @@ export function useEmbeddedViews(
         }),
         getViewportSize: () =>
           typeof window !== "undefined" ? { width: window.innerWidth, height: window.innerHeight } : null,
+        canShowView: () => canShowViewRef.current(),
         onStateChange: (patch) => applyPatchRef.current(patch),
         formatViewError: (kind) =>
           kind === "gone"

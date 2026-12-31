@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type {
-  AdapterCapabilitySummary,
-  CoreIdentityItem,
-  CoreIdentityRef,
-  DefaultTerminalApp,
-  ExternalOpenTuiResult,
-  HarnessOpenDesktopResult,
-  OpenTuiResult,
-  TerminalAppsResult,
+import {
+  supportsEmbeddedTerminal,
+  supportsOsWorkspaceWriteBoundary,
+  type AdapterCapabilitySummary,
+  type CoreIdentityItem,
+  type CoreIdentityRef,
+  type DefaultTerminalApp,
+  type ExternalOpenTuiResult,
+  type HarnessOpenDesktopResult,
+  type OpenTuiResult,
+  type TerminalAppsResult,
 } from "@hikoo-core/ai-law-contracts";
 import { slugifyHikooId, validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button, Notice, StatusBadge } from "./controls.js";
+import { extractVortexErrorCode } from "./errors.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "./harness-manager.js";
 import { DirectoryPickerField, Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
@@ -158,7 +161,10 @@ export function IdentityQuickLaunchDialog({
   const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [terminalApps, setTerminalApps] = useState<TerminalAppsResult["apps"]>([]);
   const [defaultExternalAppId, setDefaultExternalAppId] = useState<TerminalAppsResult["defaultApp"]>(null);
-  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
+  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() =>
+    supportsEmbeddedTerminal(bridge?.platform),
+  );
+  const osWriteBoundarySupported = supportsOsWorkspaceWriteBoundary(bridge?.platform);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -315,7 +321,7 @@ export function IdentityQuickLaunchDialog({
         const nextEmbeddedSupported =
           appsRes.status === "fulfilled" && typeof appsRes.value.embeddedSupported === "boolean"
             ? appsRes.value.embeddedSupported
-            : bridge?.platform !== "win32";
+            : supportsEmbeddedTerminal(bridge?.platform);
         const nextAdapterCaps: Record<string, AdapterCapabilitySummary> =
           catRes.status === "fulfilled" && catRes.value.adapterCapabilities ? catRes.value.adapterCapabilities : {};
         const nextHarnessCaps: Record<string, AdapterCapabilitySummary> =
@@ -677,7 +683,7 @@ export function IdentityQuickLaunchDialog({
     if (!embeddedSupported) {
       return tr(
         "shared.launch.externalTerminalOverrideHint",
-        "Windows 下将使用外部终端启动，此处切换仅对本次启动生效。",
+        "当前环境内置终端不可用，将使用外部终端启动；此处切换仅对本次启动生效。",
       );
     }
     return tr("shared.launch.terminalOverrideHint", "默认沿用全局设置，此处切换仅对本次启动生效。");
@@ -943,6 +949,9 @@ export function IdentityQuickLaunchDialog({
         resumeIds.nativeSessionId,
       );
     } catch (error) {
+      if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+        setEmbeddedSupported(false);
+      }
       const targetRef = identity ?? activeIdentityItem?.ref;
       const loginTarget = extractLoginRequiredTarget(
         error,
@@ -1020,6 +1029,9 @@ export function IdentityQuickLaunchDialog({
         });
       }
     } catch (error) {
+      if (extractVortexErrorCode(error) === "TERMINAL_PLATFORM_UNSUPPORTED") {
+        setEmbeddedSupported(false);
+      }
       const formatted = formatIdentityError(error);
       if (isTerminalCwdError(error)) {
         setCwdError(formatted);
@@ -1156,7 +1168,7 @@ export function IdentityQuickLaunchDialog({
             tone="warn"
             text={tr(
               "shared.launch.windowsNoTerminalBlock",
-              "Windows 暂不支持内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
+              "当前系统环境无法启用内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
             )}
           />
         )}
@@ -1167,12 +1179,12 @@ export function IdentityQuickLaunchDialog({
               resolvedExternalApp
                 ? tr(
                     "shared.launch.windowsExternalNotice",
-                    "Windows 暂不支持内置终端，将通过外部终端（{app}）启动此身份。",
+                    "当前系统环境无法启用内置终端，将通过外部终端（{app}）启动此身份。",
                     { app: resolvedExternalApp.name },
                   )
                 : tr(
                     "shared.launch.windowsExternalNoticeGeneric",
-                    "Windows 暂不支持内置终端，将通过系统外部终端启动此身份。",
+                    "当前系统环境无法启用内置终端，将通过外部终端（Windows Terminal / PowerShell）启动此身份。",
                   )
             }
           />
@@ -1605,12 +1617,21 @@ export function IdentityQuickLaunchDialog({
                   disabled={submitBusy || shellBusy}
                   onChange={(e) => setWorkspaceIsolation(e.target.checked)}
                 />
-                <span>{tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")}</span>
+                <span>
+                  {osWriteBoundarySupported
+                    ? tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")
+                    : tr("shared.launch.workspaceIsolationLabelWin", "套用工作区代理与隔离临时环境")}
+                </span>
                 <small>
-                  {tr(
-                    "shared.launch.workspaceIsolationHint",
-                    "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
-                  )}
+                  {osWriteBoundarySupported
+                    ? tr(
+                        "shared.launch.workspaceIsolationHint",
+                        "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
+                      )
+                    : tr(
+                        "shared.launch.workspaceIsolationHintWin",
+                        "Windows 暂不支持系统级目录写锁定，文件范围由 AI 引擎自身规则约束；勾选后会配置本机代理与独立临时目录（不阻止程序绕过代理直接联网），并在支持时自动清理残留子进程。",
+                      )}
                 </small>
               </label>
             )}

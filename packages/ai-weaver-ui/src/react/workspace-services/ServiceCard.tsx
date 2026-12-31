@@ -64,9 +64,10 @@ export function ServiceCard({
   useUiLocale();
   const { spec, status } = snapshot;
   const isActive = status === "ready" || status === "starting";
+  const restartRequired = Boolean(snapshot.restartRequired);
   const protocol = spec.port?.protocol ?? "http";
   const url = snapshot.url;
-  const canOpen = isOpenableHttpUrl(url, protocol);
+  const canOpen = isOpenableHttpUrl(url, restartRequired ? undefined : protocol);
   const urlCopyKey = `svc-url:${spec.id}`;
   const logsCopyKey = `svc-logs:${spec.id}`;
   const cmdDisplay = formatCommandDisplay(spec.command);
@@ -79,6 +80,7 @@ export function ServiceCard({
       className="sp-ws-card"
       data-service-id={spec.id}
       data-status={status}
+      data-restart-required={restartRequired ? "true" : undefined}
     >
       <div className="sp-ws-card-head">
         <div className="sp-ws-card-identity">
@@ -89,6 +91,11 @@ export function ServiceCard({
             <StatusBadge tone={serviceStatusTone(status)}>
               {serviceStatusLabel(status)}
             </StatusBadge>
+            {restartRequired && (
+              <span className="sp-ws-pill" data-tone="waiting" data-testid="service-restart-required-badge">
+                {tr("shared.services.badge.restartRequired", "待重启生效")}
+              </span>
+            )}
             <span className="sp-ws-code-tag" title={spec.id}>
               {spec.id}
             </span>
@@ -120,6 +127,7 @@ export function ServiceCard({
             <>
               <Button
                 size="small"
+                variant={restartRequired ? "primary" : undefined}
                 busy={busyAction === "restart"}
                 disabled={busyAction !== null}
                 data-action="service-restart"
@@ -266,6 +274,15 @@ export function ServiceCard({
           </span>
         )}
       </div>
+
+      {restartRequired && (
+        <p className="sp-ws-warn-inline" role="status" data-testid="service-restart-required-note">
+          {tr(
+            "shared.services.notice.restartRequired",
+            "当前仍在运行旧配置进程，上方已保存的新配置需重启服务后生效。",
+          )}
+        </p>
+      )}
 
       {runtimeError && (
         <p className="sp-ws-error-inline" role="alert">

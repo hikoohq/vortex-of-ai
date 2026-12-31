@@ -13,8 +13,11 @@ export interface LocalUsageEntry extends UnifiedUsageLedgerEntry {
   filePath?: string;
   sourceKind?: HarnessUsageRecord["sourceKind"];
   gatewayRouted?: boolean;
+  granularity?: "turn";
+  startedAt?: string;
   hasCacheRead?: true;
   hasCacheWrite?: true;
+  localFree?: boolean;
 }
 
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -36,6 +39,8 @@ export function offlineUsageEntry(targetId: string, row: HarnessUsageRecord, fil
     id: createHash("sha256").update(JSON.stringify([targetId, row.id])).digest("hex"),
     ts: new Date(row.ts).toISOString(), targetId, nativeOrigin: "offline", nativeRecordId: row.id, filePath, sourceKind: row.sourceKind,
     nativeSessionId: text(row.nativeSessionId) ?? text(row.executionId), responseId: text(row.responseId), gatewayRouted,
+    recordId: text(row.recordId), secretaryId: text(row.secretaryId), gatewayId: text(row.gatewayId),
+    granularity: row.granularity, startedAt: row.startedAt,
     identityId: text(row.identityId), accountId: text(row.accountId), memberId: text(row.memberId), workspaceId: text(row.workspaceId),
     workspacePath: text(row.workspacePath), model: text(row.model) ?? "(unknown)", upstreamModel: text(row.upstreamModel), error: false,
     source: subscribed ? "account-pool" : gatewayRouted ? "gateway" : "native",
@@ -139,8 +144,89 @@ function index<T>(rows: Map<string, T[]>, key: string, row: T) {
   else rows.set(key, [row]);
 }
 
-export type RecordedUsageBilling = Pick<UnifiedUsageLedgerEntry, "billing" | "accountId">;
+type RecordedRequest = Pick<UnifiedUsageLedgerEntry, "id" | "ts" | "gatewayId" | "groupId" | "model" | "upstreamModel" | "secretaryId" | "recordId"> & {
+  inputTokens: number;
+  outputTokens: number;
+};
+export type RecordedUsageBilling = Pick<UnifiedUsageLedgerEntry, "billing" | "accountId"> & {
+  localFree?: boolean;
+  requests?: RecordedRequest[];
+};
 export type StoredTurnUsage = RuntimeTurnUsageRecord & { gatewayBilling?: RecordedUsageBilling };
+type GatewayBucket = GatewayUsageFeed["buckets"][number];
+type GatewayRoute = Pick<UnifiedUsageLedgerEntry, "gatewayId" | "groupId" | "model" | "upstreamModel">;
+type GatewayEvidence = Pick<UnifiedUsageLedgerEntry, "billing" | "accountId" | "priceSource">;
+type Capacity = { requests: number; input: number; output: number };
+type BucketCapacity = Capacity & { bucket: GatewayBucket; start: number; end: number };
+
+function recordedRequest(row: UnifiedUsageLedgerEntry): RecordedRequest {
+  const { id, ts, gatewayId, groupId, model, upstreamModel, secretaryId, recordId } = row;
+  return { id, ts, gatewayId, groupId, model, upstreamModel, secretaryId, recordId, inputTokens: inputTokens(row), outputTokens: outputTokens(row) };
+}
+
+function matchesRoute(row: GatewayRoute, candidate: GatewayRoute) {
+  return (!row.groupId || row.groupId === candidate.groupId) &&
+    (!row.gatewayId || row.gatewayId === candidate.gatewayId || row.gatewayId === candidate.groupId);
+}
+
+function sameRoute(row: GatewayRoute, candidate: GatewayRoute) {
+  return row.gatewayId === candidate.gatewayId && row.groupId === candidate.groupId &&
+    row.model === candidate.model && row.upstreamModel === candidate.upstreamModel;
+}
+
+function localDate(time: Date) {
+  return new Date(time.getTime() - time.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+}
+
+function bucketKey(date: string, hour: number | undefined, row: GatewayBucket | UnifiedUsageLedgerEntry) {
+  const { gatewayId, groupId, model, upstreamModel, billing, targetId, workspaceId, workspacePath, memberId,
+    identityId, externalKeyId, secretaryId, recordId, accountId } = row;
+  return JSON.stringify([date, hour, gatewayId, groupId, model, upstreamModel, billing ?? "api", targetId, workspaceId, workspacePath,
+    memberId, identityId, externalKeyId, secretaryId, recordId, accountId]);
+}
+
+function fits(capacity: Capacity, input: number, output: number) {
+  return capacity.requests > 0 && capacity.input >= input && capacity.output >= output;
+}
+
+function spend(capacity: Capacity, input: number, output: number) {
+  capacity.requests--;
+  capacity.input -= input;
+  capacity.output -= output;
+}
+
+function buildGatewayBuckets(buckets: readonly GatewayBucket[], ledger: readonly UnifiedUsageLedgerEntry[]) {
+  const byKey = new Map<string, BucketCapacity[]>(), byDate = new Map<string, BucketCapacity[]>();
+  for (const bucket of buckets) {
+    const { date, hour, requests, inputTokens: input, outputTokens: output, priceSource } = bucket;
+    const key = bucketKey(date, hour, bucket);
+    const existing = byKey.get(key)?.find(item => item.bucket.priceSource === priceSource);
+    if (existing) {
+      existing.requests += requests;
+      existing.input += input;
+      existing.output += output;
+      continue;
+    }
+    const time = new Date(date + "T00:00:00");
+    const start = hour === undefined ? time.getTime() : time.setHours(hour);
+    const end = hour === undefined ? time.setDate(time.getDate() + 1) : time.setHours(hour + 1);
+    const capacity = { bucket, start, end, requests, input, output };
+    index(byKey, key, capacity);
+    index(byDate, date, capacity);
+  }
+  // Subtract the ledger's share before applying any historical turn coverage.
+  for (const row of ledger) {
+    const time = new Date(row.ts);
+    if (!Number.isFinite(time.getTime())) continue;
+    const date = localDate(time), input = inputTokens(row), output = outputTokens(row);
+    const eligible = [time.getHours(), undefined].flatMap(hour => byKey.get(bucketKey(date, hour, row)) ?? [])
+      .filter(item => fits(item, input, output));
+    const capacity = eligible.find(item => item.bucket.priceSource === row.priceSource) ??
+      eligible.find(item => row.priceSource === undefined || item.bucket.priceSource === undefined);
+    if (capacity) spend(capacity, input, output);
+  }
+  return byDate;
+}
 
 function sameGatewayAttribution(a: Scope, b: Scope) {
   return a.workspaceId === b.workspaceId && a.memberId === b.memberId && a.identityId === b.identityId &&
@@ -152,6 +238,7 @@ export function mergeUsageSources(
   accounts: ReadonlyMap<string, string>, recordDirs: ReadonlyMap<string, string> | undefined,
   previousGatewayBilling: ReadonlyMap<string, RecordedUsageBilling>,
   hasQueriedAttribution: (row: GatewayUsageFeed["buckets"][number] | UnifiedUsageLedgerEntry) => boolean,
+  gatewayFree: (row: GatewayRoute) => boolean | undefined,
 ) {
   const turns = runtime.map(turn => {
     const entry = runtimeEntry(turn);
@@ -193,6 +280,7 @@ export function mergeUsageSources(
       (usesDefaultNativeRoot(item) && row.source === "native" && row.sourceKind === undefined && row.gatewayRouted !== true));
   const applyOffline = (item: typeof turns[number], row: LocalUsageEntry) => {
     const { entry } = item;
+    entry.recordId ??= row.recordId; entry.secretaryId ??= row.secretaryId; entry.gatewayId ??= row.gatewayId;
     entry.workspaceId ??= row.workspaceId; entry.memberId ??= row.memberId;
     entry.identityId ??= row.identityId; entry.accountId ??= row.accountId;
     if (row.billing === "subscription") entry.billing = "subscription";
@@ -287,18 +375,23 @@ export function mergeUsageSources(
   const gateway = [...(feed?.recentLedger ?? [])].sort(ordered);
   const ledgerWindowStart = gateway[0]?.ts;
   const firstGatewayTime = Date.parse(ledgerWindowStart ?? "");
+  const gatewayById = new Map(gateway.map(entry => [entry.id, entry]));
+  const gatewayByRecord = new Map<string, UnifiedUsageLedgerEntry[]>();
   const candidates = new Map<string, Array<{ entry: UnifiedUsageLedgerEntry; time: number }>>();
   for (const entry of gateway) {
     if (entry.error && entry.totalTokens === 0) continue;
     const candidate = { entry, time: Date.parse(entry.ts) };
     if (entry.targetId) index(candidates, "target:" + entry.targetId, candidate);
     for (const model of new Set(models(entry))) index(candidates, "model:" + model, candidate);
+    if (entry.recordId) index(gatewayByRecord, entry.recordId, entry);
   }
   const claimed = new Set<string>();
   const findGateway = (row: LocalUsageEntry, turn: RuntimeTurnUsageRecord | undefined) => {
     const time = Date.parse(row.ts);
-    const from = turn ? Date.parse(turn.startedAt) : time - 120_000;
-    const to = turn ? time : time + 120_000;
+    const offlineTurn = row.granularity === "turn";
+    const from = turn ? Date.parse(turn.startedAt) : offlineTurn ? Date.parse(row.startedAt ?? "") : time - 120_000;
+    const to = turn || offlineTurn ? time : time + 120_000;
+    if (offlineTurn && (!(from < to) || row.source !== "gateway" || !row.gatewayId)) return;
     if (to + (turn?.responseIds?.length ? 15_000 : 0) < firstGatewayTime) return;
     const ids = new Set(turn?.responseIds ?? (row.responseId ? [row.responseId] : []));
     // Most requests of the same target or model are far away in time, so drop those before the detailed checks.
@@ -306,7 +399,7 @@ export function mergeUsageSources(
     const related = [...new Set([...nearby("target:" + row.targetId), ...models(row).flatMap(model => nearby("model:" + model))])]
       .filter(({ entry, time }) => !claimed.has(entry.id) && scopesMatch(row, entry) && closeModels(row, entry) &&
         (row.source === "gateway" || entry.externalKeyId || row.nativeOrigin === "offline" && row.gatewayRouted === undefined) &&
-        (!row.gatewayId || row.gatewayId === entry.gatewayId || row.gatewayId === entry.groupId) &&
+        matchesRoute(row, entry) &&
         (time >= from && time <= to || ids.has(entry.id) && time >= from - 5000 && time <= to + 15_000));
     if (!related.length) return;
     const identified = related.filter(({ entry }) => ids.has(entry.id)).map(({ entry }) => entry);
@@ -314,6 +407,12 @@ export function mergeUsageSources(
     const wholeTurn = (entries: UnifiedUsageLedgerEntry[]) =>
       entries.reduce((sum, entry) => sum + inputTokens(entry), 0) === expectedInput &&
       entries.reduce((sum, entry) => sum + outputTokens(entry), 0) === expectedOutput;
+    if (offlineTurn) {
+      const requests = related.filter(({ entry, time }) => time > from && time <= to && !entry.externalKeyId &&
+        entry.targetId === row.targetId && (row.recordId && entry.recordId === row.recordId ||
+          row.secretaryId && entry.secretaryId === row.secretaryId || sharedSeat(row, entry))).map(({ entry }) => entry);
+      return requests.length && wholeTurn(requests) ? requests : [];
+    }
     if (identified.length) return wholeTurn(identified) ? identified : [];
 
     const closestRequest = (entries: UnifiedUsageLedgerEntry[]) => entries.filter(entry => outputTokens(entry) === expectedOutput &&
@@ -347,65 +446,159 @@ export function mergeUsageSources(
     const match = closestRequest(entries);
     return match ? [match] : [];
   };
-  // The recent ledger already accounts for its share of each bucket. Only the residual can cover older local turns.
-  type BucketCapacity = { bucket: GatewayUsageFeed["buckets"][number]; requests: number; input: number; output: number };
-  const gatewayBuckets = new Map<string, BucketCapacity[]>();
-  for (const bucket of feed?.buckets ?? []) {
-    index(gatewayBuckets, bucket.date, { bucket, requests: bucket.requests, input: bucket.inputTokens, output: bucket.outputTokens });
+  const gatewayBuckets = buildGatewayBuckets(feed?.buckets ?? [], gateway);
+  const localRows = [...turns.map(item => item.entry), ...remaining].sort(ordered);
+  for (const row of remaining) {
+    const recorded = previousGatewayBilling.get(row.id);
+    if (recorded) gatewayBilling.set(row.id, recorded);
   }
-  const bucketCandidates = (row: UnifiedUsageLedgerEntry) => {
-    const stamp = new Date(row.ts);
-    const date = new Date(stamp.getTime() - stamp.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
-    return (gatewayBuckets.get(date) ?? []).filter(({ bucket }) => (bucket.hour === undefined || bucket.hour === stamp.getHours()) &&
-      (!row.gatewayId || row.gatewayId === bucket.gatewayId || row.gatewayId === bucket.groupId) &&
-      scopesMatch(row, bucket) && closeModels(row, bucket));
+  const remember = (row: LocalUsageEntry, evidence: GatewayEvidence[], matches?: UnifiedUsageLedgerEntry[]) => {
+    const first = evidence[0];
+    if (row.source !== "gateway" || !first) return;
+    const previous = gatewayBilling.get(row.id);
+    const uniformBilling = evidence.every(item => item.billing === first.billing && item.accountId === first.accountId);
+    const billing = previous?.billing ?? (uniformBilling ? first.billing : undefined);
+    const accountId = previous?.accountId ?? (uniformBilling ? first.accountId : undefined);
+    const known = evidence.filter(item => item.priceSource !== undefined);
+    const localFree = known.length ? known.every(item => item.priceSource === "ollama-free")
+      : previous?.localFree ?? gatewayFree(row);
+    const requests = previous?.requests ?? matches?.map(recordedRequest);
+    if (requests?.length || localFree !== undefined || billing || accountId) gatewayBilling.set(row.id, { billing, accountId, localFree, requests });
   };
-  const spend = (capacity: BucketCapacity, row: UnifiedUsageLedgerEntry) => {
-    capacity.requests--;
-    capacity.input -= inputTokens(row);
-    capacity.output -= outputTokens(row);
-  };
-  for (const row of gateway) {
-    const matches = bucketCandidates(row).filter(({ bucket }) => bucket.gatewayId === row.gatewayId && bucket.groupId === row.groupId &&
-      bucket.model === row.model && bucket.upstreamModel === row.upstreamModel && bucket.billing === row.billing &&
-      bucket.targetId === row.targetId && bucket.workspaceId === row.workspaceId && bucket.workspacePath === row.workspacePath &&
-      bucket.memberId === row.memberId && bucket.identityId === row.identityId && bucket.externalKeyId === row.externalKeyId &&
-      bucket.secretaryId === row.secretaryId && bucket.recordId === row.recordId && bucket.accountId === row.accountId);
-    const exact = matches.find(({ bucket }) => bucket.hour !== undefined) ?? matches[0];
-    if (exact) spend(exact, row);
-  }
-  const covered = (row: LocalUsageEntry) => {
-    if (Date.parse(row.ts) < (feed?.earliestGatewayBucketMs ?? -Infinity)) return;
-    const keys = models(row);
-    const capacities = bucketCandidates(row).filter(item => hasQueriedAttribution(item.bucket) &&
-      item.requests > 0 && item.input >= inputTokens(row) && item.output >= outputTokens(row) &&
-      models(item.bucket).some(model => keys.includes(model)));
-    const [capacity] = capacities;
-    if (!capacity) return;
-    spend(capacity, row);
-    return { billingEvidence: capacities.length === 1 ? capacity.bucket : undefined };
-  };
-  const retained = [...turns.map(item => item.entry), ...remaining].sort(ordered).filter(row => {
-    if (!feed || row.source === "account-pool") return true;
-    const explicit = row.source === "gateway";
-    const turn = runtimeTurns.get(row.id);
-    const matches = findGateway(row, turn);
-    for (const match of matches ?? []) claimed.add(match.id);
-    const capacity = matches === undefined && explicit ? covered(row) : undefined;
-    const evidence = matches?.length ? matches[0] : capacity?.billingEvidence;
-    if (turn && explicit && (evidence?.billing || evidence?.accountId) &&
-        (!matches || matches.every(match => match.billing === evidence.billing && match.accountId === evidence.accountId))) {
-      gatewayBilling.set(row.id, { billing: evidence.billing, accountId: evidence.accountId });
+
+  const verifyRecorded = (row: LocalUsageEntry, requests: readonly RecordedRequest[]) => {
+    const pending = new Map<BucketCapacity, Capacity>();
+    const matched = new Set<string>();
+    const evidence: GatewayEvidence[] = [];
+    for (const request of requests) {
+      const live = gatewayById.get(request.id);
+      if (live) {
+        if (claimed.has(live.id) || matched.has(live.id) || !hasQueriedAttribution(live) ||
+          live.ts !== request.ts || inputTokens(live) !== request.inputTokens || outputTokens(live) !== request.outputTokens ||
+          !sameRoute(request, live) || !scopesMatch(request, live) || !scopesMatch(row, live)) return;
+        matched.add(live.id);
+        evidence.push(live);
+        continue;
+      }
+      const time = new Date(request.ts);
+      if (!Number.isFinite(time.getTime())) return;
+      const capacities = (gatewayBuckets.get(localDate(time)) ?? []).filter(item => {
+        const { bucket } = item;
+        return (bucket.hour === undefined || bucket.hour === time.getHours()) && sameRoute(request, bucket) &&
+          scopesMatch(request, bucket) && scopesMatch(row, bucket) && hasQueriedAttribution(bucket) &&
+          fits(pending.get(item) ?? item, request.inputTokens, request.outputTokens);
+      });
+      const capacity = capacities.find(item => item.bucket.hour !== undefined) ?? capacities[0];
+      if (!capacity) return;
+      const used = pending.get(capacity) ?? { requests: capacity.requests, input: capacity.input, output: capacity.output };
+      spend(used, request.inputTokens, request.outputTokens);
+      pending.set(capacity, used);
+      evidence.push(capacity.bucket);
     }
-    // Legacy gateway entries can cover a turn globally while lacking the IDs needed for a scoped query.
-    const duplicate = (matches?.length && matches.every(hasQueriedAttribution)) || capacity;
-    if (duplicate && row.nativeOrigin === "offline") dedupedNativeCount++;
-    return !duplicate;
+    for (const [capacity, remaining] of pending) Object.assign(capacity, remaining);
+    for (const id of matched) claimed.add(id);
+    return evidence;
+  };
+
+  const coverEvicted = (row: LocalUsageEntry, turn: RuntimeTurnUsageRecord | undefined) => {
+    const ended = Date.parse(row.ts), start = turn ? Date.parse(turn.startedAt) : ended - 120_000;
+    const from = turn ? start - 5_000 : start, to = ended + (turn ? 15_000 : 120_000);
+    if (from > firstGatewayTime || to < (feed?.earliestGatewayBucketMs ?? -Infinity)) return;
+    const nearby = (entry: UnifiedUsageLedgerEntry) => {
+      const time = Date.parse(entry.ts);
+      return !claimed.has(entry.id) && (!entry.error || entry.totalTokens > 0) && time >= from && time <= to &&
+        matchesRoute(row, entry) && scopesMatch(row, entry) && closeModels(row, entry);
+    };
+    const ids = new Set(turn?.responseIds ?? (row.responseId ? [row.responseId] : []));
+    const identified = [...ids].flatMap(id => gatewayById.get(id) ?? []).filter(nearby);
+    // Only a matching response ID can attribute a request in the grace window.
+    const live = identified.length || !row.recordId || start >= firstGatewayTime ? identified
+      : (gatewayByRecord.get(row.recordId) ?? []).filter(entry => {
+        const time = Date.parse(entry.ts);
+        return time >= start && time <= ended && nearby(entry);
+      });
+    let input = inputTokens(row), output = outputTokens(row);
+    for (const entry of live) {
+      if (!hasQueriedAttribution(entry)) return;
+      input -= inputTokens(entry);
+      output -= outputTokens(entry);
+    }
+    if (input < 0 || output < 0) return;
+    const earliestDay = localDate(new Date(from)), latestDay = localDate(new Date(to));
+    const keys = models(row);
+    const modelMatches = (bucket: GatewayBucket) => models(bucket).some(model => keys.includes(model));
+    const sameRecord = (bucket: GatewayBucket) => Boolean(row.recordId && row.recordId === bucket.recordId);
+    const specificity = (bucket: GatewayBucket) => sameRecord(bucket) ? 2 : sharedSeat(row, bucket) ? 1 : 0;
+    const distance = (capacity: BucketCapacity) => Math.max(capacity.start - ended, ended - capacity.end, 0);
+    const overlapsTurn = (capacity: BucketCapacity) => capacity.start <= ended && capacity.end > start;
+    const capacities: BucketCapacity[] = [];
+    for (const [date, items] of gatewayBuckets) {
+      if (date < earliestDay || date > latestDay) continue;
+      for (const item of items) {
+        const { bucket } = item;
+        if (item.requests > 0 && item.start <= to && item.end > from && matchesRoute(row, bucket) &&
+          scopesMatch(row, bucket) && hasQueriedAttribution(bucket) && (modelMatches(bucket) || sameRecord(bucket))) capacities.push(item);
+      }
+    }
+    if (!live.length && !capacities.length ||
+      capacities.reduce((sum, item) => sum + item.input, 0) < input || capacities.reduce((sum, item) => sum + item.output, 0) < output) return;
+    // Recorded requests use their own timestamps in verifyRecorded. Cold turns span hourly buckets in time order.
+    capacities.sort((a, b) => Number(modelMatches(b.bucket)) - Number(modelMatches(a.bucket)) ||
+      specificity(b.bucket) - specificity(a.bucket) || (turn
+        ? Number(overlapsTurn(b)) - Number(overlapsTurn(a)) ||
+          Number(a.bucket.hour === undefined) - Number(b.bucket.hour === undefined) || a.start - b.start
+        : distance(a) - distance(b)));
+    const evidence: GatewayEvidence[] = [...live];
+    for (const item of capacities) {
+      if (input === 0 && output === 0 && evidence.length) break;
+      const useInput = Math.min(input, item.input), useOutput = Math.min(output, item.output);
+      if (!useInput && !useOutput && (input || output)) continue;
+      spend(item, useInput, useOutput);
+      input -= useInput;
+      output -= useOutput;
+      evidence.push(item.bucket);
+    }
+    for (const entry of live) claimed.add(entry.id);
+    return evidence;
+  };
+
+  const duplicates = new Set<string>();
+  if (feed) {
+    for (const row of localRows) {
+      const recorded = gatewayBilling.get(row.id);
+      if (row.source === "account-pool" || !recorded?.requests?.length) continue;
+      const evidence = verifyRecorded(row, recorded.requests);
+      if (!evidence) continue;
+      remember(row, evidence);
+      duplicates.add(row.id);
+    }
+    for (const row of localRows) {
+      if (row.source === "account-pool" || gatewayBilling.get(row.id)?.requests?.length) continue;
+      const turn = runtimeTurns.get(row.id);
+      const matches = findGateway(row, turn);
+      if (matches?.length) {
+        remember(row, matches, matches);
+        // Legacy ledger rows can represent the turn globally and lack the IDs needed for a scoped query.
+        if (!matches.every(hasQueriedAttribution)) continue;
+        for (const entry of matches) claimed.add(entry.id);
+      } else {
+        if (row.granularity === "turn") continue;
+        const evidence = row.source === "gateway" ? coverEvicted(row, turn) : undefined;
+        if (!evidence) continue;
+        remember(row, evidence);
+      }
+      duplicates.add(row.id);
+    }
+  }
+  const retained = localRows.filter(row => {
+    if (!duplicates.has(row.id)) return true;
+    if (row.nativeOrigin === "offline") dedupedNativeCount++;
+    return false;
   });
   const local = retained.map(row => {
-    const recorded = row.nativeOrigin === "runtime" ? gatewayBilling.get(row.id) : undefined;
+    const recorded = gatewayBilling.get(row.id);
     const priced = enforceSubscription(recorded ? { ...row, billing: recorded.billing ?? row.billing,
-      accountId: recorded.accountId ?? row.accountId } : row, accounts);
+      accountId: recorded.accountId ?? row.accountId, localFree: recorded.localFree } : row, accounts);
     return priced.billing === "subscription" && row.source === "native" ? { ...priced, source: "account-pool" as const } : priced;
   });
   return { local, gateway: gateway.map(row => enforceSubscription(row, accounts)), gatewayBilling, ledgerWindowStart, dedupedNativeCount };

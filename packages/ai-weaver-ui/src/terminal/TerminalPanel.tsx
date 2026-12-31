@@ -8,9 +8,11 @@ import {
   useState,
 } from "react";
 import type {
+  QuickSwitchShortcut,
   ResolvedTheme,
   TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
+import { useUiPreferences } from "../react/bridge.js";
 import {
   clampTerminalFontSize,
   resolveTerminalTheme,
@@ -99,6 +101,8 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       onHide,
     } = props;
 
+    const { preferences } = useUiPreferences();
+
     const stageRef = useRef<HTMLDivElement | null>(null);
     const instancesRef = useRef<Map<string, MountedXterm>>(new Map());
     const resizeRegistryRef = useRef<TerminalPanelResizeRegistry | null>(null);
@@ -117,6 +121,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const activeIdRef = useRef(activeId);
     const visibleRef = useRef(visible);
     const fontSizeRef = useRef(clampedFontSize);
+    const quickSwitchShortcutRef = useRef<QuickSwitchShortcut | undefined>(preferences.quickSwitchShortcut);
     const themeRef = useRef(resolved.theme);
     const sessionsRef = useRef(sessions);
     const onInputRef = useRef(onInput);
@@ -128,6 +133,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     activeIdRef.current = activeId;
     visibleRef.current = visible;
     fontSizeRef.current = clampedFontSize;
+    quickSwitchShortcutRef.current = preferences.quickSwitchShortcut;
     themeRef.current = resolved.theme;
     sessionsRef.current = sessions;
     onInputRef.current = onInput;
@@ -211,6 +217,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           fontSize: fontSizeRef.current,
           theme: themeRef.current,
           getFontSize: () => fontSizeRef.current,
+          getQuickSwitchShortcut: () => quickSwitchShortcutRef.current,
           onFontSizeChange: (size) => onFontSizeChangeRef.current(size),
           onData: (data) => onInputRef.current(terminalId, data),
           onOpenExternalUrl: (uri) => onOpenExternalUrlRef.current?.(uri),

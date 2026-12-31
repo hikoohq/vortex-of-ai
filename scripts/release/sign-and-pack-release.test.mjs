@@ -11,7 +11,7 @@ import { gunzipSync } from "node:zlib";
 import { releaseStatement, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR } from "../../packages/ai-law-contracts/dist/plugin.js";
 import { verifyReleaseDir } from "./publish-release.mjs";
 import { APPS } from "./release-catalog.mjs";
-import { packPluginPayload } from "./sign-and-pack-release.mjs";
+import { packPluginPayload, stapleWithRetry } from "./sign-and-pack-release.mjs";
 
 const assembler = fileURLToPath(new URL("./assemble-release.mjs", import.meta.url));
 const signer = fileURLToPath(new URL("./sign-and-pack-release.mjs", import.meta.url));
@@ -46,6 +46,9 @@ test("unsigned stage signs each plugin and injects the same verified bytes into 
   await writeFile(join(market, "fixture-shared-core", "package.json"), "{}");
   const adapter = "vortex.adapter.release-fixture";
   const dirs = [await makePlugin(join(market, "fixture-adapter"), adapter, { adapter: true })];
+  for (const name of ["wechat", "lark", "dingtalk", "discord", "line", "slack", "telegram", "wecom", "whatsapp"]) {
+    dirs.push(await makePlugin(join(root, name), "hikoo.channel-" + name));
+  }
   for (const app of APPS.filter(app => app.pluginId)) {
     const dir = await makePlugin(join(root, app.appCode), app.pluginId, { harness: ["sub-gateway", "sub-session"].includes(app.appCode) });
     const manifest = await readJson(join(dir, "plugin.json"));
@@ -126,6 +129,8 @@ syncBuiltinESMExports();
   assert.equal(built.status, 0, built.stderr);
   assert.equal((await readFile(builds, "utf8")).split(/\r?\n/)[0], "fixture-shared-core");
   const unsigned = await readJson(join(stage, "unsigned-stage.json"));
+  assert.deepEqual(unsigned.apps[0].pluginIds.filter(id => id.startsWith("hikoo.channel-")).sort(),
+    ["hikoo.channel-lark", "hikoo.channel-wechat"]);
   for (const { archive } of unsigned.plugins) assert.deepEqual(await readdir(dirname(join(stage, archive))), [basename(archive)]);
 
   const transfer = join(root, "unsigned-stage.tar");
@@ -171,6 +176,11 @@ syncBuiltinESMExports();
     assert.equal(await readFile(join(resources, "app.asar"), "utf8"), "original ASAR\n");
     assert.equal(await readFile(join(resources, "app.asar.unpacked", "daemon-entry.mjs"), "utf8"), "original daemon bytes\n");
     const bundled = join(resources, "bundled-plugins");
+    if (!app.pluginId) for (const { archive, pluginId } of unsigned.plugins) {
+      if (unsigned.apps[0].pluginIds.includes(pluginId)) continue;
+      await assert.rejects(stat(join(bundled, basename(archive))), { code: "ENOENT" });
+      for (const suffix of ["", ".signature.json", ".sha256"]) await stat(join(release, archive + suffix));
+    }
     assert.deepEqual((await readJson(join(bundled, "manifest.json"))).releases,
       manifest.plugins.map(({ archive }) => basename(archive)).sort());
     for (const plugin of manifest.plugins) {
@@ -199,6 +209,40 @@ syncBuiltinESMExports();
   assert.equal(preset.status, 0, preset.stderr);
   await verifyReleaseDir(join(presetOut, "desktop-main"), { requireChecksums: true });
   assert.ok((await readFile(keyPath, "utf8")) === privatePem, "the caller's preset release key stays intact");
+});
+
+test("stapler retries a generic Error 65 on the same artifact", async () => {
+  const artifact = join("unsigned", "Test App.app");
+  const calls = [], waits = [];
+  await stapleWithRetry(artifact, {
+    async run(command, args) {
+      calls.push([command, ...args]);
+      if (calls.length === 1) throw Object.assign(
+        new Error(`Command failed: ${command} ${args.join(" ")}\nThe staple and validate action failed! Error 65.`), { code: 65 });
+    },
+    sleep: ms => waits.push(ms),
+  });
+  assert.deepEqual(calls, Array(2).fill(["xcrun", "stapler", "staple", artifact]));
+  assert.deepEqual(waits, [4_000]);
+});
+
+test("stapler propagates the fifth failure without another delay", async () => {
+  const waits = [];
+  let calls = 0, last;
+  await assert.rejects(stapleWithRetry("Test.dmg", {
+    async run() { calls++; last = Object.assign(new Error("Error 65"), { code: 65 }); throw last; },
+    sleep: ms => waits.push(ms),
+  }), error => error === last);
+  assert.equal(calls, 5);
+  assert.deepEqual(waits, [4_000, 8_000, 16_000, 32_000]);
+});
+
+test("stapler fails immediately for non-65 and explicit local failures", async t => {
+  for (const error of [{ code: 66 }, { code: 65, stderr: "Permission denied" }]) {
+    const run = t.mock.fn(async () => { throw error; });
+    await assert.rejects(stapleWithRetry("Test.dmg", { run, sleep: assert.fail }), caught => caught === error);
+    assert.equal(run.mock.callCount(), 1);
+  }
 });
 
 test("native plugin payload is deterministically repacked as USTAR with executable mode preserved", async t => {

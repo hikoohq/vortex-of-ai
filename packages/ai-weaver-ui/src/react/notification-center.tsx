@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
@@ -15,6 +15,7 @@ import { tr } from "../i18n.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
 import { extractVortexErrorCode, formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
@@ -25,6 +26,7 @@ import {
   isSafeHttpsUrl,
   quotaScopeSourceBadge,
 } from "./quota-display.js";
+import { formatQuotaWindowLabel } from "./quota-window-labels.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 
 export type NotificationFilterCategory = "all" | NotificationCategory;
@@ -186,31 +188,48 @@ export function resolveNotificationCopy(
           tr("shared.notifications.managedAccountFallback", "托管账号")
         : rawName || q.scopeId;
     const scopeLabel = quotaScopeSourceBadge(q.scope).label;
-    const windowPart = q.windowKey ? ` ${q.windowKey}` : "";
+    const rawWindowKey = q.windowKey?.trim() ?? "";
+    const rawWindowLabel = q.windowLabel?.trim() ?? "";
+    const isSyntheticBalance = rawWindowKey.toLowerCase() === "balance" && !rawWindowLabel;
+    const windowTitle =
+      !isSyntheticBalance && (rawWindowKey || rawWindowLabel)
+        ? formatQuotaWindowLabel({
+            key: rawWindowKey || rawWindowLabel,
+            ...(rawWindowLabel ? { label: rawWindowLabel } : {}),
+            ...(typeof q.windowMinutes === "number" ? { windowMinutes: q.windowMinutes } : {}),
+          })
+        : "";
     if (q.state === "reset") {
       return {
         title: tr("shared.notifications.quotaResetTitle", "{name} 额度已重置", { name }),
-        body: tr(
-          "shared.notifications.quotaResetBody",
-          "{scope}「{name}」{window} 额度窗口已恢复可用。",
-          { scope: scopeLabel, name, window: windowPart },
-        ),
+        body: windowTitle
+          ? tr(
+              "shared.notifications.quotaResetBody",
+              "{scope}「{name}」{window} 额度窗口已恢复可用。",
+              { scope: scopeLabel, name, window: ` ${windowTitle}` },
+            )
+          : tr(
+              "shared.notifications.quotaResetBodyNoWindow",
+              "{scope}「{name}」额度已恢复可用。",
+              { scope: scopeLabel, name },
+            ),
         badgeLabel: tr("shared.notifications.catQuota", "额度预警"),
       };
     }
     const parts: string[] = [];
+    let metricText = "";
     if (typeof q.remainingPercent === "number" && Number.isFinite(q.remainingPercent)) {
-      parts.push(
-        tr("shared.notifications.quotaRemainingPct", "剩余 {pct}%", {
-          pct: formatQuotaPercent(q.remainingPercent),
-        }),
-      );
+      metricText = tr("shared.notifications.quotaRemainingPct", "{pct}%", {
+        pct: formatQuotaPercent(q.remainingPercent),
+      });
     } else {
       const amount = formatQuotaAmount(q.remaining, q.limit, q.unit);
       if (amount) {
-        parts.push(tr("shared.notifications.quotaRemainingAmt", "剩余 {amount}", { amount }));
+        metricText = tr("shared.notifications.quotaRemainingAmt", "{amount}", { amount });
       }
     }
+    const quotaSegment = [windowTitle, metricText].filter(Boolean).join(" ");
+    if (quotaSegment) parts.push(quotaSegment);
     const resetText = formatQuotaReset(q.resetsAt, locale, nowMs, "reset");
     if (resetText) parts.push(resetText);
     const detail = parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
@@ -222,7 +241,7 @@ export function resolveNotificationCopy(
       body: tr("shared.notifications.quotaBody", "{scope}「{name}」{window}{detail}", {
         scope: scopeLabel,
         name,
-        window: windowPart,
+        window: "",
         detail,
       }),
       badgeLabel: tr("shared.notifications.catQuota", "额度预警"),
@@ -332,6 +351,7 @@ export function NotificationCenterPanel({
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [quickRestartOpen, setQuickRestartOpen] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
   const setGlobalError = useCallback(
     (msg: string) => {
       if (msg) toast.push({ tone: "error", text: msg });
@@ -430,19 +450,33 @@ export function NotificationCenterPanel({
   });
 
   useEffect(() => {
+    if (!visible) setConfirmKey(null);
+  }, [visible]);
+
+  // Register inline restart confirmation Escape cancellation ahead of outer overlay close
+  // (`useOverlayFocusAndEscape` uses `ESCAPE_PRIORITY_POPOVER` in capture phase via `dialogStack`).
+  useLayoutEffect(() => {
+    if (!visible || !confirmKey) return;
+    return dialogStack.registerEscapeInterceptor(
+      () => panelRef.current,
+      () => {
+        setConfirmKey(null);
+        return true;
+      },
+      ESCAPE_PRIORITY_POPOVER + 1,
+    );
+  }, [visible, confirmKey]);
+
+  useEffect(() => {
     if (!visible || !onClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
-      if (confirmKey) {
-        setConfirmKey(null);
-        return;
-      }
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, onClose, confirmKey]);
+  }, [visible, onClose]);
 
   const activeItems = useMemo(
     () => snapshot.items.filter((item) => !item.dismissed),
@@ -606,6 +640,7 @@ export function NotificationCenterPanel({
 
   return (
     <section
+      ref={panelRef}
       className="sp-nc-root"
       role="dialog"
       aria-label={tr("shared.notifications.title", "消息中心")}

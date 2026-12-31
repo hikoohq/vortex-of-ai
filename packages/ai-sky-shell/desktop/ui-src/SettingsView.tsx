@@ -48,21 +48,41 @@ import {
   type PaperTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
+  type DesktopUpdateStatus,
   type QuickSwitchShortcut,
   type SendShortcut,
   type StartupLanding,
 } from "./types.js";
 import { MacosPermissionsRow } from "./MacosPermissionsRow.js";
-import { ExternalMcpSettingsRow } from "./ExternalMcpSettingsRow.js";
+import {
+  ExternalMcpSettingsRow,
+  type ExternalMcpFocusRequest,
+} from "./ExternalMcpSettingsRow.js";
 import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import { RemoteSettingsTab } from "./RemoteSettingsTab.js";
 import { SingleNodeScopeBar } from "./RuntimeSwitcherControl.js";
-import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
+import {
+  formatHotUpdatePhaseCopy,
+  formatHotUpdateRollbackCopy,
+  formatManualChannelCopy,
+  formatUpdateFailureReason,
+  normalizePluginHotUpdateState,
+  parseReleaseNotesBlocks,
+  resolveHotUpdatePluginTitle,
+  resolveManualUpgradeUrl,
+  type PluginHotUpdateItemStatus,
+  type PluginHotUpdateState,
+} from "./update-ui-helpers.js";
 
-export type { CredentialsFocusRequest };
+export type { CredentialsFocusRequest, ExternalMcpFocusRequest };
+
+export function isExternalMcpFocusTab(tab?: string): boolean {
+  const clean = tab?.trim();
+  return clean === "externalMcp" || clean === "external-mcp";
+}
 
 export interface SystemUpdatesFocusRequest {
   seq: number;
@@ -134,38 +154,6 @@ interface BackgroundServicesRemoveResult {
 interface NetworkRoutingDoc {
   marketMirrorUrl?: string;
   [key: string]: unknown;
-}
-
-interface DesktopUpdateRelease {
-  version: string;
-  downloadUrl: string;
-  githubReleaseUrl?: string;
-  sha256: string;
-  fileSize?: number;
-  minSupportedVersion?: string;
-  notesMd?: string;
-}
-
-interface DesktopUpdateStatus {
-  currentVersion: string;
-  channel: "stable" | "beta";
-  os: string;
-  arch: string;
-  downloadPageUrl: string;
-  status: "idle" | "checking" | "up-to-date" | "update-available" | "update-required" | "unavailable" | "error";
-  latest?: DesktopUpdateRelease;
-  minSupportedVersion?: string;
-  checkedAt?: string;
-  error?: string;
-  downloadState: "idle" | "downloading" | "verified" | "error";
-  downloadedBytes: number;
-  totalBytes: number;
-  downloadedPath?: string;
-  verifiedSha256?: string;
-  downloadError?: string;
-  installState?: "idle" | "installing" | "error";
-  installError?: string;
-  canAutoInstall?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -266,6 +254,7 @@ export interface SettingsViewProps {
   onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
+  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
   systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
@@ -278,12 +267,14 @@ function GeneralSettingsTab({
   onOpenPath,
   onOpenHarnessFallback,
   evaluationEnabled,
+  externalMcpFocusRequest,
 }: {
   active: boolean;
   pathInstalled: boolean;
   onOpenPath: () => void;
   onOpenHarnessFallback: () => void;
   evaluationEnabled: boolean;
+  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
 }) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -692,7 +683,9 @@ function GeneralSettingsTab({
 
         <DefaultTerminalSettingRow />
 
-        {capabilities.nativeWindowControls ? <ExternalMcpSettingsRow active={active} /> : null}
+        {capabilities.nativeWindowControls ? (
+          <ExternalMcpSettingsRow active={active} focusRequest={externalMcpFocusRequest} />
+        ) : null}
 
         {!pathInstalled && (
           <div className="paper-settings-row" data-setting-row="harnessFallback">
@@ -1139,6 +1132,9 @@ function SystemUpdatesSettingsTab({
   }, [bridge, toast]);
 
   const [updateInfo, setUpdateInfo] = useState<DesktopUpdateStatus | null>(null);
+  const updateEventSeqRef = useRef(0);
+  const [pluginHotUpdate, setPluginHotUpdate] = useState<PluginHotUpdateState | null>(null);
+  const [pluginHotUpdateApplying, setPluginHotUpdateApplying] = useState<string | "all" | null>(null);
   const setUpdateActionError = useCallback(
     (msg: string) => {
       if (msg) toast.push({ tone: "error", text: msg });
@@ -1147,20 +1143,21 @@ function SystemUpdatesSettingsTab({
   );
 
   useUiEvent("shell.update.changed", (payload) => {
+    if (!capabilities.nativeWindowControls || capabilities.runtimeLocation !== "local") return;
     if (payload && typeof payload === "object") {
+      updateEventSeqRef.current += 1;
       setUpdateInfo(payload as DesktopUpdateStatus);
     }
+  });
+  useUiEvent("shell.pluginHotUpdate.changed", (payload) => {
+    if (!capabilities.nativeWindowControls || capabilities.runtimeLocation !== "local") return;
+    const normalized = normalizePluginHotUpdateState(payload);
+    if (normalized) setPluginHotUpdate(normalized);
   });
 
   useEffect(() => {
     if (!bridge || !capabilities.nativeWindowControls) return;
     let alive = true;
-    void bridge
-      .invoke<DesktopUpdateStatus>("shell.update.status", {})
-      .then((res) => {
-        if (alive && res) setUpdateInfo(res);
-      })
-      .catch(() => {});
     void bridge
       .invoke<AutostartState>("shell.autostart.get", {})
       .then((res) => {
@@ -1178,10 +1175,18 @@ function SystemUpdatesSettingsTab({
     if (!active || !bridge || !capabilities.nativeWindowControls) return;
     let alive = true;
     void loadBackgroundServices();
+    const seqBefore = updateEventSeqRef.current;
     void bridge
       .invoke<DesktopUpdateStatus>("shell.update.status", {})
       .then((res) => {
-        if (alive && res) setUpdateInfo(res);
+        if (alive && res && updateEventSeqRef.current === seqBefore) setUpdateInfo(res);
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<PluginHotUpdateState>("shell.pluginHotUpdate.status", {})
+      .then((res) => {
+        const normalized = normalizePluginHotUpdateState(res);
+        if (alive && normalized) setPluginHotUpdate(normalized);
       })
       .catch(() => {});
     return () => {
@@ -1268,17 +1273,20 @@ function SystemUpdatesSettingsTab({
     async (channel?: "stable" | "beta") => {
       if (!bridge) return;
       setUpdateActionError("");
+      const seqBefore = updateEventSeqRef.current;
       try {
         const res = await bridge.invoke<DesktopUpdateStatus>(
           "shell.update.check",
           channel ? { channel } : {},
         );
-        setUpdateInfo(res);
+        if (res && updateEventSeqRef.current === seqBefore) {
+          setUpdateInfo(res);
+        }
       } catch (err) {
         setUpdateActionError(formatVortexError(err));
       }
     },
-    [bridge],
+    [bridge, setUpdateActionError],
   );
 
   const handleDownloadUpdate = useCallback(async () => {
@@ -1330,7 +1338,41 @@ function SystemUpdatesSettingsTab({
     } catch (err) {
       setUpdateActionError(formatVortexError(err));
     }
-  }, [bridge]);
+  }, [bridge, setUpdateActionError]);
+
+  const handleApplyPluginHotUpdates = useCallback(
+    async (pluginId?: string) => {
+      if (!bridge) return;
+      setPluginHotUpdateApplying(pluginId ?? "all");
+      try {
+        const res = await bridge.invoke<PluginHotUpdateState>(
+          "shell.pluginHotUpdate.apply",
+          pluginId ? { pluginId } : {},
+        );
+        const normalized = normalizePluginHotUpdateState(res);
+        if (normalized) setPluginHotUpdate(normalized);
+      } catch (err) {
+        setUpdateActionError(formatVortexError(err));
+      } finally {
+        setPluginHotUpdateApplying(null);
+      }
+    },
+    [bridge, setUpdateActionError],
+  );
+
+  const handleDismissPluginRollback = useCallback(
+    async (noticeId: string) => {
+      if (!bridge) return;
+      try {
+        const res = await bridge.invoke<PluginHotUpdateState>("shell.pluginHotUpdate.dismissNotice", { noticeId });
+        const normalized = normalizePluginHotUpdateState(res);
+        if (normalized) setPluginHotUpdate(normalized);
+      } catch (err) {
+        setUpdateActionError(formatVortexError(err));
+      }
+    },
+    [bridge, setUpdateActionError],
+  );
 
   const handleToggleAutostart = async (next: boolean) => {
     if (!bridge || autostartBusy || !autostart?.supported) return;
@@ -1656,16 +1698,35 @@ function SystemUpdatesSettingsTab({
             {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
               updateInfo.latest && (() => {
                 const latest = updateInfo.latest;
+                const isManualChannel = Boolean(updateInfo.manualChannelUpgradeOnly);
+                const upgradeUrl = resolveManualUpgradeUrl(latest.githubReleaseUrl, updateInfo.downloadPageUrl);
                 const hasDownloadError =
-                  updateInfo.downloadState === "error" ||
-                  (updateInfo.downloadState !== "verified" && Boolean(updateInfo.downloadError));
+                  !isManualChannel &&
+                  (updateInfo.downloadState === "error" ||
+                    (updateInfo.downloadState !== "verified" && Boolean(updateInfo.downloadError)));
                 const hasInstallError =
+                  !isManualChannel &&
                   updateInfo.downloadState === "verified" &&
                   (updateInfo.installState === "error" || Boolean(updateInfo.installError));
                 const noteBlocks = latest.notesMd ? parseReleaseNotesBlocks(latest.notesMd) : [];
+                const manualNoticeText = isManualChannel
+                  ? formatManualChannelCopy({
+                      required: updateInfo.status === "update-required",
+                      version: latest.version,
+                      minSupportedVersion: updateInfo.minSupportedVersion,
+                      installFormat: updateInfo.installFormat,
+                      os: updateInfo.os,
+                      detailed: true,
+                    })
+                  : "";
                 return (
                 <>
-                  {hasDownloadError ? (
+                  {isManualChannel ? (
+                    <Notice
+                      tone={updateInfo.status === "update-required" ? "error" : "warn"}
+                      text={manualNoticeText}
+                    />
+                  ) : hasDownloadError ? (
                     <Notice
                       tone="error"
                       text={
@@ -1733,10 +1794,12 @@ function SystemUpdatesSettingsTab({
                       }
                     />
                   )}
-                  <div className="sky-update-meta">
-                    <span>SHA-256: {latest.sha256.slice(0, 16)}…</span>
-                    {latest.fileSize ? <span>{formatBytes(latest.fileSize)}</span> : null}
-                  </div>
+                  {!isManualChannel && latest.sha256 && (
+                    <div className="sky-update-meta">
+                      <span>SHA-256: {latest.sha256.slice(0, 16)}…</span>
+                      {latest.fileSize ? <span>{formatBytes(latest.fileSize)}</span> : null}
+                    </div>
+                  )}
                   {noteBlocks.length > 0 && (
                     <div className="sky-update-notes">
                       {noteBlocks.map((block, idx) =>
@@ -1759,7 +1822,18 @@ function SystemUpdatesSettingsTab({
                     </div>
                   )}
                   <div className="sky-update-toolbar">
-                    {updateInfo.downloadState !== "verified" ? (
+                    {isManualChannel ? (
+                      upgradeUrl ? (
+                        <Button
+                          size="small"
+                          variant="primary"
+                          data-action="update-open-download-page"
+                          onClick={() => void bridge?.openExternal?.(upgradeUrl)}
+                        >
+                          {tr("sky.settings.updateOpenDownloadPageUpgrade", "前往下载页升级")}
+                        </Button>
+                      ) : null
+                    ) : updateInfo.downloadState !== "verified" ? (
                       <Button
                         size="small"
                         variant="primary"
@@ -1792,7 +1866,9 @@ function SystemUpdatesSettingsTab({
                               : tr("sky.settings.updateInstallRestart", "一键安装并重启")
                             : updateInfo.installState === "installing"
                               ? tr("sky.settings.updateOpeningAndQuitting", "正在打开安装包并退出…")
-                              : tr("sky.settings.updateOpenAndQuit", "打开安装包并退出")}
+                              : updateInfo.installFormat === "tar.gz"
+                                ? tr("sky.settings.updateOpenArchiveAndQuit", "打开压缩包并退出")
+                                : tr("sky.settings.updateOpenAndQuit", "打开安装包并退出")}
                         </Button>
                         <Button
                           size="small"
@@ -1816,16 +1892,142 @@ function SystemUpdatesSettingsTab({
                       </>
                     )}
                   </div>
-                  {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
+                  {!isManualChannel && updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
                     <p className="paper-settings-status">
-                      {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
-                        path: updateInfo.downloadedPath,
-                      })}
+                      {!updateInfo.canAutoInstall && updateInfo.installFormat === "tar.gz"
+                        ? tr(
+                            "sky.settings.updateVerifiedTarGzHint",
+                            "SHA-256 校验通过：{path}（打开后请解压并运行 install.sh 原地升级）",
+                            { path: updateInfo.downloadedPath },
+                          )
+                        : tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
+                            path: updateInfo.downloadedPath,
+                          })}
                     </p>
                   )}
                 </>
                 );
               })()}
+
+            <div className="sky-hot-update-section" data-update-section="pluginHotUpdates">
+              <h3 className="sky-hot-update-heading">{tr("sky.hotUpdate.settingsTitle", "官方插件热更新")}</h3>
+              <p className="paper-settings-note">
+                {tr(
+                  "sky.hotUpdate.settingsDesc",
+                  "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+                )}{" "}
+                {tr(
+                  "sky.hotUpdate.unifiedCheckHint",
+                  "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
+                )}
+              </p>
+              {pluginHotUpdate && pluginHotUpdate.items.filter((item) => item.phase === "ready").length > 1 && (
+                <div className="sky-update-toolbar">
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="plugin-hot-update-apply-all"
+                    busy={pluginHotUpdateApplying === "all" || pluginHotUpdate.status === "applying"}
+                    disabled={!bridge || pluginHotUpdateApplying !== null || pluginHotUpdate.status === "applying"}
+                    onClick={() => void handleApplyPluginHotUpdates()}
+                  >
+                    {tr("sky.hotUpdate.applyAllBtn", "应用全部就绪更新")}
+                  </Button>
+                </div>
+              )}
+
+              {pluginHotUpdate?.status === "error" && (
+                <Notice
+                  tone="error"
+                  text={tr("sky.hotUpdate.checkError", "检查官方插件热更新失败，请检查网络连接或代理设置后重试。")}
+                  actions={
+                    <Button size="small" variant="default" onClick={() => void handleCheckUpdate()}>
+                      {tr("sky.settings.updateCheckBtn", "检查更新")}
+                    </Button>
+                  }
+                />
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.items.length === 0 && pluginHotUpdate.status !== "checking" && pluginHotUpdate.status !== "error" && (
+                <p className="paper-settings-status">
+                  {tr("sky.hotUpdate.upToDate", "所有已安装的官方插件均为最新版本。")}
+                  {pluginHotUpdate.checkedAt
+                    ? ` · ${tr("sky.hotUpdate.lastChecked", "最近检查：{time}", {
+                        time: new Date(pluginHotUpdate.checkedAt).toLocaleTimeString(),
+                      })}`
+                    : ""}
+                </p>
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.items.length > 0 && (
+                <ul className="sky-hot-update-list" data-plugin-hot-update-list="true">
+                  {pluginHotUpdate.items.map((item: PluginHotUpdateItemStatus) => {
+                    const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
+                    const curVer = item.currentVersion?.replace(/^v/i, "");
+                    const nextVer = item.targetVersion.replace(/^v/i, "");
+                    const phaseCopy = formatHotUpdatePhaseCopy(item);
+                    const itemClass = [
+                      "sky-hot-update-item",
+                      item.phase === "ready" ? "is-ready" : "",
+                      item.phase === "queued-apply" || item.phase === "applying" ? "is-queued" : "",
+                      item.phase === "quarantined" ? "is-quarantined" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <li className={itemClass} key={`${item.pluginId}@${item.targetVersion}`} data-plugin-id={item.pluginId} data-phase={item.phase}>
+                        <div className="sky-hot-update-item-info">
+                          <div className="sky-hot-update-item-head">
+                            <span className="sky-hot-update-item-name">{title}</span>
+                            <span className="sky-hot-update-item-ver">
+                              {curVer ? `v${curVer} → v${nextVer}` : `v${nextVer}`}
+                            </span>
+                          </div>
+                          <p className="sky-hot-update-item-phase">{phaseCopy}</p>
+                        </div>
+                        {item.phase === "ready" && (
+                          <Button
+                            size="small"
+                            variant="primary"
+                            data-action="plugin-hot-update-apply-one"
+                            busy={pluginHotUpdateApplying === item.pluginId}
+                            disabled={!bridge || pluginHotUpdateApplying !== null}
+                            onClick={() => void handleApplyPluginHotUpdates(item.pluginId)}
+                          >
+                            {tr("sky.hotUpdate.applyOneBtn", "点击应用")}
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {pluginHotUpdate && pluginHotUpdate.recentRollbacks.length > 0 && (
+                <div className="sky-hot-update-rollbacks" data-plugin-hot-update-rollbacks="true">
+                  <p className="sky-hot-update-rollbacks-title">
+                    {tr("sky.hotUpdate.recentRollbacksTitle", "最近自动回退记录")}
+                  </p>
+                  {pluginHotUpdate.recentRollbacks.map((notice) => (
+                    <Notice
+                      key={notice.id}
+                      tone="warn"
+                      text={formatHotUpdateRollbackCopy(notice)}
+                      actions={
+                        <Button
+                          size="small"
+                          variant="quiet"
+                          data-action="hot-update-dismiss-rollback"
+                          onClick={() => void handleDismissPluginRollback(notice.id)}
+                        >
+                          {tr("sky.hotUpdate.bannerDismissBtn", "知道了")}
+                        </Button>
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
           </fieldset>
         </div>
       </div>
@@ -1845,6 +2047,7 @@ export function SettingsView({
   onCredentialsChanged,
   harnessFocusRequest,
   credentialsFocusRequest,
+  externalMcpFocusRequest,
   systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
@@ -1868,6 +2071,7 @@ export function SettingsView({
           onOpenPath={onOpenPath}
           onOpenHarnessFallback={() => onTabChange("harness")}
           evaluationEnabled={evaluationEnabled}
+          externalMcpFocusRequest={externalMcpFocusRequest}
         />
       ),
     },

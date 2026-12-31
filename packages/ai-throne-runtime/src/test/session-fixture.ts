@@ -71,7 +71,8 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
   const resources: OpenResources = new OpenResources(home, vault, trust?.providerFor ?? (() => "example.adapter"), privateRoot, {
     authority, memberKeys: keys, chase,
     ...trust?.options(root, home),
-    terminals: terminalTarget ? { pty: new PtyManager(), shellOnline: () => true, publish() {}, chase } : undefined,
+    terminals: terminalTarget ? { pty: new PtyManager(), shellOnline: () => true, chase,
+      publish: (topic, payload, owner) => runtime.emitEvent(topic, payload, owner) } : undefined,
     harnessAccounts: { adapterFor: async target => chase.adapters.get(target), emit: event => runtime.emitEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event) },
     quota: { emit: event => runtime.emitEvent(CORE_QUOTA_CHANGED_EVENT, event) },
     gatewayAuth: gateway?.auth, gatewayProvider: gateway ? () => gateway.pluginId : undefined,

@@ -1,19 +1,21 @@
 import { strict as assert } from "node:assert";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, stat, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo, TerminalStateEvent } from "@hikoo-core/ai-law-contracts";
-import { PtyManager, resolveTerminalPtyHelper } from "../pty-manager.js";
-import { PtySession } from "../pty-session.js";
+import { isProcessAlive, runProcess } from "@hikoo-core/ai-tide-core";
+import { isWindowsConPtySupported, PtyManager, resolveTerminalPtyHelper } from "../pty-manager.js";
+import { defaultTerminalShell, defaultTerminalShellArgs, PtySession } from "../pty-session.js";
 import { TerminalService } from "../terminal-service.js";
-import { sandbox, skipIfOuterSandboxBlocksPty, temporaryDirectory } from "./daemon-fixture.js";
+import { sandbox, setTestEnv, skipIfOuterSandboxBlocksPty, temporaryDirectory } from "./daemon-fixture.js";
 
 const helper = fileURLToPath(new URL("../hikoo-pty-helper", import.meta.url));
 const supported = process.platform === "darwin" || process.platform === "linux";
@@ -33,7 +35,14 @@ test("terminal PTY resolves the macOS bundled helper and retains legacy and Linu
   assert.equal(resolveTerminalPtyHelper(legacy), external);
   const linux = join(root, "resources", "app.asar", "node_modules", "dist", "hikoo-pty-helper");
   assert.equal(resolveTerminalPtyHelper(linux), linux.replace("app.asar", "app.asar.unpacked"));
-  assert.equal(resolveTerminalPtyHelper(), helper);
+});
+
+test("terminal PTY selects the default helper for the host and explicit platforms", () => {
+  const windowsHelper = fileURLToPath(new URL("../hikoo-pty-helper.exe", import.meta.url));
+  assert.equal(resolveTerminalPtyHelper(), process.platform === "win32" ? windowsHelper : helper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "win32"), windowsHelper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "darwin"), helper);
+  assert.equal(resolveTerminalPtyHelper(undefined, "linux"), helper);
 });
 
 test("macOS PTY helper is universal and signed", { skip: process.platform !== "darwin" }, async () => {
@@ -54,16 +63,16 @@ async function until(check: () => boolean) {
 
 test("Windows PTY and embedded TUI fail before looking at the cwd, helper or launch plan", async t => {
   const path = await temporaryDirectory(t, "pty-"), missing = join(path, "missing");
-  const manager = new PtyManager(missing, "win32");
+  const manager = new PtyManager(missing, "win32", "10.0.17134");
   const error = { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } };
   assert.equal(manager.supported, false);
-  assert.throws(() => new PtySession(missing, { cwd: missing }, () => {}, () => {}, undefined, "win32"), error);
+  assert.throws(() => new PtySession(missing, { cwd: missing }, () => {}, () => {}, undefined, "freebsd"), error);
   await assert.rejects(manager.open({ cwd: missing }), error);
   const methods = new TerminalService({
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Windows must check PTY capabilities before planning"),
-    requireCurrentTuiPermission: async () => assert.fail("Windows must check PTY capabilities before attaching") }, path,
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Windows must check PTY capabilities before attaching") }, path,
   () => assert.fail("Windows must check PTY capabilities before resolving the adapter"), () => true).methods();
   const host = { callerKind: "host", callerId: "host" } as const;
   await assert.rejects(async () => methods["sessions.openTui"]({ surface: "workbench", harness: "fixture", cwd: missing }, host), error);
@@ -72,6 +81,189 @@ test("Windows PTY and embedded TUI fail before looking at the cwd, helper or lau
       { code: "NOT_FOUND", message: "Workbench terminal not found." });
   }
   assert.deepEqual(manager.list(), []);
+});
+
+test("Windows ConPTY preflight preserves the injected-helper cwd and spawn errors", async t => {
+  assert.equal(isWindowsConPtySupported("10.0.17762"), false);
+  assert.equal(isWindowsConPtySupported("10.0.17763"), true);
+  assert.equal(isWindowsConPtySupported("10.0.26100"), true);
+  const cwd = await temporaryDirectory(t, "win-pty-"), missing = join(cwd, "missing.exe");
+  const manager = new PtyManager(missing, "win32", "10.0.19045");
+  assert.equal(manager.supported, true);
+  await assert.rejects(manager.open({ cwd: missing }), {
+    code: "FAILED_PRECONDITION", details: { code: "TERMINAL_CWD_NOT_FOUND" },
+  });
+  await assert.rejects(manager.open({ cwd }), {
+    code: "UNAVAILABLE", details: { code: "TERMINAL_START_FAILED" },
+  });
+  assert.deepEqual(manager.list(), []);
+  assert.equal(resolveTerminalPtyHelper("C:\\Hikoo\\resources\\app.asar\\dist\\hikoo-pty-helper.exe", "win32"),
+    "C:\\Hikoo\\resources\\app.asar.unpacked\\dist\\hikoo-pty-helper.exe");
+});
+
+test("Windows defaults choose PowerShell in order and pass cmd no POSIX flags", () => {
+  const env = { SystemRoot: "C:\\Windows", ComSpec: "C:\\Windows\\System32\\cmd.exe" };
+  const pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+  const powerShell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0";
+  assert.equal(defaultTerminalShell("win32", env, command => command === "pwsh.exe" ? pwsh : undefined), pwsh);
+  const legacy = defaultTerminalShell("win32", env, (command, options) =>
+    options?.extraDirs?.[0] === powerShell ? powerShell + "\\" + command : undefined);
+  assert.equal(legacy, powerShell + "\\powershell.exe");
+  assert.equal(defaultTerminalShell("win32", env, () => undefined), env.ComSpec);
+  for (const shell of [pwsh, legacy]) assert.deepEqual(defaultTerminalShellArgs(shell, "win32"), ["-NoLogo"]);
+  assert.deepEqual(defaultTerminalShellArgs(env.ComSpec, "win32"), []);
+});
+
+async function windowsPipeManager(t: TestContext) {
+  const cwd = await temporaryDirectory(t, "win-pty-protocol ");
+  const helper = join(cwd, "hikoo-pty-helper.exe"), script = join(cwd, "helper.cjs");
+  await writeFile(script, String.raw`
+const fs = require("node:fs");
+const [mode, cols, rows, separator] = process.argv.slice(2);
+if (mode !== "--pty" || cols !== "80" || rows !== "24" || separator !== "--") process.exit(99);
+if (process.env.FIXTURE_CONPTY === "fail") {
+  fs.writeSync(2, "!CON");
+  setTimeout(() => { fs.writeSync(2, "PTY:50\n"); process.exit(1); }, 20);
+} else if (process.env.FIXTURE_CONPTY === "exec") {
+  fs.writeSync(2, "!EXEC:2\n");
+  process.exit(1);
+} else {
+  if (process.env.FIXTURE_CONPTY !== "waiting") fs.closeSync(2);
+  let data = Buffer.alloc(0);
+  process.stdin.on("data", chunk => {
+    data = Buffer.concat([data, chunk]);
+    while (data.length >= 2) {
+      if (data[0] === 2) process.exit(data[1]);
+      if (data.length < 5) return;
+      if (data[0] === 0) {
+        const end = 5 + data.readUInt32LE(1);
+        if (data.length < end) return;
+        const text = data.subarray(5, end);
+        process.stdout.write(text.subarray(0, 16384));
+        setImmediate(() => process.stdout.write(text.subarray(16384)));
+        data = data.subarray(end);
+      } else if (data[0] === 1) {
+        process.stdout.write("resize:" + data.readUInt16LE(1) + "x" + data.readUInt16LE(3) + "\r\n");
+        data = data.subarray(5);
+      } else process.exit(98);
+    }
+  });
+}
+`);
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const spawnNode = childProcess.spawn;
+  const spawnMock = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
+    assert.equal(file, helper);
+    assert.deepEqual(options.stdio, ["pipe", "pipe", "pipe"]);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.env?.HIKOO_PTY_PARENT_PID, String(process.pid));
+    return spawnNode(process.execPath, [script, ...args], options);
+  });
+  syncBuiltinESMExports();
+  const manager = new PtyManager(helper, "win32", "10.0.19045");
+  t.after(async () => {
+    await manager.disposeAll();
+    spawnMock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { manager, cwd, spawnMock };
+}
+
+test("Windows PTY ConPTY failure invalidates cached capability and retains the running terminal", { timeout: 8_000 }, async t => {
+  const { manager, cwd, spawnMock } = await windowsPipeManager(t);
+  const discover = t.mock.fn(async () => []);
+  const service = new TerminalService({ pty: manager, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail("Unexpected plan"), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
+  cwd, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
+  t.after(() => service.dispose());
+  const methods = service.methods(), host = { callerKind: "host", callerId: "host" } as const;
+  const list = () => methods["locations.terminalApps"]({}, host);
+  const open = (env?: Record<string, string>) => methods["terminal.open"]({ cwd, command: process.execPath, env }, host);
+  assert.equal((await list()).embeddedSupported, true);
+  assert.equal((await list()).workspaceSandbox?.writeBoundary, "none");
+  await assert.rejects(open({ FIXTURE_CONPTY: "exec" }), { details: { code: "TERMINAL_START_FAILED" } });
+  assert.equal(manager.supported, true);
+  await assert.rejects(methods["terminal.open"]({ cwd, surface: "workbench", workspaceIsolation: true }, host),
+    { code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } });
+  const { session } = await open();
+  const { terminalId } = session;
+  const error = { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+  await assert.rejects(open({ FIXTURE_CONPTY: "fail" }), error);
+  const result = await list();
+  assert.equal(result.embeddedSupported, false);
+  assert.match(result.embeddedUnavailableReason!, /内置终端不可用/);
+  assert.match(result.embeddedUnavailableReason!, /自动切换到外部终端/);
+  assert.match(result.embeddedUnavailableReason!, /Windows Terminal.*PowerShell/);
+  assert.doesNotMatch(result.embeddedUnavailableReason!, /ConPTY|\bPTY\b|helper|Job Object|直连 Socket/i);
+  assert.equal(discover.mock.callCount(), 2);
+  assert.deepEqual(manager.list().map(item => item.terminalId), [terminalId]);
+  await assert.rejects(open(), error);
+  assert.equal(spawnMock.mock.callCount(), 3);
+
+  const exits: TerminalExitEvent[] = [];
+  manager.onExit(event => exits.push(event));
+  manager.resize(terminalId, 120, 40);
+  await until(() => manager.attach(terminalId).replay.includes("resize:120x40\r\n"));
+  const text = "a".repeat(16382) + "😀中文\x00\x03\x1b[38;2;10;20;30m\r\n";
+  await manager.write(terminalId, text);
+  await until(() => manager.attach(terminalId).replay.endsWith(text));
+  await manager.kill(terminalId, "SIGTERM");
+  assert.deepEqual(exits.map(({ exitCode, signal }) => [exitCode, signal]), [[15, null]]);
+  assert.deepEqual(manager.list(), []);
+});
+
+test("Windows PTY shutdown cancels a helper waiting on its startup handshake", { timeout: 8_000 }, async t => {
+  const { manager, cwd } = await windowsPipeManager(t);
+  let opened = 0;
+  manager.onOpened(() => opened++);
+  const waiting = assert.rejects(manager.open({ cwd, command: process.execPath, env: { FIXTURE_CONPTY: "waiting" } }),
+    { code: "UNAVAILABLE", details: { code: "TERMINAL_START_FAILED" } });
+  await manager.disposeAll();
+  await waiting;
+  assert.equal(opened, 0);
+  assert.deepEqual(manager.list(), []);
+});
+
+test("native Windows ConPTY starts in a Unicode cwd and returns UTF-8 terminal output", {
+  skip: process.platform !== "win32", timeout: 10_000,
+}, async t => {
+  const cwd = await temporaryDirectory(t, "Hikoo 测试 (PTY) "), manager = new PtyManager();
+  t.after(() => manager.disposeAll());
+  const { terminalId } = await manager.open({ cwd, command: process.execPath, args: ["-e",
+    "process.stdout.write('中文😀\\r\\n'); process.stdin.resume();"] });
+  await until(() => manager.attach(terminalId).replay.includes("中文😀"));
+  manager.resize(terminalId, 120, 45);
+  assert.equal(manager.info(terminalId)?.cols, 120);
+  await manager.kill(terminalId, "SIGKILL");
+  assert.deepEqual(manager.list(), []);
+});
+
+test("native Windows Job reaps descendants when an owned process exits and preserves independent launches", {
+  skip: process.platform !== "win32", timeout: 12_000,
+}, async t => {
+  setTestEnv(t, "HIKOO_WIN_JOB_HELPER", resolveTerminalPtyHelper());
+  const script = `
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+child.once("spawn", () => process.stdout.write(String(child.pid), () => process.exit(23)));
+`;
+  const children = new Set<number>();
+  t.after(() => {
+    for (const pid of children) if (isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+  });
+  for (const independentLifecycle of [false, true]) {
+    const result = await runProcess(process.execPath, ["-e", script], { independentLifecycle, timeoutMs: 5_000 });
+    const pid = Number(result.stdout);
+    if (Number.isInteger(pid) && pid > 1) children.add(pid);
+    assert.equal(result.code, 23, result.stderr || result.error);
+    assert.ok(children.has(pid));
+    if (independentLifecycle) assert.equal(isProcessAlive(pid), true);
+    else {
+      await until(() => !isProcessAlive(pid));
+      children.delete(pid);
+    }
+  }
 });
 
 test("PTY distinguishes missing directories from launcher failures", { skip: !supported }, async t => {
@@ -110,7 +302,7 @@ test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected session plan"),
-    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") }, tmpdir(), () => assert.fail("Unexpected adapter lookup"), () => false).methods();
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") }, tmpdir(), () => assert.fail("Unexpected adapter lookup"), () => false).methods();
   t.after(() => manager.disposeAll());
   manager.onData(e => chunks.push(e));
   manager.onExit((e, callerId) => { assert.equal(callerId, owner); exits.push(e); });
@@ -265,7 +457,7 @@ test("ordinary remote terminals stream independently, resync after ACK and detac
     pty, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
   }, { plan: async () => assert.fail("Unexpected session plan"),
-    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
+    touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") },
   root, () => assert.fail("Unexpected adapter lookup"), () => true).methods();
   const local = { callerKind: "host", callerId: "host" } as const;
   const remote = { ...local, terminalPeer: { connectionId: "remote:ordinary", webContentsId: 7 } };
@@ -374,6 +566,22 @@ test("workbench activity settles silently, clears stale prompts on input and sto
   assert.equal(states.at(-1)?.activity, "exited");
 });
 
+test("a skipped ordinary terminal tail requests replay on drain without another output event", async t => {
+  const f = await sandbox(t), onData = t.mock.method(PtyManager.prototype, "onData");
+  t.mock.method(PtyManager.prototype, "isAttached", () => true);
+  const ack = t.mock.method(PtyManager.prototype, "ack");
+  await f.start();
+  const main = await f.connect("shell"), publish = onData.mock.calls[0].arguments[0];
+  const hints: TerminalDataEvent[] = [], terminalId = "ordinary", data = "x".repeat(16 * 1024);
+  main.onEvent((topic, payload) => {
+    if (topic === "terminal.data" && (payload as TerminalDataEvent).resync) hints.push(payload as TerminalDataEvent);
+  });
+  for (let seq = 1; seq <= 512; seq++) publish({ terminalId, data, seq });
+  await until(() => ack.mock.callCount() > 0);
+  await main.request("daemon.status");
+  assert.deepEqual(hints, [{ terminalId, seq: 512, data: "", resync: true }]);
+});
+
 test("the daemon forwards terminal state only to shell scopes that can see the terminal", async t => {
   const f = await sandbox(t), onState = t.mock.method(PtyManager.prototype, "onState");
   await f.start();
@@ -409,4 +617,19 @@ test("control pipe EOF reaps the terminal child even when it ignores HUP and TER
   control.end();
   assert.deepEqual(await closed, [null, "SIGKILL"]);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("W17-D4-01 a host release without a page cannot evict workbench attachments", async t => {
+  const { manager: pty, cwd } = await windowsPipeManager(t);
+  const { "terminal.ack": ack } = new TerminalService({ pty, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail(), touchStandaloneRecord: async () => assert.fail(), requireCurrentTuiPermission: async () => assert.fail() }, cwd, () => assert.fail(), () => true).methods();
+  const { terminalId } = await pty.open({ command: process.execPath, cwd, meta: { workbench: true } });
+  const host = { callerKind: "host", callerId: "host", terminalPeer: { connectionId: "desktop" } } as const;
+  const page = { ...host.terminalPeer, webContentsId: 4 };
+  const { attachId } = pty.attach(terminalId, page);
+  ack({ release: true }, host);
+  assert.ok(pty.ownsAttachment(terminalId, attachId!, page));
+  ack({ release: true }, { ...host, terminalPeer: page });
+  assert.equal(pty.ownsAttachment(terminalId, attachId!, page), false);
 });

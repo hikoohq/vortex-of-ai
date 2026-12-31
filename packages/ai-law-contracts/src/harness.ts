@@ -209,6 +209,8 @@ export interface NativeMcpAsset { name: string; sourcePath: string; config: Reco
 export interface NativePluginAsset { name: string; sourcePath: string; scope: "native-only" }
 export interface HarnessNativeAssets {
   skills: NativeSkillAsset[]; mcps: NativeMcpAsset[]; plugins: NativePluginAsset[]; warnings?: string[];
+  /** Resolved MCP sources whose contents could not be read or parsed this scan. */
+  unreadableMcpSources?: string[];
 }
 export interface HarnessDiscoverNativeAssetsOptions { harnessId: string; entryPath: string }
 export interface HarnessNativeLinkView {
@@ -296,6 +298,8 @@ export interface HarnessModelEndpoint {
   baseUrl: string;
   apiKey: string;
   defaultModelId?: string;
+  /** Catalog ID selected before an external alias was mapped to its request name. */
+  selectedModelId?: string;
   models?: Array<{ id: string; requestModel?: string; contextLength?: number; maxOutputTokens?: number }>;
 }
 
@@ -436,6 +440,8 @@ export type HarnessTurnEvent =
   | {
       type: "async-reply";
       replyId: string;
+      /** Message IDs of the turns that started the background work. */
+      originMessageIds?: string[];
       text: string;
       servedModel?: string;
       observedModel?: string;
@@ -445,6 +451,7 @@ export type HarnessTurnEvent =
   | { type: "turn-completed"; result: HarnessTurnResult }
   | {
       type: "turn-failed";
+      stopReason?: HarnessTurnResult["stopReason"];
       messageId: string;
       error: string;
       nativeSessionId?: string;
@@ -484,6 +491,7 @@ export interface HarnessTurnResult {
   nativeReasoningEffort?: { value: string; source: string; sourceLine?: number };
   accepted: boolean;
   complete: boolean;
+  stopReason?: "max_tokens" | "max_turn_requests";
   text?: string;
   servedModel?: string;
   /** Model confirmed by the provider for this turn. Absent when no native evidence is available. */
@@ -783,7 +791,7 @@ export interface HarnessSession {
   steer?(text: string, options?: HarnessSteerOptions): Promise<HarnessSteerResult>;
   interrupt?(): Promise<void>;
   history?(options?: HarnessHistoryOptions): Promise<HarnessHistoryResult>;
-  readQuota?(): Promise<HarnessQuotaUpdate | null>;
+  readQuota?(options?: Pick<HarnessReadQuotaOptions, "manual">): Promise<HarnessQuotaUpdate | null>;
   onQuota?(listener: (quota: HarnessQuotaUpdate) => void): () => void;
   onNativeSession?(listener: (nativeSessionId: string) => void): () => void;
   onEvent(listener: (event: HarnessTurnEvent) => void): () => void;
@@ -822,6 +830,12 @@ export interface HarnessReadUsageOptions {
 }
 
 export interface HarnessUsageRecord {
+  /** Session attribution supplied by the host after matching the native profile. */
+  recordId?: string;
+  secretaryId?: string;
+  gatewayId?: string;
+  granularity?: "turn";
+  startedAt?: string;
   source?: string;
   executionId?: string;
   nativeSessionId?: string;
@@ -927,7 +941,11 @@ export interface HarnessAdapter {
   discoverNativeAssets?(options: HarnessDiscoverNativeAssetsOptions): Promise<HarnessNativeAssets>;
   readUsage?(options?: HarnessReadUsageOptions): Promise<HarnessUsageReadResult>;
   readQuotaOffline?(options?: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate | null>;
-  readAccountFingerprint?(options?: { environment?: HarnessEnvironmentSpec }): Promise<string | null>;
+  readAccountFingerprint?(options?: {
+    environment?: HarnessEnvironmentSpec;
+    /** When reusing a cached expiry, return null if the profile no longer has that claim. */
+    expectedSubscriptionExpiresAt?: string;
+  }): Promise<string | null>;
   configureGateway?(options: HarnessConfigureGatewayOptions): Promise<HarnessConfigureGatewayResult>;
   listModels?(options: HarnessListModelsOptions): Promise<HarnessListModelsResult>;
   /**

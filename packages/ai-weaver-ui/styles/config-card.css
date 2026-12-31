@@ -254,6 +254,14 @@
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
+.sp-page-save-bar-error--issues {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.sp-page-save-bar-error--issues > .sp-page-save-bar-error-dot {
+  margin-top: 0;
+}
 .sp-page-save-bar-error-dot {
   width: 7px;
   height: 7px;
@@ -442,6 +450,10 @@
   border-color: var(--sp-tone-error-border);
   background: var(--sp-tone-error-soft);
   color: var(--sp-tone-error-ink);
+  border-radius: var(--sp-radius-m, 10px);
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 .sp-autosave-badge {
   display: inline-flex;

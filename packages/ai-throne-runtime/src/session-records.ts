@@ -52,7 +52,10 @@ export interface IndexedSessionRecord {
   workspace?: { id: string; root: string; memberId: string };
 }
 type UsageScope = Pick<HarnessUsageRecord, "workspaceId" | "memberId" | "identityId" | "accountId" | "gatewayRouted">;
-type RootedUsageScope = { path: string; createdAt: string; scope: UsageScope };
+type RootedUsageScope = {
+  path: string; createdAt: string; scope: UsageScope;
+  recordId: string; secretaryId?: string; gatewayId?: string;
+};
 interface UsageScopeIndex {
   byNativeKey: Map<string, RootedUsageScope[]>;
   directories: Array<{ targetId: string; path: string; scope: UsageScope | null }>;
@@ -121,7 +124,7 @@ export class SessionRecords {
     const directories = new Map<string, Promise<string>>();
     const recordDirs = new Map<string, string>();
     for (const { record, workspace } of [...workspaceRows, ...external]) {
-      const settings = record["x-vortex"] as { route?: unknown; resolvedAccountId?: unknown } | undefined;
+      const settings = record["x-vortex"] as { route?: unknown; resolvedAccountId?: unknown; secretaryId?: unknown } | undefined;
       const route = settings?.route === undefined ? null : parseSessionRoute(settings.route);
       const scope = { workspaceId: workspace?.id, memberId: workspace?.memberId, identityId: record.identity,
         accountId: route?.mode === "account" ? route.accountId
@@ -138,7 +141,9 @@ export class SessionRecords {
         if (record.nativeSessionId) {
           const key = nativeKey(record.targetId, record.nativeSessionId);
           const matches = byNativeKey.get(key) ?? [];
-          matches.push({ path, createdAt: record.createdAt, scope });
+          matches.push({ path, createdAt: record.createdAt, scope, recordId: record.id,
+            secretaryId: isValidHikooId(settings?.secretaryId) ? settings.secretaryId : undefined,
+            gatewayId: route?.mode === "gateway" ? route.gatewayId : undefined });
           byNativeKey.set(key, matches);
         }
         const workspaceRoot = workspace && roots.get(workspace.id);
@@ -153,7 +158,7 @@ export class SessionRecords {
       const [targetId, path] = JSON.parse(key) as [string, string];
       return { targetId, path, scope };
     }).sort((a, b) => b.path.length - a.path.length);
-    for (const scopes of byNativeKey.values()) scopes.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    for (const scopes of byNativeKey.values()) scopes.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return { byNativeKey, directories: resolvedDirs, roots, recordDirs };
   }
   async enrichUsage(results: HarnessUsageReadResult[]): Promise<HarnessUsageReadResult[]> {
@@ -178,6 +183,7 @@ export class SessionRecords {
         const filename = basename(file.path, extname(file.path));
         // A file holds up to thousands of records of the same few sessions, so each directory is compared once.
         const compared = new Map<string, boolean>();
+        const seenTurnSessions = new Set<string>();
         const inDirectory = (directory: string) => {
           if (!compared.has(directory)) compared.set(directory, isPathWithin(directory, path));
           return compared.get(directory)!;
@@ -190,9 +196,17 @@ export class SessionRecords {
             (!record.memberId || record.memberId === scope.memberId) && (!identityId || !scope.identityId || identityId === scope.identityId) &&
             (!accountId || !scope.accountId || accountId === scope.accountId);
           const nativeSessionId = record.nativeSessionId ?? record.executionId ?? filename;
+          const firstTurn = record.granularity === "turn" && !seenTurnSessions.has(nativeSessionId);
+          if (firstTurn) seenTurnSessions.add(nativeSessionId);
           const matches = (byNativeKey.get(nativeKey(result.targetId, nativeSessionId)) ?? []).filter(row => matchesScope(row.scope));
           const rooted = matches.filter(row => inDirectory(row.path));
-          const historical = rooted.find(row => row.createdAt <= record.ts) ?? (rooted.length === 1 ? rooted[0] : undefined);
+          const time = Date.parse(record.ts);
+          const historical = rooted.find(row => Date.parse(row.createdAt) <= time) ?? (rooted.length === 1 ? rooted[0] : undefined);
+          // Only a unique profile/session match may absorb a CLI timestamp rounded down to seconds.
+          const owner = record.nativeSessionId && historical &&
+            Date.parse(historical.createdAt) <= time + (rooted.length === 1 ? 2000 : 0) &&
+            !rooted.some(row => row !== historical && Date.parse(row.createdAt) === Date.parse(historical.createdAt))
+            ? historical : undefined;
           const legacy = !record.sourceKind && !identityId && matches.length === 1 &&
             matches[0].scope.gatewayRouted !== true &&
             (!matches[0].scope.accountId || isNativeHarnessAccountId(matches[0].scope.accountId)) ? matches[0] : undefined;
@@ -205,6 +219,8 @@ export class SessionRecords {
             inDirectory(join(harnessPath(root, record.memberId, result.targetId), "gateway"));
           const accountFallback = accountIdentity ? (includeBindingHint ? record.accountId : undefined) : fallback?.accountId;
           return { ...record, nativeSessionId: record.nativeSessionId ?? (exact ? nativeSessionId : undefined),
+            recordId: owner?.recordId, secretaryId: owner?.secretaryId, gatewayId: owner?.gatewayId,
+            startedAt: record.startedAt ?? (firstTurn ? owner?.createdAt : undefined),
             workspaceId: record.workspaceId ?? scope?.workspaceId, memberId: record.memberId ?? scope?.memberId,
             identityId: identityId ?? scope?.identityId,
             accountId: accountId ?? exact?.accountId ?? accountFallback,
@@ -290,6 +306,17 @@ export class SessionRecords {
         await writeJsonAtomic(this.file, [...records.filter((r) => r.id !== record.id),
           { ...record, callerId: previous?.callerId ?? callerKey(caller), cwd }]);
       }
+    });
+  }
+
+  touchStandaloneRecord(recordId: string) {
+    return this.writer.run(async () => {
+      const records = await readJsonFile<ExternalSessionRecord[]>(this.file, []);
+      const record = records.find(row => row.id === recordId);
+      if (!record || (record["x-vortex"] as { relayThreadId?: string } | undefined)?.relayThreadId) return false;
+      record.updatedAt = new Date().toISOString();
+      await writeJsonAtomic(this.file, records);
+      return true;
     });
   }
 

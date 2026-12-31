@@ -9,6 +9,7 @@ export interface BookPortalSlots {
   workArea: HTMLElement | null;
   updateBannerSlot: HTMLElement | null;
   runtimeSlot: HTMLElement | null;
+  quotaForecastSlot: HTMLElement | null;
   capabilityRailFooter: HTMLElement | null;
   utilityMoreSlot: HTMLElement | null;
   catalogContent: HTMLElement | null;
@@ -57,6 +58,7 @@ export function queryBookSlots(embeddedPageIds: readonly string[]): BookPortalSl
     workArea: document.getElementById("work-area"),
     updateBannerSlot: document.getElementById("sky-update-banner-slot"),
     runtimeSlot: document.getElementById("sky-runtime-slot"),
+    quotaForecastSlot: document.getElementById("sky-quota-forecast-slot"),
     capabilityRailFooter: document.getElementById("capability-rail-footer"),
     utilityMoreSlot: document.getElementById("sky-utility-more-slot"),
     catalogContent: document.getElementById("catalog-content"),

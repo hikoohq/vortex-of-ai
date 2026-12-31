@@ -2,179 +2,147 @@ import * as assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import {
+  FakeDocument,
+  FakeElement,
+  FakeNode,
+  installFakeDom,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { normalizeMarkdownText, renderMarkdownTail, renderMarkdownToFragment } from "../markdown.js";
 import { MarkdownContent } from "./markdown.js";
 import { patchChildren } from "./patch-nodes.js";
 
-/** Just enough DOM for the renderer, `patchChildren`, and mounting `MarkdownContent`. */
-class MiniNode {
-  childNodes: MiniNode[] = [];
-  parentNode: MiniNode | null = null;
-  ownerDocument: MiniDoc | null = null;
-  nodeType: number;
-  constructor(readonly nodeName: string, nodeType = 11) {
-    this.nodeType = nodeType;
-  }
-  get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): MiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
-  get nextSibling(): MiniNode | null {
-    const siblings = this.parentNode?.childNodes ?? [];
-    return siblings[siblings.indexOf(this) + 1] ?? null;
-  }
-  get lastElementChild(): MiniNode | null {
-    return this.childNodes.filter((node) => node instanceof MiniElement).at(-1) ?? null;
-  }
-  insert(node: MiniNode, at: number): void {
-    const added = node.nodeName === "#fragment" ? node.childNodes.splice(0) : [node];
-    for (const child of added) {
-      if (child.parentNode && child.parentNode !== node) {
-        const idx = child.parentNode.childNodes.indexOf(child);
-        if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+/** Thin snapshot subclass extending the shared FakeNode/FakeElement for `patchChildren` & `MarkdownContent`. */
+function attachSnapshotNodeMethods(target: FakeNode): void {
+  const rec = target as unknown as Record<string, unknown>;
+  Object.defineProperty(rec, "lastElementChild", {
+    get: () => target.childNodes.filter((n) => n instanceof MiniElement).at(-1) ?? null,
+    configurable: true,
+  });
+  rec.append = (...nodes: FakeNode[]) => {
+    for (const node of nodes) target.appendChild(node);
+  };
+  rec.replaceChild = (next: FakeNode, old: FakeNode) => {
+    const at = target.childNodes.indexOf(old);
+    if (at < 0) return old;
+    old.parentNode = null;
+    next.remove();
+    next.parentNode = target;
+    target.childNodes[at] = next;
+    return old;
+  };
+  const origInsertBefore = target.insertBefore.bind(target);
+  target.insertBefore = <T extends FakeNode>(child: T, ref: FakeNode | null): T => {
+    if (child.nodeType === 11) {
+      const added = child.childNodes.splice(0);
+      for (const item of added) item.parentNode = target;
+      const at = ref ? target.childNodes.indexOf(ref) : -1;
+      if (at < 0 || at >= target.childNodes.length) {
+        for (const item of added) target.childNodes.push(item);
+      } else {
+        const tail = target.childNodes.splice(at);
+        for (const item of added) target.childNodes.push(item);
+        for (const item of tail) target.childNodes.push(item);
       }
-      child.parentNode = this;
+      return child;
     }
-    if (at >= this.childNodes.length) {
-      for (const child of added) this.childNodes.push(child);
-    } else {
-      const tail = this.childNodes.splice(at);
-      for (const child of added) this.childNodes.push(child);
-      for (const child of tail) this.childNodes.push(child);
-    }
-  }
-  appendChild<T extends MiniNode>(node: T): T { this.insert(node, this.childNodes.length); return node; }
-  insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
-    if (!ref) return this.appendChild(node);
-    const idx = this.childNodes.indexOf(ref);
-    this.insert(node, idx >= 0 ? idx : this.childNodes.length);
-    return node;
-  }
-  append(...nodes: MiniNode[]): void { for (const node of nodes) this.appendChild(node); }
-  removeChild(node: MiniNode): void {
-    const idx = this.childNodes.indexOf(node);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    node.parentNode = null;
-  }
-  replaceChild(next: MiniNode, old: MiniNode): void { const at = this.childNodes.indexOf(old); this.removeChild(old); this.insert(next, at); }
-  cloneNode(_deep: false): MiniNode { return new MiniNode(this.nodeName, this.nodeType); }
-  html(): string { return this.childNodes.map((node) => node.html()).join(""); }
-  isEqualNode(other: MiniNode): boolean { return this.nodeName === other.nodeName && this.html() === other.html(); }
-}
-class MiniText extends MiniNode {
-  constructor(public data: string) { super("#text", 3); }
-  get nodeValue(): string { return this.data; }
-  set nodeValue(value: string) { this.data = value; }
-  appendData(more: string): void { this.data += more; }
-  override cloneNode(): MiniText { return new MiniText(this.data); }
-  override html(): string { return this.data.replaceAll("<", "&lt;"); }
-}
-class MiniElement extends MiniNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  className = ""; title = ""; type = ""; start = 1; href = ""; target = ""; rel = "";
-  disabled = false; checked = false; defaultChecked = false;
-  dataset: Record<string, string> = {}; style: Record<string, string> = {};
-  attrs = new Map<string, string>();
-  classList = { add: (name: string) => { this.className += ` ${name}`; } };
-  constructor(tag: string) {
-    super(tag, 1);
-    this.tagName = tag.toUpperCase();
-  }
-  set textContent(value: string) { this.childNodes = []; if (value) this.appendChild(new MiniText(value)); }
-  get textContent(): string { return this.childNodes.map((node) => (node instanceof MiniText ? node.data : (node as MiniElement).textContent)).join(""); }
-  matches(): boolean { return "mdCopyCode" in this.dataset && "copyState" in this.dataset; }
-  setAttribute(name: string, value: string): void {
-    this.dataset[`attr-${name}`] = value;
-    this.attrs.set(name, String(value));
-    if (name === "class") this.className = String(value);
-  }
-  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
-  removeAttribute(name: string): void { this.attrs.delete(name); delete this.dataset[`attr-${name}`]; }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  shell(): string {
-    const { className, title, type, start, href, defaultChecked, dataset, style } = this;
-    return JSON.stringify([this.nodeName, className, title, type, start, href, defaultChecked, dataset, style]);
-  }
-  override cloneNode(): MiniElement {
-    const { className, title, type, start, href, defaultChecked } = this;
-    return Object.assign(new MiniElement(this.nodeName), { className, title, type, start, href, defaultChecked, dataset: { ...this.dataset }, style: { ...this.style } });
-  }
-  override html(): string { return `<${this.shell()}>${super.html()}</>`; }
-  override isEqualNode(other: MiniNode): boolean { return this.html() === other.html(); }
-}
-class MiniDoc extends MiniNode {
-  defaultView: unknown = null;
-  documentElement: MiniElement;
-  body: MiniElement;
-  constructor() {
-    super("#document", 9);
-    this.documentElement = this.createElement("html");
-    this.body = this.createElement("body");
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createDocumentFragment(): MiniNode {
-    const frag = new MiniNode("#fragment", 11);
-    frag.ownerDocument = this;
-    return frag;
-  }
-  createElement(tag: string): MiniElement {
-    const el = new MiniElement(tag);
-    el.ownerDocument = this;
-    return el;
-  }
-  createElementNS(_ns: string, tag: string): MiniElement { return this.createElement(tag); }
-  createTextNode(text: string): MiniText {
-    const node = new MiniText(text);
-    node.ownerDocument = this;
-    return node;
-  }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+    return origInsertBefore(child, ref);
+  };
 }
 
-const globals = {
-  window: undefined,
-  document: undefined,
-  Node: undefined,
-  Element: undefined,
-  HTMLElement: undefined,
-  HTMLIFrameElement: undefined,
-  SVGElement: undefined,
-  Text: undefined,
-  IS_REACT_ACT_ENVIRONMENT: undefined,
-} as Record<string, unknown>;
+interface SnapshotNode extends FakeNode {
+  html(): string;
+  cloneNode(deep?: boolean): SnapshotNode;
+  isEqualNode(other: SnapshotNode): boolean;
+}
+
+class MiniNode extends FakeNode implements SnapshotNode {
+  declare childNodes: SnapshotNode[];
+  constructor(nodeName: string, nodeType = 11, ownerDocument: FakeDocument | null = null) {
+    super(nodeType, nodeName, ownerDocument);
+    attachSnapshotNodeMethods(this);
+  }
+  cloneNode(_deep = false): MiniNode { return new MiniNode(this.nodeName, this.nodeType, this.ownerDocument); }
+  html(): string { return this.childNodes.map((node) => node.html()).join(""); }
+  isEqualNode(other: SnapshotNode): boolean { return this.nodeName === other.nodeName && this.html() === other.html(); }
+}
+
+class MiniText extends MiniNode {
+  constructor(data: string, ownerDocument: FakeDocument | null = null) {
+    super("#text", 3, ownerDocument);
+    this.nodeValue = data;
+  }
+  get data(): string { return this.nodeValue; }
+  set data(value: string) { this.nodeValue = value; }
+  appendData(more: string): void { this.nodeValue += more; }
+  override cloneNode(): MiniText { return new MiniText(this.nodeValue, this.ownerDocument); }
+  override html(): string { return this.nodeValue.replaceAll("<", "&lt;"); }
+}
+
+class MiniElement extends FakeElement implements SnapshotNode {
+  declare childNodes: SnapshotNode[];
+  title = ""; start = 1; href = ""; target = ""; rel = ""; defaultChecked = false;
+  constructor(tag: string, ownerDocument: FakeDocument | null = null, namespaceURI = "http://www.w3.org/1999/xhtml") {
+    super(tag, ownerDocument, namespaceURI);
+    attachSnapshotNodeMethods(this);
+    Object.defineProperty(this, "textContent", {
+      get: () => this.childNodes.map((node) => (node instanceof MiniText ? node.data : node.textContent)).join(""),
+      set: (value: string) => {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes.length = 0;
+        if (value) this.appendChild(new MiniText(value, this.ownerDocument));
+      },
+      configurable: true,
+    });
+  }
+  override matches(): boolean { return "mdCopyCode" in this.dataset && "copyState" in this.dataset; }
+  override setAttribute(name: string, value: string): void {
+    super.setAttribute(name, value);
+    this.dataset[`attr-${name}`] = String(value);
+  }
+  override removeAttribute(name: string): void {
+    super.removeAttribute(name);
+    delete this.dataset[`attr-${name}`];
+  }
+  shell(): string {
+    const { className, title, type, start, href, defaultChecked, dataset, style } = this;
+    const styleProps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(style)) if (typeof v !== "function") styleProps[k] = v;
+    return JSON.stringify([this.tagName.toLowerCase(), className, title, type, start, href, defaultChecked, dataset, styleProps]);
+  }
+  cloneNode(): MiniElement {
+    const { className, title, type, start, href, defaultChecked, style } = this;
+    const clone = new MiniElement(this.tagName.toLowerCase(), this.ownerDocument, this.namespaceURI);
+    Object.assign(clone, { className, title, type, start, href, defaultChecked, dataset: { ...this.dataset } });
+    for (const [k, v] of Object.entries(style)) if (typeof v !== "function") clone.style[k] = v;
+    return clone;
+  }
+  html(): string {
+    return `<${this.shell()}>${(this.childNodes as SnapshotNode[]).map((node) => node.html()).join("")}</>`;
+  }
+  isEqualNode(other: SnapshotNode): boolean { return this.html() === other.html(); }
+}
+
+type MiniDoc = FakeDocument;
+
+let restoreDom: (() => void) | null = null;
 before(() => {
-  for (const key of Object.keys(globals)) globals[key] = (globalThis as Record<string, unknown>)[key];
+  const { doc, window: win, restore } = installFakeDom();
+  restoreDom = restore;
   class MiniIFrame extends MiniElement {}
-  const doc = new MiniDoc();
-  const win = {
-    document: doc,
-    Node: MiniNode,
-    Element: MiniElement,
-    HTMLElement: MiniElement,
-    HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniElement,
-    Text: MiniText,
-    setTimeout,
-    clearTimeout,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  };
-  doc.defaultView = win;
-  Object.assign(globalThis, {
-    window: win,
-    document: doc,
-    Node: MiniNode,
-    Element: MiniElement,
-    HTMLElement: MiniElement,
-    HTMLIFrameElement: MiniIFrame,
-    SVGElement: MiniElement,
-    Text: MiniText,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  });
+  doc.createDocumentFragment = () => new MiniNode("#fragment", 11, doc);
+  doc.createElement = (tag: string) => new MiniElement(tag, doc);
+  doc.createElementNS = (ns: string, tag: string) => new MiniElement(tag, doc, ns);
+  doc.createTextNode = (text: string) => new MiniText(String(text), doc);
+  doc.documentElement = new MiniElement("html", doc);
+  doc.body = new MiniElement("body", doc);
+  doc.documentElement.appendChild(doc.body);
+  doc.replaceChildren(doc.documentElement);
+  doc.activeElement = doc.body;
+  Object.assign(win, { Node: FakeNode, Element: MiniElement, HTMLElement: MiniElement, HTMLIFrameElement: MiniIFrame, SVGElement: MiniElement, Text: MiniText });
+  Object.assign(globalThis, { Node: FakeNode, Element: MiniElement, HTMLElement: MiniElement, HTMLIFrameElement: MiniIFrame, SVGElement: MiniElement, Text: MiniText });
 });
-after(() => { Object.assign(globalThis, globals); });
+after(() => { restoreDom?.(); restoreDom = null; });
 
 const full = (text: string) => (renderMarkdownToFragment(text) as unknown as MiniNode).html();
 const nodesOf = (fragment: DocumentFragment) => Array.from(fragment.childNodes);

@@ -21,6 +21,11 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n, sound, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { formatVortexError, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  FakeElement,
+  getReactProps as sharedGetReactProps,
+  withFakeDom as withSharedFakeDom,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 
 type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "remote" | "system" | "harness";
 
@@ -104,242 +109,33 @@ function loadModule(): Promise<LoadedSettingsModule> {
   return loadedPromise;
 }
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get previousSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(val: string) { this._text = String(val ?? ""); }
-  get textContent(): string {
-    return this.nodeType === 3 || this.nodeType === 8
-      ? this._text
-      : this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attributes = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  disabled = false;
-  checked = false;
-  hidden = false;
-  value = "";
-  type = "";
-  name = "";
-  scrollLeft = 0;
-  clientWidth = 800;
-  scrollWidth = 800;
-  clientLeft = 0;
-  offsetLeft = 0;
-  offsetWidth = 100;
-  style = {
-    setProperty() {},
-    removeProperty() {},
-    getPropertyValue() { return ""; },
-  };
-  classList = {
-    contains: () => false,
-    add: () => {},
-    remove: () => {},
-  };
-
-  constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    if (namespaceURI) this.namespaceURI = namespaceURI;
-  }
-
-  get children(): FakeElement[] {
-    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
-  }
-  get className(): string { return this.attributes.get("class") ?? ""; }
-  set className(val: string) { this.attributes.set("class", val); }
-  setAttribute(name: string, val: string): void {
-    this.attributes.set(name, String(val));
-    if (name.startsWith("data-")) {
-      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-      this.dataset[camel] = String(val);
-    }
-    if (name === "disabled") this.disabled = true;
-    if (name === "checked") this.checked = true;
-    if (name === "hidden") this.hidden = true;
-    if (name === "value") this.value = String(val);
-    if (name === "type") this.type = String(val);
-    if (name === "name") this.name = String(val);
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name.startsWith("data-")) {
-      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-      delete this.dataset[camel];
-    }
-    if (name === "disabled") this.disabled = false;
-    if (name === "checked") this.checked = false;
-    if (name === "hidden") this.hidden = false;
-  }
-  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
-  hasAttribute(name: string): boolean { return this.attributes.has(name); }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  focus(): void {}
-  scrollTo(): void {}
-  scrollIntoView(): void {}
-  getBoundingClientRect() {
-    return { left: 0, top: 0, right: 100, bottom: 32, width: 100, height: 32 };
-  }
-  querySelector(): FakeElement | null { return null; }
-  querySelectorAll(selector: string): FakeElement[] {
+function patchSettingsElement(el: FakeElement): FakeElement {
+  Object.assign(el, { scrollLeft: 0, clientWidth: 800, scrollWidth: 800, clientLeft: 0, offsetLeft: 0, offsetWidth: 100 });
+  const origQsa = el.querySelectorAll.bind(el);
+  el.querySelectorAll = (selector: string): FakeElement[] => {
     const scoped = /^\[data-cred-section="([^"]+)"\]\s+\[data-cred-item\]$/.exec(selector);
     if (scoped) {
-      const sec = scoped[1];
-      const sectionEl = this.findAll((el) => el.getAttribute("data-cred-section") === sec)[0];
-      return sectionEl ? sectionEl.findAll((el) => el.hasAttribute("data-cred-item")) : [];
+      const sectionEl = el.findAll((node) => node.getAttribute("data-cred-section") === scoped[1])[0];
+      return sectionEl ? sectionEl.findAll((node) => node.hasAttribute("data-cred-item")) : [];
     }
-    if (selector === "[data-cred-item]") {
-      return this.findAll((el) => el.hasAttribute("data-cred-item"));
-    }
-    return [];
-  }
-  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
-    const out: FakeElement[] = [];
-    const walk = (node: FakeNode) => {
-      for (const child of node.childNodes) {
-        if (child instanceof FakeElement) {
-          if (predicate(child)) out.push(child);
-          walk(child);
-        }
-      }
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  defaultView: Record<string, unknown> | null = null;
-  lang = "zh-CN";
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-  createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
-  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
-  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
-  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+    return origQsa(selector);
+  };
+  return el;
 }
 
 async function withFakeDom<T>(fn: (env: { container: FakeElement }) => Promise<T>): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) if (key in g) saved.set(key, g[key]);
-
-  class FakeIFrameElement extends FakeElement {}
-  const document = new FakeDocument();
-  const fakeWindow: Record<string, unknown> = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    location: { hash: "#embedded" },
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    addEventListener() {},
-    removeEventListener() {},
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    setTimeout: (cb: () => void, ms?: number) => setTimeout(cb, ms),
-    clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-  };
-  document.defaultView = fakeWindow;
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
-  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+  return withSharedFakeDom(async ({ document, window, container }) => {
+    (document as unknown as { lang: string }).lang = "zh-CN";
+    window.location = { hash: "#embedded" };
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    document.createElement = (tag: string) => patchSettingsElement(origCreate(tag));
+    document.createElementNS = (ns: string, tag: string) => patchSettingsElement(origCreateNS(ns, tag));
+    patchSettingsElement(document.documentElement);
+    patchSettingsElement(document.body);
+    patchSettingsElement(container);
     return await fn({ container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
+  });
 }
 
 async function flushMicrotasks(rounds = 8): Promise<void> {
@@ -347,8 +143,7 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
 }
 
 function getReactProps(el: FakeElement): Record<string, unknown> {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {} : {};
+  return sharedGetReactProps(el) ?? {};
 }
 
 function extractCssRulesByPrefix(css: string, prefixes: readonly string[]): string {
@@ -816,6 +611,8 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "remoteGateway",
             "remotePairing",
             "remoteEndpoints",
+            "remoteEnvBorrow",
+            "remoteTargets",
             "remoteDevices",
             "remoteBoundNodes",
             "remotePreventSleep",
@@ -1279,24 +1076,24 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       SKY_MESSAGES,
     } = await loadModule();
 
-    // 15 bookmark slots (cli-workbench converged into written-chat) with written-templates right under identities and deferred historian/evaluation slots grouped right before feedback/settings.
+    // 15 bookmark slots (cli-workbench converged into written-chat) with usage -> gateway -> identities -> templates and deferred historian/evaluation slots grouped right before feedback/settings.
     assert.equal(SHELL_SLOTS.length, 15);
     assert.equal(SHELL_SLOTS.some((s) => s.pageId === "cli-workbench"), false);
+    const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
+    const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
     const pathIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-path-of-ai");
     const templatesIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-templates");
-    const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
     const handIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-hand-of-ai");
     const marketIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "market");
-    const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
     const historianIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-historian");
     const evalIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "evaluation");
     const feedbackIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "feedback");
+    assert.equal(gateIdx, usageIdx + 1);
+    assert.equal(pathIdx, gateIdx + 1);
     assert.equal(templatesIdx, pathIdx + 1);
-    assert.equal(gateIdx, templatesIdx + 1);
-    assert.equal(handIdx, gateIdx + 1);
+    assert.equal(handIdx, templatesIdx + 1);
     assert.equal(marketIdx, handIdx + 1);
-    assert.equal(usageIdx, marketIdx + 1);
-    assert.equal(historianIdx, usageIdx + 1);
+    assert.equal(historianIdx, marketIdx + 1);
     assert.equal(evalIdx, historianIdx + 1);
     assert.equal(feedbackIdx, evalIdx + 1);
 

@@ -15,14 +15,15 @@ test("secretary delegation cannot forward workspace file mutations or desktop ac
   const delegate = createSecretaryDelegate({
     home, runtime: { call },
     authority: { isOfficial: () => true, hasPrivilege: () => false },
-    plugins: { inventory() {}, list() {}, setEnabled() {}, rollback() {} },
+    plugins: { inventory() {}, list() {}, installBundled() {}, setEnabled() {}, rollback() {} },
     trackPluginCall: (_, pending) => pending, shellPeers: () => [], emit() {},
   });
   const caller = { callerKind: "plugin", callerId: "hikoo.as-ai-has-written" } as const;
   for (const method of ["workspaces.files.write", "workspaces.files.trash", "workspaces.cleanup.execute", "workspaces.cleanup",
-    "workspaces.artifacts.clean", "workspaces.files.reveal"])
+    "workspaces.artifacts.clean", "workspaces.files.reveal", "workspaces.files.open"])
     await assert.rejects(delegate({ target: "plugin", method, pluginId: "hikoo.library-of-ai" }, caller), { code: "FORBIDDEN" });
-  for (const method of ["locations.trashItem", "locations.revealInFileManager"])
+  for (const method of ["locations.trashItem", "locations.revealInFileManager", "locations.openWorkspaceFile",
+    "locations.openLocalFile", "locations.revealLocalFile", "media.issueWorkspaceStream", "media.issueLocalFileStream"])
     await assert.rejects(delegate({ target: "core", method }, caller), { code: "FORBIDDEN" });
   assert.equal(call.mock.callCount(), 0);
   await mkdir(join(home, "gateways"), { recursive: true });
@@ -46,7 +47,7 @@ test("secretary openExternal validates before forwarding and handles an absent d
   const delegate = createSecretaryDelegate({
     home, runtime: { call: async () => { throw new Error("Unexpected core call"); } },
     authority: { isOfficial: () => true, hasPrivilege: () => false },
-    plugins: { inventory() {}, list() {}, setEnabled() {}, rollback() {} },
+    plugins: { inventory() {}, list() {}, installBundled() {}, setEnabled() {}, rollback() {} },
     trackPluginCall: (_, pending) => pending, shellPeers: () => peers, emit() {},
   });
   const call = (params: Record<string, unknown>, callerId = "hikoo.as-ai-has-written") =>
@@ -143,6 +144,12 @@ test("secretary delegation keeps caller, plugin, core and host authority bounded
   for (const method of ["plugins.trust", "plugins.untrust", "plugins.install", "plugins.uninstall", "daemon.shutdown"])
     await forbid(request("host", method));
   await forbid(request("host", "plugins.setEnabled", { params: { id: secretary, enabled: false } }));
+  await forbid(request("host", "plugins.installBundled", { params: { id: secretary } }));
+  const dir = join(root, "shipped"), id = "hikoo.channel-telegram";
+  await packRelease(dir, id, "1.0.0", official.privateKey);
+  await control.request("plugins.preinstallBundled", { dir });
+  await control.call(secretary, "forward", { target: "host", method: "plugins.installBundled", params: { id } });
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
   for (const [target, method, extra] of [["unknown", "plugins.list"], ["host", " "], ["plugin", "ownUi"],
     ["plugin", "ownUi", { pluginId: "" }], ["host", "plugins.list", { params: [] }], ["host", "autostart.set", { params: { enabled: 1 } }]] as const)
     await assert.rejects(request(target, method, extra), { code: "INVALID_ARGUMENT" });

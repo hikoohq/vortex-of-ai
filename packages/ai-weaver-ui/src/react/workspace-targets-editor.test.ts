@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { WorkspaceInspectTargetsResult } from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
+import { WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY } from "./workspace-select.js";
 import {
+  WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY,
   buildWorkspaceCreateTargetsPayload,
   convergeExpandAggregate,
   convergeKeepChildrenOnly,
   convergeKeepParentOnly,
   deriveWorkspaceNameFromTargets,
+  formatInspectTargetError,
   getTargetsBlockingError,
   hasBlockingTargetIssues,
   resolveEffectiveTargetPreview,
@@ -195,5 +199,28 @@ describe("WorkspaceTargetsEditor pure helpers", () => {
     } finally {
       rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  it("M-13b: localizes TARGET_PROTECTED inspectTargets errors in English without leaking Chinese", () => {
+    const err = { sourcePath: "/", code: "TARGET_PROTECTED", message: "目标与受保护的位置重叠。" };
+    const prev = i18n.get();
+    try {
+      i18n.set("en");
+      const enRow = formatInspectTargetError(err);
+      assert.equal(enRow, "Target overlaps a protected location.");
+      assert.doesNotMatch(enRow, /[\u4e00-\u9fff]/);
+      assert.equal(
+        getTargetsBlockingError({ loading: false, error: null, result: { normalizedTargets: [], warnings: [], errors: [err] } }, 1),
+        "Target overlaps a protected location.",
+      );
+      i18n.set("zh-CN");
+      assert.equal(formatInspectTargetError(err), "目标与受保护的位置重叠。");
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("M-04: storage location edit Escape priority exceeds WorkspaceSelect quick-create card priority", () => {
+    assert.ok(WORKSPACE_STORAGE_EDIT_ESCAPE_PRIORITY > WORKSPACE_CREATE_CARD_ESCAPE_PRIORITY);
   });
 });

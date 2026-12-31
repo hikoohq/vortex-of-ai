@@ -3,6 +3,7 @@ import {
   DEFAULT_WORKSPACES_DIR_NAME,
   defaultWorkspacesDirPath,
   resolveDefaultWorkspacesDir,
+  supportsEmbeddedTerminal,
   type AiContextBadgeIcon,
   type DefaultTerminalApp,
   type TerminalAppsResult,
@@ -218,7 +219,8 @@ export function DefaultTerminalSettingRow() {
   const zh = isZh(preferences.locale);
   const t = (cn: string, en: string) => (zh ? cn : en);
   const [apps, setApps] = useState<TerminalAppsResult["apps"]>([]);
-  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
+  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => supportsEmbeddedTerminal(bridge?.platform));
+  const [embeddedUnavailableReason, setEmbeddedUnavailableReason] = useState<string | undefined>(undefined);
 
   const current: DefaultTerminalApp = preferences.defaultTerminalApp ?? "cli-workbench";
 
@@ -231,6 +233,11 @@ export function DefaultTerminalSettingRow() {
         if (!alive) return;
         if (Array.isArray(res?.apps)) setApps(res.apps);
         if (typeof res?.embeddedSupported === "boolean") setEmbeddedSupported(res.embeddedSupported);
+        setEmbeddedUnavailableReason(
+          typeof res?.embeddedUnavailableReason === "string" && res.embeddedUnavailableReason.trim()
+            ? res.embeddedUnavailableReason.trim()
+            : undefined,
+        );
       })
       .catch(() => {});
     return () => {
@@ -251,11 +258,13 @@ export function DefaultTerminalSettingRow() {
       }
     : {
         value: "cli-workbench",
-        title: t("内置 CLI 组（Windows 暂不支持）", "Built-in CLI Groups (Unsupported on Windows)"),
-        desc: t(
-          "Windows 暂不支持内置 PTY，将自动使用外部终端。",
-          "In-app PTY is unsupported on Windows; external terminal is used instead.",
-        ),
+        title: t("内置 CLI 组（当前环境不可用）", "Built-in CLI Groups (Unavailable)"),
+        desc:
+          embeddedUnavailableReason ||
+          t(
+            "当前系统环境无法启用内置终端，将自动使用外部终端（Windows Terminal / PowerShell）。",
+            "Built-in terminal is unavailable in this environment; external terminals (Windows Terminal / PowerShell) are used instead.",
+          ),
         disabled: true,
       };
   const externalOptions: Array<{ value: DefaultTerminalApp; title: string; desc?: string; disabled: boolean }> = [
@@ -270,32 +279,38 @@ export function DefaultTerminalSettingRow() {
           },
         ]
       : []),
-    ...apps.map((app) => ({
-      value: app.id,
-      title: app.launchable
-        ? app.name
-        : `${app.name} ${t("（暂不支持隔离命令直启）", "(Isolated launch unsupported)")}`,
-      desc: app.launchable
-        ? undefined
-        : t(
-            "暂不支持以隔离环境参数直接拉起 AI CLI。",
-            "Does not support isolated CLI command launch directly.",
-          ),
-      disabled: !app.launchable,
-    })),
+    ...apps.map((app) => {
+      const displayName =
+        app.id === "terminal" && bridge?.platform === "darwin"
+          ? t("系统 Terminal (Terminal.app)", "Terminal.app (System)")
+          : app.name;
+      return {
+        value: app.id,
+        title: app.launchable
+          ? displayName
+          : `${displayName} ${t("（暂不支持隔离命令直启）", "(Isolated launch unsupported)")}`,
+        desc: app.launchable
+          ? undefined
+          : t(
+              "暂不支持以隔离环境参数直接拉起 AI CLI。",
+              "Does not support isolated CLI command launch directly.",
+            ),
+        disabled: !app.launchable,
+      };
+    }),
   ];
   const options = embeddedSupported ? [workbenchOption, ...externalOptions] : [...externalOptions, workbenchOption];
   const effectiveCurrent: DefaultTerminalApp =
     !embeddedSupported && current === "cli-workbench" && hasLaunchableExternal ? "auto" : current;
   const statusNote = !embeddedSupported && !hasLaunchableExternal
     ? t(
-        "当前未检测到可用的 Windows Terminal 或 PowerShell，安装后将自动出现在此列表。",
-        "No launchable Windows Terminal or PowerShell was detected yet. Install one to use external terminal launches.",
+        "当前环境无法启用内置终端，且未检测到可用的 Windows Terminal 或 PowerShell，安装后将自动出现在此列表。",
+        "Built-in terminal is unavailable and no launchable Windows Terminal or PowerShell was detected yet. Install one to use external terminal launches.",
       )
     : !embeddedSupported && current === "cli-workbench"
       ? t(
-          "Windows 暂不支持内置 CLI 组终端，当前自动使用外部终端。",
-          "Built-in CLI Groups terminal is unsupported on Windows; external terminals are used automatically.",
+          "当前系统环境无法启用内置终端，已自动使用外部终端（Windows Terminal / PowerShell）。",
+          "Built-in terminal is unavailable in this environment; external terminals (Windows Terminal / PowerShell) are used automatically.",
         )
       : null;
 

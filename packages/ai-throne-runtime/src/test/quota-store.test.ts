@@ -1,9 +1,10 @@
 import * as assert from "node:assert/strict";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, callerKey, nativeHarnessAccountId, projectQuotaForBuckets,
+import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, QUOTA_BALANCE_SERIES_KEY, callerKey, computeQuotaLinearForecast,
+  nativeHarnessAccountId, projectQuotaForBuckets,
   resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
   type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult, type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
   type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
@@ -17,6 +18,140 @@ import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAcc
 import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
 import { sandbox, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
+
+test("forecast cache upgrades a v1 observation and returns only the point measured after rollover", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-forecast-");
+  const cache = join(root, "home", "cache"), file = join(cache, "quota-snapshots.json");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000, hour = 60 * minute;
+  const iso = (time: number) => new Date(time).toISOString();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const original = {
+    scope: "account", scopeId: "work", state: "ok", source: "adapter-query", checkedAt: iso(start),
+    windows: [{ key: "5h", usedPercent: 92, resetsAt: iso(start + minute) }],
+  } as const;
+  await mkdir(cache, { recursive: true });
+  await writeFile(file, JSON.stringify({ version: 1, items: [original] }));
+  const store = new QuotaStore(join(root, "home"), join(root, "private"));
+  await store.load();
+  assert.deepEqual(store.get("account", "work")?.sampleHistory?.["5h"].points, [{ t: start, v: 92 }]);
+
+  t.mock.timers.tick(minute);
+  const rollover = store.record("account", "work", {
+    source: "adapter-query", state: "ok", checkedAt: iso(Date.now()),
+    windows: [{ key: "5h", usedPercent: 0, resetsAt: iso(Date.now() + 5 * hour) }],
+  })!;
+  const series = rollover.sampleHistory?.["5h"];
+  assert.deepEqual(series?.points, [{ t: start + minute, v: 0 }]);
+  const result = computeQuotaLinearForecast({ series, currentUsedPercent: 0, lookback: "1h", nowMs: Date.now() });
+  assert.deepEqual([result.rateText, result.etaText], ["--", "--"]);
+
+  await store.dispose();
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).items[0].sampleHistory, rollover.sampleHistory);
+  const reopened = new QuotaStore(join(root, "home"), join(root, "private"));
+  await reopened.load();
+  assert.deepEqual(reopened.list().map(row => row.sampleHistory), [rollover.sampleHistory]);
+  await reopened.invalidate("account", "work", undefined, { loggedOut: true });
+  assert.equal(reopened.get("account", "work"), null);
+  const loggedOut = new QuotaStore(join(root, "home"), join(root, "private"));
+  await loggedOut.load();
+  assert.deepEqual(loggedOut.list(), []);
+});
+
+test("quota responses distinguish missing measurements, an explicit zero burn, and exhaustion", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-values-");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const store = new QuotaStore(join(root, "home"), join(root, "private"));
+  const record = (id: string, usedPercent: number, checkedAt = Date.now()) => store.record("harness", id, {
+    source: "harness-event", state: "ok", checkedAt: new Date(checkedAt).toISOString(), windows: [{ key: "5h", usedPercent }],
+  });
+  record("missing", 20, start - 26 * 60 * minute);
+  record("single", 20);
+  record("zero", 0);
+  record("depleted", 99);
+  t.mock.timers.tick(minute);
+  record("zero", 0);
+  record("depleted", 100);
+  const rows = store.list().map(snapshot => {
+    const series = snapshot.sampleHistory?.["5h"];
+    const currentUsedPercent = snapshot.windows?.[0].usedPercent;
+    const { rateText, etaText } = computeQuotaLinearForecast({ series, currentUsedPercent, lookback: "1h", nowMs: Date.now() });
+    return [snapshot.scopeId, snapshot.state, currentUsedPercent, series?.points.map(point => point.v), rateText, etaText];
+  });
+  assert.deepEqual(rows, [
+    ["missing", "ok", 20, undefined, "--", "--"],
+    ["single", "ok", 20, [20], "--", "--"],
+    ["zero", "ok", 0, [0, 0], "0%/H", "--"],
+    ["depleted", "exhausted", 100, [99, 100], "60%/H", "0M"],
+  ]);
+  await store.dispose();
+});
+
+test("a standalone balance preserves its first observation on disk until the interval is measurable", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-balance-");
+  const home = join(root, "home"), privateRoot = join(root, "private"), start = Date.UTC(2026, 10, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const read = (remaining: number) => ({ source: "adapter-query", state: "ok", checkedAt: new Date().toISOString(), remaining } as const);
+  const store = new QuotaStore(home, privateRoot);
+  assert.equal(store.record("account", "balance", read(60))?.sampleHistory, undefined);
+  await store.dispose();
+  const cache = JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8"));
+  assert.deepEqual(cache.items[0].sampleHistory[QUOTA_BALANCE_SERIES_KEY].points, [{ t: start, v: 60 }]);
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  t.mock.timers.tick(60_000);
+  const measured = reopened.record("account", "balance", read(50));
+  assert.deepEqual(measured?.sampleHistory?.[QUOTA_BALANCE_SERIES_KEY].points, [{ t: start, v: 60 }, { t: Date.now(), v: 50 }]);
+  await reopened.dispose();
+});
+
+test("same-name bucket forecasts preserve their measured clocks across reload and account switch", async t => {
+  const root = await temporaryDirectory(t, "hikoo-quota-buckets-");
+  const home = join(root, "home"), privateRoot = join(root, "private");
+  const start = Date.UTC(2026, 10, 1), minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const firstFingerprint = "a".repeat(16), nextFingerprint = "b".repeat(16);
+  const base = { state: "ok", source: "adapter-query", accountFingerprint: firstFingerprint } as const;
+  const gemini = { key: "5h", bucket: "gemini", usedPercent: 10 };
+  const claude = { key: "5h", bucket: "3p", usedPercent: 40 };
+  const store = new QuotaStore(home, privateRoot);
+  store.record("account", "work", { ...base, checkedAt: new Date().toISOString(), windows: [gemini, claude] });
+  t.mock.timers.tick(minute);
+  store.record("account", "work", { ...base, checkedAt: new Date().toISOString(),
+    updatedWindowBucket: "gemini", windows: [{ ...gemini, usedPercent: 20 }] });
+  await store.dispose();
+
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const reopened = new QuotaStore(home, privateRoot, emit);
+  await reopened.load();
+  t.mock.timers.tick(minute);
+  const refreshed = reopened.record("account", "work", { ...base, checkedAt: new Date().toISOString(),
+    updatedWindowBucket: "gemini", windows: [{ ...gemini, usedPercent: 25 }] })!;
+  assert.deepEqual(refreshed.sampleHistory?.["3p:5h"].points, [{ t: start, v: 40 }]);
+  assert.deepEqual(refreshed.sampleHistory?.["gemini:5h"].points, [
+    { t: start, v: 10 }, { t: start + minute, v: 20 }, { t: start + 2 * minute, v: 25 },
+  ]);
+  assert.deepEqual(emit.mock.calls[0].arguments[0].snapshot?.sampleHistory, refreshed.sampleHistory);
+  assert.deepEqual(Object.keys(projectQuotaForBuckets(refreshed, ["3p"]).sampleHistory ?? {}), ["3p:5h"]);
+
+  let finish!: (value: HarnessQuotaUpdate) => void, startRead!: () => void;
+  const waiting = new Promise<HarnessQuotaUpdate>(resolve => { finish = resolve; });
+  const started = new Promise<void>(resolve => { startRead = resolve; });
+  const pending = reopened.refresh("account", "work", async () => {
+    startRead();
+    return waiting;
+  });
+  await started;
+  await reopened.setActiveFingerprint("account", "work", nextFingerprint);
+  finish({ ...base, checkedAt: new Date().toISOString(), windows: [{ ...gemini, usedPercent: 99 }] });
+  assert.deepEqual(await pending, { snapshot: null, observation: undefined });
+  const changed = reopened.record("account", "work", { ...base, accountFingerprint: nextFingerprint,
+    checkedAt: new Date().toISOString(), windows: [{ ...gemini, usedPercent: 0 }] })!;
+  assert.deepEqual(Object.keys(changed.sampleHistory ?? {}), ["gemini:5h"]);
+  assert.deepEqual(changed.sampleHistory?.["gemini:5h"].points, [{ t: Date.now(), v: 0 }]);
+  await reopened.dispose();
+});
 
 test("quota updates checkedAt in memory and emits a heartbeat on the next newer observation", async t => {
   const { home, privateRoot } = await setupSessions(t), start = Date.UTC(2026, 0, 1);
@@ -562,6 +697,118 @@ test("W0-B07 retained short windows expire at their original sample time across 
   assert.deepEqual(written.items[0].windows.map((window: { key: string }) => window.key), ["5h", "spark-5h"]);
 });
 
+test("subscription override survives reload and clears back to the unmodified quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "monthly" };
+  const set = (input: typeof value | null) => f.core<QuotaGetResult>("quota.subscription.set", { ...ref, value: input });
+  const fingerprint = t.mock.fn(async () => "a".repeat(16));
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  Object.assign(f.adapter, { readAccountFingerprint: fingerprint, readQuotaOffline: async () => ({
+    state: "ok", source: "adapter-query", accountFingerprint: "a".repeat(16), checkedAt, remaining: 5, subscriptionExpiresAt,
+  }) });
+  await set(value);
+  await f.resources.recover();
+  const [empty] = (await f.core<QuotaListResult>("quota.list", {})).items;
+  assert.deepEqual((await f.core<QuotaGetResult>("quota.get", ref)).snapshot, empty);
+  assert.deepEqual([empty.subscriptionOverride, Date.parse(empty.checkedAt), fingerprint.mock.callCount()], [value, 0, 0]);
+  await f.confirm();
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.deepEqual([snapshot?.subscriptionOverride, snapshot?.subscriptionExpiresAt], [value, subscriptionExpiresAt]);
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  const cleared = (await set(null)).snapshot;
+  assert.deepEqual([cleared?.subscriptionOverride, cleared?.subscriptionExpiresAt, cleared?.checkedAt], [undefined, subscriptionExpiresAt, checkedAt]);
+  assert.deepEqual(events.map(e => e.snapshot), [cleared, { ...cleared, scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) }]);
+  await assert.rejects(set({ ...value, date: "2027-02-29" }), { code: "INVALID_ARGUMENT" });
+});
+
+test("only Gate can list the scoped gateway subscription overrides", async t => {
+  const pluginId = "hikoo.fixture-gateway", { core, home } = await setupSessions(t, { pluginId });
+  const scope = "gateway", scopeId = "provider", value = { date: "2027-01-31", renewalMode: "once" };
+  await writeResource(home, scope, scopeId, { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
+  await core("quota.subscription.set", { scope, scopeId, value });
+  const list = "quota.subscription.list";
+  await assert.rejects(core(list, { scope }, { callerKind: "ui", callerId: pluginId }), { code: "FORBIDDEN" });
+  assert.deepEqual(await core(list, { scope }, { callerKind: "plugin", callerId: pluginId }), { items: [{ scope, scopeId, ...value }] });
+});
+
+test("automatic expiry alone never replaces a quota reading or survives loss of the claim", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), checkedAt = new Date().toISOString(), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  let reading: HarnessQuotaUpdate | null = { accountFingerprint, checkedAt, state: "ok", remaining: 5, source: "adapter-query" };
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  const refresh = () => f.core<QuotaGetResult>("quota.refresh", ref).then(result => result.snapshot);
+  const original = await refresh();
+  reading = { accountFingerprint, checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt };
+  const current = await refresh();
+  assert.deepEqual([current?.remaining, current?.checkedAt, current?.subscriptionExpiresAt], [5, checkedAt, subscriptionExpiresAt]);
+  reading = null;
+  assert.deepEqual(await refresh(), original);
+});
+
+test("cached automatic dates verify the current profile on list, get and manual clear", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const profile = join(cleanProfilesPath(f.home), f.adapter.targetId, "local");
+  await mkdir(profile, { recursive: true });
+  await writeResource(f.home, "harness", "local", { targetId: f.adapter.targetId, entryPath: f.entryPath, nativeExtensions: false });
+  let accountFingerprint = "a".repeat(16);
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => ({
+    accountFingerprint, state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionExpiresAt,
+  }) });
+  await f.confirm();
+  const seed = async () => assert.equal((await f.core<QuotaGetResult>("quota.refresh", ref)).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  await seed();
+  accountFingerprint = "b".repeat(16);
+  assert.deepEqual(await f.core("quota.list", { scope: ref.scope }), { items: [] });
+  await seed();
+  await f.core("quota.subscription.set", { ...ref, value: { date: "2027-01-31", renewalMode: "once" } });
+  accountFingerprint = "c".repeat(16);
+  assert.deepEqual(await f.core("quota.subscription.set", { ...ref, value: null }), { snapshot: null });
+  await seed();
+  await rename(profile, profile + "-moved");
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: null });
+});
+
+test("same-account claim loss on a cached read preserves the measured quota", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const accountFingerprint = "a".repeat(16), subscriptionExpiresAt = "2027-02-01T00:00:00.000Z", checkedAt = new Date().toISOString();
+  let valid = true;
+  Object.assign(f.adapter, {
+    readAccountFingerprint: async (opts?: { expectedSubscriptionExpiresAt?: string }) =>
+      !valid && opts?.expectedSubscriptionExpiresAt === subscriptionExpiresAt ? null : accountFingerprint,
+    readQuotaOffline: async () => ({ state: "ok", source: "adapter-query", remaining: 5, checkedAt, accountFingerprint, subscriptionExpiresAt, planLabel: "Plus" }),
+  });
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  valid = false;
+  const { subscriptionExpiresAt: expiry, planLabel, ...reading } = snapshot!;
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: reading });
+});
+
+test("account switch marks only manual invalidation events for the native mirror and its buckets", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" };
+  const value = { date: "2027-01-31", renewalMode: "once" };
+  let accountFingerprint = "a".repeat(16);
+  const reading = { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 5,
+    accountFingerprint, planLabel: "Plus", subscriptionExpiresAt: "2027-02-01T00:00:00.000Z" } as const;
+  Object.assign(f.adapter, { readAccountFingerprint: async () => accountFingerprint, readQuotaOffline: async () => reading });
+  await f.confirm();
+  await f.core("quota.refresh", ref);
+  f.resources["quota"].record("harness", "local", { ...reading, bucket: "spark" });
+  await f.core("quota.subscription.set", { ...ref, value });
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, e => events.push(e as QuotaChangedEvent)));
+  accountFingerprint = "b".repeat(16);
+  const manual = { state: "unknown", source: "adapter-query", checkedAt: new Date(0).toISOString(), subscriptionOverride: value };
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot: { ...ref, ...manual } });
+  const mirror = { scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) };
+  assert.deepEqual(events, [{}, { bucket: "spark" }].flatMap(bucket => [ref, mirror].map(subject => ({
+    ...subject, ...bucket, snapshot: { ...subject, ...bucket, ...manual, observationInvalidated: true },
+  }))));
+});
+
 test("quota RPC reads active native sessions and stays cold without a profile", async t => {
   const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
   const offline = t.mock.fn(async () => null);
@@ -571,9 +818,14 @@ test("quota RPC reads active native sessions and stays cold without a profile", 
   assert.deepEqual([offline.mock.callCount(), f.adapter.opened.length], [0, 0]);
   await f.confirm();
   const { id } = await f.call<{ id: string }>("sessions.open", { harness: "local", cwd: f.workspace }, host);
-  f.chase.getSession(id, callerKey(host))!.readQuota = async () => ({ state: "exhausted", source: "harness-event",
-    checkedAt: new Date().toISOString(), remaining: 20, resetsAt: new Date(0).toISOString(), message: "cooldown\nnext" });
+  let manual: boolean | undefined;
+  f.chase.getSession(id, callerKey(host))!.readQuota = async options => {
+    manual = options?.manual;
+    return { state: "exhausted", source: "harness-event",
+      checkedAt: new Date().toISOString(), remaining: 20, resetsAt: new Date(0).toISOString(), message: "cooldown\nnext" };
+  };
   const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(manual, true);
   assert.deepEqual([snapshot?.scope, snapshot?.scopeId, snapshot?.remaining, snapshot?.state, snapshot?.message, offline.mock.callCount()], ["harness", "local", 20, "ok", "cooldown next", 0]);
   assert.deepEqual(await f.core<QuotaListResult>("quota.list", { scope: "harness" }, owner), { items: [snapshot] });
   assert.deepEqual(await f.core("quota.get", ref), { snapshot });
@@ -656,6 +908,26 @@ test("automatic manual-online quota authorizes a probe without forcing it", asyn
   assert.equal(read.mock.callCount(), 1);
   assert.equal(read.mock.calls[0].arguments[0].manual, false);
   assert.equal(read.mock.calls[0].arguments[0].allowOnline, true);
+});
+
+test("a fresh offline sample falls back online within 24 hours of subscription expiry", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  f.adapter.capabilities.quotaMode = "offline";
+  const calls: boolean[] = [];
+  Object.assign(f.adapter, { readQuotaOffline: async ({ allowOnline }: HarnessReadQuotaOptions) => {
+    calls.push(!!allowOnline);
+    return { checkedAt: new Date().toISOString(), state: "ok", source: "adapter-query", remaining: 75,
+      subscriptionExpiresAt: new Date(now + 86_400_000 + QUOTA_AUTO_REFRESH_OFFLINE_MS).toISOString() };
+  } });
+  const refresh = () => f.core("quota.refresh", { scope: "harness", scopeId: "local", auto: true });
+  for (let i = 0; i < 3; i++) {
+    await refresh();
+    t.mock.timers.tick(QUOTA_AUTO_REFRESH_OFFLINE_MS);
+  }
+  assert.deepEqual(calls, [false, false, true, false]);
 });
 
 test("automatic offline quota probes only at reset or age threshold when idle and outside cooldown", async t => {
@@ -818,6 +1090,22 @@ test("B07 background quota shares a native target and account transitions clear 
   adapter.login = "logged-out";
   await core("harnessAccounts.auth.status", { accountId: nativeId, refresh: true });
   assert.deepEqual(await list(), ["isolated"]);
+});
+
+test("Codex startup reads a signed-in account's subscription before the first tick without going online", async t => {
+  const { adapter, core, confirm, resources } = await setupSessions(t, undefined, undefined, "codex-cli");
+  adapter.capabilities.quotaMode = "offline";
+  await confirm();
+  await core("harnessAccounts.create", { id: "team", targetId: adapter.targetId, label: "Team" });
+  await core("harnessAccounts.auth.status", { accountId: "team", refresh: true });
+  const subscriptionExpiresAt = "2027-02-01T00:00:00.000Z";
+  const read = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions) => environment?.configDir ? {
+    checkedAt: new Date(0).toISOString(), state: "unknown", source: "adapter-query", subscriptionExpiresAt,
+  } : null);
+  Object.assign(adapter, { readQuotaOffline: read });
+  await resources.startQuotaPolling();
+  assert.equal((await core<QuotaGetResult>("quota.get", { scope: "account", scopeId: "team" })).snapshot?.subscriptionExpiresAt, subscriptionExpiresAt);
+  assert.ok(read.mock.calls.every(call => !call.arguments[0].allowOnline));
 });
 
 test("background quota polling obeys the saved switch, deduplicates native reads, and caps contention and retry", { timeout: 5000 }, async t => {
@@ -1762,4 +2050,19 @@ test("explicit manual quota refresh persists and emits advancing checkedAt withi
   assert.equal(staleRes.snapshot?.stale, true);
   assert.equal(staleRes.snapshot?.errorKind, "transient");
   await store.dispose();
+});
+
+test("W17-D2-04 only explicit recovery clears spend control across partial quota reports", async t => {
+  const { home, privateRoot } = await setupSessions(t), store = new QuotaStore(home, privateRoot), now = Date.now();
+  t.after(() => store.dispose());
+  const row = { source: "adapter-query", state: "exhausted", paidCreditsAvailable: true, remaining: 10,
+    windows: [{ key: "7d", usedPercent: 100, resetsAt: new Date(now + 600_000).toISOString() }] } as const;
+  const report = (n: number, spendControlReached?: boolean) => store.record("account", "work", {
+    ...row, windows: [...row.windows], checkedAt: new Date(now + n).toISOString(), updatedWindowBucket: null,
+    ...(spendControlReached !== undefined && { spendControlReached }),
+  })!;
+  report(0, true);
+  const partial = report(1), clear = report(2, false);
+  assert.deepEqual([partial.state, partial.paidCreditsFallback, clear.state, clear.paidCreditsFallback],
+    ["exhausted", undefined, "low", true]);
 });

@@ -402,6 +402,23 @@
   opacity: 0.92;
 }
 
+.sp-wsselect-option--archived-blocked,
+.sp-wsselect-option--archived-blocked[aria-disabled="true"] {
+  opacity: 1;
+  cursor: default;
+  flex-wrap: wrap;
+}
+
+.sp-wsselect-option--archived-blocked .sp-wsselect-option-body {
+  opacity: 0.68;
+}
+
+.sp-wsselect-unarchive-btn {
+  flex: none;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
 .sp-wsselect-option .paper-select-check {
   margin-inline-start: auto;
   flex-shrink: 0;

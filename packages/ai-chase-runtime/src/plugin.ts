@@ -87,7 +87,9 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
     activate(context) {
       const chase = runtime ?? new ChaseRuntime();
       const off = chase.onSessionEvent((sessionId, event, ownerCallerId) =>
-        context.host.emitEvent("harness.session.event", { sessionId, event, ownerCallerId }),
+        context.host.emitEvent("harness.session.event", { sessionId, event, ownerCallerId,
+          ...(event.type === "notice" && event.code === "ACCOUNT_POOL_SWITCHED" &&
+            { recordId: chase.sessionRecordId(sessionId, ownerCallerId) }) }),
       );
       const open = async (p: Record<string, unknown>, c: RpcCallContext | undefined, mode: "open" | "openMember" | "resume") => {
         const owner = caller(c);
@@ -105,6 +107,7 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
           initialPrompt: ready.initialPrompt,
           continuation: ready.continuation,
           prepareNextTurn: ready.prepareNextTurn,
+          tuiLauncher: ready.tuiLauncher,
           onInvalidated: ready.onInvalidated,
           retryOnLaunchError: ready.retryOnLaunchError,
           serializeOpen: ready.serializeOpen,

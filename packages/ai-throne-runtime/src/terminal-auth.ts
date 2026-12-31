@@ -6,7 +6,7 @@ import { DETAIL_CODES, unavailable } from "@hikoo-core/ai-law-contracts";
 import { runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
-import { discoverDefaultWindowsTerminal, openExternalTui } from "./terminal-apps.js";
+import { discoverDefaultWindowsTerminal, discoverTerminalApps, openExternalTui, resolveTerminalApp } from "./terminal-apps.js";
 
 export async function openAuthTerminal(privateRoot: string, entry: string, env: Record<string, string>,
   onExit: (success: boolean) => void, terminals?: EmbeddedTerminals, args: string[] = ["auth", "login"]) {
@@ -16,8 +16,10 @@ export async function openAuthTerminal(privateRoot: string, entry: string, env: 
     }, ({ exitCode }) => onExit(exitCode === 0));
     return async (stop: boolean) => { if (stop) await terminals.pty.kill(terminalId); };
   }
-  if (process.platform === "win32") {
-    const app = await discoverDefaultWindowsTerminal();
+  if (process.platform === "win32" || process.platform === "linux") {
+    const app = process.platform === "linux"
+      ? resolveTerminalApp(await discoverTerminalApps(), "auto")
+      : await discoverDefaultWindowsTerminal();
     const launch = await openExternalTui(privateRoot, app, { cwd: homedir(), command: entry, args, env });
     let watching = true;
     void launch.done.then(code => { if (watching) onExit(code === 0); },

@@ -45,6 +45,7 @@ import {
   extractAcpUsageUpdate,
   mergeSessionMetrics,
   type AcpUsageUpdate,
+  type AcpPromptUsage,
 } from "./metrics.js";
 import { findPathExecutables, spawnOwned, stopOwned } from "./process.js";
 import { isPathWithin } from "./storage.js";
@@ -101,6 +102,7 @@ export interface AcpSessionOpenOptions {
   systemPrompt?: string;
   extraDirs?: string[];
   model?: { provider?: string; model: string };
+  requireAdvertisedModel?: boolean;
   reasoningEffort?: string;
   /** Alternate effort selector whose advertised choices and applied value are verified. */
   reasoningEffortConfigId?: string;
@@ -138,12 +140,19 @@ export function acpSessionPermissions(
   return { permissionPolicy: "reject", approvePermissionOnce: approveConfiguredMcp };
 }
 
+export interface AcpSendOptions extends HarnessSendOptions {
+  /** Observe native progress that is not mirrored in ACP updates for this prompt. */
+  watchPromptActivity?: (touch: () => void) => (() => void) | void;
+}
+
 export interface AcpStdioSessionOptions {
   label: string;
   targetId: string;
   connection: AcpConnection;
   nativeSessionId: string;
   configOptions?: unknown;
+  expectedModel?: AcpSessionOpenOptions["model"];
+  initialModelUpdate?: unknown[];
   initialTranscript?: HarnessMessage[];
   initialUsage?: AcpUsageUpdate;
   initialCommands?: readonly HarnessNativeCommand[];
@@ -159,7 +168,7 @@ export interface AcpStdioSessionOptions {
 
 const STDERR_LIMIT = 4 * 1024;
 const MAX_ACP_COMMANDS = 256;
-const COMPLETE_STOPS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
+const COMPLETE_STOPS = new Set(["end_turn", "refusal"]);
 const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthorized|auth_required|authentication_error|invalid_api_key|incorrect api key|invalid (?:x-)?api[- ]?key|missing api key)\b|(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[:=\s]+)401\b|\b401\s+(?:unauthorized|authentication|invalid)\b/i;
 
 // Inline Node wrapper so every stdio MCP server honors server.cwd and strips parent gateway/sibling credentials,
@@ -272,6 +281,7 @@ const observedAcpSessions = new WeakSet<JsonRpcPeer>();
 
 export function captureAcpCommands(peer: JsonRpcPeer) {
   const pending = new Map<string, HarnessNativeCommand[]>();
+  const models = new Map<string, unknown[]>();
   const observeSession = (params: Record<string, unknown>) => {
     if ([params.sessionId, asRecord(params.session)?.sessionId].some(id => typeof id === "string" && id.trim().length > 0)) {
       observedAcpSessions.add(peer);
@@ -283,10 +293,16 @@ export function captureAcpCommands(peer: JsonRpcPeer) {
     return { outcome: { outcome: "cancelled" } };
   });
   const offCommands = peer.onNotification("session/update", (params) => {
+    if (typeof params.sessionId !== "string") return;
     const commands = acpCommandsUpdate(params.update);
-    if (typeof params.sessionId === "string" && commands) pending.set(params.sessionId, commands);
+    if (commands) pending.set(params.sessionId, commands);
+    const update = asRecord(params.update);
+    if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)
+        && update.configOptions.some(opt => asRecord(opt)?.id === "model"))
+      models.set(params.sessionId, update.configOptions);
   });
   return {
+    modelUpdate: (sessionId: string) => models.get(sessionId),
     read: (sessionId: string, response: unknown) => pending.get(sessionId) ?? readAcpCommands(asRecord(response)?.availableCommands),
     dispose: () => { offNotifications(); offPermission(); offCommands(); },
   };
@@ -493,6 +509,7 @@ export async function buildAcpMcpServers(
 export function findAcpModelOptionValue(
   configOptions: unknown[],
   target: { provider?: string; model: string },
+  requiredBy?: string,
 ): string | undefined {
   const modelOption = configOptions.map(asRecord).find((opt) => opt?.id === "model");
   if (!modelOption || !Array.isArray(modelOption.options)) return undefined;
@@ -515,12 +532,21 @@ export function findAcpModelOptionValue(
   }
   if (exactTuple && candidates.some((c) => c.value === exactTuple)) return exactTuple;
   if (exactSlash && candidates.some((c) => c.value === exactSlash)) return exactSlash;
-  const exactModel = candidates.find((c) => c.value === target.model || c.name === target.model);
-  if (exactModel) return exactModel.value;
-  const byExtracted = candidates.find((c) => extractServedModel(c.value) === target.model);
-  if (byExtracted) return byExtracted.value;
-  const bySuffix = candidates.find((c) => c.value.endsWith(`/${target.model}`));
-  return bySuffix?.value;
+  if (target.provider) {
+    const qualified = `${target.model}(${target.provider})`;
+    const match = candidates.find(c => c.value.replace(RUNTIME_MODEL_PREFIX, "") === qualified);
+    if (match) return match.value;
+  }
+  const matches = candidates.filter(c => {
+    if (c.value === target.model) return true;
+    if (target.provider && MODEL_AUTH_SUFFIX.test(c.value)) return false;
+    return c.name === target.model || extractServedModel(c.value) === target.model || c.value.endsWith(`/${target.model}`);
+  });
+  const current = asString(modelOption.currentValue);
+  const matched = matches.length > 1 ? matches.find(c => c.value === current) : matches[0];
+  if (!matched && candidates.length && requiredBy)
+    throw failedPrecondition(`${requiredBy} does not offer the selected model. Refresh the model list and select again.`);
+  return matched?.value;
 }
 
 export function unwrapWorkspaceSandboxPlan<T extends HarnessLaunchPlan>(plan: T): T {
@@ -911,6 +937,22 @@ export class AcpReplayCollector {
 
 const METRICS_THROTTLE_MS = 490;
 
+function acpTurnUsage(usage: AcpPromptUsage): HarnessTurnResult["turnUsage"] {
+  const { inputTokens, outputTokens, totalTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens } = usage;
+  if ([inputTokens, outputTokens, totalTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens].every(n => n === undefined)) return;
+  const extraInput = usage.cacheAccounting === "inclusive" ? 0 : (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  const extraOutput = usage.reasoningAccounting === "separate" ? reasoningTokens ?? 0 : 0;
+  return {
+    source: "acp",
+    ...(inputTokens !== undefined && { inputTokens: inputTokens + extraInput }),
+    ...(outputTokens !== undefined && { outputTokens: outputTokens + extraOutput }),
+    ...(totalTokens !== undefined && { totalTokens }),
+    ...(cacheReadTokens !== undefined && { cachedInputTokens: cacheReadTokens }),
+    ...(cacheWriteTokens !== undefined && { cacheWriteInputTokens: cacheWriteTokens }),
+    ...(reasoningTokens !== undefined && { reasoningOutputTokens: reasoningTokens }),
+  };
+}
+
 function stripSpeed(metrics: HarnessSessionMetrics | undefined): HarnessSessionMetrics | undefined {
   if (!metrics || (metrics.tokensPerSec === undefined && metrics.speedBasis === undefined)) return metrics;
   const { tokensPerSec: _t, speedBasis: _b, ...rest } = metrics;
@@ -963,10 +1005,13 @@ export class AcpStdioSession implements HarnessSession {
   private readonly toolCallNames = new Map<string, string>();
   private readonly blockingTools: AcpBlockingToolWatchdog;
   private nextHistorySeq = 0;
+  private readonly injectedMessageIds = new Set<string>();
   private activeTurn?: ActiveTurn;
   private pendingSystemPrompt?: string;
   private closing?: Promise<void>;
   private servedModel?: string;
+  private expectedModel?: AcpSessionOpenOptions["model"];
+  private modelUpdate?: unknown[];
   private nativeContextWindow?: number;
   private lastMetrics?: HarnessSessionMetrics;
   private lastCommands?: readonly HarnessNativeCommand[];
@@ -998,6 +1043,8 @@ export class AcpStdioSession implements HarnessSession {
       }
     }
     this.updateModel(options.configOptions);
+    this.expectedModel = options.expectedModel;
+    this.updateModel(options.initialModelUpdate);
     if (options.initialUsage) {
       if (options.initialUsage.contextWindowTokens !== undefined) {
         this.nativeContextWindow = options.initialUsage.contextWindowTokens;
@@ -1149,7 +1196,9 @@ export class AcpStdioSession implements HarnessSession {
 
   private updateModel(options: unknown): void {
     if (!Array.isArray(options)) return;
-    const raw = asString(options.map(asRecord).find((opt) => opt?.id === "model")?.currentValue);
+    const model = options.map(asRecord).find(opt => opt?.id === "model");
+    if (model && this.expectedModel) this.modelUpdate = options;
+    const raw = asString(model?.currentValue);
     if (!raw) return;
     const next = extractServedModel(raw);
     if (next === this.servedModel) return;
@@ -1170,7 +1219,15 @@ export class AcpStdioSession implements HarnessSession {
       ...(this.lastCommands && { availableCommands: this.lastCommands }) };
   }
 
-  async send(text: string, options: HarnessSendOptions = {}): Promise<HarnessTurnResult> {
+  private recordUserText(text: string) {
+    if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(text);
+    if (!this.readHistoryFn) this.transcript.push({
+      id: `acp-${this.nextHistorySeq++}`, role: "user", createdAt: new Date().toISOString(),
+      parts: [{ type: "text", text }],
+    });
+  }
+
+  async send(text: string, options: AcpSendOptions = {}): Promise<HarnessTurnResult> {
     options.signal?.throwIfAborted();
     const userText = text.trim();
     if (!userText) throw invalidArgument("Message text must not be empty.");
@@ -1186,16 +1243,24 @@ export class AcpStdioSession implements HarnessSession {
       }
     }
 
-    const messageId = options.messageId ?? randomUUID();
-    if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(userText);
-    if (!this.readHistoryFn) {
-      this.transcript.push({
-        id: `acp-${this.nextHistorySeq++}`,
-        role: "user",
-        createdAt: new Date().toISOString(),
-        parts: [{ type: "text", text: userText }],
-      });
+    // Only use reports already received. Older peers may never echo the selected model.
+    if (this.expectedModel && this.modelUpdate) {
+      try {
+        const matched = findAcpModelOptionValue(this.modelUpdate, this.expectedModel, this.label);
+        const current = asString(this.modelUpdate.map(asRecord).find(opt => opt?.id === "model")?.currentValue);
+        const applied = matched ? current === matched : current && findAcpModelOptionValue(
+          [{ id: "model", options: [{ value: current }] }], this.expectedModel);
+        if (current && !applied)
+          throw failedPrecondition(`${this.label} did not apply the selected model. Refresh the model list and select again.`);
+      } catch (error) {
+        await this.close();
+        throw error;
+      }
     }
+    this.expectedModel = undefined;
+    this.modelUpdate = undefined;
+    const messageId = options.messageId ?? randomUUID();
+    this.recordUserText(userText);
 
     const stream = new AcpTurnStream(messageId, (event) => this.emit(event));
     const promptText = this.pendingSystemPrompt ? `[System Instructions]\n${this.pendingSystemPrompt}\n\n${userText}` : userText;
@@ -1212,30 +1277,36 @@ export class AcpStdioSession implements HarnessSession {
     const onAbort = () => { void this.interrupt().catch(() => {}); };
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
+    let finalized = false;
+    const finishTranscript = (incomplete: boolean) => {
+      if (finalized || (this.readHistoryFn && this.readFileSize && !this.pendingSystemPrompt)) return;
+      finalized = true;
+      const parts = stream.toAssistantParts();
+      if (!parts.length) return;
+      // Any output confirms the peer consumed the system prompt, even if the RPC failed.
+      this.pendingSystemPrompt = undefined;
+      if (!this.readFileSize) this.transcriptBytes += transcriptPartBytes(parts);
+      if (!this.readHistoryFn) {
+        if (incomplete) parts.push({ type: "notice", level: "warn", text: "本轮回答未完成。" });
+        this.transcript.push({ id: `acp-${this.nextHistorySeq++}`, role: "assistant", createdAt: new Date().toISOString(), parts });
+      }
+    };
+    let disposeActivity: (() => void) | void = undefined;
     try {
+      disposeActivity = options.watchPromptActivity?.(turn.prompt.refresh);
       this.emit({ type: "turn-started", messageId });
       const response = asRecord(await turn.prompt.response);
       this.pendingSystemPrompt = undefined;
       const reason = asString(response?.stopReason);
-      const error = reason === "cancelled"
-        ? "Turn interrupted."
-        : !reason || !COMPLETE_STOPS.has(reason)
-          ? `${this.label} did not report a completed turn.`
-          : undefined;
-      if (!this.readHistoryFn || !this.readFileSize) {
-        const assistantParts = stream.toAssistantParts();
-        if (!this.readFileSize) this.transcriptBytes += transcriptPartBytes(assistantParts);
-        if (!this.readHistoryFn && assistantParts.length > 0) {
-          this.transcript.push({
-            id: `acp-${this.nextHistorySeq++}`,
-            role: "assistant",
-            createdAt: new Date().toISOString(),
-            parts: assistantParts,
-          });
-        }
-      }
-      if (!error) {
+      const stopReason = reason === "max_tokens" || reason === "max_turn_requests" ? reason : undefined;
+      const error = stopReason ? `${this.label} reached ${stopReason}. The response is incomplete.`
+        : reason === "cancelled" ? "Turn interrupted."
+        : !reason || !COMPLETE_STOPS.has(reason) ? `${this.label} did not report a completed turn.` : undefined;
+      finishTranscript(Boolean(error));
+      let turnUsage: HarnessTurnResult["turnUsage"];
+      if (!error || stopReason) {
         const promptUsage = extractAcpPromptUsage(response);
+        if (stopReason && promptUsage) turnUsage = acpTurnUsage(promptUsage);
         let patch: HarnessSessionMetrics | undefined;
         if (promptUsage) {
           if (promptUsage.contextWindowTokens !== undefined) this.nativeContextWindow = promptUsage.contextWindowTokens;
@@ -1269,8 +1340,11 @@ export class AcpStdioSession implements HarnessSession {
           });
           this.lastMetrics = mergeSessionMetrics(this.lastMetrics, patch, window !== undefined ? "native" : "static");
         }
-        if (patch?.tokensPerSec === undefined) this.lastMetrics = stripSpeed(this.lastMetrics);
-        this.clearMetricsThrottle();
+        if (stopReason || patch?.tokensPerSec === undefined) this.lastMetrics = stripSpeed(this.lastMetrics);
+        if (stopReason) {
+          this.metricsDirty ||= Boolean(patch);
+          this.flushMetrics();
+        } else this.clearMetricsThrottle();
       } else {
         this.flushMetrics();
       }
@@ -1281,15 +1355,18 @@ export class AcpStdioSession implements HarnessSession {
         complete: !error,
         text: stream.text.join("") || undefined,
         servedModel: this.servedModel,
-        ...(error ? { error } : this.lastMetrics ? { metrics: this.lastMetrics } : {}),
+        ...(error && { error }),
+        ...(stopReason && { stopReason }),
+        ...(turnUsage && { turnUsage }),
+        ...((!error || stopReason) && this.lastMetrics && { metrics: this.lastMetrics }),
       };
-      this.emit(error ? { type: "turn-failed", messageId, error } : { type: "turn-completed", result });
+      this.emit(error ? { type: "turn-failed", messageId, error,
+        ...(stopReason && { stopReason, nativeSessionId: this.nativeSessionId, servedModel: this.servedModel }),
+        ...(turnUsage && { turnUsage }),
+      } : { type: "turn-completed", result });
       return result;
     } catch (error) {
-      // Output confirms the peer accepted the prompt before the RPC failed.
-      if (this.pendingSystemPrompt && stream.toAssistantParts().length > 0) {
-        this.pendingSystemPrompt = undefined;
-      }
+      finishTranscript(true);
       this.flushMetrics();
       const classified = classifyAcpError(error, { label: this.label, usingGateway: this.usingGateway });
       this.emit({ type: "turn-failed", messageId, error: classified.message });
@@ -1300,6 +1377,7 @@ export class AcpStdioSession implements HarnessSession {
       this.blockingTools.clear();
       this.toolCallNames.clear();
       this.activeTurn = undefined;
+      disposeActivity?.();
     }
   }
 
@@ -1317,7 +1395,13 @@ export class AcpStdioSession implements HarnessSession {
         sessionId: this.nativeSessionId,
         prompt: [{ type: "text", text: text.trim() }],
       }));
-      if (res?.outcome === "injected") return { accepted: true, mode: "native" };
+      if (res?.outcome === "injected") {
+        if (!options.messageId || !this.injectedMessageIds.has(options.messageId)) {
+          if (options.messageId) this.injectedMessageIds.add(options.messageId);
+          this.recordUserText(text.trim());
+        }
+        return { accepted: true, mode: "native" };
+      }
       if (res?.outcome === "promptRequired") {
         return { accepted: false, outcome: "not-sent", reason: HARNESS_STEER_REASONS.TURN_ENDED };
       }
@@ -1592,13 +1676,18 @@ export async function openAcpSession(
       }));
       if (Array.isArray(updated?.configOptions)) {
         configOptions = updated.configOptions;
+        if (configId === "model" && options.requireAdvertisedModel) {
+          const applied = asString(currentConfigValue("model"));
+          if (applied && applied !== value)
+            throw failedPrecondition(`${options.label} did not apply the selected model. Refresh the model list and select again.`);
+        }
       }
       return true;
     };
 
     const currentConfigValue = (id: string) => configOptions.map(asRecord).find(item => item?.id === id)?.currentValue;
     if (options.model) {
-      const matched = findAcpModelOptionValue(configOptions, options.model);
+      const matched = findAcpModelOptionValue(configOptions, options.model, options.requireAdvertisedModel ? options.label : undefined);
       if (matched && await setOption("model", matched)) initialUsage = undefined;
       if (options.reasoningEffortConfigId && currentConfigValue("model") !== (matched ?? options.model.model))
         throw failedPrecondition(`${options.label} did not apply the selected model.`);
@@ -1660,6 +1749,8 @@ export async function openAcpSession(
       connection,
       nativeSessionId,
       configOptions,
+      expectedModel: options.requireAdvertisedModel ? options.model : undefined,
+      initialModelUpdate: options.requireAdvertisedModel ? commands.modelUpdate(nativeSessionId) : undefined,
       initialTranscript,
       initialUsage,
       initialCommands: commands.read(nativeSessionId, attached),

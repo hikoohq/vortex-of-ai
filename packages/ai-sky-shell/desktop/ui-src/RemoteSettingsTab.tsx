@@ -1422,9 +1422,9 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                         <span>
                           <strong>{task.hubAlias || shortFingerprint(task.hubHostId)}</strong>
                           {" · "}
-                          {task.workspaceName || task.workspaceId}
+                          {task.workspaceName || tr("sky.settings.remoteEnvUnnamedWorkspace", "项目组")}
                           {" · "}
-                          {task.memberName || task.memberId}
+                          {task.memberName || tr("sky.settings.remoteEnvUnnamedMember", "成员")}
                         </span>
                         <StatusBadge tone="working">{formatElapsedDuration(task.startedAt, nowMs)}</StatusBadge>
                       </div>

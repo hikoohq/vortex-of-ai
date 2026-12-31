@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, disambiguateHarnessInstallations, type UiBridge } from "@hikoo-core/ai-law-contracts";
 import { i18n, tr } from "@hikoo-core/ai-weaver-ui";
 import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import { FakeElement, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import {
   buildOnboardingScenarioNavigation,
   mergeOnboardingCandidates,
@@ -464,84 +465,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
     // UX-1 regression: after HARNESS_PATH_MISMATCH, wizard must NOT auto-rescan,
     // must uncheck the mismatched candidate & disable trust button, and even after
     // manual Rescan must keep the previously mismatched candidate unchecked.
-    class NodeStub {
-      parentNode: NodeStub | null = null;
-      childNodes: NodeStub[] = [];
-      constructor(public nodeType: number, public nodeName: string, public ownerDocument: DocStub | null, private _t = "") {}
-      get firstChild() { return this.childNodes[0] ?? null; }
-      get nodeValue() { return this._t; }
-      set nodeValue(v: string) { this._t = String(v ?? ""); }
-      get textContent(): string { return this.nodeType === 3 || this.nodeType === 8 ? this._t : this.childNodes.map((c) => c.textContent).join(""); }
-      set textContent(v: string) {
-        if (this.nodeType === 3 || this.nodeType === 8) { this._t = String(v ?? ""); return; }
-        for (const c of this.childNodes) c.parentNode = null;
-        this.childNodes = [];
-        if (v) this.appendChild(new NodeStub(3, "#text", this.ownerDocument, String(v)));
-      }
-      appendChild<T extends NodeStub>(c: T): T { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.childNodes.push(c); return c; }
-      insertBefore<T extends NodeStub>(c: T, b: NodeStub | null): T {
-        if (!b) return this.appendChild(c);
-        if (c.parentNode) c.parentNode.removeChild(c);
-        const i = this.childNodes.indexOf(b);
-        c.parentNode = this;
-        if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c);
-        return c;
-      }
-      removeChild<T extends NodeStub>(c: T): T { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; return c; }
-    }
-    class ElStub extends NodeStub {
-      tagName: string;
-      attrs = new Map<string, string>();
-      style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
-      checked = false;
-      disabled = false;
-      value = "";
-      type = "";
-      constructor(tag: string, doc: DocStub, public namespaceURI = "http://www.w3.org/1999/xhtml") { super(1, tag.toUpperCase(), doc); this.tagName = tag.toUpperCase(); }
-      get className() { return this.attrs.get("class") ?? ""; }
-      set className(v: string) { this.attrs.set("class", v); }
-      setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); if (k === "disabled") this.disabled = true; if (k === "type") this.type = String(v); }
-      removeAttribute(k: string) { this.attrs.delete(k); if (k === "disabled") this.disabled = false; if (k === "type") this.type = ""; }
-      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-      addEventListener() {}
-      removeEventListener() {}
-      findAll(p: (el: ElStub) => boolean): ElStub[] {
-        const out: ElStub[] = [];
-        const walk = (n: NodeStub) => { if (n instanceof ElStub && p(n)) out.push(n); for (const c of n.childNodes) walk(c); };
-        walk(this);
-        return out;
-      }
-    }
-    class DocStub extends NodeStub {
-      documentElement: ElStub;
-      body: ElStub;
-      defaultView: Record<string, unknown> | null = null;
-      constructor() {
-        super(9, "#document", null);
-        this.ownerDocument = this;
-        this.documentElement = new ElStub("html", this);
-        this.body = new ElStub("body", this);
-        this.documentElement.appendChild(this.body);
-        this.appendChild(this.documentElement);
-      }
-      createElement(t: string) { return new ElStub(t, this); }
-      createElementNS(ns: string, t: string) { return new ElStub(t, this, ns); }
-      createTextNode(t: string) { return new NodeStub(3, "#text", this, String(t)); }
-      createComment(t: string) { return new NodeStub(8, "#comment", this, String(t)); }
-      addEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
-      removeEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
-      querySelectorAll() { return []; }
-    }
-    const g = globalThis as Record<string, unknown>;
-    const domKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
-    const savedDom = new Map<string, unknown>();
-    for (const k of domKeys) if (k in g) savedDom.set(k, g[k]);
-    class IFrameStub extends ElStub {}
-    const doc = new DocStub();
-    const win = { document: doc, innerWidth: 1280, innerHeight: 800, Node: NodeStub, Element: ElStub, HTMLElement: ElStub, HTMLIFrameElement: IFrameStub, addEventListener: () => {}, removeEventListener: () => {} };
-    doc.defaultView = win;
-    Object.assign(g, { window: win, document: doc, Node: NodeStub, Element: ElStub, HTMLElement: ElStub, HTMLIFrameElement: IFrameStub, IS_REACT_ACT_ENVIRONMENT: true });
-    try {
+    await withFakeDom(async ({ document: doc, container }) => {
       let discoverCalls = 0;
       let swapped = false;
       let saveCalls = 0;
@@ -578,12 +502,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
           return {} as T;
         },
       };
-      const container = doc.createElement("div");
-      doc.body.appendChild(container);
-      const rProps = (el: ElStub) => {
-        const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-        return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
-      };
+      const rProps = (el: FakeElement) => getReactProps(el);
       const flush = async () => {
         await act(async () => {
           await Promise.resolve();
@@ -821,120 +740,57 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
           await unmount();
         }
       });
-    } finally {
-      for (const k of domKeys) {
-        if (savedDom.has(k)) g[k] = savedDom.get(k);
-        else delete g[k];
-      }
-    }
+    });
 
     // Scheme A end-to-end CatalogView verification:
     // 1. Auto-opens on 0 engines & 0 gateways only once resourcesLoaded=true.
     // 2. "稍后再说" & Escape collapse for the current session only (remount auto-opens again).
     // 3. "不再自动弹出" persists suppressAutoOpen=true (remount stays closed; manual trigger opens cleanly).
     // 4. Configured gateway suppresses auto-open even with 0 engines and empty localStorage.
-    const listeners = new Map<string, Set<(event: Record<string, unknown>) => void>>();
-    const addListener = (type: string, fn: (event: Record<string, unknown>) => void) => {
-      let set = listeners.get(type);
-      if (!set) { set = new Set(); listeners.set(type, set); }
-      set.add(fn);
-    };
-    const removeListener = (type: string, fn: (event: Record<string, unknown>) => void) => {
-      listeners.get(type)?.delete(fn);
-    };
-    const dispatchDocEvent = (type: string, event: Record<string, unknown>) => {
-      for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
-    };
-    class CatalogElStub extends ElStub {
-      dataset: Record<string, string> = {};
-      offsetWidth = 720;
-      offsetHeight = 420;
-      clientWidth = 1280;
-      get isConnected() {
-        let cur: NodeStub | null = this;
-        while (cur) { if (cur === this.ownerDocument) return true; cur = cur.parentNode; }
-        return false;
-      }
-      getBoundingClientRect() { return { left: 100, top: 80, right: 240, bottom: 112, width: 140, height: 32 }; }
-      contains(target: unknown): boolean {
-        let cur = target as NodeStub | null;
-        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
-        return false;
-      }
-      closest() { return null; }
-      tabIndex = 0;
-      get children() { return this.childNodes.filter((n) => "tagName" in n); }
-      hasAttribute(k: string) { return this.getAttribute(k) !== null; }
-      get classList() {
-        const self = this;
-        return { contains: (c: string) => self.className.split(/\s+/).includes(c) };
-      }
-      focus() {
-        (this.ownerDocument as unknown as { activeElement?: unknown }).activeElement = this;
-      }
-      querySelector(sel: string) {
-        if (sel === "button") return this.findAll((el) => el.tagName === "BUTTON")[0] ?? null;
-        return null;
-      }
-      querySelectorAll(sel: string) {
-        if (sel.includes("button")) {
-          return this.findAll((el) =>
-            (el.tagName === "BUTTON" || el.tagName === "INPUT" || el.tagName === "A") &&
-            el.getAttribute("disabled") === null &&
-            !el.disabled,
-          );
-        }
-        return [];
-      }
-    }
-    class CatalogDocStub extends DocStub {
-      constructor() {
-        super();
-        this.documentElement = new CatalogElStub("html", this);
-        this.body = new CatalogElStub("body", this);
-        this.childNodes = [];
-        this.documentElement.appendChild(this.body);
-        this.appendChild(this.documentElement);
-      }
-      override createElement(t: string) { return new CatalogElStub(t, this); }
-      override createElementNS(ns: string, t: string) { return new CatalogElStub(t, this, ns); }
-      override addEventListener(type: string, fn: (event: Record<string, unknown>) => void) { addListener(type, fn); }
-      override removeEventListener(type: string, fn: (event: Record<string, unknown>) => void) { removeListener(type, fn); }
-    }
-    const storageMap = new Map<string, string>();
-    const localStorageStub = {
-      getItem: (k: string) => storageMap.get(k) ?? null,
-      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
-      removeItem: (k: string) => { storageMap.delete(k); },
-      clear: () => { storageMap.clear(); },
-    };
-    const catDoc = new CatalogDocStub();
-    const catWin = {
-      document: catDoc,
-      innerWidth: 1280,
-      innerHeight: 800,
-      localStorage: localStorageStub,
-      Node: NodeStub,
-      Element: CatalogElStub,
-      HTMLElement: CatalogElStub,
-      HTMLIFrameElement: IFrameStub,
-      getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
-      cancelAnimationFrame: () => {},
-    };
-    catDoc.defaultView = catWin;
-    Object.assign(g, {
-      window: catWin,
-      document: catDoc,
-      Node: NodeStub,
-      Element: CatalogElStub,
-      HTMLElement: CatalogElStub,
-      HTMLIFrameElement: IFrameStub,
-      IS_REACT_ACT_ENVIRONMENT: true,
-    });
-    try {
+    await withFakeDom(async ({ document: catDoc, window: catWin, container: initialContainer }) => {
+      initialContainer.remove();
+      const dispatchDocEvent = (type: string, event: Record<string, unknown>) => {
+        catDoc.dispatchEvent({ type, ...event });
+      };
+      const patchCatEl = (el: FakeElement): FakeElement => {
+        el.offsetWidth = 720;
+        el.offsetHeight = 420;
+        const origQsa = el.querySelectorAll.bind(el);
+        el.querySelectorAll = (sel: string): FakeElement[] => {
+          if (sel.includes("button")) {
+            return el.findAll((node) =>
+              (node.tagName === "BUTTON" || node.tagName === "INPUT" || node.tagName === "A") &&
+              node.getAttribute("disabled") === null &&
+              !node.disabled,
+            );
+          }
+          return origQsa(sel);
+        };
+        return el;
+      };
+      const origCreate = catDoc.createElement.bind(catDoc);
+      const origCreateNS = catDoc.createElementNS.bind(catDoc);
+      catDoc.createElement = (tag: string) => patchCatEl(origCreate(tag));
+      catDoc.createElementNS = (ns: string, tag: string) => patchCatEl(origCreateNS(ns, tag));
+      patchCatEl(catDoc.documentElement);
+      patchCatEl(catDoc.body);
+
+      const storageMap = new Map<string, string>();
+      const localStorageStub = {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+        removeItem: (k: string) => { storageMap.delete(k); },
+        clear: () => { storageMap.clear(); },
+      };
+      catWin.localStorage = localStorageStub;
+      (globalThis as Record<string, unknown>).localStorage = localStorageStub;
+      catWin.getComputedStyle = () => ({ maxWidth: "", getPropertyValue: () => "" });
+      const syncRaf = (cb: (time: number) => void) => { cb(Date.now()); return 1 as unknown as ReturnType<typeof setTimeout>; };
+      catWin.requestAnimationFrame = syncRaf;
+      catWin.cancelAnimationFrame = () => {};
+      (globalThis as Record<string, unknown>).requestAnimationFrame = syncRaf;
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+
       let currentLocale: "zh-CN" | "en" = "zh-CN";
       let listedHarnesses: Array<Record<string, unknown>> = [];
       const catBridge: UiBridge = {
@@ -950,10 +806,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
           return {} as T;
         },
       };
-      const rProps = (el: ElStub) => {
-        const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-        return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
-      };
+      const rProps = (el: FakeElement) => getReactProps(el);
       const flush = async () => {
         await act(async () => {
           await Promise.resolve();
@@ -1150,12 +1003,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.ok(suppressCheckReopen && rProps(suppressCheckReopen)?.checked === true, "reopened wizard checkbox reflects persisted suppressed state");
       assert.ok(actionBtn("onboarding-dismiss")?.textContent.includes("收起"));
       await s4.unmount();
-    } finally {
-      for (const k of domKeys) {
-        if (savedDom.has(k)) g[k] = savedDom.get(k);
-        else delete g[k];
-      }
-    }
+    });
   } finally {
     i18n.set(prevLocale);
     await rm(tmpFile, { force: true });

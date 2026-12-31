@@ -149,7 +149,8 @@ export function filterCascadingModels(
   flat: readonly NormalizedCascadingModelOption[],
   query: string,
 ): NormalizedCascadingModelOption[] {
-  const needle = query.trim().toLowerCase();
+  const exactQuery = query.trim();
+  const needle = exactQuery.toLowerCase();
   if (!needle) return [...flat];
   const tokens = needle.split(/\s+/).filter(Boolean);
   const scored: Array<{ item: NormalizedCascadingModelOption; score: number; index: number }> = [];
@@ -164,16 +165,139 @@ export function filterCascadingModels(
 
     if (!tokens.every((token) => haystack.includes(token))) continue;
 
-    let score = 3;
-    if (id === needle || label === needle) score = 0;
-    else if (id.startsWith(needle) || label.startsWith(needle)) score = 1;
-    else if (group.startsWith(needle) || id.includes(`/${needle}`) || id.includes(`-${needle}`)) score = 2;
+    let score = 5;
+    if (item.id === exactQuery) score = 0;
+    else if (id === needle) score = 1;
+    else if (label === needle) score = 2;
+    else if (id.startsWith(needle) || label.startsWith(needle)) score = 3;
+    else if (group.startsWith(needle) || id.includes(`/${needle}`) || id.includes(`-${needle}`)) score = 4;
 
     scored.push({ item, score, index: i });
   }
 
   scored.sort((a, b) => a.score - b.score || a.index - b.index);
   return scored.map((entry) => entry.item);
+}
+
+export type CascadingListSlot =
+  | { readonly kind: "option"; readonly index: number }
+  | { readonly kind: "custom" };
+
+export type ResolvedCascadingTarget =
+  | { kind: "option"; option: NormalizedCascadingModelOption; index: number }
+  | { kind: "custom"; id: string }
+  | { kind: "inherit"; id: string };
+
+/**
+ * Resolves the active/committable target for `CascadingModelSelect`:
+ * - Explicit navigation (`activeSlot`) wins while still valid.
+ * - Without explicit navigation during search: exact ID wins first; otherwise custom ID wins when
+ *   `showCustomAction` is true; otherwise first enabled preset option.
+ */
+export function resolveCascadingTarget(input: {
+  activeSlot: CascadingListSlot | null;
+  visibleItems: readonly NormalizedCascadingModelOption[];
+  isSearchMode: boolean;
+  trimmedQuery: string;
+  showCustomAction: boolean;
+  highlightedModelId: string;
+  trimmedValue: string;
+  defaultModelHint?: string;
+  flatCount: number;
+  isEffortCascade: boolean;
+}): ResolvedCascadingTarget | null {
+  const {
+    activeSlot,
+    visibleItems,
+    isSearchMode,
+    trimmedQuery,
+    showCustomAction,
+    highlightedModelId,
+    trimmedValue,
+    defaultModelHint,
+    flatCount,
+    isEffortCascade,
+  } = input;
+  if (activeSlot?.kind === "custom" && showCustomAction) {
+    return { kind: "custom", id: trimmedQuery };
+  }
+  const clampedActiveIndex =
+    activeSlot?.kind === "option" && visibleItems.length > 0 && activeSlot.index >= 0
+      ? Math.min(activeSlot.index, visibleItems.length - 1)
+      : -1;
+  if (clampedActiveIndex >= 0 && visibleItems[clampedActiveIndex]) {
+    return { kind: "option", option: visibleItems[clampedActiveIndex]!, index: clampedActiveIndex };
+  }
+  if (isSearchMode) {
+    const exactIdx = visibleItems.findIndex((opt) => opt.id === trimmedQuery);
+    if (exactIdx >= 0) {
+      return { kind: "option", option: visibleItems[exactIdx]!, index: exactIdx };
+    }
+    if (showCustomAction) {
+      return { kind: "custom", id: trimmedQuery };
+    }
+    if (visibleItems.length > 0) {
+      const firstEnabled = visibleItems.findIndex((opt) => !opt.disabled);
+      const idx = firstEnabled >= 0 ? firstEnabled : 0;
+      return { kind: "option", option: visibleItems[idx]!, index: idx };
+    }
+    return null;
+  }
+  if (visibleItems.length > 0) {
+    if (highlightedModelId) {
+      const idx = visibleItems.findIndex((opt) => opt.id === highlightedModelId);
+      if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+    }
+    if (trimmedValue) {
+      const idx = visibleItems.findIndex((opt) => opt.id === trimmedValue);
+      if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+    }
+    const hint = defaultModelHint?.trim();
+    if (hint) {
+      const idx = visibleItems.findIndex((opt) => opt.id === hint);
+      if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+    }
+    const firstEnabled = visibleItems.findIndex((opt) => !opt.disabled);
+    const idx = firstEnabled >= 0 ? firstEnabled : 0;
+    return { kind: "option", option: visibleItems[idx]!, index: idx };
+  }
+  if (flatCount === 0 && isEffortCascade) {
+    return { kind: "inherit", id: trimmedValue };
+  }
+  return null;
+}
+
+/** Builds the unified keyboard-navigable list (enabled preset options + optional custom ID row). */
+export function buildNavigableCascadingSlots(
+  visibleItems: readonly NormalizedCascadingModelOption[],
+  showCustomAction: boolean,
+): CascadingListSlot[] {
+  const slots: CascadingListSlot[] = [];
+  for (let i = 0; i < visibleItems.length; i += 1) {
+    if (!visibleItems[i]!.disabled) slots.push({ kind: "option", index: i });
+  }
+  if (showCustomAction) slots.push({ kind: "custom" });
+  return slots;
+}
+
+/** Steps keyboard highlight forward/backward across enabled preset options and the custom ID row. */
+export function stepCascadingListSlot(
+  slots: readonly CascadingListSlot[],
+  current: ResolvedCascadingTarget | null,
+  step: 1 | -1,
+): CascadingListSlot | null {
+  if (slots.length === 0) return null;
+  const curPos =
+    current?.kind === "option"
+      ? slots.findIndex((s) => s.kind === "option" && s.index === current.index)
+      : current?.kind === "custom"
+        ? slots.findIndex((s) => s.kind === "custom")
+        : -1;
+  const nextPos =
+    curPos < 0
+      ? (step > 0 ? 0 : slots.length - 1)
+      : (curPos + step + slots.length) % slots.length;
+  return slots[nextPos] ?? null;
 }
 
 /**

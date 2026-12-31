@@ -14,6 +14,12 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  FakeElement,
+  getReactProps,
+  withFakeDom as withSharedFakeDom,
+  type FakeDocument,
+} from "@hikoo-core/ai-weaver-ui/testing/dom";
 
 interface LoadedDockModule {
   TerminalDock: ComponentType<{
@@ -21,7 +27,13 @@ interface LoadedDockModule {
     resolvedTheme: "day" | "night";
     controlledOpen?: boolean;
     onRequestClose?: () => void;
+    onSummaryChange?: (summary: { open: boolean; runningCount: number; tuiCount: number; embeddedSupported?: boolean }) => void;
   }>;
+  shouldTerminalDockDismissOnEscape: (
+    event: Record<string, unknown>,
+    shellEl: { querySelector(selector: string): unknown } | null,
+  ) => boolean;
+  useSkyChrome: (input: Record<string, unknown>) => void;
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -39,7 +51,7 @@ function loadDockModule(): Promise<LoadedDockModule> {
     try {
       await build({
         stdin: {
-          contents: 'export * from "./TerminalDock.tsx";\nexport * from "./i18n.ts";\n',
+          contents: 'export * from "./TerminalDock.tsx";\nexport * from "./skyChrome.tsx";\nexport * from "./i18n.ts";\n',
           resolveDir: uiSrcDir,
           loader: "ts",
         },
@@ -66,7 +78,32 @@ function loadDockModule(): Promise<LoadedDockModule> {
                 path: join(pkgRoot, "..", "ai-weaver-ui", "dist", "terminal", "index.js"),
               }));
               b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-                contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                contents: `
+                  export class Terminal {
+                    constructor(opts = {}) { this.options = opts; this.cols = 80; this.rows = 24; }
+                    loadAddon() {}
+                    open() {}
+                    attachCustomKeyEventHandler() {}
+                    onData() { return { dispose() {} }; }
+                    write(_data, cb) { cb?.(); }
+                    reset() {}
+                    clear() {}
+                    focus() {}
+                    hasSelection() { return false; }
+                    getSelection() { return ""; }
+                    clearSelection() {}
+                    paste() {}
+                    dispose() {}
+                  }
+                  export class FitAddon {
+                    fit() {}
+                    proposeDimensions() { return { cols: 80, rows: 24 }; }
+                    dispose() {}
+                  }
+                  export class WebLinksAddon {
+                    dispose() {}
+                  }
+                `,
                 loader: "js",
               }));
             },
@@ -84,187 +121,11 @@ function loadDockModule(): Promise<LoadedDockModule> {
   return loadedPromise;
 }
 
-class FakeNode {
-  nodeType: number;
-  nodeName: string;
-  ownerDocument: FakeDocument | null;
-  parentNode: FakeNode | null = null;
-  childNodes: FakeNode[] = [];
-  private _text = "";
-
-  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
-    this.nodeType = nodeType;
-    this.nodeName = nodeName;
-    this.ownerDocument = ownerDocument;
-    this._text = text;
-  }
-
-  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
-  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
-  get nextSibling(): FakeNode | null {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.childNodes.indexOf(this);
-    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-  }
-  get nodeValue(): string { return this._text; }
-  set nodeValue(val: string) { this._text = String(val ?? ""); }
-  get textContent(): string {
-    return this.nodeType === 3 || this.nodeType === 8
-      ? this._text
-      : this.childNodes.map((child) => child.textContent).join("");
-  }
-  set textContent(val: string) {
-    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    this.childNodes.push(child);
-    return child;
-  }
-  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
-    if (!ref) return this.appendChild(child);
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const idx = this.childNodes.indexOf(ref);
-    child.parentNode = this;
-    if (idx < 0) this.childNodes.push(child);
-    else this.childNodes.splice(idx, 0, child);
-    return child;
-  }
-  removeChild<T extends FakeNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    return child;
-  }
-}
-
-class FakeElement extends FakeNode {
-  tagName: string;
-  namespaceURI = "http://www.w3.org/1999/xhtml";
-  attrs = new Map<string, string>();
-  style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
-  dataset: Record<string, string> = {};
-  disabled = false;
-
-  constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
-    super(1, tagName.toUpperCase(), ownerDocument);
-    this.tagName = tagName.toUpperCase();
-    if (namespaceURI) this.namespaceURI = namespaceURI;
-  }
-
-  get className(): string { return this.attrs.get("class") ?? ""; }
-  set className(val: string) { this.attrs.set("class", String(val ?? "")); }
-  setAttribute(name: string, value: string): void {
-    this.attrs.set(name, String(value));
-    if (name === "disabled") this.disabled = true;
-  }
-  removeAttribute(name: string): void {
-    this.attrs.delete(name);
-    if (name === "disabled") this.disabled = false;
-  }
-  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-
-  findAll(predicate: (el: FakeElement) => boolean, out: FakeElement[] = []): FakeElement[] {
-    for (const child of this.childNodes) {
-      if (child instanceof FakeElement) {
-        if (predicate(child)) out.push(child);
-        child.findAll(predicate, out);
-      }
-    }
-    return out;
-  }
-}
-
-class FakeIFrameElement extends FakeElement {
-  constructor(ownerDocument: FakeDocument) {
-    super("iframe", ownerDocument);
-  }
-}
-
-class FakeDocument extends FakeNode {
-  documentElement: FakeElement;
-  body: FakeElement;
-  defaultView: unknown;
-
-  constructor() {
-    super(9, "#document", null);
-    this.documentElement = new FakeElement("html", this);
-    this.body = new FakeElement("body", this);
-    this.documentElement.appendChild(this.body);
-    this.appendChild(this.documentElement);
-  }
-
-  createElement(tag: string): FakeElement {
-    return tag.toLowerCase() === "iframe" ? new FakeIFrameElement(this) : new FakeElement(tag, this);
-  }
-  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
-  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
-  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-}
-
 async function withFakeDom<T>(fn: (ctx: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  const g = globalThis as Record<string, unknown>;
-  const keys = [
-    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
-    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
-  ] as const;
-  const saved = new Map<string, unknown>();
-  for (const key of keys) {
-    if (key in g) saved.set(key, g[key]);
-  }
-  const document = new FakeDocument();
-  const fakeWindow = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    Node: FakeNode,
-    Element: FakeElement,
-    HTMLElement: FakeElement,
-    HTMLIFrameElement: FakeIFrameElement,
-    SVGElement: FakeElement,
-    localStorage: { getItem: () => null, setItem: () => {} },
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }),
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-  };
-  document.defaultView = fakeWindow;
-  g.window = fakeWindow;
-  g.document = document;
-  g.Node = FakeNode;
-  g.Element = FakeElement;
-  g.HTMLElement = FakeElement;
-  g.HTMLIFrameElement = FakeIFrameElement;
-  g.SVGElement = FakeElement;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
-  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  try {
+  return withSharedFakeDom(async ({ document, window, container }) => {
+    window.matchMedia = () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} });
     return await fn({ document, container });
-  } finally {
-    for (const key of keys) {
-      if (saved.has(key)) g[key] = saved.get(key);
-      else delete g[key];
-    }
-  }
-}
-
-function getReactProps(el: FakeElement): Record<string, unknown> | undefined {
-  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : undefined;
+  });
 }
 
 async function flushMicrotasks(rounds = 8): Promise<void> {
@@ -322,7 +183,7 @@ describe("TerminalDock Windows honest degradation", () => {
       await act(async () => { await flushMicrotasks(); });
 
       assert.equal(coreMethods.some((c) => c.method === "terminal.open"), false);
-      assert.match(document.body.textContent, /当前系统暂不支持内置终端/);
+      assert.match(document.body.textContent, /当前环境无法启用内置终端/);
       assert.equal(
         document.body.findAll((el) => el.className.includes("sky-term-unsupported-hide")).length,
         0,
@@ -402,11 +263,295 @@ describe("TerminalDock Windows honest degradation", () => {
     });
   });
 
+  it("mounts embedded TerminalPanel on ConPTY-capable Windows and reports embeddedSupported=true in summary", async () => {
+    const { TerminalDock } = await loadDockModule();
+    await withFakeDom(async ({ document, container }) => {
+      const coreMethods: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const summaries: Array<{ open: boolean; runningCount: number; tuiCount: number; embeddedSupported?: boolean }> = [];
+      const winSession = {
+        terminalId: "win-conpty-shell-1",
+        kind: "shell" as const,
+        title: "PowerShell",
+        cwd: "C:\\Users\\demo",
+        cols: 80,
+        rows: 24,
+        status: "running" as const,
+        createdAt: "2026-12-26T00:00:00.000Z",
+      };
+      const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+      let liveSessions: Array<typeof winSession> = [];
+      let replayText = "";
+      let replaySeq = 0;
+      const bridge: UiBridge = {
+        nodeId: "local",
+        platform: "win32",
+        homeDir: "C:\\Users\\demo",
+        invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+          if (method === "throne.call") {
+            const coreMethod = String(params?.method ?? "");
+            const coreParams = params?.params as Record<string, unknown> | undefined;
+            coreMethods.push({ method: coreMethod, params: coreParams });
+            if (coreMethod === "locations.terminalApps") {
+              return {
+                apps: [
+                  { id: "windows-terminal", name: "Windows Terminal", launchable: true },
+                  { id: "powershell", name: "PowerShell", launchable: true },
+                ],
+                defaultApp: "windows-terminal",
+                embeddedSupported: true,
+              } as T;
+            }
+            if (coreMethod === "terminal.list") return { sessions: liveSessions } as T;
+            if (coreMethod === "terminal.open") {
+              liveSessions = [winSession];
+              return { session: winSession } as T;
+            }
+            if (coreMethod === "terminal.attach") {
+              return { session: winSession, replay: replayText, seq: replaySeq, attachId: `att-${replaySeq}` } as T;
+            }
+            if (coreMethod === "terminal.resize" || coreMethod === "terminal.ack") {
+              return { ok: true } as T;
+            }
+          }
+          return {} as T;
+        },
+        onEvent: (name, cb) => {
+          const set = eventListeners.get(name) ?? new Set();
+          set.add(cb);
+          eventListeners.set(name, set);
+          return () => { set.delete(cb); };
+        },
+        getPreferences: async () => DEFAULT_UI_PREFERENCES,
+        setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+        onPreferencesChange: () => () => {},
+      };
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          createElement(UiBridgeProvider, {
+            bridge,
+            scrollbars: "native",
+            children: createElement(
+              PaperToastProvider,
+              null,
+              createElement(TerminalDock, {
+                mode: "overlay",
+                resolvedTheme: "day",
+                controlledOpen: true,
+                onSummaryChange: (summary) => { summaries.push(summary); },
+              }),
+            ),
+          }),
+        );
+      });
+      await act(async () => { await flushMicrotasks(12); });
+
+      assert.equal(coreMethods.some((c) => c.method === "terminal.open"), true, "ConPTY-enabled Windows must open embedded shell");
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "ConPTY-enabled Windows must not render unsupported external-only panel",
+      );
+      assert.equal(summaries.at(-1)?.embeddedSupported, true);
+      assert.equal(summaries.at(-1)?.runningCount, 1);
+
+      // Addendum Rev 4: mid-session ConPTY degradation preserves live TerminalPanel and routes new "+" launch externally
+      let failNextOpen = true;
+      let degradedCaps = false;
+      const origInvoke = bridge.invoke;
+      bridge.invoke = async <T,>(method: string, params?: Record<string, unknown>) => {
+        if (method === "throne.call") {
+          const coreMethod = String(params?.method ?? "");
+          if (coreMethod === "terminal.open" && failNextOpen) {
+            degradedCaps = true;
+            throw { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED", conptyDegraded: true } };
+          }
+          if (coreMethod === "locations.terminalApps" && degradedCaps) {
+            return {
+              apps: [{ id: "windows-terminal", name: "Windows Terminal", launchable: true }],
+              defaultApp: "windows-terminal",
+              embeddedSupported: false,
+            } as T;
+          }
+          if (coreMethod === "terminal.openExternal") {
+            coreMethods.push({ method: coreMethod, params: params?.params as Record<string, unknown> | undefined });
+            return { opened: true, mode: "external" } as T;
+          }
+        }
+        return origInvoke(method, params);
+      };
+      const newBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.className.includes("sp-term-add-btn"),
+      )[0];
+      assert.ok(newBtn, "expected + new terminal button inside TerminalPanel");
+      await act(async () => {
+        (getReactProps(newBtn)?.onClick as (() => void) | undefined)?.();
+        await flushMicrotasks(10);
+      });
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "Rev 4: live embedded session must remain visible after mid-session ConPTY degradation",
+      );
+      assert.equal(summaries.at(-1)?.embeddedSupported, false);
+      assert.equal(summaries.at(-1)?.runningCount, 1);
+      // Clicking + again now routes directly to external terminal
+      failNextOpen = false;
+      await act(async () => {
+        (getReactProps(newBtn)?.onClick as (() => void) | undefined)?.();
+        await flushMicrotasks(10);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.openExternal"),
+        true,
+        "Rev 4: new terminal action after degradation must route to terminal.openExternal",
+      );
+
+      // BULL-04 regression: after partial degradation, hiding dock -> receiving output while hidden -> reopening & reconnecting
+      // must still run terminal.list + re-attach + replay on original terminalId with ZERO new terminal.open calls.
+      const renderDock = (controlledOpen: boolean) =>
+        createElement(UiBridgeProvider, {
+          bridge,
+          scrollbars: "native",
+          children: createElement(
+            PaperToastProvider,
+            null,
+            createElement(TerminalDock, {
+              mode: "overlay",
+              resolvedTheme: "day",
+              controlledOpen,
+              onSummaryChange: (summary) => { summaries.push(summary); },
+            }),
+          ),
+        });
+
+      await act(async () => {
+        root.render(renderDock(false));
+        await flushMicrotasks(8);
+      });
+      // Output arrives while hidden (ignored by UI while closed, persisted on server replay)
+      replayText = "hidden-output-line\r\n";
+      replaySeq = 2;
+      for (const cb of eventListeners.get("terminal.data") ?? []) {
+        cb({ terminalId: winSession.terminalId, seq: 2, data: replayText });
+      }
+      coreMethods.length = 0;
+
+      // Reopen dock while embeddedSupported is false
+      await act(async () => {
+        root.render(renderDock(true));
+        await flushMicrotasks(12);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.list"),
+        true,
+        "BULL-04: reopening degraded dock must still discover existing sessions via terminal.list",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.attach" && c.params?.terminalId === winSession.terminalId),
+        true,
+        "BULL-04: reopening degraded dock must re-attach existing session for replay & resize",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.open"),
+        false,
+        "BULL-04: reopening degraded dock must issue zero terminal.open calls",
+      );
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sky-term-unsupported")).length,
+        0,
+        "BULL-04: live session panel must stay mounted on reopen",
+      );
+
+      // Simulate daemon reconnect while degraded
+      coreMethods.length = 0;
+      replaySeq = 3;
+      replayText = "post-reconnect-output\r\n";
+      await act(async () => {
+        for (const cb of eventListeners.get("throne.reconnected") ?? []) cb({});
+        await flushMicrotasks(12);
+      });
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.list"),
+        true,
+        "BULL-04: throne.reconnected while degraded must still call terminal.list",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.attach" && c.params?.terminalId === winSession.terminalId),
+        true,
+        "BULL-04: throne.reconnected while degraded must re-attach existing session",
+      );
+      assert.equal(
+        coreMethods.some((c) => c.method === "terminal.open"),
+        false,
+        "BULL-04: throne.reconnected while degraded must issue zero terminal.open calls",
+      );
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("skyChrome terminal button follows terminalSummary.embeddedSupported instead of hardcoding win32", async () => {
+    const { useSkyChrome } = await loadDockModule();
+    await withFakeDom(async ({ document, container }) => {
+      const termBtn = document.createElement("button");
+      termBtn.id = "btn-sky-terminal";
+      document.body.appendChild(termBtn);
+      const winBridge: UiBridge = {
+        nodeId: "local",
+        platform: "win32",
+        invoke: async <T,>() => ({} as T),
+        onEvent: () => () => {},
+        getPreferences: async () => DEFAULT_UI_PREFERENCES,
+        setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+        onPreferencesChange: () => () => {},
+      };
+      function ChromeHarness({ embeddedSupported }: { embeddedSupported: boolean }) {
+        useSkyChrome({
+          activePageId: "catalog",
+          activePageRef: { current: "catalog" },
+          tools: [],
+          toolsRef: { current: [] },
+          locale: "zh-CN",
+          resolvedTheme: "day",
+          windowFrame: "book",
+          windowFrameRef: { current: "book" },
+          bridge: winBridge,
+          setPreferences: async () => DEFAULT_UI_PREFERENCES,
+          terminalSummary: { open: false, runningCount: 0, tuiCount: 0, embeddedSupported },
+          onError: () => {},
+        });
+        return null;
+      }
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(createElement(ChromeHarness, { embeddedSupported: true }));
+      });
+      assert.match(termBtn.getAttribute("aria-label") ?? "", /内嵌终端/);
+      await act(async () => {
+        root.render(createElement(ChromeHarness, { embeddedSupported: false }));
+      });
+      assert.match(termBtn.getAttribute("aria-label") ?? "", /外部终端/);
+      await act(async () => { root.unmount(); });
+    });
+  });
+
   it("terminal-dock.css keeps zero hex colors, zero transition:all, and dual reduced-motion rules", async () => {
     const css = (await readFile(join(uiSrcDir, "terminal-dock.css"), "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(css), false);
     assert.equal(/transition\s*:\s*all\b/i.test(css), false);
     assert.equal(css.includes("prefers-reduced-motion"), true);
     assert.equal(css.includes(':root[data-sp-reduced-motion="true"]'), true);
+  });
+
+  it("M-01: leaves Escape for active terminal input while keeping confirm dialog and header dismissal", async () => {
+    const { shouldTerminalDockDismissOnEscape } = await loadDockModule();
+    const esc = { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+    const activeSlot = { closest: (sel: string) => (sel === '.sp-term-slot[data-active="true"]' ? {} : null) };
+    const headerBtn = { closest: () => null };
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: activeSlot }, { querySelector: () => null }), false);
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: headerBtn }, { querySelector: () => ({}) }), false);
+    assert.equal(shouldTerminalDockDismissOnEscape({ ...esc, target: headerBtn }, { querySelector: () => null }), true);
   });
 });

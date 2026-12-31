@@ -14,10 +14,17 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
-import { FakeElement, flushMicrotasks, withFakeDom } from "./test/feedback-ui-fixture.js";
+import { FakeElement, flushMicrotasks, getReactProps, withFakeDom } from "./test/feedback-ui-fixture.js";
 
 interface LoadedUpdateUiModule {
   BookShellApp: ComponentType<{ views: ShellViewsBridge | null }>;
+  SettingsView: ComponentType<{
+    active?: boolean;
+    activeTab: string;
+    onTabChange: (tab: string) => void;
+    pathInstalled: boolean;
+    onOpenPath: () => void;
+  }>;
   SHELL_SLOTS: readonly { pageId: string }[];
   formatUpdateFailureReason: (kind: "download" | "install", rawMessage?: string) => string;
   parseReleaseNotesBlocks: (notesMd: string) => Array<{ kind: string; text?: string; items?: string[] }>;
@@ -36,6 +43,7 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
       stdin: {
         contents: [
           'export { BookShellApp } from "./BookShellApp.tsx";',
+          'export { SettingsView } from "./SettingsView.tsx";',
           'export { SHELL_SLOTS } from "./types.ts";',
           'export { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
           'export * from "./i18n.ts";',
@@ -77,12 +85,9 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
 }
 
 function clickReactElement(el: FakeElement): void {
-  const reactPropsKey = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-  const props = reactPropsKey
-    ? (el as unknown as Record<string, { onClick?: (ev?: unknown) => void }>)[reactPropsKey]
-    : undefined;
-  assert.ok(props?.onClick, `Expected React onClick handler on ${el.tagName} (${el.className})`);
-  props.onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
+  const onClick = getReactProps(el)?.onClick as ((ev?: unknown) => void) | undefined;
+  assert.ok(onClick, `Expected React onClick handler on ${el.tagName} (${el.className})`);
+  onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el });
 }
 
 function installShellDomWithUpdateControls(
@@ -92,7 +97,6 @@ function installShellDomWithUpdateControls(
   assert.ok(document);
   const g = globalThis as Record<string, unknown>;
   const prevCss = g.CSS;
-  const prevMutationObserver = g.MutationObserver;
   const storage = new Map<string, string>();
   const win = g.window as Record<string, unknown>;
   const prevLocalStorage = win.localStorage;
@@ -102,38 +106,15 @@ function installShellDomWithUpdateControls(
     removeItem: (k: string) => { storage.delete(k); },
   };
   g.CSS = { escape: (val: string) => val, supports: () => false };
-  g.MutationObserver = class FakeMutationObserver {
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  };
 
-  const listenersByEl = new WeakMap<FakeElement, Map<string, Array<() => void>>>();
   const patchEl = (el: FakeElement) => {
     const anyEl = el as unknown as Record<string, unknown>;
     if (typeof anyEl.append !== "function") {
       anyEl.append = (...nodes: FakeElement[]) => { for (const n of nodes) el.appendChild(n); };
     }
-    if (typeof anyEl.remove !== "function") {
-      anyEl.remove = () => { if (el.parentNode) el.parentNode.removeChild(el); };
-    }
-    el.addEventListener = ((type: string, fn: () => void) => {
-      let map = listenersByEl.get(el);
-      if (!map) { map = new Map(); listenersByEl.set(el, map); }
-      const list = map.get(type) ?? [];
-      list.push(fn);
-      map.set(type, list);
-    }) as typeof el.addEventListener;
-    el.removeEventListener = ((type: string, fn: () => void) => {
-      const list = listenersByEl.get(el)?.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    }) as typeof el.removeEventListener;
   };
   const triggerDomClick = (el: FakeElement) => {
-    const list = [...(listenersByEl.get(el)?.get("click") ?? [])];
-    for (const fn of list) fn();
+    el.dispatchEvent({ type: "click" });
   };
 
   const origCreate = document.createElement.bind(document);
@@ -258,7 +239,6 @@ function installShellDomWithUpdateControls(
     triggerDomClick,
     cleanup: () => {
       g.CSS = prevCss;
-      g.MutationObserver = prevMutationObserver;
       win.localStorage = prevLocalStorage;
     },
   };
@@ -282,6 +262,38 @@ function makeUpdatePayload(patch: Record<string, unknown> = {}) {
   };
 }
 
+async function clickUpdateCenterAction(
+  document: NonNullable<FakeElement["ownerDocument"]>,
+  dom: { updatePill: FakeElement; triggerDomClick(el: FakeElement): void },
+  action: string,
+  closeAfter = true,
+): Promise<void> {
+  let panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+  if (!panel) {
+    await act(async () => {
+      dom.triggerDomClick(dom.updatePill);
+      await flushMicrotasks();
+    });
+    panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+  }
+  assert.ok(panel, `expected Update Center popover for action ${action}`);
+  const btn = panel.findAll((el) => el.getAttribute("data-action") === action)[0];
+  assert.ok(btn, `expected Update Center button [data-action="${action}"]`);
+  await act(async () => {
+    clickReactElement(btn);
+    await flushMicrotasks();
+  });
+  if (closeAfter) {
+    const closeBtn = document.body.findAll((el) => el.getAttribute("data-action") === "update-center-close")[0];
+    if (closeBtn) {
+      await act(async () => {
+        clickReactElement(closeBtn);
+        await flushMicrotasks();
+      });
+    }
+  }
+}
+
 async function mountUpdateShell(
   document: FakeElement["ownerDocument"],
   container: FakeElement,
@@ -289,6 +301,8 @@ async function mountUpdateShell(
   options?: {
     initialUpdateStatus?: Record<string, unknown>;
     onDownload?: () => Promise<unknown> | unknown;
+    tools?: Array<Record<string, unknown>>;
+    views?: unknown;
   },
 ) {
   const dom = installShellDomWithUpdateControls(
@@ -297,6 +311,7 @@ async function mountUpdateShell(
   );
   const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
   const invoked: Array<{ method: string; params: unknown }> = [];
+  const openedExternalUrls: string[] = [];
   const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
   let initialUpdateStatus: Record<string, unknown> = options?.initialUpdateStatus ?? makeUpdatePayload();
 
@@ -305,7 +320,7 @@ async function mountUpdateShell(
     invoke: async <T,>(method: string, params?: unknown) => {
       invoked.push({ method, params });
       if (method === "shell.update.status") return initialUpdateStatus as T;
-      if (method === "shell.listTools") return [] as T;
+      if (method === "shell.listTools") return (options?.tools ?? []) as T;
       if (method === "throne.plugins.inventory") return { plugins: [] } as T;
       if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
       if (method === "gateways.list") return { gateways: [] } as T;
@@ -342,7 +357,9 @@ async function mountUpdateShell(
     onPreferencesChange: () => () => undefined,
     chooseDirectory: async () => null,
     chooseFile: async () => null,
-    openExternal: async () => undefined,
+    openExternal: async (url: string) => {
+      openedExternalUrls.push(url);
+    },
   };
 
   const emit = (topic: string, payload: unknown) => {
@@ -369,7 +386,7 @@ async function mountUpdateShell(
           bridge,
           scrollbars: "native",
           children: createElement(PaperToastProvider, {
-            children: createElement(mod.BookShellApp, { views: null }),
+            children: createElement(mod.BookShellApp, { views: (options?.views ?? null) as never }),
           }),
         }),
       );
@@ -384,6 +401,7 @@ async function mountUpdateShell(
   return {
     dom,
     invoked,
+    openedExternalUrls,
     emit,
     unmount: async () => {
       try {
@@ -498,14 +516,24 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 1);
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.8 · 立即更新");
 
-            // 3. Clicking topbar capsule directly calls shell.update.download
+            // 3. Clicking topbar capsule opens the split-column Update Center popover (does not auto-trigger download);
+            // clicking the desktop primary CTA inside column 1 invokes shell.update.download
             await act(async () => {
               dom.triggerDomClick(dom.updatePill);
               await flushMicrotasks();
             });
+            assert.equal(invoked.some((c) => c.method === "shell.update.download"), false, "opening Update Center must not auto-start download");
+            const ucPanel1 = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanel1, "expected [data-update-center] popover after clicking #btn-sky-update");
+            const ucDownloadBtn = ucPanel1.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+            assert.ok(ucDownloadBtn, "expected desktop download CTA inside Update Center");
+            await act(async () => {
+              clickReactElement(ucDownloadBtn);
+              await flushMicrotasks();
+            });
             assert.equal(invoked.some((c) => c.method === "shell.update.download"), true);
 
-            // 4. Downloading progress updates capsule in-place to "下载中 64%" and disables click
+            // 4. Downloading progress updates capsule in-place to "下载中 64%"; capsule stays clickable to inspect Update Center while download CTA inside popover is disabled
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -518,8 +546,12 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
-            assert.equal(dom.updatePill.disabled, true);
+            assert.equal(dom.updatePill.disabled, false);
             assert.equal(dom.updateLabelFull.textContent, "下载中 64%");
+            const ucPanelDownloading = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanelDownloading);
+            const ucDownloadingBtn = ucPanelDownloading.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+            assert.ok(ucDownloadingBtn && ucDownloadingBtn.disabled === true, "download button inside Update Center must be disabled while downloading");
 
             // Periodic "checking" event must not flicker active update UI away
             await act(async () => {
@@ -528,7 +560,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
 
-            // 5. Verified state switches capsule to "重启更新" and click invokes shell.update.installAndRestart
+            // 5. Verified state switches capsule to "重启更新" and clicking the Update Center CTA invokes shell.update.installAndRestart
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -544,13 +576,23 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
             assert.equal(dom.updatePill.disabled, false);
             assert.equal(dom.updateLabelFull.textContent, "重启更新");
+            const ucPanelReady = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucPanelReady);
+            const ucRestartBtn = ucPanelReady.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0];
+            assert.ok(ucRestartBtn, "expected restart CTA inside Update Center");
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              clickReactElement(ucRestartBtn);
               await flushMicrotasks();
             });
             assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
 
-            // 6. Error state via real rejected download call: zero blocking toast, sanitized reason in banner, clicking pill scrolls to appUpdates & shows red error notice + formatted notes
+            // Close Update Center before error scenario
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+
+            // 6. Error state via real rejected download call: zero blocking toast, sanitized reason in banner & Update Center column 1 + formatted notes & retry CTA, plus Settings jump
             rejectNextDownloadWith = new Error(rawHashError);
             await act(async () => {
               emit("shell.update.changed", {
@@ -572,7 +614,9 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
+              const bannerDownloadBtn = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+              assert.ok(bannerDownloadBtn);
+              clickReactElement(bannerDownloadBtn);
               await flushMicrotasks(8);
             });
             await act(async () => {
@@ -604,6 +648,25 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.match(errBanner.textContent, /校验未通过/);
             assert.doesNotMatch(errBanner.textContent, /ece7934d|73cf1b23|expected|got/);
 
+            // Clicking error capsule opens Update Center column 1 with sanitized red error notice, formatted notes & retry CTA
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks(6);
+            });
+            const ucErrPanel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(ucErrPanel, "clicking error capsule must open Update Center");
+            assert.match(ucErrPanel.textContent, /更新至 v0\.1\.8 失败.*校验未通过/);
+            assert.doesNotMatch(ucErrPanel.textContent, /ece7934d|73cf1b23|expected|got/);
+            assert.ok(
+              ucErrPanel.findAll((el) => el.getAttribute("data-action") === "update-retry-download").length >= 1,
+              "Update Center error card must provide retry download button",
+            );
+            const ucNotesBox = ucErrPanel.findAll((el) => el.classList.contains("sky-update-notes"))[0];
+            assert.ok(ucNotesBox, "expected formatted release notes box in Update Center");
+            assert.equal(ucNotesBox.findAll((el) => el.tagName === "LI").length, 2);
+            assert.doesNotMatch(ucNotesBox.textContent, /##\s|-\s/);
+
+            // Clicking "前往设置详情" inside Update Center still navigates to Settings -> appUpdates and scrolls into view
             let appUpdatesScrollCalls = 0;
             const origScrollIntoView = FakeElement.prototype.scrollIntoView;
             FakeElement.prototype.scrollIntoView = function (this: FakeElement) {
@@ -612,8 +675,10 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               }
             };
             try {
+              const openSettingsBtn = ucErrPanel.findAll((el) => el.getAttribute("data-action") === "update-open-settings")[0];
+              assert.ok(openSettingsBtn);
               await act(async () => {
-                dom.triggerDomClick(dom.updatePill);
+                clickReactElement(openSettingsBtn);
                 await flushMicrotasks(12);
               });
             } finally {
@@ -621,7 +686,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             }
             const settingsTabBtn = document.body.findAll((el) => el.getAttribute("id") === "tab-settings")[0];
             assert.equal(settingsTabBtn?.getAttribute("aria-selected"), "true");
-            assert.ok(appUpdatesScrollCalls >= 1, "clicking error capsule must scroll appUpdates row into view");
+            assert.ok(appUpdatesScrollCalls >= 1, "navigating from Update Center to Settings must scroll appUpdates row into view");
             const appUpdatesRow = document.body.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0];
             assert.ok(appUpdatesRow, "expected appUpdates row in Settings -> System & Updates");
             assert.match(appUpdatesRow.textContent, /更新至 v0\.1\.8 失败.*校验未通过/);
@@ -780,10 +845,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(readyBanner.getAttribute("role"), "alert");
             assert.equal(readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart").length, 1);
 
-            await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-install-restart");
             assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
 
             // Sub-scenario C: optimistic "downloading" resets to retryable "立即更新" if status="error" with downloadState="idle"
@@ -807,8 +869,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               totalBytes: 1000,
               installState: "idle",
             });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
               await flushMicrotasks(4);
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
@@ -892,10 +954,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               });
               await flushMicrotasks();
             });
-            await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
             // Newer release v0.2.1 arrives while v0.2.0 download is aborted
             await act(async () => {
@@ -948,10 +1007,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             nextDownloadPromise = new Promise((_resolve, reject) => { rejectOldSha = reject; });
-            await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
-              await flushMicrotasks();
-            });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
 
             // Same version v0.2.1 with new SHA arrives -> start new download reaching 100% -> old A rejects
@@ -969,8 +1025,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
             nextDownloadPromise = new Promise((resolve) => { resolveNewSha = resolve; });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             await act(async () => {
-              dom.triggerDomClick(dom.updatePill);
               emit("shell.update.changed", {
                 status: "update-available",
                 channel: "beta",
@@ -1026,6 +1082,496 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     assert.ok(props.length > 0);
     for (const prop of props) {
       assert.ok(["opacity", "transform"].includes(prop), `infinite animation property must be compositor-only, got ${prop}`);
+    }
+    assert.match(css, /\.sky-update-pill\.is-market-subtle\s*>\s*\.sky-update-pill-dot\s*\{[^}]*animation:\s*none/, "Tier 3 market subtle pill must disable pulse animation");
+    const ucBlocks = [...css.matchAll(/(?:\.sky-uc-[^{]*)\{[^}]*\}/g)].map((m) => m[0]);
+    assert.ok(ucBlocks.length >= 6, "expected .sky-uc-* Update Center CSS rules");
+    for (const block of ucBlocks) {
+      assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(block), false, `hardcoded hex in Update Center CSS: ${block}`);
+      assert.equal(/transition\s*:\s*all\b/i.test(block), false, `transition: all in Update Center CSS: ${block}`);
+    }
+  });
+
+  it("unified Update Center: enforces 3-tier pill hierarchy, zero banner on Tier 3 market updates, and excludes modified items from batch update", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const mountedUrls: string[] = [];
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          tools: [
+            {
+              id: "hikoo.market",
+              name: "Market",
+              version: "0.1.15",
+              title: "插件与市场",
+              embeddedUrl: "vortex://hikoo.market/0.1.15+aaaa/index.html",
+              modes: ["embedded"],
+              capabilities: ["market"],
+            },
+          ],
+          views: {
+            mount: async ({ id, url }: { id: string; url: string }) => {
+              mountedUrls.push(url);
+              return { id, url };
+            },
+            setBounds: async () => {},
+            show: async () => {},
+            hide: async () => {},
+            dispose: async () => {},
+            capture: async () => null,
+          },
+        });
+        try {
+          // Tier 3: only Market extensions have updates -> subtle count pill, zero banner
+          await act(async () => {
+            emit("shell.update.marketChanged", {
+              items: [
+                {
+                  type: "skill",
+                  localId: "my-skill",
+                  marketId: "skills/my-skill",
+                  name: "SQL 助手",
+                  currentVersion: "1.0.0",
+                  targetVersion: "1.1.0",
+                  targetCommit: "a".repeat(40),
+                  modified: false,
+                  batchEligible: true,
+                },
+                {
+                  type: "group_template",
+                  localId: "custom-team",
+                  marketId: "group-templates/custom-team",
+                  name: "自改研发组",
+                  currentVersion: "1.0.0",
+                  targetVersion: "1.2.0",
+                  targetCommit: "b".repeat(40),
+                  modified: true,
+                  batchEligible: false,
+                  requiresManualReason: "modified",
+                },
+              ],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+          assert.equal(dom.updatePill.classList.contains("is-market-subtle"), true);
+          assert.equal(dom.updateLabelFull.textContent, "更新 · 2");
+          assert.equal(dom.updateLabelShort.textContent, "更新 2");
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0, "Tier 3 market updates must not render top banner");
+
+          // Silent auto-applying official plugin must NOT override Tier 3 subtle pill
+          await act(async () => {
+            emit("shell.pluginHotUpdate.changed", {
+              channel: "stable",
+              status: "applying",
+              revision: 2,
+              items: [
+                { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.1", target: "any", phase: "applying", silentAutoApply: true },
+              ],
+              recentRollbacks: [],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+
+          // Busy Tier 2 official hot-update preempts Tier 3 subtle pill -> Tier 1 Desktop preempts Tier 2
+          await act(async () => {
+            emit("shell.pluginHotUpdate.changed", {
+              channel: "stable",
+              status: "ready",
+              revision: 3,
+              items: [
+                { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12-rc.2", target: "any", phase: "ready", blockedReasons: ["dirty-view"] },
+              ],
+              recentRollbacks: [],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "medium");
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "plugin-hot-update");
+
+          await act(async () => {
+            emit("shell.update.changed", {
+              status: "update-available",
+              latest: { version: "0.2.0", sha256: "a".repeat(64) },
+              downloadState: "idle",
+              downloadedBytes: 0,
+              totalBytes: 1000,
+              installState: "idle",
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "strong");
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "desktop");
+
+          // Clear Desktop & Hot-Update -> returns cleanly to Tier 3 subtle pill
+          await act(async () => {
+            emit("shell.update.changed", { status: "up-to-date", latest: undefined });
+            emit("shell.pluginHotUpdate.changed", { channel: "stable", status: "idle", revision: 3, items: [], recentRollbacks: [] });
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+
+          // Open Update Center popover: verify both columns, modified badge, and safe batch count = 1
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks();
+          });
+          const panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+          assert.ok(panel, "expected Update Center popover");
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-section") === "core").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-section") === "market").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-badge") === "modified-locally").length, 1);
+          const batchBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-batch")[0];
+          assert.ok(batchBtn);
+          assert.match(batchBtn.textContent, /一键更新 \(1\)/);
+
+          // Clicking unified Check for Updates button invokes shell.update.check
+          const checkAllBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-check")[0];
+          assert.ok(checkAllBtn);
+          await act(async () => {
+            clickReactElement(checkAllBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(invoked.some((c) => c.method === "shell.update.check"), true);
+
+          // English locale check for Tier 3 pill + modified badge
+          await act(async () => {
+            i18n.set("en");
+            await flushMicrotasks();
+          });
+          assert.equal(dom.updateLabelFull.textContent, "Updates · 2");
+          assert.equal(dom.updateLabelShort.textContent, "2 upd");
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /[\u4e00-\u9fff]/);
+          assert.match(panel.textContent, /Modified locally/);
+
+          // Clicking Review in Market closes Update Center and navigates to installed tab with exact adopted key
+          const reviewBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-review")[0];
+          assert.ok(reviewBtn, "expected Review in Market CTA for modified item");
+          await act(async () => {
+            clickReactElement(reviewBtn);
+            await flushMicrotasks(6);
+          });
+          assert.equal(document.body.findAll((el) => el.getAttribute("data-update-center") === "true").length, 0);
+          const marketUrl = mountedUrls.find((u) => u.includes("vortex://hikoo.market/"));
+          assert.ok(marketUrl, "expected Market embedded view mount");
+          assert.match(marketUrl, /tab=installed/);
+          assert.match(marketUrl, /itemId=adopted%3Agroup_template%2Fcustom-team/);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("W4-15: guides Linux tar.gz users to original-channel upgrade in pill, banner, and SettingsView without triggering mismatched .deb download", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const manualPayload = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          availableFormat: "deb",
+          manualChannelUpgradeOnly: true,
+          downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "",
+            githubReleaseUrl: "https://github.com/hikoo/releases/tag/v0.1.12",
+            sha256: "",
+            notesMd: "## Highlights\n- Linux channel safeguard",
+          },
+        });
+
+        const { dom, invoked, openedExternalUrls, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: manualPayload,
+        });
+        try {
+          await act(async () => {
+            emit("shell.update.changed", manualPayload);
+            await flushMicrotasks(4);
+          });
+
+          // 1) Topbar capsule displays upgrade-guide label and opens Settings instead of invoking shell.update.download
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
+          assert.match(dom.updateLabelFull.textContent, /查看升级指引/);
+
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks(4);
+          });
+          assert.equal(
+            invoked.some((c) => c.method === "shell.update.download"),
+            false,
+            "clicking pill in manualChannelUpgradeOnly mode must never trigger shell.update.download",
+          );
+
+          // 2) Banner renders tar.gz install.sh guidance, hides update-download-now, and opens release URL
+          const banner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+          assert.ok(banner, "expected update banner");
+          assert.match(banner.textContent, /tar\.gz/);
+          assert.match(banner.textContent, /install\.sh/);
+          assert.equal(
+            banner.findAll((el) => el.getAttribute("data-action") === "update-download-now").length,
+            0,
+            "banner must not show direct download button for mismatched format",
+          );
+          const openDownloadBtn = banner.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
+          assert.ok(openDownloadBtn, "banner should render open-download-page primary CTA");
+          await act(async () => {
+            clickReactElement(openDownloadBtn);
+            await flushMicrotasks();
+          });
+          assert.deepEqual(openedExternalUrls, ["https://github.com/hikoo/releases/tag/v0.1.12"]);
+
+          // 3) English locale verification for manual-channel capsule + banner
+          await act(async () => {
+            i18n.set("en");
+            emit("shell.update.changed", {
+              ...manualPayload,
+              status: "update-required",
+              minSupportedVersion: "0.1.12",
+            });
+            await flushMicrotasks(4);
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "required");
+          assert.match(dom.updateLabelFull.textContent, /Upgrade Guide/);
+          const reqBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+          assert.ok(reqBanner);
+          assert.match(reqBanner.textContent, /original install channel/i);
+        } finally {
+          await unmount();
+        }
+      });
+
+      // 4) SettingsView System tab: hides direct download button and mismatched .deb SHA-256, shows tar.gz install.sh guide + CTA
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ container }) => {
+        const openedUrls: string[] = [];
+        const invoked: string[] = [];
+        const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+        const emitSettingsEvent = (topic: string, payload: unknown) => {
+          for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
+        };
+        const updateStatus: Record<string, unknown> = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          availableFormat: "deb",
+          manualChannelUpgradeOnly: true,
+          downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "",
+            githubReleaseUrl: "https://github.com/hikoo/releases/tag/v0.1.12",
+            sha256: "",
+            notesMd: "- Fix Linux tar.gz upgrade flow",
+          },
+        });
+        const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN" };
+        const bridge: UiBridge = {
+          platform: "linux",
+          invoke: async <T,>(method: string) => {
+            invoked.push(method);
+            if (method === "shell.update.status") return updateStatus as T;
+            if (method === "shell.autostart.get") return { supported: true, enabled: false } as T;
+            if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+            if (method === "shell.macosPermissions.status") {
+              return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
+            }
+            return {} as T;
+          },
+          onEvent: (topic, cb) => {
+            let set = eventHandlers.get(topic);
+            if (!set) {
+              set = new Set();
+              eventHandlers.set(topic, set);
+            }
+            set.add(cb);
+            return () => {
+              set?.delete(cb);
+            };
+          },
+          getPreferences: async () => prefs,
+          setPreferences: async () => prefs,
+          onPreferencesChange: () => () => undefined,
+          chooseDirectory: async () => null,
+          chooseFile: async () => null,
+          openExternal: async (url: string) => {
+            openedUrls.push(url);
+          },
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(mod.SettingsView, {
+                    active: true,
+                    activeTab: "system",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+
+          const appUpdatesRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0];
+          assert.ok(appUpdatesRow, "expected appUpdates row");
+          assert.match(appUpdatesRow.textContent, /tar\.gz/);
+          assert.match(appUpdatesRow.textContent, /install\.sh/);
+          assert.doesNotMatch(appUpdatesRow.textContent, /下载并校验安装包/);
+          assert.equal(
+            appUpdatesRow.findAll((el) => el.className.includes("sky-update-meta")).length,
+            0,
+            "must not display mismatched .deb SHA-256 metadata in manualChannelUpgradeOnly mode",
+          );
+          const upgradeBtn = appUpdatesRow.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
+          assert.ok(upgradeBtn, "expected primary open-download-page upgrade button");
+          assert.match(upgradeBtn.textContent, /前往下载页升级/);
+
+          await act(async () => {
+            clickReactElement(upgradeBtn);
+            await flushMicrotasks();
+          });
+          assert.deepEqual(openedUrls, ["https://github.com/hikoo/releases/tag/v0.1.12"]);
+          assert.equal(invoked.includes("shell.update.download"), false);
+
+          // Control case: matched tar.gz artifact arrives via live event -> shows download CTA and SHA-256
+          await act(async () => {
+            emitSettingsEvent(
+              "shell.update.changed",
+              makeUpdatePayload({
+                os: "linux",
+                arch: "x64",
+                status: "update-available",
+                currentVersion: "0.1.11",
+                installFormat: "tar.gz",
+                availableFormat: "tar.gz",
+                manualChannelUpgradeOnly: false,
+                latest: {
+                  version: "0.1.12",
+                  downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+                  sha256: "e".repeat(64),
+                  fileSize: 80 * 1024 * 1024,
+                  format: "tar.gz",
+                },
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          const refreshedRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0]!;
+          assert.match(refreshedRow.textContent, /下载并校验安装包/);
+          assert.equal(refreshedRow.findAll((el) => el.className.includes("sky-update-meta")).length, 1);
+
+          // BULL-09: verified Linux tar.gz (canAutoInstall: false) shows archive + install.sh handoff copy instead of auto-restart
+          await act(async () => {
+            emitSettingsEvent(
+              "shell.update.changed",
+              makeUpdatePayload({
+                os: "linux",
+                arch: "x64",
+                status: "update-available",
+                currentVersion: "0.1.11",
+                installFormat: "tar.gz",
+                manualChannelUpgradeOnly: false,
+                downloadState: "verified",
+                downloadedBytes: 80 * 1024 * 1024,
+                totalBytes: 80 * 1024 * 1024,
+                downloadedPath: "/tmp/Hikoo-0.1.12-linux-x64-installer.tar.gz",
+                canAutoInstall: false,
+                latest: {
+                  version: "0.1.12",
+                  downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+                  sha256: "e".repeat(64),
+                  fileSize: 80 * 1024 * 1024,
+                },
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          const verifiedRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0]!;
+          assert.match(verifiedRow.textContent, /打开压缩包并退出/);
+          assert.match(verifiedRow.textContent, /install\.sh/);
+          assert.doesNotMatch(verifiedRow.textContent, /一键安装并重启/);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // 5) BULL-09 in BookShellApp topbar capsule & banner: verified Linux tar.gz (canAutoInstall: false) must NOT promise "重启更新"
+      await withFakeDom(async ({ document, container }) => {
+        const verifiedTarGz = makeUpdatePayload({
+          os: "linux",
+          arch: "x64",
+          status: "update-available",
+          currentVersion: "0.1.11",
+          installFormat: "tar.gz",
+          manualChannelUpgradeOnly: false,
+          downloadState: "verified",
+          downloadedBytes: 2048,
+          totalBytes: 2048,
+          canAutoInstall: false,
+          latest: {
+            version: "0.1.12",
+            downloadUrl: "https://github.com/hikoo/releases/download/v0.1.12/Hikoo_0.1.12_amd64-installer.tar.gz",
+            sha256: "e".repeat(64),
+          },
+        });
+        const { dom, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: verifiedTarGz,
+        });
+        try {
+          await act(async () => {
+            i18n.set("zh-CN");
+            emit("shell.update.changed", verifiedTarGz);
+            await flushMicrotasks(4);
+          });
+          assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
+          assert.match(dom.updateLabelFull.textContent, /打开更新包.*install\.sh/);
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /重启更新/);
+          const bannerZh = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
+          assert.match(bannerZh.textContent, /打开压缩包并退出/);
+          assert.match(bannerZh.textContent, /install\.sh/);
+          assert.doesNotMatch(bannerZh.textContent, /重启更新/);
+
+          // Verify English locale too
+          await act(async () => {
+            i18n.set("en");
+            emit("shell.update.changed", verifiedTarGz);
+            await flushMicrotasks(4);
+          });
+          assert.match(dom.updateLabelFull.textContent, /Open Archive.*install\.sh/);
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /Restart to Update/);
+          const bannerEn = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
+          assert.match(bannerEn.textContent, /Open Archive & Quit/);
+          assert.match(bannerEn.textContent, /install\.sh/);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });

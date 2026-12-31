@@ -61,6 +61,42 @@ function desktopFixture(t: TestContext, options: { kind?: "cli" | "desktop"; dis
   };
 }
 
+test("plugin switch activity tracks a pending opening, a bound session and an in-flight turn separately", async t => {
+  const adapterTarget = "sample";
+  let finishOpen!: (session: HarnessSession) => void;
+  const opening = new Promise<HarnessSession>(resolve => { finishOpen = resolve; });
+  let finishTurn!: (result: HarnessTurnResult) => void;
+  const turn = new Promise<HarnessTurnResult>(resolve => { finishTurn = resolve; });
+  const adapter = {
+    targetId: adapterTarget, displayName: "Sample", kind: "cli", capabilities: {},
+    openSession: () => opening,
+  } as unknown as HarnessAdapter;
+  const chase = new ChaseRuntime({ adapters: [adapter] });
+  t.after(() => chase.shutdown());
+  const target = new Set([adapterTarget]);
+  const id = "vortex.adapter.sample";
+  const state = () => chase.getPluginSwitchActivity(id, target);
+  const pending = chase.openSession(adapterTarget, { action: "new", cwd: process.cwd(), entryPath: process.execPath },
+    { forCallerId: "plugin:hikoo.as-ai-has-written" });
+  assert.deepEqual(state(), { activeTurn: false, openingSession: true, boundSession: false });
+  finishOpen({
+    id: "plugin-switch", targetId: adapterTarget, nativeSessionId: "native-switch",
+    onEvent: () => () => {}, status: async () => ({ state: "idle", nativeSessionId: "native-switch" }),
+    send: () => turn, close: async () => {},
+  });
+  const session = await pending;
+  assert.deepEqual(state(), { activeTurn: false, openingSession: false, boundSession: true });
+  assert.equal(chase.getPluginSwitchActivity("hikoo.as-ai-has-written", new Set()).boundSession, true);
+  assert.equal(chase.getPluginSwitchActivity("vortex.adapter.other", new Set()).boundSession, false);
+  const sending = chase.send(session.id, "hello", { messageId: "switch-turn" }, "plugin:hikoo.as-ai-has-written");
+  assert.equal(state().activeTurn, true);
+  finishTurn({ accepted: true, complete: true, messageId: "switch-turn", nativeSessionId: "native-switch" });
+  await sending;
+  assert.equal(state().activeTurn, false);
+  await chase.closeSession(session.id, "plugin:hikoo.as-ai-has-written");
+  assert.equal(state().boundSession, false);
+});
+
 test("handoff watchdog follows matching stream activity and rolls back a silent handoff", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   // Map the old fixed deadline to virtual time as well so this test catches the original failure.
@@ -532,4 +568,42 @@ test("turn usage settles once across incomplete, failed, closed, and handoff pat
   assert.deepEqual([captures.at(-1)?.input, captures.at(-1)?.output, captures.at(-1)?.model], [10, 2, "handoff-model"]);
   assert.equal(rollbacks, 3);
   assert.equal(boundNativeIds.length, bindsBefore);
+});
+
+test("W5-35 Chase preserves limit reasons on direct and synthesized failures and records usage once", async t => {
+  let listener: ((event: HarnessTurnEvent) => void) | undefined;
+  const events: HarnessTurnEvent[] = [], charged: string[] = [];
+  const session: HarnessSession = {
+    id: "acp", targetId: "example", nativeSessionId: "native",
+    onEvent(fn) { listener = fn; return () => { listener = undefined; }; },
+    async status() { return { state: "idle", nativeSessionId: "native" }; },
+    async send(text, options) {
+      const messageId = options!.messageId!;
+      const result = { messageId, nativeSessionId: "native", accepted: true, complete: false, text: "partial",
+        stopReason: "max_turn_requests" as const, error: "incomplete",
+        turnUsage: text === "empty" ? undefined : text === "total" ? { source: "acp", totalTokens: 30 }
+          : { source: "acp", inputTokens: 20, outputTokens: 10 } };
+      if (text === "normalized") listener?.({ type: "turn-completed", result });
+      if (text === "direct") listener?.({ type: "turn-failed", ...result });
+      return result;
+    },
+    async close() {},
+  };
+  const chase = new ChaseRuntime({
+    adapters: [{ targetId: "example", capabilities: {}, openSession: async () => session } as unknown as HarnessAdapter],
+    onTurnUsage: capture => { charged.push(capture.messageId!); return true; },
+  });
+  t.after(() => chase.shutdown());
+  t.after(chase.onSessionEvent((_id, event) => events.push(event)));
+  const s = await chase.openSession("example", { action: "new", cwd: process.cwd(), entryPath: process.execPath },
+    { usageAttribution: { recordId: "rec", targetId: "example", routeMode: "native" } });
+  for (const messageId of ["direct", "normalized", "fallback", "empty", "total"]) {
+    events.length = 0;
+    await chase.send(s.id, messageId, { messageId });
+    const terminal = events.filter(e => e.type === "turn-failed" || e.type === "turn-completed");
+    assert.equal(terminal.length, 1);
+    assert.equal("stopReason" in terminal[0] && terminal[0].stopReason, "max_turn_requests");
+    if (messageId === "total") assert.deepEqual(terminal[0].type === "turn-failed" && terminal[0].turnUsage, { source: "acp", totalTokens: 30 });
+  }
+  assert.deepEqual(charged, ["direct", "normalized", "fallback"]);
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
@@ -118,6 +118,8 @@ export class SessionPlanner {
   private readonly records: SessionRecords;
   private readonly active = new Map<string, ActiveRecord>();
   constructor(private readonly services: Services) { this.records = new SessionRecords(services.home, services.privateRoot); }
+
+  touchStandaloneRecord(recordId: string) { return this.records.touchStandaloneRecord(recordId); }
   async activeInWorkspace(params: Record<string, unknown>, caller: RpcCallContext): Promise<WorkspaceActiveSession[]> {
     directCaller(caller); fields(params, ["workspaceId", "includePending"]);
     if (params.includePending !== undefined && typeof params.includePending !== "boolean") throw invalidArgument("Invalid includePending.");
@@ -358,11 +360,33 @@ export class SessionPlanner {
       }
     }
     const workspaceRoot = input.member?.root ?? input.profileMember?.root;
-    const unlockWorkspace = workspaceRoot ? await acquireWorkspaceArtifactLock(workspaceRoot) : undefined;
+    const recordId = input.record?.id ?? randomUUID();
+    const memberId = input.member?.member.id ?? input.profileMember?.memberId;
+    const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
+    const cwd = await canonicalSandboxPath(input.cwd);
+    let previous: ActiveRecord | undefined;
+    const unregister = () => {
+      if (this.active.get(recordId) !== active) return;
+      if (previous && !previous.released) this.active.set(recordId, previous);
+      else this.active.delete(recordId);
+    };
+    const active: ActiveRecord = { workspaceId, memberId, cwd, permissionMode: resolved.options.permissionMode,
+      pending: true, release: async () => unregister() };
+    const register = () => {
+      previous = this.active.get(recordId);
+      if (previous && previous.release !== replacing) throw busy("This session record is already open.");
+      this.active.set(recordId, active);
+    };
+    // Cleanup checks pending records under this lock. Slow startup can proceed after registration.
+    if (workspaceRoot) {
+      const unlock = await acquireWorkspaceArtifactLock(workspaceRoot);
+      try { register(); }
+      finally { await unlock().catch(error => { unregister(); throw error; }); }
+    }
     let releaseAccountSession: (() => void) | undefined;
-    const releaseOnError = async (error: unknown): Promise<never> => {
+    const releaseOnError = (error: unknown): never => {
+      unregister();
       releaseAccountSession?.();
-      await unlockWorkspace?.();
       throw error;
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
@@ -424,7 +448,6 @@ export class SessionPlanner {
     };
 
     try {
-      const recordId = input.record?.id ?? randomUUID();
       if (gateway && isExternalGateway(gateway)) {
         modelEndpoint = buildExternalGatewayEndpoint(gateway, this.services.vault);
       } else if (gateway) {
@@ -496,10 +519,7 @@ export class SessionPlanner {
               lease.release();
             }
           } finally {
-            if (this.active.get(recordId) === active) {
-              if (previous && !previous.released) this.active.set(recordId, previous);
-              else this.active.delete(recordId);
-            }
+            unregister();
             try { await egress?.release(); }
             finally {
               try { if (!input.workbench) await this.services.memberKeys.revoke(recordId); }
@@ -508,14 +528,9 @@ export class SessionPlanner {
           }
         }
       };
-      const memberId = input.member?.member.id ?? input.profileMember?.memberId;
-      const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
-      const cwd = await canonicalSandboxPath(input.cwd);
-      const active: ActiveRecord = { release, workspaceId, memberId, cwd, permissionMode: resolved.options.permissionMode,
-        pending: Boolean(input.handoff || input.poolSwitch) };
-      const previous = this.active.get(recordId);
-      if (previous && previous.release !== replacing) throw busy("This session record is already open.");
-      this.active.set(recordId, active);
+      if (!workspaceRoot) register();
+      active.release = release;
+      active.pending = Boolean(input.handoff || input.poolSwitch);
       claimed = true;
       const onInvalidated: SessionPlan["onInvalidated"] = gateway
         ? (listener) => {
@@ -614,10 +629,11 @@ export class SessionPlanner {
         throw error;
       }
     } catch (error) {
-      if (!claimed) await cleanupPreClaim();
+      if (!claimed) {
+        unregister();
+        await cleanupPreClaim();
+      }
       throw error;
-    } finally {
-      await unlockWorkspace?.();
     }
   }
 
@@ -911,11 +927,13 @@ export class SessionPlanner {
       targetId: destination.harness.targetId, harnessDir, nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId ?? "",
       createdAt: input.record?.createdAt ?? new Date().toISOString(),
       ...(input.title ? { title: input.title } : {}),
-      "x-vortex": { ...saved, cwd: input.cwd, extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
+      "x-vortex": { ...saved, cwd: input.member ? relative(input.member.root, input.cwd) || "." : input.cwd,
+        extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
         ...(permissionMode !== undefined && { permissionMode }),
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),
         ...(!input.record && { attachedNative: Boolean(input.nativeSessionId) }),
+        ...(!input.record && isolatedNative && { isolatedNative: true }),
         ...(input.relayThreadId && { relayThreadId: input.relayThreadId }),
         ...(input.secretaryId && { secretaryId: input.secretaryId }),
         ...(!input.member && !input.profileMember && input.sandbox && { sandbox: input.sandbox }),
@@ -982,7 +1000,8 @@ export class SessionPlanner {
         ...(input.omitTools ? { omitTools: true } : {}),
         ...(input.title ? { title: input.title } : {}),
         ...(requestModel ? { model: requestModel } : {}),
-        ...(modelEndpoint ? { modelEndpoint } : {}),
+        ...(modelEndpoint && { modelEndpoint: endpointModel && requestModel !== endpointModel.id
+          ? { ...modelEndpoint, selectedModelId: endpointModel.id } : modelEndpoint }),
         environment: egress.environment,
         entryPath: egress.entryPath,
         cwd: input.cwd,

@@ -42,11 +42,13 @@ import {
   QuotaMetricGrid,
   QuotaPoolMatrix,
   resolveAutoRefreshResetsAt,
+  SubscriptionExpiryControl,
   useAutoQuotaRefresh,
   type AutoQuotaRefreshTarget,
   type QuotaAutoRefreshTier,
   type QuotaPoolMatrixRow,
 } from "./quota-components/index.js";
+import { hasSubscriptionMetadataChanged } from "./quota-subscription-model.js";
 import {
   classifyManualQuotaRefreshResult,
   formatQuotaRefreshFallback,
@@ -255,7 +257,13 @@ export function HarnessAccountsPanel({
             auto: true,
           });
           const snap = res?.snapshot ?? null;
-          if (mountedRef.current && snap && (snap.checkedAt !== acc.quota?.checkedAt || snap.state !== acc.quota?.state)) {
+          if (
+            mountedRef.current &&
+            snap &&
+            (snap.checkedAt !== acc.quota?.checkedAt ||
+              snap.state !== acc.quota?.state ||
+              hasSubscriptionMetadataChanged(acc.quota, snap))
+          ) {
             onQuotaUpdatedRef.current?.(acc.id, snap);
           }
           return snap?.checkedAt ?? null;
@@ -633,6 +641,19 @@ export function HarnessAccountsPanel({
             : tr("shared.harnessAccounts.activeFreeBadge", "当前生效")
           : undefined,
         snapshot,
+        subscriptionSlot: (
+          <SubscriptionExpiryControl
+            scope="account"
+            scopeId={acc.id}
+            subjectName={displayTitle}
+            subscriptionExpiresAt={acc.quota?.subscriptionExpiresAt}
+            subscriptionOverride={acc.quota?.subscriptionOverride}
+            nowMs={poolNowMs}
+            variant="compact"
+            showShortDate={false}
+            onSaved={(nextSnap) => onQuotaUpdatedRef.current?.(acc.id, nextSnap)}
+          />
+        ),
         canRefresh: acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out"),
         refreshing: busyKey === `quota:${acc.id}`,
         refreshFeedback: refreshFeedbackById[acc.id] ?? null,
@@ -891,6 +912,12 @@ export function HarnessAccountsPanel({
                       .join(" · ") || undefined
                   }
                   snapshot={displaySnapshot}
+                  subscriptionTarget={{
+                    scope: "account",
+                    scopeId: acc.id,
+                    subjectName: formatHarnessAccountDisplayLabel(acc),
+                    onSaved: (nextSnap) => onQuotaUpdated?.(acc.id, nextSnap),
+                  }}
                   showSourceBadge
                   sourceKind={isNative ? "harness" : "account"}
                   unsupportedReason={isNative && acc.lastAuthState === "logged-out" ? "not-queried" : undefined}

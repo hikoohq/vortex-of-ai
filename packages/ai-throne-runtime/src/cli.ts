@@ -5,16 +5,35 @@ import { type RemoteGatewayConfigPatch, type RemotePairingResult } from "@hikoo-
 import { renderMobileTerminalQr } from "@hikoo-core/ai-tide-core";
 import { ThroneClient } from "./client.js";
 
-const args = process.argv.slice(2);
+const usage = `Usage: hikoo [status|start|quit]
+       hikoo remote <status|enable|disable|pair|pair-cancel|devices|revoke> [options]
+       hikoo trust <id> <public-key-file>
+       hikoo install <source> <signature-file>
+       hikoo rollback <id> <version> [target]
+       hikoo call <plugin-id> <method>  (JSON on stdin)`;
+const argv = process.argv.slice(2);
+if (argv.includes("-h") || argv.includes("--help")) {
+  console.log(usage);
+  process.exit(0);
+}
 let home: string | undefined;
-const homeIndex = args.findIndex(arg => arg === "--hikoo-home" || arg.startsWith("--hikoo-home="));
+const homeIndex = argv.findIndex(arg => arg === "--hikoo-home" || arg.startsWith("--hikoo-home="));
 if (homeIndex !== -1) {
-  const inline = args[homeIndex].includes("=");
-  if (inline) home = args.splice(homeIndex, 1)[0].slice("--hikoo-home=".length);
-  else [, home] = args.splice(homeIndex, 2);
+  const inline = argv[homeIndex].includes("=");
+  if (inline) home = argv.splice(homeIndex, 1)[0].slice("--hikoo-home=".length);
+  else [, home] = argv.splice(homeIndex, 2);
   if (!home || home.startsWith("--")) throw Error("--hikoo-home requires a path.");
 }
-const [command = "status", arg, ...rest] = args;
+const [command = "status", ...args] = argv;
+const valid = (["status", "start", "quit"].includes(command) && args.length === 0)
+  || (["trust", "install", "call"].includes(command) && args.length === 2)
+  || (command === "rollback" && (args.length === 2 || args.length === 3));
+if (command !== "remote" && (!valid || args.some(value => !value.trim() || value.startsWith("-")))) {
+  console.error(usage);
+  process.exit(1);
+}
+
+const [arg, ...rest] = args;
 
 function remoteCommand(action: string | undefined, args: string[]) {
   if (action === "enable") {
@@ -82,7 +101,6 @@ try {
     result = await client.request("plugins.install", {
       source: arg,
       signature: JSON.parse(await readFile(rest[0], "utf8")),
-      allowAdapter: rest.includes("--allow-adapter"),
     });
   else if (command === "trust")
     result = await client.request("plugins.trust", { id: arg, publicKey: await readFile(rest[0], "utf8") });
@@ -94,6 +112,7 @@ try {
     });
   else if (command === "call") {
     // Read parameters on stdin so credentials do not appear on the command line.
+    process.stdin.setEncoding("utf8");
     let body = "";
     for await (const chunk of process.stdin) body += chunk;
     result = await client.call(arg, rest[0], body.trim() ? JSON.parse(body) : {});

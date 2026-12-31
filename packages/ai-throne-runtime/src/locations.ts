@@ -1,7 +1,7 @@
 import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal, unavailable,
+import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, isVortexError, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal, unavailable,
   type HarnessAdapter, type HarnessInstallation,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
@@ -14,7 +14,7 @@ import { canRestartDesktop } from "./harness-capabilities.js";
 import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "./launchers.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
-import { terminalPlatformUnsupported } from "./pty-session.js";
+import { defaultTerminalShell, defaultTerminalShellArgs, terminalPlatformUnsupported } from "./pty-session.js";
 import { discoverDefaultWindowsTerminal, discoverTerminalApps, launchLinuxTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
 
 export { writeLauncher } from "./launchers.js";
@@ -264,24 +264,45 @@ export class Locations {
     if (workbench && caller.callerKind !== "host" && caller.callerKind !== "ui")
       throw forbidden("The CLI workbench requires an official identity UI or host.");
     const embedded = mode === "embedded" || workbench;
-    if (embedded && !(this.terminals?.pty.supported ?? supportsEmbeddedTerminal(process.platform)))
-      throw terminalPlatformUnsupported();
-    if (embedded && !this.terminals?.shellOnline()) throw unavailable("The Hikoo terminal is unavailable.");
+    const platform = this.terminals?.pty.platform ?? process.platform;
+    if (embedded && (platform !== "win32" || workbench)) {
+      this.terminals?.pty.assertSupported();
+      if (!supportsEmbeddedTerminal(platform)) throw terminalPlatformUnsupported();
+      if (!this.terminals?.shellOnline()) throw unavailable("The Hikoo terminal is unavailable.");
+    }
     const location = await this.location(locationParams);
     const env: Record<string, string> = { ...location.environment.env,
       PATH: dirname(location.entryPath) + delimiter + (process.env.PATH ?? "") };
-    if (process.platform === "win32") {
+    if (platform === "win32") {
+      const shellEnv = buildIsolatedEnv(process.env, env, platform);
+      delete shellEnv.ELECTRON_RUN_AS_NODE;
+      const warnings = location.identity ? [{ code: "BROWSER_NOT_ISOLATED" }] : [];
+      if (mode !== "external" && this.terminals?.pty.supported && this.terminals.shellOnline()) {
+        const command = defaultTerminalShell(platform);
+        const identityName = location.identity?.name ?? location.harness.name;
+        try {
+          const { terminalId } = await this.terminals.pty.open({
+            kind: "shell", title: identityName, cwd: location.cwd, command, args: defaultTerminalShellArgs(command, platform),
+            env: shellEnv, focus: !workbench,
+            ...(workbench && { meta: { workbench: true, identityName, ...(location.identity && { identityId: location.identity.id }) } }),
+          });
+          return { opened: true as const, mode: "embedded" as const, terminalId, warnings };
+        } catch (error) {
+          if (workbench || !isVortexError(error) || error.details?.conptyDegraded !== true) throw error;
+        }
+      }
+      if (workbench) {
+        this.terminals?.pty.assertSupported();
+        throw unavailable("The Hikoo terminal is unavailable.");
+      }
       const app = await discoverDefaultWindowsTerminal();
       const powerShell = app.launch === "wt" ? app.powerShell : app.executable;
-      const shellEnv = buildIsolatedEnv(process.env, env);
-      delete shellEnv.ELECTRON_RUN_AS_NODE;
       const launch = await openExternalTui(this.privateRoot, app, {
         cwd: location.cwd, env: shellEnv, command: powerShell ?? process.env.COMSPEC ?? "cmd.exe",
         args: powerShell ? ["-NoLogo"] : [],
       });
       void launch.done.catch(() => {});
-      return { opened: true as const, mode: "external" as const,
-        warnings: location.identity ? [{ code: "BROWSER_NOT_ISOLATED" }] : [] };
+      return { opened: true as const, mode: "external" as const, warnings };
     }
     const shell = process.env.SHELL ?? (await findPathExecutables(["zsh", "bash", "sh"]))[0];
     if (!shell) throw failedPrecondition("No interactive shell is available.");

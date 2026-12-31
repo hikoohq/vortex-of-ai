@@ -13,6 +13,8 @@ import {
   MARKET_PLUGIN_ID,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT,
+  THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
   forbidden,
   failedPrecondition,
   invalidArgument,
@@ -37,6 +39,8 @@ import {
   type HostMcpStaleStatus,
   type ExternalMcpStatusResult,
   type PluginManifest,
+  type OfficialPluginHotUpdateEntry,
+  type PluginHotUpdateBlockReason,
   type UnifiedQuotaSnapshot,
   TERMINAL_HOST_EVENTS,
   notSupported,
@@ -55,8 +59,9 @@ import {
 import { checkId, directories, groupLaneBranch, legacyPermissionIdentity, object, readCatalog, readExternalMcpEnabled,
   resolveEffectivePermissionMode, resolveMemberExecutionScope, string as nonEmptyString,
   type Group, type GroupMember, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
-import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, KeyedSerialQueue, LineTransport,
-  mobileIdentityId, mobilePublicKey, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
+  JsonRpcPeer, KeyedSerialQueue, LineTransport, mobileIdentityId, mobilePublicKey, readJsonFile,
+  unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords, workspaceMember } from "./session-records.js";
@@ -69,11 +74,12 @@ import { OpenResources } from "./resources.js";
 import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
 import { MemberKeys, type MemberBinding } from "./member-keys.js";
-import { PluginInstaller, type ReleaseSignature } from "./installer.js";
+import { PluginInstaller, type PluginSwitchRequest, type ReleaseSignature } from "./installer.js";
+import { ThinShellStaticServer } from "./thin-shell-static.js";
 import { marketPluginInstallation, useCommunityStage } from "./market-plugins.js";
 import { watchResources } from "./resource-watch.js";
 import { HostMcpState } from "./host-mcp-state.js";
-import { PtyManager } from "./pty-manager.js";
+import { PtyManager, resolveTerminalPtyHelper } from "./pty-manager.js";
 import type { TerminalPeer } from "./pty-session.js";
 import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
@@ -193,6 +199,7 @@ export async function resolveDaemonVersion(entryUrl: string | URL, env = process
 export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
+    thinShellPort?: number; allowLoopbackPluginHotUpdate?: boolean;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
     shellUiDir?: string;
     idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; onStopping?: () => void } = {},
@@ -200,9 +207,18 @@ export async function startThroneDaemon(
   const rpcLogger = defaultLogger("daemon");
   const rawVersion = Object.hasOwn(options, "version") ? options.version : process.env.HIKOO_APP_VERSION;
   const version = semver.valid(rawVersion?.trim()) ?? undefined;
+  const smokeUpdates = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1" && !!process.env.HIKOO_SMOKE_READY_FILE;
+  const thinShellPort = options.thinShellPort ?? (process.env.HIKOO_THIN_SHELL_PORT
+    ? Number(process.env.HIKOO_THIN_SHELL_PORT) : process.env.HIKOO_ENABLE_THIN_SHELL === "1" ? 0 : undefined);
+  if (thinShellPort !== undefined && (!Number.isInteger(thinShellPort) || thinShellPort < 0 || thinShellPort > 65_535))
+    throw invalidArgument("Invalid thin-shell server port.");
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;
+  if (process.platform === "win32") {
+    const helper = resolveTerminalPtyHelper();
+    if (await isExecutableFile(helper)) configureWindowsJobHelper(helper);
+  }
   // Preserve the same short home alias or temporary base that servicePaths used for the Unix socket.
   const homeSocket = process.platform !== "win32" && basename(paths.endpoint) === "throne.sock";
   const launcherHome = homeSocket ? dirname(dirname(paths.endpoint)) : paths.home;
@@ -287,8 +303,8 @@ export async function startThroneDaemon(
       }
       return (topic !== CLI_DISCONNECTED_EVENT && !isOfficialEvent(topic)) || Boolean(authorityRef?.isOfficial(pluginId));
     },
-    resolveCallerPrivileges: (pluginId) =>
-      installerRef?.isOfficial(pluginId) ? (runtime.getPluginManifest(pluginId)?.privileges ?? []) : [],
+    resolveCallerPrivileges: (pluginId, manifest = runtime.getPluginManifest(pluginId)) =>
+      installerRef?.isOfficial(pluginId) ? (manifest?.privileges ?? []) : [],
     beforeStart: async (manifest) => {
       if (manifest.activation === "eager" && manifest.kind !== "harness-adapter" && installerRef?.isOfficial(manifest.id)) {
         await adaptersReady;
@@ -341,6 +357,7 @@ export async function startThroneDaemon(
   let unwatch: (() => void) | undefined;
   let memberKeys: MemberKeys | undefined;
   let hostMcp: HostMcpState | undefined;
+  let thinShell: ThinShellStaticServer | undefined;
   let acknowledgeStop!: () => void;
   const closed = new Promise<void>((done) => {
     acknowledgeStop = done;
@@ -357,9 +374,10 @@ export async function startThroneDaemon(
     await removeIfOwnedJson(paths.hostToken, data => data.token === hostToken);
   };
   let stopping: Promise<void> | undefined;
-  const stop = () =>
+  const stop = (cleanShutdown = true) =>
     (stopping ??= (async () => {
       options.onStopping?.();
+      const finishHotUpdates = installerRef?.prepareHotUpdateShutdown();
       offActivity?.();
       offRemoteMembers?.();
       await remoteEnv?.close();
@@ -374,18 +392,24 @@ export async function startThroneDaemon(
       await new Promise<void>((resolve) => setImmediate(resolve));
       for (const s of connections) s.destroy();
       if (service.listening) await new Promise<void>((done) => service.close(() => done()));
+      let clean = false;
       try {
         try {
           try {
+            await thinShell?.close();
             try { await cleanupOwnedArtifacts(); }
             finally { await chase.shutdown(); }
           } finally { await resources?.dispose(); }
         } finally { await memberKeys?.close(); }
+        clean = cleanShutdown;
       } catch (error) {
         rpcLogger.error("Could not stop the daemon.", { error });
         throw error;
       } finally {
-        try { await runtime.stopAll(); }
+        try {
+          await runtime.stopAll();
+          await finishHotUpdates?.(clean);
+        }
         finally { await lock.close(); acknowledgeStop(); }
       }
     })());
@@ -393,7 +417,7 @@ export async function startThroneDaemon(
     const vault = await SecretVault.open(paths.privateRoot);
     const entryPath = fileURLToPath(import.meta.url);
     const bundled = bundledPluginsDirectory(entryPath);
-    let official = options.officialKey;
+    let official = options.officialKey ?? (smokeUpdates ? process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() : undefined);
     if (!official) {
       const resources = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
       const keys = [
@@ -424,19 +448,34 @@ export async function startThroneDaemon(
         }
         void hostMcp?.refresh().catch(error => console.error("[throne:daemon] Could not refresh host MCP:", error));
       },
-      vault, revocationAuthority);
+      vault, revocationAuthority, {
+        allowLoopbackHttp: options.allowLoopbackPluginHotUpdate ?? smokeUpdates,
+        packagedMac: process.platform === "darwin" && /[\\/]app\.asar(?:\.unpacked)?[\\/]/.test(entryPath),
+        checkActivity(id) {
+          const targets = new Set([...providers].filter(([, provider]) => provider === id).map(([target]) => target));
+          const activity = chase.getPluginSwitchActivity(id, targets);
+          const reasons: PluginHotUpdateBlockReason[] = [];
+          if (activity.activeTurn) reasons.push("active-turn");
+          if (activity.openingSession) reasons.push("opening-session");
+          if (activity.boundSession && (id === WRITTEN_PLUGIN_ID || id.startsWith("vortex.adapter."))) reasons.push("active-session");
+          if (pluginCalls.get(id)?.size) reasons.push("in-flight-rpc");
+          if (pty.list().some(terminal => terminal.status === "running" &&
+            (terminal.meta?.workbench || terminal.activity !== "idle"))) reasons.push("active-terminal");
+          return reasons;
+        },
+      });
     installerRef = installer;
     runtime.registerModule(marketPluginInstallation(paths.home, installer, (c) =>
       Boolean(c && c.callerKind === "plugin" && authorityRef?.hasPrivilege(c.callerId, "market"))));
     const pluginHost = {
       inventory: ({ locale }: Record<string, unknown> = {}) => installer.inventory(typeof locale === "string" ? locale : undefined),
       list: () => runtime.listPlugins(),
+      installBundled: (p: Record<string, unknown>) => installer.installBundled(nonEmptyString(p.id, "id"), false),
       setEnabled: (p: Record<string, unknown>) => {
         if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
         return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);
       },
       uninstall: (p: Record<string, unknown>) => installer.uninstall(nonEmptyString(p.id, "id")),
-      installBundled: (p: Record<string, unknown>) => installer.installBundled(nonEmptyString(p.id, "id")),
       rollback: (p: Record<string, unknown>) =>
         installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target")),
     };
@@ -1069,6 +1108,10 @@ export async function startThroneDaemon(
     );
     await installer.load(adapterLoadFailed);
     if (bundled) await installer.preinstall(bundled);
+    if (thinShellPort !== undefined) {
+      thinShell = new ThinShellStaticServer(runtime);
+      await thinShell.start(thinShellPort);
+    }
     for (const pkg of options.adapterPackages ?? []) {
       let manifest: Pick<PluginManifest, "id" | "kind"> | undefined;
       try {
@@ -1128,6 +1171,8 @@ export async function startThroneDaemon(
         void eagerReady.then(syncHostMcp);
       }
     });
+    for (const topic of [THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT, THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT])
+      runtime.onEvent(topic, raw => emit(topic, raw));
     const invalidateCatalog = (event: { kind: string; id?: string }) => openResources.invalidateCatalog(event.kind, event.id);
     unwatch = await watchResources(paths.home, (event) => {
       if (Object.hasOwn(directories, event.kind)) invalidateCatalog(event);
@@ -1155,9 +1200,14 @@ export async function startThroneDaemon(
       const transport = new LineTransport({ input: socket, output: socket });
       const peer = new JsonRpcPeer(transport);
       const timer = setTimeout(() => socket.destroy(), 5000);
-      const skippedTerminalBytes = new Map<string, { terminalId: string; attachId?: string; bytes: number }>();
+      const skippedTerminalBytes = new Map<string, { terminalId: string; attachId?: string; bytes: number; seq: number; owner?: string }>();
       const acknowledgeSkippedOutput = () => {
-        for (const { terminalId, attachId, bytes } of skippedTerminalBytes.values()) pty.ack(terminalId, bytes, attachId);
+        for (const { terminalId, attachId, bytes, seq, owner } of skippedTerminalBytes.values()) {
+          pty.ack(terminalId, bytes, attachId);
+          // Ordinary terminals have no attachment-level resync and the skipped chunk may be the last.
+          if (!attachId && !transport.isClosed)
+            peer.notify("event", { topic: "terminal.data", payload: { terminalId, seq, data: "", resync: true }, owner });
+        }
         skippedTerminalBytes.clear();
       };
       const deliver = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
@@ -1191,10 +1241,11 @@ export async function startThroneDaemon(
         ) {
           if (socket.writableLength > MAX_SOCKET_BACKLOG_BYTES && isDroppableStreamEvent(topic, payload)) {
             if (topic === "terminal.data") {
-              const { terminalId, data, attachId } = payload as TerminalDataEvent;
+              const { terminalId, data, attachId, seq } = payload as TerminalDataEvent;
               const key = attachId ?? terminalId;
               if (skippedTerminalBytes.size === 0) socket.once("drain", acknowledgeSkippedOutput);
-              skippedTerminalBytes.set(key, { terminalId, attachId, bytes: (skippedTerminalBytes.get(key)?.bytes ?? 0) + Buffer.byteLength(data) });
+              skippedTerminalBytes.set(key, { terminalId, attachId, seq, owner,
+                bytes: (skippedTerminalBytes.get(key)?.bytes ?? 0) + Buffer.byteLength(data) });
             }
             return;
           }
@@ -1293,6 +1344,50 @@ export async function startThroneDaemon(
         : callPlugin(p, caller, externalMcpSignal));
       handle("capabilities.call", p => callCapability(p, caller, externalMcpSignal));
       handle("plugins.inventory", pluginHost.inventory, true);
+      handle("plugins.hotUpdate.syncManifest", p => {
+        if (p.channel !== "stable" && p.channel !== "beta") throw invalidArgument("Unknown official update channel.");
+        return installer.syncPluginHotUpdateManifest(p.channel, p.manifest);
+      }, true);
+      handle("plugins.hotUpdate.stage", p => installer.stagePluginHotUpdate(
+        object(p.entry, "entry") as unknown as OfficialPluginHotUpdateEntry, nonEmptyString(p.source, "source")), true);
+      const optional = (p: Record<string, unknown>, key: string) =>
+        p[key] === undefined ? undefined : nonEmptyString(p[key], key);
+      const switchRequest = (p: Record<string, unknown>): PluginSwitchRequest => {
+        if (typeof p.uiIdle !== "boolean") throw invalidArgument("Missing shell switch admission state.");
+        const reasons: PluginHotUpdateBlockReason[] = [];
+        if (Array.isArray(p.uiBlockReasons)) {
+          for (const reason of p.uiBlockReasons) {
+            if (reason === "dirty-view" || reason === "modal-open" || reason === "page-turn") reasons.push(reason);
+          }
+        }
+        return { pluginId: nonEmptyString(p.pluginId, "pluginId"), uiIdle: p.uiIdle, uiBlockReasons: reasons };
+      };
+      handle("plugins.hotUpdate.discardStaged", p => installer.discardStagedPluginHotUpdate({
+        pluginId: nonEmptyString(p.pluginId, "pluginId"), version: optional(p, "version"),
+        target: optional(p, "target"), sha256: optional(p, "sha256"),
+      }), true);
+      handle("plugins.hotUpdate.checkAdmission", p => installer.checkPluginSwitchAdmission(switchRequest(p)), true);
+      handle("plugins.hotUpdate.updateUiActivity", p => installer.updatePluginHotUpdateUiActivity(switchRequest(p)), true);
+      handle("plugins.hotUpdate.commit", p => installer.commitPluginHotUpdate({
+        ...switchRequest(p), version: nonEmptyString(p.version, "version"), target: nonEmptyString(p.target, "target"),
+        sha256: nonEmptyString(p.sha256, "sha256"),
+      }), true);
+      handle("plugins.hotUpdate.applyWithdrawnRollback", p => installer.applyWithdrawnPluginRollback({
+        ...switchRequest(p), version: nonEmptyString(p.version, "version"), target: optional(p, "target"),
+        sha256: optional(p, "sha256"), rollbackToVersion: optional(p, "rollbackToVersion"),
+      }), true);
+      handle("plugins.reportUiHealth", p => {
+        if (typeof p.healthy !== "boolean") throw invalidArgument("Missing plugin UI health state.");
+        const { state } = p;
+        if (state !== undefined && state !== "mounting" && state !== "loaded" && state !== "failed" && state !== "cancelled")
+          throw invalidArgument("Unknown plugin UI lifecycle state.");
+        return installer.reportPluginUiHealth({
+          pluginId: nonEmptyString(p.pluginId, "pluginId"), mountKey: nonEmptyString(p.mountKey, "mountKey"), healthy: p.healthy,
+          state, viewId: optional(p, "viewId"),
+        });
+      }, true);
+      handle("plugins.hotUpdate.state", () => installer.getPluginHotUpdateDaemonState(), true);
+      handle("thinShell.info", () => thinShell?.info() ?? { enabled: false }, true);
       handle("plugins.verify", (p) => installer.verify({
         source: typeof p.source === "string" ? p.source : "",
         signature: p.signature,
@@ -1349,7 +1444,7 @@ export async function startThroneDaemon(
         return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
       }, true);
       handle("plugins.rollback", pluginHost.rollback, true);
-      handle("plugins.installBundled", pluginHost.installBundled, true);
+      handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id"), p.allowRecoveryDowngrade === true), true);
       handle("plugins.preinstallBundled", async (p) => {
         const dir = nonEmptyString(p.dir, "dir");
         if (!isAbsolute(dir) || !(await stat(dir).catch(() => undefined))?.isDirectory())
@@ -1402,7 +1497,7 @@ export async function startThroneDaemon(
     void eagerReady.then(() => stopping ? undefined : openResources.reconcileNativeAssets()).catch(() => {});
     return { stop, closed, ready: Promise.allSettled([adaptersReady, eagerReady.then(syncHostMcp)]) };
   } catch (e) {
-    await stop();
+    await stop(false);
     throw e;
   }
 }

@@ -5,12 +5,13 @@ import { copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink,
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { installerToolEnv } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, isStrictSemver,
-  normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
+  isMainBundledPlugin, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
 
 const shellScripts = fileURLToPath(new URL("../../packages/ai-sky-shell/scripts/", import.meta.url));
 const exec = promisify(execFile);
@@ -115,7 +116,8 @@ function parseStage(stage) {
     const catalog = APPS[index];
     if (app.appCode !== catalog.appCode || !Array.isArray(app.pluginIds) || app.pluginIds.some(id => !ids.has(id)) ||
         new Set(app.pluginIds).size !== app.pluginIds.length ||
-        (catalog.pluginId ? !app.pluginIds.includes(catalog.pluginId) : app.pluginIds.length !== ids.size)) {
+        (catalog.pluginId ? !app.pluginIds.includes(catalog.pluginId)
+          : [...ids].some(id => app.pluginIds.includes(id) !== isMainBundledPlugin(id)))) {
       throw new Error("Invalid unsigned-stage application: " + app.appCode);
     }
   }
@@ -236,12 +238,12 @@ async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fi
     await mkdir(desktopOut, { recursive: true });
     const plugins = stage.plugins.filter(plugin => app.pluginIds.includes(plugin.pluginId));
     const checksums = new Map();
-    for (const plugin of plugins) {
+    for (const plugin of catalog.pluginId ? plugins : stage.plugins) {
       await mkdir(dirname(join(appOut, plugin.archive)), { recursive: true });
       for (const suffix of pluginSuffixes) {
         const signedFile = join(staging, plugin.archive + suffix);
         await copyFile(signedFile, join(appOut, plugin.archive + suffix));
-        if (suffix !== ".sha256") await copyFile(signedFile, join(bundled, basename(signedFile)));
+        if (suffix !== ".sha256" && app.pluginIds.includes(plugin.pluginId)) await copyFile(signedFile, join(bundled, basename(signedFile)));
         checksums.set(plugin.archive + suffix, suffix ? await fileSha256(signedFile) : plugin.sha256);
       }
     }
@@ -385,9 +387,27 @@ function notaryAuthArgs(notaryProfile) {
   );
 }
 
+export async function stapleWithRetry(artifactPath, { run: execute = run, sleep: wait = sleep } = {}) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      return await execute("xcrun", ["stapler", "staple", artifactPath]);
+    } catch (err) {
+      // After acceptance, a ticket still propagating can produce just "Error 65".
+      if (attempt === 5 || err?.code !== 65) throw err;
+      // execFile echoes the command, and stapler can repeat the artifact path in its output.
+      const diagnostic = [err.message, err.stderr, err.stdout].join("\n")
+        .replaceAll(`Command failed: xcrun stapler staple ${artifactPath}`, "").replaceAll(artifactPath, "");
+      const fatal = /not (?:code[- ])?signed|unsigned|permission denied|read-only|no such file|does not exist|invalid (?:path|ticket)|revoked/i;
+      if (fatal.test(diagnostic)) throw err;
+      const ms = 4_000 * 2 ** (attempt - 1);
+      console.warn(`[stapler] ${basename(artifactPath)} attempt ${attempt}/5 failed with Error 65; retrying in ${ms / 1_000}s...`);
+      await wait(ms);
+    }
+  }
+}
+
 export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg, zip, identity, notarize, notaryProfile }) {
   const authArgs = notarize ? notaryAuthArgs(notaryProfile) : [];
-  const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
   const parseNotaryJson = (stdout) => {
     const trimmed = String(stdout ?? "").trim();
     const start = trimmed.indexOf("{");
@@ -479,7 +499,7 @@ export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg
     await run("ditto", ["-ck", "--keepParent", app, submitZip]);
     await notarizeWithRetry(submitZip);
     await rm(submitZip, { force: true });
-    await run("xcrun", ["stapler", "staple", app]);
+    await stapleWithRetry(app);
     await run("xcrun", ["stapler", "validate", app]);
     await run("spctl", ["--assess", "--type", "execute", "--verbose=2", app]);
   }
@@ -526,7 +546,7 @@ export async function packMacosArtifacts({ app, appName, artifactBase, temp, dmg
     }
     if (notarize) {
       await notarizeWithRetry(dmgPath);
-      await run("xcrun", ["stapler", "staple", dmgPath]);
+      await stapleWithRetry(dmgPath);
       await run("xcrun", ["stapler", "validate", dmgPath]);
     }
   }

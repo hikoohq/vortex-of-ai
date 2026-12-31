@@ -96,9 +96,45 @@ remove_associations() {
     done
 }
 
+escape_unit_arg() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g'
+}
+
+migrate_user_services() {
+    units=$config_home/systemd/user
+    entry=resources/app.asar.unpacked/node_modules/@hikoo-core/ai-throne-runtime/dist/service-entry.mjs
+    old="ExecStart=\"$(escape_unit_arg "$legacy_dir/app/$app_exec")\" \"$(escape_unit_arg "$legacy_dir/app/$entry")\" "
+    new="ExecStart=\"$(escape_unit_arg "$binary")\" \"$(escape_unit_arg "$install_dir/app/$entry")\" "
+    changed=0
+    failed=0
+    for unit in "$units"/com.hikoohq.throne.*.service; do
+        [ -f "$unit" ] && [ ! -L "$unit" ] || continue
+        start=$(grep '^ExecStart=' "$unit" || true)
+        case "$start" in
+            "$old"'"--throne-service" "--hikoo-home" '*) ;;
+            *) continue ;;
+        esac
+        # Same-directory replacement leaves default.target.wants links and disabled units intact.
+        replacement=
+        if [ -f "$install_dir/app/$entry" ] && replacement=$(mktemp "$unit.XXXXXX") &&
+            OLD="$old" NEW="$new" awk '
+                index($0, ENVIRON["OLD"]) == 1 { $0 = ENVIRON["NEW"] substr($0, length(ENVIRON["OLD"]) + 1) }
+                { print }
+            ' "$unit" > "$replacement" && mv -f "$replacement" "$unit"; then
+            changed=1
+        else
+            if [ -n "$replacement" ]; then rm -f "$replacement"; fi
+            printf 'Could not update %s. Keeping the previous installation.\n' "$unit" >&2
+            failed=1
+        fi
+    done
+    if [ "$changed" = 1 ]; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
+    [ "$failed" = 0 ]
+}
+
 remove_user_services() {
     units=$config_home/systemd/user
-    escaped=$(printf '%s' "$binary" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g')
+    escaped=$(escape_unit_arg "$binary")
     bare=1
     case "$binary" in *[!a-zA-Z0-9_./-]*) bare=0 ;; esac
     changed=0
@@ -245,7 +281,8 @@ fi
 # Clean up verified legacy flat install ($data_home/$bundle_id) after new install succeeds.
 legacy_dir=$data_home/$bundle_id
 if [ "$legacy_dir" != "$install_dir" ] && [ ! -L "$legacy_dir" ] && [ -d "$legacy_dir" ] \
-    && [ ! -L "$legacy_dir/app" ] && [ -x "$legacy_dir/app/$app_exec" ] && [ -f "$legacy_dir/install.sh" ]; then
+    && [ ! -L "$legacy_dir/app" ] && [ -x "$legacy_dir/app/$app_exec" ] && [ -f "$legacy_dir/install.sh" ] \
+    && migrate_user_services; then
     rm -rf "$legacy_dir/app"
     rm -f "$legacy_dir/install.sh"
     rmdir "$legacy_dir" 2>/dev/null || true

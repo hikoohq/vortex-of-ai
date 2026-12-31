@@ -17,6 +17,16 @@ function pathRegex(directory: string, suffix: string) {
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
 }
 
+function relativeSegments(parent: string, child: string, platform: NodeJS.Platform): string[] | undefined {
+  if (!isPathWithin(parent, child, platform)) return;
+  const normalize = (value: string) => {
+    const resolved = posix.resolve(value);
+    return platform === "darwin" ? resolved.normalize("NFC").toLowerCase() : resolved;
+  };
+  const rel = posix.relative(normalize(parent), normalize(child));
+  return rel ? rel.split("/").filter(Boolean) : [];
+}
+
 async function engineDirectory(path: string): Promise<string | undefined> {
   // Bubblewrap requires existing bind sources. Seatbelt can name a future directory.
   if (process.platform !== "darwin") return existingSandboxDirectory(path);
@@ -166,7 +176,7 @@ async function canonicalRules(rules: PathRule[]) {
 export interface WorkspaceFileBoundary {
   restrictWrites: boolean;
   writeRoots: string[];
-  writeFiles: string[];
+  accountWriteFiles: string[];
   hostWriteDenials: PathRule[];
   writeDenials: PathRule[];
   reopenedRoots: string[];
@@ -186,6 +196,7 @@ export interface WorkspaceSandbox {
 }
 
 interface WorkspaceSandboxContext {
+  platform?: NodeJS.Platform;
   policy?: ResolvedSandboxPolicy;
   additionalWorkspaces?: WorkspaceLocation[];
   workspaceRegistered?: boolean;
@@ -202,9 +213,9 @@ function seatbeltFileRules(boundary: WorkspaceFileBoundary, gitPatterns: string[
     "(allow file-" + op + "* " + [...new Set(rules)].join(" ") + ")" : "";
   const pathRule = ({ path, tree }: PathRule) => (tree ? subpath : literal)(path);
   return (boundary.restrictWrites ? "(deny file-write*)" +
-    allow("write", [...boundary.writeRoots.map(subpath), ...boundary.writeFiles.map(literal)]) : "") +
+    allow("write", [...boundary.writeRoots.map(subpath), ...devices.map(literal)]) : "") +
     block("write", boundary.hostWriteDenials.map(pathRule)) +
-    (boundary.restrictWrites ? allow("write", boundary.reopenedRoots.map(subpath)) : "") +
+    (boundary.restrictWrites ? allow("write", [...boundary.reopenedRoots.map(subpath), ...boundary.accountWriteFiles.map(literal)]) : "") +
     block("write", [...boundary.writeDenials.map(pathRule), ...gitPatterns]) +
     block("read", [...boundary.privateFiles.map(literal), ...boundary.privateTempRoots.map(dir => pathRegex(dir, "/\\.[^/]+\\.tmp"))]) +
     boundary.privateTrees.map(({ path, visible, memberKeys }) =>
@@ -219,8 +230,18 @@ export async function prepareWorkspaceSandbox(
   context: WorkspaceSandboxContext = {},
 ): Promise<WorkspaceSandbox> {
   const requested = true;
-  if (kind !== "cli" || (process.platform !== "darwin" && process.platform !== "linux")) return { environment, requested };
+  const platform = context.platform ?? process.platform;
+  if (kind !== "cli") return { environment, requested };
   const policy = context.policy ?? resolveSandboxPolicy(workspace.sandbox);
+  if (platform === "win32") {
+    if (!readOnly) await resolveWorkspaceExtraWritePaths(policy.extraWritePaths, hikooHome, { platform, allowMissing: true });
+    const temp = await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
+    const release = () => rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    const tempRoot = await realpath(temp).catch(async error => { await release(); throw error; });
+    const env = Object.fromEntries(Object.entries(environment?.env ?? {}).filter(([key]) => !/^(TMPDIR|TMP|TEMP)$/i.test(key)));
+    return { requested, tempRoot, environment: { ...environment, env: { ...env, TMPDIR: temp, TMP: temp, TEMP: temp } }, release };
+  }
+  if (platform !== "darwin" && platform !== "linux") return { environment, requested };
   const controlled = policy.fileScope !== "full-machine";
   const restrictWrites = controlled || readOnly;
   const locations = [{ root, repos: workspace.repos }, ...(context.additionalWorkspaces ?? [])];
@@ -265,6 +286,38 @@ export async function prepareWorkspaceSandbox(
   })));
   const privateFiles = [...new Set([...secretFiles, ...secretAliases])];
   const credentials = controlled ? (await canonicalRules([join(userHome, ".ssh"), join(userHome, ".aws")].map(path => ({ path })))).map(({ path }) => path) : [];
+  if (hostDenials.length) {
+    const memberAccountProfiles = join(privateDir, "account-profiles");
+    const profileContainers = [...new Set([
+      join(privateDir, "harness-accounts"),
+      join(canonicalHome, "runtime", "account-profiles"),
+      join(canonicalHome, "runtime", "gateway-profiles"),
+      join(canonicalHome, "runtime", "clean-profiles"),
+      join(userHome, ".hikoo", "runtime", "account-profiles"),
+      join(userHome, ".hikoo", "runtime", "gateway-profiles"),
+      join(userHome, ".hikoo", "runtime", "clean-profiles"),
+    ])];
+    const isTrustedProfileDir = (dir: string) => {
+      const memberSegments = relativeSegments(memberAccountProfiles, dir, platform);
+      if (memberSegments && memberSegments.length >= 5 && memberSegments[1] === "members") return true;
+      return profileContainers.some(container => (relativeSegments(container, dir, platform)?.length ?? 0) >= 2);
+    };
+    const forbiddenSubtrees = [
+      memberDir,
+      join(privateDir, "harness-launchers"),
+      secretaryRoot,
+      join(canonicalHome, "plugins"),
+      ...credentials,
+    ];
+    for (const candidate of new Set(engineRoots)) {
+      const existing = await existingSandboxDirectory(candidate);
+      if (!existing || isWorkspaceVolumeRoot(existing) || isPathWithin(existing, userHome, platform)) continue;
+      if (!hostDenials.some(denied => (relativeSegments(denied, existing, platform)?.length ?? 0) >= 1)) continue;
+      if (!isTrustedProfileDir(existing)) continue;
+      if (forbiddenSubtrees.some(blocked => isPathWithin(blocked, existing, platform) || isPathWithin(existing, blocked, platform))) continue;
+      reopenedRoots.add(existing);
+    }
+  }
   const allowedKey = allowedMemberKeyFile && join(await canonicalSandboxPath(dirname(allowedMemberKeyFile)), basename(allowedMemberKeyFile));
   const privateTrees: WorkspaceFileBoundary["privateTrees"] = [{ path: memberDir, visible: allowedKey, memberKeys: true }];
   if (context.member ?? !context.secretary) privateTrees.push({ path: secretaryRoot });
@@ -283,8 +336,10 @@ export async function prepareWorkspaceSandbox(
     { path: memberDir, tree: true }, { path: join(privateDir, "harness-launchers"), tree: true }]);
   const accountFiles = await accountWritePaths(accountDir, environment?.accountWritableFiles);
   const useShortLink = !context.ephemeralTemp && registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
+  const prefix = join(tmpdir(), "hikoo-sandbox-");
+  // Reserve space for CLI socket names in macOS sun_path, including mkdtemp's six random bytes.
   const short = useShortLink ? await ensureWorkspaceTmpLink(root, memberId) :
-    await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
+    await mkdtemp(platform === "darwin" && Buffer.byteLength(prefix) + 6 > 56 ? "/tmp/hikoo-sbx-" : prefix);
   let release = useShortLink ? undefined : () => rm(short, { recursive: true, force: true });
   try {
     const tempRoot = await realpath(short);
@@ -302,7 +357,7 @@ export async function prepareWorkspaceSandbox(
     } : undefined;
     const boundary: WorkspaceFileBoundary = {
       restrictWrites, writeRoots: [...new Set([...defaultRoots, ...extra, ...engineRoots, tempRoot, cacheDir])],
-      writeFiles: [...devices, ...accountFiles], hostWriteDenials: hostDenials.map(path => ({ path, tree: true })),
+      accountWriteFiles: accountFiles, hostWriteDenials: hostDenials.map(path => ({ path, tree: true })),
       writeDenials: [...writeDenials, ...privateFiles.map(path => ({ path }))], reopenedRoots: [...reopenedRoots], privateFiles,
       privateTempRoots: [...new Set([privateDir, ...runtimeDirs])], privateTrees,
     };

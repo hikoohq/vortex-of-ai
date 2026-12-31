@@ -1115,7 +1115,7 @@ export function FeedbackView({
                 )
               : tr(
                   "sky.feedback.publicIssueHintNoDiag",
-                  "公开 Issue 仅含工单号、分类、基础环境与服务端二次脱敏后的描述；已关闭诊断，不包含截图、联系方式、插件清单与本机路径。",
+                  "公开 Issue 仅含工单号、分类与服务端二次脱敏后的描述；已关闭诊断，不包含应用版本、系统环境、截图、联系方式、插件清单与本机路径。",
                 )}
           </p>
           {!isOnline && (
@@ -1666,7 +1666,7 @@ export function FeedbackView({
             <p className="hikoo-fb-diag-note">
               {tr(
                 "sky.feedback.diagDisabledNote",
-                "已取消附带诊断信息：本次提交或导出仅包含您填写的问题描述、可选联系方式与已选截图。",
+                "已取消附带诊断信息：本次提交或导出包含分类、来源页、问题描述、可选联系方式、已选截图与公开 Issue 选项（如勾选），不发送应用版本、系统类型、CPU 架构、界面语言、插件清单与设备日志。",
               )}
             </p>
           ) : diagLoading && !diagnostics ? (

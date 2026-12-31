@@ -239,11 +239,20 @@ async function withinTime(check, timeout) {
   } while (Date.now() < deadline);
 }
 
+const smokeUpdateKeys = ["HIKOO_ENABLE_SMOKE_UPDATES", "HIKOO_MARKET_ORIGIN", "HIKOO_RELEASE_PUBLIC_KEY_PEM",
+  "HIKOO_PLUGIN_HOT_UPDATE_POLL_MS", "HIKOO_THIN_SHELL_PORT", "HIKOO_ENABLE_THIN_SHELL"];
+
+export function isolatedSmokeUpdateEnv(source) {
+  if (source.HIKOO_ENABLE_SMOKE_UPDATES !== "1") return {};
+  return Object.fromEntries(smokeUpdateKeys.filter(key => source[key]).map(key => [key, source[key]]));
+}
+
 async function supervise(root, marker) {
   const run = await ownedRun(root);
   if (run.marker !== marker || run.ownerPid) throw Error("Isolation supervisor did not acquire its run.");
   const inherited = Object.entries(process.env).filter(([key]) => !/^(HIKOO_|VORTEX_|ELECTRON_RUN_AS_NODE$)/.test(key));
   const env = { ...Object.fromEntries(inherited), ...Object.fromEntries(Object.entries(layout).map(([key, value]) => [key, join(root, value)])),
+    ...isolatedSmokeUpdateEnv(process.env),
     HIKOO_NO_LAUNCH_AGENT: "1", HIKOO_DISABLE_AUTOSTART: "1", HIKOO_DISABLE_EXTERNAL_OPEN: "1",
     HIKOO_SMOKE_READY_FILE: readyFile(root), ELECTRON_ENABLE_LOGGING: "1" };
   env.TMP = env.TEMP = env.MAC_CHROMIUM_TMPDIR = env.TMPDIR;

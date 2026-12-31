@@ -1,5 +1,8 @@
 import { hasOwn, isBrowser } from "./html.js";
+import { LOCAL_MEDIA_MESSAGES } from "./local-media-messages.js";
 import { QUOTA_COMPONENTS_MESSAGES } from "./quota-components-messages.js";
+import { QUOTA_FORECAST_MESSAGES } from "./quota-forecast-messages.js";
+import { QUOTA_SUBSCRIPTION_MESSAGES } from "./quota-subscription-messages.js";
 import { USAGE_MESSAGES } from "./usage-messages.js";
 import { WORKSPACE_SERVICES_MESSAGES } from "./workspace-services-messages.js";
 
@@ -484,6 +487,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.state.loggedIn": { "zh-CN": "已登录", en: "Signed in" },
   "shared.harnessAccounts.state.loggedOut": { "zh-CN": "未登录", en: "Signed out" },
   "shared.harnessAccounts.state.pending": { "zh-CN": "登录中", en: "Signing in" },
+  "shared.harnessAccounts.state.reloginPending": { "zh-CN": "重新登录中", en: "Re-signing in" },
   "shared.harnessAccounts.state.unknown": { "zh-CN": "状态未知", en: "Unknown" },
   "shared.harnessAccounts.state.unsupported": { "zh-CN": "不支持", en: "Unsupported" },
   "shared.harnessAccounts.signIn": { "zh-CN": "登录", en: "Sign In" },
@@ -539,6 +543,14 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.pendingResumeHint": {
     "zh-CN": "该账号已有正在进行的官方登录授权，可继续完成或在下方取消本次登录。",
     en: "A sign-in flow is already in progress for this account. Complete it or cancel below.",
+  },
+  "shared.harnessAccounts.reloginPreserveNote": {
+    "zh-CN": "当前保留原有登录状态，完成本次新授权后将更新；取消或失败不影响原有登录。",
+    en: "Your previous sign-in stays active until this new authorization finishes; cancelling or failing leaves it intact.",
+  },
+  "shared.harnessAccounts.reloginStillPending": {
+    "zh-CN": "原有登录仍有效，本次重新登录尚未完成，请在浏览器或客户端继续授权。",
+    en: "Previous sign-in is still active; re-login is still in progress in your browser or client.",
   },
   "shared.harnessAccounts.cancelAuth": { "zh-CN": "取消登录", en: "Cancel Sign-In" },
   "shared.harnessAccounts.cancelFailed": {
@@ -796,6 +808,10 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.workspace.showArchived": { "zh-CN": "显示已归档 ({count})", en: "Show archived ({count})" },
   "shared.workspace.tags": { "zh-CN": "按标签筛选", en: "Filter by tag" },
   "shared.workspace.tagsPlaceholder": { "zh-CN": "输入或选择标签（如 主力、前端）…", en: "Type or pick tags (e.g. primary, frontend)…" },
+  "shared.workspace.errArchivedConfirmRequired": {
+    "zh-CN": "该目录对应的工作区已归档，请点击上方「取消归档并选用」恢复后再提交。",
+    en: "This folder belongs to an archived workspace. Click “Unarchive & Use” above to restore it first.",
+  },
   "shared.workspace.unarchiveAndUse": { "zh-CN": "取消归档并选用", en: "Unarchive & Use" },
   "shared.workspace.useDefaultDir": { "zh-CN": "使用默认目录", en: "Use default folder" },
   "shared.historian.appendTarget": { "zh-CN": "选择追加目标笔记", en: "Select target note to append" },
@@ -930,6 +946,14 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.qderive.errAccount": { "zh-CN": "请选择官方账号。", en: "Select an official account." },
   "shared.qderive.errGateway": { "zh-CN": "请选择模型网关。", en: "Select a model gateway." },
   "shared.qderive.errName": { "zh-CN": "请填写新身份名称。", en: "Enter a display name for the new identity." },
+  "shared.qderive.errLoginUnsupported": {
+    "zh-CN": "当前引擎未启用或不支持独立官方账号登录，无法创建账号顺序池身份。请改选「继承基类登录」或「网关模型组」，或先检查该引擎适配状态。",
+    en: "This engine does not support managed official account login, so an account-pool identity cannot be created. Switch to Base Native or Gateway Model Group, or check the engine adapter setup.",
+  },
+  "shared.qderive.errGatewayIncompatible": {
+    "zh-CN": "所选模型组与当前引擎协议不兼容，请改选兼容的模型组或切换供给方式。",
+    en: "The selected model group is incompatible with this engine's protocol. Pick a compatible group or switch supply mode.",
+  },
   "shared.qderive.modeAria": { "zh-CN": "派生方式", en: "Derivation mode" },
   "shared.origin.filterLabel": { "zh-CN": "来源", en: "Origin" },
   "shared.origin.market": { "zh-CN": "市场安装", en: "Market" },
@@ -1010,6 +1034,9 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.transcript.toolGroupExpandView": { "zh-CN": "展开查看", en: "Expand" },
   "shared.pageSaveBar.autoSave": { "zh-CN": "本页改动即时生效", en: "Changes on this page take effect immediately" },
   "shared.pageSaveBar.needsAttention": { "zh-CN": "还需完善：{fields}", en: "Please complete: {fields}" },
+  "shared.pageSaveBar.needsAttentionPrefix": { "zh-CN": "还需完善：", en: "Please complete: " },
+  "shared.tabs.scrollPrev": { "zh-CN": "向左查看更多标签页", en: "Scroll to previous tabs" },
+  "shared.tabs.scrollNext": { "zh-CN": "向右查看更多标签页", en: "Scroll to more tabs" },
   "shared.list.separator": { "zh-CN": "、", en: ", " },
   "shared.commandMenu.label": { "zh-CN": "命令与成员选择", en: "Commands & mentions" },
   "shared.commandMenu.empty": { "zh-CN": "没有匹配项", en: "No matching items" },
@@ -1230,6 +1257,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.contextWindowInherit": { "zh-CN": "留空继承网关模型/引擎默认", en: "Inherit gateway or engine default" },
   "shared.identity.contextWindowInheritValue": { "zh-CN": "留空继承默认（当前 {value}）", en: "Inherit default ({value})" },
   "shared.identity.contextWindowUnsupported": { "zh-CN": "当前引擎不支持客户端覆写上下文窗口", en: "Client context window override unsupported" },
+  "shared.identity.contextWindowUnsupportedShort": { "zh-CN": "不支持覆写", en: "Not supported" },
   "shared.identity.contextWindowUnsupportedGatewayValue": { "zh-CN": "当前引擎不支持客户端覆写上下文；已自动沿用网关模型配置（{value}）。", en: "Client override unsupported; using Gateway model limit ({value})." },
   "shared.identity.contextWindowUnsupportedGatewayStatic": { "zh-CN": "当前引擎不支持客户端覆写上下文；当前按模型参考值显示 {value}（静态估算，非网关配置），可在网关模型行显式配置。", en: "Client override unsupported; showing static model estimate ({value}, not gateway-configured). Set context length in Gateway if needed." },
   "shared.identity.contextWindowUnsupportedGatewayHint": { "zh-CN": "当前引擎不支持客户端覆写上下文；可在网关模型行配置上下文窗口供统计展示。", en: "Client override unsupported; set context length per model in Gateway for display & metrics." },
@@ -1496,6 +1524,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.refs.matchBoth": { "zh-CN": "主/替补", en: "Primary & Backup" },
   "shared.identity.refs.archived": { "zh-CN": "已归档", en: "Archived" },
   "shared.identity.refs.jumpAria": { "zh-CN": "前往{kind}「{name}」", en: "Open {kind} “{name}”" },
+  "shared.identity.refs.readonlyTitle": { "zh-CN": "{kind}「{name}」", en: "{kind} “{name}”" },
+  "shared.identity.refs.labelSep": { "zh-CN": "：", en: ": " },
   "shared.identity.refs.more": { "zh-CN": "+{count} 更多", en: "+{count} more" },
   "shared.identity.refs.collapse": { "zh-CN": "收起", en: "Show less" },
   "shared.identity.secTagsSub": { "zh-CN": "私人标签仅本机生效，即时保存且绝不随分享外泄。", en: "Private local tags saved immediately and never shared upstream." },
@@ -1538,18 +1568,50 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.copyNewId": { "zh-CN": "新身份 ID", en: "New Identity ID" },
   "shared.identity.copyName": { "zh-CN": "新显示名称", en: "Display Name" },
   "shared.identity.copyNotice": { "zh-CN": "将生成一份独立的派生身份配置，不修改原身份，也不复制原身份浏览器数据。", en: "Creates an independent derived identity without modifying the source or copying browser data." },
+  "shared.identity.copyUnsavedTitle": { "zh-CN": "先保存当前修改再复制？", en: "Save changes before duplicating?" },
+  "shared.identity.copyUnsavedText": {
+    "zh-CN": "当前身份存在未保存的改动，复制会以已保存配置为准。是否先保存当前改动，再继续复制？",
+    en: "This identity has unsaved edits, and duplicating uses the saved configuration. Save your changes first before continuing?",
+  },
+  "shared.identity.copyUnsavedConfirm": { "zh-CN": "保存后继续", en: "Save & Continue" },
   "shared.identity.removeEyebrow": { "zh-CN": "删除派生身份", en: "DELETE IDENTITY" },
   "shared.identity.removeTitle": { "zh-CN": "删除「{name}」", en: "Delete “{name}”" },
   "shared.identity.removeConfirmTitle": { "zh-CN": "确定删除派生身份「{name}」？", en: "Delete derived identity “{name}”?" },
   "shared.identity.removeConfirmText": { "zh-CN": "不会影响其父级基类引擎与原生配置。", en: "Its parent base engine and native config remain untouched." },
   "shared.identity.removeCheckingRefs": { "zh-CN": "正在检查秘书与项目组引用…", en: "Checking secretary and project group references…" },
+  "shared.identity.removeRefsUnavailableTitle": {
+    "zh-CN": "未检测到秘书与项目组模块，无法核对引用关系",
+    en: "Secretary & group module unavailable — references cannot be checked",
+  },
+  "shared.identity.removeRefsUnavailableStandaloneText": {
+    "zh-CN": "当前为独立模式且未加载协作模块，无法检查是否有秘书或项目组正在使用此身份。如存在引用，删除后对应绑定将立即失效。",
+    en: "Running standalone without the collaboration module, so active secretary or group references cannot be verified. Deleting will immediately break any existing bindings.",
+  },
+  "shared.identity.removeRefsUnavailableEmbeddedText": {
+    "zh-CN": "引用查询服务当前不可用。为避免误删正在使用的身份，请确认协作模块已就绪后点击重试。",
+    en: "Reference lookup is currently unavailable. To prevent breaking active bindings, ensure the collaboration module is ready and retry.",
+  },
+  "shared.identity.removeAcknowledgeUnavailableRefs": {
+    "zh-CN": "我已知晓当前无法核对引用关系，确认继续删除此身份",
+    en: "I understand references cannot be checked and still want to delete this identity",
+  },
+  "shared.identity.removeRefsErrorTitle": {
+    "zh-CN": "检查身份引用失败，暂不可删除",
+    en: "Failed to check identity references — deletion blocked",
+  },
   "shared.identity.removeActiveRefsTitle": {
     "zh-CN": "该身份正被 {count} 处活跃配置引用，删除后绑定将立即失效",
-    en: "Referenced by {count} active item(s) — deleting will immediately break these bindings",
+    en: {
+      one: "Referenced by {count} active item — deleting will immediately break this binding",
+      other: "Referenced by {count} active items — deleting will immediately break these bindings",
+    },
   },
   "shared.identity.removeArchivedRefsNote": {
     "zh-CN": "另有 {count} 处已归档记录引用。",
-    en: "Also referenced by {count} archived item(s).",
+    en: {
+      one: "Also referenced by {count} archived item.",
+      other: "Also referenced by {count} archived items.",
+    },
   },
   "shared.identity.removeBrowsers": { "zh-CN": "同时删除此身份的独立浏览器配置目录（不勾选则保留登录态，同模板重装可复用）", en: "Also delete this identity's isolated browser profile (unchecked keeps web logins for reinstall)" },
   "shared.identity.removeSubmit": { "zh-CN": "确认删除", en: "Delete" },
@@ -1805,7 +1867,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.launch.modeDesktop": { "zh-CN": "原生桌面端", en: "Native Desktop" },
   "shared.launch.modeCliHint": { "zh-CN": "以隔离配置与挂载工具启动交互式 CLI，支持内置工作台或外部终端。", en: "Launches an interactive CLI with isolated config and mounted tools in the built-in workbench or an external terminal." },
   "shared.launch.modeDesktopHint": { "zh-CN": "直接唤起本机原生桌面客户端，沿用桌面端原生配置与登录态。", en: "Opens the local native desktop app directly using its native configuration and sign-in." },
-  "shared.launch.externalTerminalOverrideHint": { "zh-CN": "Windows 下将使用外部终端启动，此处切换仅对本次启动生效。", en: "Launches in an external terminal on Windows; switching here applies to this launch only." },
+  "shared.launch.externalTerminalOverrideHint": { "zh-CN": "当前环境内置终端不可用，将使用外部终端启动；此处切换仅对本次启动生效。", en: "Built-in terminal is unavailable in this environment; launches in an external terminal (this launch only)." },
   "shared.launch.terminalWorkbench": { "zh-CN": "内置 CLI 组（主工作台，推荐）", en: "Built-in CLI Groups (Main Workbench, Recommended)" },
   "shared.launch.terminalAuto": { "zh-CN": "自动检测外部终端", en: "Auto-detect external terminal" },
   "shared.launch.unsupportedHint": { "zh-CN": "当前引擎暂不支持交互式终端或原生桌面端启动。", en: "This engine supports neither interactive CLI terminal nor native desktop launch." },
@@ -1823,11 +1885,11 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.launch.ctaLaunchDesktop": { "zh-CN": "打开原生桌面端", en: "Open Desktop App" },
   "shared.launch.errNeedCwd": { "zh-CN": "请先选择一个工作目录。", en: "Please choose a working directory first." },
   "shared.launch.appUnavailable": { "zh-CN": "（暂不支持隔离命令直启）", en: "(Isolated launch unsupported)" },
-  "shared.launch.terminalWorkbenchUnsupported": { "zh-CN": "内置 CLI 组（Windows 暂不支持）", en: "Built-in CLI Groups (Unsupported on Windows)" },
+  "shared.launch.terminalWorkbenchUnsupported": { "zh-CN": "内置 CLI 组（当前环境不可用）", en: "Built-in CLI Groups (Unavailable)" },
   "shared.launch.terminalAutoRecommended": { "zh-CN": "自动检测外部终端（推荐）", en: "Auto-detect external terminal (Recommended)" },
-  "shared.launch.windowsExternalNotice": { "zh-CN": "Windows 暂不支持内置终端，将通过外部终端（{app}）启动此身份。", en: "Built-in terminals are not supported on Windows yet. This identity will launch in your external terminal ({app})." },
-  "shared.launch.windowsExternalNoticeGeneric": { "zh-CN": "Windows 暂不支持内置终端，将通过系统外部终端启动此身份。", en: "Built-in terminals are not supported on Windows yet. This identity will launch in your external terminal." },
-  "shared.launch.windowsNoTerminalBlock": { "zh-CN": "Windows 暂不支持内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。", en: "Built-in terminals are not supported on Windows yet, and no launchable external terminal (Windows Terminal or PowerShell) was detected. Install Windows Terminal and try again." },
+  "shared.launch.windowsExternalNotice": { "zh-CN": "当前系统环境无法启用内置终端，将通过外部终端（{app}）启动此身份。", en: "Built-in terminal is unavailable in this environment. This identity will launch in your external terminal ({app})." },
+  "shared.launch.windowsExternalNoticeGeneric": { "zh-CN": "当前系统环境无法启用内置终端，将通过外部终端（Windows Terminal / PowerShell）启动此身份。", en: "Built-in terminal is unavailable in this environment. This identity will launch in your external terminal (Windows Terminal / PowerShell)." },
+  "shared.launch.windowsNoTerminalBlock": { "zh-CN": "当前系统环境无法启用内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。", en: "Built-in terminal is unavailable in this environment, and no launchable external terminal (Windows Terminal or PowerShell) was detected. Install Windows Terminal and try again." },
   "shared.launch.terminalOverrideHint": { "zh-CN": "默认沿用全局设置，此处切换仅对本次启动生效。", en: "Follows global preference by default; switching here applies to this launch only." },
   "shared.launch.shellDebugSecondary": { "zh-CN": "纯 Shell 调试环境", en: "Pure Shell Debug" },
   "shared.launch.shellDebugExternal": { "zh-CN": "在外部终端打开 Shell", en: "Open Shell Externally" },
@@ -1842,13 +1904,20 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     "zh-CN": "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
     en: "Off by default; applies the matching workspace sandbox policy, or isolates to this folder.",
   },
+  "shared.launch.workspaceIsolationLabelWin": { "zh-CN": "套用工作区代理与隔离临时环境", en: "Apply workspace proxy & isolated temp env" },
+  "shared.launch.workspaceIsolationHintWin": {
+    "zh-CN": "Windows 暂不支持系统级目录写锁定，文件范围由 AI 引擎自身规则约束；勾选后会配置本机代理与独立临时目录（不阻止程序绕过代理直接联网），并在支持时自动清理残留子进程。",
+    en: "Windows does not support OS-level folder write locking yet; file scope relies on the AI engine's own rules. When checked, Hikoo configures a local proxy and isolated temp directory (without blocking direct connections that bypass the proxy) and cleans up child processes when supported.",
+  },
   "shared.cli.ariaLabel": { "zh-CN": "CLI 工作台", en: "CLI Workbench" },
   "shared.cli.capsulesAria": { "zh-CN": "运行中的身份会话", en: "Active identity CLI sessions" },
   "shared.cli.noSessionsPill": { "zh-CN": "暂无运行中的身份 CLI 会话", en: "No active CLI sessions" },
-  "shared.cli.externalModePill": { "zh-CN": "Windows 外部终端模式", en: "Windows External Terminal Mode" },
-  "shared.cli.windowsExternalBanner": { "zh-CN": "Windows 暂不支持应用内内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。", en: "In-app embedded terminals are not supported on Windows yet. Click any identity card below or “+ Launch” to start an isolated native AI CLI in {app}." },
-  "shared.cli.windowsExternalBannerGeneric": { "zh-CN": "Windows 暂不支持应用内内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在系统外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。", en: "In-app embedded terminals are not supported on Windows yet. Click any identity card below or “+ Launch” to start an isolated native AI CLI in your external terminal (Windows Terminal / PowerShell)." },
-  "shared.cli.windowsNoExternalBanner": { "zh-CN": "Windows 暂不支持应用内内置终端，且当前未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。", en: "In-app embedded terminals are not supported on Windows yet, and no launchable Windows Terminal or PowerShell was detected. Install one and refresh to launch AI CLIs externally." },
+  "shared.cli.externalModePill": { "zh-CN": "外部终端模式（内置终端不可用）", en: "External Terminal Mode (Built-in Unavailable)" },
+  "shared.cli.windowsExternalBanner": { "zh-CN": "当前系统环境无法启用内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在 {app} 中拉起隔离的原生 AI CLI。", en: "Built-in terminal is unavailable in this environment. Click any identity card below or “+ Launch” to start an isolated native AI CLI in {app}." },
+  "shared.cli.windowsExternalBannerGeneric": { "zh-CN": "当前系统环境无法启用内置终端。点击下方任意身份卡片或「+ 启动身份」，将自动在外部终端（Windows Terminal / PowerShell）中拉起隔离的原生 AI CLI。", en: "Built-in terminal is unavailable in this environment. Click any identity card below or “+ Launch” to start an isolated native AI CLI in your external terminal (Windows Terminal / PowerShell)." },
+  "shared.cli.windowsNoExternalBanner": { "zh-CN": "当前系统环境无法启用内置终端，且未检测到可用的 Windows Terminal 或 PowerShell。安装后刷新即可一键在外部终端启动 AI CLI。", en: "Built-in terminal is unavailable in this environment, and no launchable Windows Terminal or PowerShell was detected. Install one and refresh to launch AI CLIs externally." },
+  "shared.cli.relaunchExternalBtn": { "zh-CN": "在外部终端重启", en: "Relaunch in External Terminal" },
+  "shared.cli.relaunchNoExternalError": { "zh-CN": "当前环境无法启用内置终端，且未检测到可用的外部终端，请先安装后重试。", en: "Built-in terminal is unavailable and no external terminal was detected. Install one and try again." },
   "shared.cli.launchExternalShort": { "zh-CN": "外部终端", en: "External" },
   "shared.cli.launchExternalCardTitle": { "zh-CN": "在外部终端（{app}）中启动", en: "Launch in external terminal ({app})" },
   "shared.cli.externalLaunchedNotice": { "zh-CN": "已在外部终端（{app}）打开「{name}」。", en: "Opened “{name}” in external terminal ({app})." },
@@ -2011,11 +2080,12 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.notifications.restartDone": { "zh-CN": "已重启「{name}」并完成对齐。", en: "Restarted {name} and aligned bridge." },
   "shared.notifications.quotaResetTitle": { "zh-CN": "{name} 额度已重置", en: "{name} quota reset" },
   "shared.notifications.quotaResetBody": { "zh-CN": "{scope}「{name}」{window} 额度窗口已恢复可用。", en: "{scope} {name}{window} quota window is available again." },
+  "shared.notifications.quotaResetBodyNoWindow": { "zh-CN": "{scope}「{name}」额度已恢复可用。", en: "{scope} {name} quota is available again." },
   "shared.notifications.quotaExhaustedTitle": { "zh-CN": "{name} 额度已耗尽", en: "{name} quota exhausted" },
   "shared.notifications.quotaLowTitle": { "zh-CN": "{name} 额度偏低", en: "{name} quota low" },
   "shared.notifications.quotaBody": { "zh-CN": "{scope}「{name}」{window}{detail}", en: "{scope} {name}{window}{detail}" },
-  "shared.notifications.quotaRemainingPct": { "zh-CN": "剩余 {pct}%", en: "{pct}% remaining" },
-  "shared.notifications.quotaRemainingAmt": { "zh-CN": "剩余 {amount}", en: "{amount} remaining" },
+  "shared.notifications.quotaRemainingPct": { "zh-CN": "{pct}%", en: "{pct}%" },
+  "shared.notifications.quotaRemainingAmt": { "zh-CN": "{amount}", en: "{amount}" },
   "shared.notifications.managedAccountFallback": { "zh-CN": "托管账号", en: "Managed account" },
   "shared.notifications.appUpdateTitleVer": { "zh-CN": "发现 Hikoo 新版本 v{version}", en: "Hikoo v{version} available" },
   "shared.notifications.appUpdateTitle": { "zh-CN": "发现 Hikoo 新版本", en: "Hikoo update available" },
@@ -2038,8 +2108,11 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.pageSaveBar.resetConfirmTitle": { "zh-CN": "确认放弃未保存的改动？", en: "Discard unsaved changes?" },
   "shared.pageSaveBar.resetConfirmText": { "zh-CN": "将丢弃当前未保存的修改并恢复为上次已保存的状态。", en: "This will discard your unsaved edits and restore the last saved state." },
   ...QUOTA_COMPONENTS_MESSAGES,
+  ...QUOTA_FORECAST_MESSAGES,
+  ...QUOTA_SUBSCRIPTION_MESSAGES,
   ...USAGE_MESSAGES,
   ...WORKSPACE_SERVICES_MESSAGES,
+  ...LOCAL_MEDIA_MESSAGES,
 };
 
 const I18N_ATTRIBUTES = ["placeholder", "title", "aria-label"] as const;

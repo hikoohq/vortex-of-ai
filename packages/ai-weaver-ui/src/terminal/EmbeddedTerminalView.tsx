@@ -5,7 +5,7 @@ import type {
   TerminalDataEvent,
   TerminalExitEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { useUiBridge, useUiEvent, useUiLocale } from "../react/bridge.js";
+import { useUiBridge, useUiEvent, useUiLocale, useUiPreferences } from "../react/bridge.js";
 import { formatVortexError } from "../react/errors.js";
 import { theme } from "../theme.js";
 import {
@@ -125,6 +125,7 @@ export function EmbeddedTerminalView({
 }: EmbeddedTerminalViewProps) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
+  const { preferences } = useUiPreferences();
   const zh = !locale || locale.toLowerCase().startsWith("zh");
 
   const appTheme = useSyncExternalStore(theme.subscribe, theme.mode, getServerTheme);
@@ -161,6 +162,7 @@ export function EmbeddedTerminalView({
   const visibleRef = useRef(visible);
   const focusedRef = useRef(focused);
   const fontSizeRef = useRef(fontSize);
+  const quickSwitchShortcutRef = useRef(preferences.quickSwitchShortcut);
   const scrollbackRef = useRef(scrollback);
   const themeRef = useRef(resolved.theme);
   const onHostShortcutRef = useRef(onHostShortcut);
@@ -174,6 +176,7 @@ export function EmbeddedTerminalView({
   visibleRef.current = visible;
   focusedRef.current = focused;
   fontSizeRef.current = fontSize;
+  quickSwitchShortcutRef.current = preferences.quickSwitchShortcut;
   scrollbackRef.current = scrollback;
   themeRef.current = resolved.theme;
   onHostShortcutRef.current = onHostShortcut;
@@ -469,6 +472,7 @@ export function EmbeddedTerminalView({
       cursorBlink: shouldFocusEmbeddedTerminal(visibleRef.current, focusedRef.current),
       theme: themeRef.current,
       getFontSize: () => fontSizeRef.current,
+      getQuickSwitchShortcut: () => quickSwitchShortcutRef.current,
       onFontSizeChange: handleFontSizeChange,
       onHostShortcut: (action) => onHostShortcutRef.current?.(action) === true,
       onData: (data) => {

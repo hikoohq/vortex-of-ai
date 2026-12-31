@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, verify as cryptoVerify } from "node:crypto";
-import { constants as fsConstants, createWriteStream, renameSync } from "node:fs";
+import { constants as fsConstants, createWriteStream, existsSync, realpathSync, renameSync } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -34,6 +34,7 @@ export type UpdateCheckStatus =
   | "unavailable"
   | "error";
 export type UpdateDownloadState = "idle" | "downloading" | "verified" | "error";
+export type LinuxInstallFormat = "tar.gz" | "deb" | "appimage";
 
 export interface LatestReleaseInfo {
   id: string;
@@ -63,6 +64,9 @@ export interface DesktopUpdateState {
   downloadPageUrl: string;
   status: UpdateCheckStatus;
   latest?: LatestReleaseInfo;
+  installFormat?: LinuxInstallFormat;
+  availableFormat?: LinuxInstallFormat;
+  manualChannelUpgradeOnly?: boolean;
   minSupportedVersion?: string;
   checkedAt?: string;
   error?: string;
@@ -86,6 +90,7 @@ export interface DesktopUpdateServiceOptions {
   origin?: string;
   channel?: UpdateChannel;
   platform?: NodeJS.Platform;
+  linuxInstallFormat?: LinuxInstallFormat;
   arch?: string;
   downloadsDir: string;
   /** Optional path to the persistent anonymous random client key file (defaults to `~/.hikoo/local/client-key`). */
@@ -120,6 +125,25 @@ const PLUGIN_TO_APP_CODE: Record<string, string> = {
 };
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export function detectLinuxInstallFormat({ execPath, env, isPackaged, bundleId = "com.hikoohq.desktop" }: {
+  execPath: string; env: NodeJS.ProcessEnv; isPackaged: boolean; bundleId?: string;
+}): LinuxInstallFormat | undefined {
+  if (env.APPIMAGE?.trim()) return "appimage";
+  const canonical = (path: string) => {
+    try { return realpathSync(path); } catch { return path; }
+  };
+  const executable = canonical(execPath);
+  const appDir = dirname(executable);
+  const installDir = dirname(appDir);
+  const dataHome = canonical(env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME)
+    ? env.XDG_DATA_HOME : join(env.HOME || homedir(), ".local", "share"));
+  if (basename(appDir) === "app" && (dirname(installDir) === join(dataHome, "hikoo") ||
+      installDir === join(dataHome, bundleId) || existsSync(join(installDir, "install.sh")))) {
+    return "tar.gz";
+  }
+  if (isPackaged && (executable.startsWith("/opt/") || executable.startsWith("/usr/"))) return "deb";
+}
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const CLIENT_KEY_RE = /^[0-9a-f]{64}$/;
 const CLIENT_KEY_MAX_BYTES = 256;
@@ -253,12 +277,31 @@ function validateReleaseUrl(raw: string, allowLoopbackHttp: boolean): URL {
   throw failedPrecondition("Release download URL must use HTTPS.");
 }
 
-function safeDownloadFilename(url: URL, version: string, osName: string, arch: string): string {
+function linuxFormat(value: unknown): LinuxInstallFormat | undefined {
+  const normalized = typeof value === "string" ? value.toLowerCase() : undefined;
+  if (normalized === "tar.gz" || normalized === "appimage" || normalized === "deb") return normalized;
+}
+
+function readReleaseArtifact(raw: Record<string, unknown>, allowLoopback: boolean) {
+  const downloadUrl = typeof raw.download_url === "string" ? raw.download_url.trim() : "";
+  const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
+  if (!downloadUrl || !SHA256_RE.test(sha256)) return;
+  const url = validateReleaseUrl(downloadUrl, allowLoopback);
+  const format = linuxFormat(/\.(tar\.gz|deb|appimage)$/i.exec(url.pathname)?.[1]) ?? linuxFormat(raw.format);
+  return {
+    format, downloadUrl: url.toString(), sha256,
+    ...(typeof raw.signature === "string" && raw.signature.trim() ? { signature: raw.signature.trim() } : {}),
+    ...(typeof raw.file_size === "number" && raw.file_size > 0 ? { fileSize: raw.file_size } : {}),
+  };
+}
+
+function safeDownloadFilename(url: URL, version: string, osName: string, arch: string, format?: LinuxInstallFormat): string {
   const rawName = basename(decodeURIComponent(url.pathname || "")).replace(/[^A-Za-z0-9._-]/g, "_");
-  if (rawName && rawName !== "." && rawName !== ".." && rawName.length <= 160 && /\.[A-Za-z0-9]+$/.test(rawName)) {
+  if (rawName && rawName !== "." && rawName !== ".." && rawName.length <= 160 &&
+      (format ? rawName.toLowerCase().endsWith(`.${format}`) : /\.[A-Za-z0-9]+$/.test(rawName))) {
     return rawName;
   }
-  const ext = osName === "macos" ? "dmg" : osName === "windows" ? "exe" : "tar.gz";
+  const ext = osName === "macos" ? "dmg" : osName === "windows" ? "exe" : format === "appimage" ? "AppImage" : format ?? "tar.gz";
   return `Hikoo-${version}-${osName}-${arch}.${ext}`;
 }
 
@@ -599,6 +642,7 @@ export class DesktopUpdateService {
       arch,
       origin: normalized.origin,
       downloadPageUrl: `${normalized.origin}/download?channel=${channel}`,
+      ...(this.platform === "linux" && options.linuxInstallFormat ? { installFormat: options.linuxInstallFormat } : {}),
       status: "idle",
       downloadState: "idle",
       downloadedBytes: 0,
@@ -679,7 +723,7 @@ export class DesktopUpdateService {
       status: "checking", error: undefined,
       ...(channelChanged && {
         ...this.resetDownload(), channel,
-        latest: undefined, minSupportedVersion: undefined,
+        latest: undefined, minSupportedVersion: undefined, availableFormat: undefined, manualChannelUpgradeOnly: undefined,
         downloadPageUrl: `${this.state.origin}/download?channel=${channel}`,
       }),
     });
@@ -694,6 +738,8 @@ export class DesktopUpdateService {
     url.searchParams.set("os", this.state.os);
     url.searchParams.set("arch", this.state.arch);
     url.searchParams.set("client_version", this.state.currentVersion);
+    const { installFormat } = this.state;
+    if (installFormat) url.searchParams.set("format", installFormat);
 
     try {
       const clientKey = await this.ensureClientKey();
@@ -713,6 +759,8 @@ export class DesktopUpdateService {
           ...this.resetDownload(),
           status: "unavailable",
           latest: undefined,
+          availableFormat: undefined,
+          manualChannelUpgradeOnly: undefined,
           minSupportedVersion: undefined,
           downloadPageUrl: `${this.state.origin}/download?channel=${requestedChannel}`,
           checkedAt,
@@ -733,9 +781,8 @@ export class DesktopUpdateService {
         return this.updateState({ status: "error", checkedAt, error: "Release metadata does not match the requested update channel." });
       }
       const version = typeof raw.version === "string" ? raw.version.trim() : "";
-      const downloadUrlRaw = typeof raw.download_url === "string" ? raw.download_url.trim() : "";
-      const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
-      if (!isValidFullSemver(version) || !SHA256_RE.test(sha256) || !downloadUrlRaw) {
+      const primary = readReleaseArtifact(raw, this.allowLoopbackHttp);
+      if (!isValidFullSemver(version) || !primary) {
         logUpdateFailure("check", "Release metadata is missing the version, download URL, or digest.", res.status);
         return this.updateState({
           status: "error",
@@ -743,7 +790,19 @@ export class DesktopUpdateService {
           error: "Release metadata is missing a valid version, HTTPS download URL, or SHA-256 digest.",
         });
       }
-      const validatedDownload = validateReleaseUrl(downloadUrlRaw, this.allowLoopbackHttp);
+      let artifact: ReturnType<typeof readReleaseArtifact> = primary;
+      if (installFormat && primary.format !== installFormat) {
+        artifact = undefined;
+        for (const entry of Array.isArray(raw.artifacts) ? raw.artifacts : []) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          try {
+            const candidate = readReleaseArtifact(entry, this.allowLoopbackHttp);
+            if (candidate?.format === installFormat) { artifact = candidate; break; }
+          } catch { /* Ignore unusable alternate artifact URLs. */ }
+        }
+      }
+      const manualChannelUpgradeOnly = artifact ? undefined : true;
+      const { format: availableFormat, ...download } = artifact ?? { format: primary.format, downloadUrl: "", sha256: "" };
       let githubReleaseUrl: string | undefined;
       if (typeof raw.github_release_url === "string" && raw.github_release_url.trim()) {
         try {
@@ -770,11 +829,8 @@ export class DesktopUpdateService {
         version,
         os: typeof raw.os === "string" ? raw.os : this.state.os,
         arch: typeof raw.arch === "string" ? raw.arch : this.state.arch,
-        downloadUrl: validatedDownload.toString(),
+        ...download,
         ...(githubReleaseUrl ? { githubReleaseUrl } : {}),
-        sha256,
-        ...(typeof raw.signature === "string" && raw.signature.trim() ? { signature: raw.signature.trim() } : {}),
-        ...(typeof raw.file_size === "number" && raw.file_size > 0 ? { fileSize: raw.file_size } : {}),
         ...(minSupportedVersion ? { minSupportedVersion } : {}),
         ...(typeof raw.notes_md === "string" ? { notesMd: raw.notes_md } : {}),
         ...(typeof raw.published_at === "string" ? { publishedAt: raw.published_at } : {}),
@@ -789,10 +845,11 @@ export class DesktopUpdateService {
       const hasUpdate = updateRequired || updateAvailable;
       const sameActiveDownload = isSameRelease(this.activeDownload?.target, latest) &&
         isChannelCompatible(this.state.channel, latest.channel);
-      const preserveDownload = hasUpdate && (sameActiveDownload || this.getVerifiedInstaller(latest));
+      const preserveDownload = hasUpdate && !manualChannelUpgradeOnly && (sameActiveDownload || this.getVerifiedInstaller(latest));
       return this.updateState({
         status: updateRequired ? "update-required" : updateAvailable ? "update-available" : "up-to-date",
         latest,
+        ...(this.platform === "linux" && { availableFormat, manualChannelUpgradeOnly }),
         downloadPageUrl: `${this.state.origin}/download?channel=${latest.channel}`,
         minSupportedVersion,
         checkedAt,
@@ -815,6 +872,9 @@ export class DesktopUpdateService {
     while (this.checkInFlight) {
       await this.checkInFlight.promise;
       if (this.installInFlight) return this.getState();
+    }
+    if (this.state.manualChannelUpgradeOnly) {
+      throw failedPrecondition("前往下载页获取与当前安装格式相同的安装包，再按原渠道升级。");
     }
     const latest = this.state.latest;
     if (this.activeDownload) {
@@ -853,7 +913,7 @@ export class DesktopUpdateService {
     try {
       assertCurrent();
       const url = validateReleaseUrl(target.downloadUrl, this.allowLoopbackHttp);
-      const filename = safeDownloadFilename(url, target.version, target.os, target.arch);
+      const filename = safeDownloadFilename(url, target.version, target.os, target.arch, this.state.installFormat);
       const targetDir = join(this.downloadsDir, "hikoo-updates");
       await mkdir(targetDir, { recursive: true, mode: 0o700 });
       signal.throwIfAborted();
@@ -946,7 +1006,7 @@ export class DesktopUpdateService {
   private getVerifiedInstaller(latest = this.state.latest) {
     const { downloadedPath: path, downloadState, verifiedSha256, channel, currentVersion } = this.state;
     const release = this.verifiedRelease;
-    if (downloadState !== "verified" || !path || !verifiedSha256 || !release || !latest || !isSameRelease(release, latest) ||
+    if (this.state.manualChannelUpgradeOnly || downloadState !== "verified" || !path || !verifiedSha256 || !release || !latest || !isSameRelease(release, latest) ||
         verifiedSha256.toLowerCase() !== latest.sha256.toLowerCase() || !isChannelCompatible(channel, release.channel) ||
         compareSemver(currentVersion, release.version) >= 0) return undefined;
     return { path, release, sha256: verifiedSha256.toLowerCase() };

@@ -155,6 +155,7 @@ test("inline relay TUI passes sandbox overrides to the real resume planner", asy
       assert.ok(mode === "resume" || mode === "open" || mode === "openMember");
       return f.resources.plan(params, caller, mode);
     },
+    async touchStandaloneRecord() { return assert.fail(); },
     async requireCurrentTuiPermission() { assert.fail("This test resumes a closed session"); },
   };
   const plan = t.mock.method(planner, "plan");

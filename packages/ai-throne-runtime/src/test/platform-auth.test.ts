@@ -18,6 +18,7 @@ import {
 } from "../platform-auth.js";
 import { readConfinedBodyFile } from "../fs-confinement.js";
 import { RequiredDownloadProxyError } from "../public-download.js";
+import { openExternalBrowser } from "../launchers.js";
 import { SecretVault } from "../vault.js";
 import { listenLoopback, temporaryDirectory } from "./daemon-fixture.js";
 
@@ -64,6 +65,31 @@ test("L0 resolvePlatformEndpoint and normalizeScenarioRef enforce strict contrac
   );
   assert.equal(normalizeScenarioRef({ id: "../escape" }), undefined);
   assert.equal(normalizeScenarioRef({ id: "scenarios/check", prUrl: "javascript:alert(1)" }), undefined);
+});
+
+test("Linux browser exit failure releases the login listener and allows retry", {
+  skip: process.platform === "win32", timeout: 10_000,
+}, async t => {
+  const home = await temporaryDirectory(t, "browser-failure-"), vault = await SecretVault.open(home);
+  await writeFile(join(home, "xdg-open"), "#!/bin/sh\nexit 9\n", { mode: 0o700 });
+  let port: string, failed!: () => void;
+  const failure = new Promise<void>(resolve => { failed = resolve; });
+  const gateway = new PlatformAccountGateway({ home, vault, origin: "https://platform.example.invalid",
+    allowedMarket: () => true,
+    async openBrowser(address, monitor) {
+      port = new URL(address).searchParams.get("port")!;
+      assert.equal((await openExternalBrowser(address, { platform: "linux", env: { PATH: home }, monitor })).code, 0);
+    },
+    emit(event) { if (event.reason === "LOGIN_FAILED") failed(); },
+  });
+  t.after(() => gateway.dispose());
+  await gateway.start(marketCaller);
+  await failure;
+  const status = gateway.status(marketCaller);
+  assert.deepEqual([status.state, status.flowId], ["logged-out", undefined]);
+  await assert.rejects(callbackStatus(new URL("http://127.0.0.1:" + port!), "localhost"), { code: "ECONNREFUSED" });
+  await gateway.start(marketCaller);
+  assert.equal(gateway.cancel(marketCaller).cancelled, true);
 });
 
 test("platform requests fail closed when the required egress proxy is unavailable", async t => {

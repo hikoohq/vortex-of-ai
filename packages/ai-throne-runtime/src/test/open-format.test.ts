@@ -95,7 +95,7 @@ test("external gateways serve sessions without a gateway plugin", { timeout: 15_
     const prompt = () => ({ gatewayId, requestId: randomUUID(), systemPrompt: "Text only", prompt: "Ready?" });
     const delegate = createSecretaryDelegate({ home: f.home, runtime: f.runtime,
       authority: { isOfficial: () => false, hasPrivilege: () => false },
-      plugins: { inventory() {}, list() {}, setEnabled() {}, rollback() {} }, trackPluginCall: (_, pending) => pending,
+      plugins: { inventory() {}, list() {}, installBundled() {}, setEnabled() {}, rollback() {} }, trackPluginCall: (_, pending) => pending,
       shellPeers: () => [], emit() {},
     });
     await assert.rejects(standalone(), destinationChanged);

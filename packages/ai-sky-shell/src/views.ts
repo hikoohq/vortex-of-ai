@@ -5,6 +5,7 @@ import {
   forbidden,
   invalidArgument,
   isOfficialPluginId,
+  isVortexError,
   NOTIFICATIONS_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   unavailable,
@@ -55,9 +56,33 @@ export type EmbeddedViewEvent =
   | { state: "responsive" }
   | { state: "reclaimed"; idleMs: number; hash?: string };
 
+export interface EmbeddedPluginUiHealthEvent {
+  id: string;
+  pluginId: string;
+  mountKey?: string;
+  healthy: boolean;
+  reason: "mounting" | "loaded" | "cancelled" | "load-failed" | "render-process-gone" | "unresponsive" | "mount-timeout";
+}
+
+function isAbortedLoadError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; errno?: unknown; message?: unknown };
+  return err.code === "ERR_ABORTED" || err.errno === -3 ||
+    (typeof err.message === "string" && /ERR_ABORTED|\(-3\)/.test(err.message));
+}
+
+function extractMountKey(url: URL): string | undefined {
+  if (url.protocol !== "vortex:") return undefined;
+  const first = url.pathname.split("/").filter(Boolean)[0];
+  if (!first) return undefined;
+  try { return decodeURIComponent(first); } catch { return first; }
+}
+
 interface ManagedView {
   id: string;
   pluginId?: string;
+  mountKey?: string;
+  pendingHealth?: boolean;
   url: URL;
   ready: Promise<void>;
   loaded: boolean;
@@ -81,7 +106,9 @@ export class EmbeddedViewManager {
   private readonly captureGate: CaptureGate;
   private readonly mountTimeoutMs: number;
   private readonly onViewEvent?: (id: string, event: EmbeddedViewEvent) => void;
+  private readonly onPluginUiHealth?: (event: EmbeddedPluginUiHealthEvent) => void;
   private readonly onActiveModalChange?: () => void;
+  private readonly onActivityChange?: (pluginId?: string) => void;
   private readonly reclaimExemptIds: ReadonlySet<string>;
   private readonly reclaimRetainCount: number;
   private readonly reclaimIdleMs: number;
@@ -120,7 +147,9 @@ export class EmbeddedViewManager {
     mountTimeoutMs?: number;
     /** Called when a mounted page's renderer exits or stops/resumes answering input. */
     onViewEvent?: (id: string, event: EmbeddedViewEvent) => void;
+    onPluginUiHealth?: (event: EmbeddedPluginUiHealthEvent) => void;
     onActiveModalChange?: () => void;
+    onActivityChange?: (pluginId?: string) => void;
     reclaimExemptIds?: readonly string[];
     reclaimRetainCount?: number;
     reclaimIdleMs?: number;
@@ -136,7 +165,9 @@ export class EmbeddedViewManager {
       (options.captureTimeoutMs ? createCaptureGate({ timeoutMs: options.captureTimeoutMs }) : sharedCaptureGate);
     this.mountTimeoutMs = options.mountTimeoutMs ?? MOUNT_TIMEOUT_MS;
     this.onViewEvent = options.onViewEvent;
+    this.onPluginUiHealth = options.onPluginUiHealth;
     this.onActiveModalChange = options.onActiveModalChange;
+    this.onActivityChange = options.onActivityChange;
     this.reclaimExemptIds = new Set([MAIN_APP_VIEW_ID, ...(options.reclaimExemptIds ?? [])]);
     this.reclaimRetainCount = options.reclaimRetainCount ?? 2;
     this.reclaimIdleMs = options.reclaimIdleMs ?? 5 * 60_000;
@@ -202,12 +233,26 @@ export class EmbeddedViewManager {
     this.hostWindow.contentView.addChildView(view);
     this.ensureOverlayOnTop();
 
+    const pluginId = options.pluginId?.trim() || undefined;
+    const mountKey = extractMountKey(parsed);
+    let loadFailureReported = false;
+    const reportPluginHealth = (healthy: boolean, reason: EmbeddedPluginUiHealthEvent["reason"]) => {
+      if (!pluginId) return;
+      if (!healthy && (reason === "load-failed" || reason === "mount-timeout")) {
+        if (loadFailureReported) return;
+        loadFailureReported = true;
+      }
+      this.onPluginUiHealth?.({ id, pluginId, ...(mountKey ? { mountKey } : {}), healthy, reason });
+    };
+
     const loading = Promise.resolve().then(async () => {
-      await this.bindView?.(view, parsed, options.pluginId?.trim());
+      await this.bindView?.(view, parsed, pluginId);
       if (this.views.get(id) !== managed || view.webContents.isDestroyed()) return;
       await view.webContents.loadURL(parsed.href);
       if (this.views.get(id) !== managed) return;
       managed.loaded = true;
+      managed.pendingHealth = false;
+      reportPluginHealth(true, "loaded");
       const pending = this.pendingEvents.get(id);
       this.pendingEvents.delete(id);
       if (pending) for (const [topic, payload] of pending) this.sendEvent(id, topic, payload);
@@ -219,7 +264,9 @@ export class EmbeddedViewManager {
     const now = this.now();
     const managed: ManagedView = {
       id,
-      pluginId: options.pluginId?.trim() || undefined,
+      pluginId,
+      mountKey,
+      pendingHealth: Boolean(pluginId && mountKey),
       url: parsed,
       ready: settleWithin(loading, this.mountTimeoutMs, () =>
         unavailable("插件页面加载超时，请重试。", { viewId: id, timeoutMs: this.mountTimeoutMs })),
@@ -234,17 +281,28 @@ export class EmbeddedViewManager {
       bounds,
     };
     this.views.set(id, managed);
+    if (managed.pendingHealth) reportPluginHealth(true, "mounting");
     this.syncReclaimTimer();
     this.onActiveModalChange?.();
     const report = (event: EmbeddedViewEvent) => {
       if (this.views.get(id) === managed) this.onViewEvent?.(id, event);
     };
+    view.webContents.on("did-fail-load", (_event, errorCode, _desc, _url, isMainFrame) => {
+      if (this.views.get(id) !== managed || !isMainFrame || errorCode === -3) return;
+      managed.pendingHealth = false;
+      reportPluginHealth(false, "load-failed");
+    });
     view.webContents.on("render-process-gone", (_event, details) => {
       if (this.views.get(id) !== managed) return;
+      managed.pendingHealth = false;
+      if (details.reason !== "clean-exit") reportPluginHealth(false, "render-process-gone");
       this.dispose(id);
       this.onViewEvent?.(id, { state: "gone", reason: details.reason, exitCode: details.exitCode });
     });
-    view.webContents.on("unresponsive", () => report({ state: "unresponsive" }));
+    view.webContents.on("unresponsive", () => {
+      if (this.views.get(id) === managed) reportPluginHealth(false, "unresponsive");
+      report({ state: "unresponsive" });
+    });
     view.webContents.on("responsive", () => report({ state: "responsive" }));
     view.webContents.on("focus", () => {
       if (this.blurTarget !== null) return;
@@ -261,7 +319,20 @@ export class EmbeddedViewManager {
     try {
       await managed.ready;
     } catch (error) {
-      if (this.views.get(id) === managed) this.dispose(id);
+      const stillCurrent = this.views.get(id) === managed && !managed.view.webContents.isDestroyed();
+      const timedOut = isVortexError(error) && error.details?.timeoutMs !== undefined;
+      if (stillCurrent) {
+        if (!timedOut && isAbortedLoadError(error)) {
+          if (managed.pendingHealth) {
+            managed.pendingHealth = false;
+            reportPluginHealth(true, "cancelled");
+          }
+        } else {
+          managed.pendingHealth = false;
+          reportPluginHealth(false, timedOut ? "mount-timeout" : "load-failed");
+        }
+        this.dispose(id);
+      }
       throw error;
     }
     return { id, url: parsed.href };
@@ -353,6 +424,26 @@ export class EmbeddedViewManager {
     return active !== null && this.views.get(active.id)?.blockingModalOpen === true;
   }
 
+  getPluginUiActivity(pluginId: string): { idle: boolean; reasons: Array<"dirty-view" | "modal-open"> } {
+    const reasons = new Set<"dirty-view" | "modal-open">();
+    for (const managed of this.views.values()) {
+      if (managed.pluginId !== pluginId || managed.view.webContents.isDestroyed()) continue;
+      if (managed.keepAlive) reasons.add("dirty-view");
+      if (managed.modalOpen || managed.blockingModalOpen) reasons.add("modal-open");
+    }
+    return { idle: reasons.size === 0, reasons: [...reasons] };
+  }
+
+  getMountedPluginMountKeys(pluginId: string): string[] {
+    const keys = new Set<string>();
+    for (const managed of this.views.values()) {
+      if (managed.pluginId !== pluginId || managed.view.webContents.isDestroyed()) continue;
+      const key = extractMountKey(managed.url);
+      if (key) keys.add(key);
+    }
+    return [...keys];
+  }
+
   setKeepAliveForWebContents(
     webContentsId: number,
     keepAlive: boolean,
@@ -363,6 +454,7 @@ export class EmbeddedViewManager {
     const managed = [...this.views.values()].find(({ view }) => view.webContents.id === webContentsId);
     if (!managed) return;
     if (!managed.visible && managed.keepAlive && !keepAlive) managed.hiddenAt = this.now();
+    const activityChanged = managed.keepAlive !== keepAlive || managed.modalOpen !== modalOpen || managed.blockingModalOpen !== blockingModalOpen;
     const modalChanged = managed.modalOpen !== modalOpen || managed.blockingModalOpen !== blockingModalOpen;
     managed.keepAliveSupported = true;
     managed.keepAlive = keepAlive;
@@ -370,6 +462,7 @@ export class EmbeddedViewManager {
     managed.blockingModalOpen = blockingModalOpen;
     this.syncReclaimTimer();
     if (managed.visible && modalChanged) this.onActiveModalChange?.();
+    if (activityChanged) this.onActivityChange?.(managed.pluginId);
   }
 
   private reclaimCandidates(): ManagedView[] {
@@ -505,6 +598,16 @@ export class EmbeddedViewManager {
     const managed = this.views.get(id);
     if (!managed) return;
     this.views.delete(id);
+    if (managed.pendingHealth && managed.pluginId) {
+      managed.pendingHealth = false;
+      this.onPluginUiHealth?.({
+        id,
+        pluginId: managed.pluginId,
+        ...(managed.mountKey ? { mountKey: managed.mountKey } : {}),
+        healthy: true,
+        reason: "cancelled",
+      });
+    }
     try {
       this.hostWindow.contentView.removeChildView(managed.view);
     } catch {
@@ -515,6 +618,7 @@ export class EmbeddedViewManager {
     }
     this.syncReclaimTimer();
     this.onActiveModalChange?.();
+    this.onActivityChange?.(managed.pluginId);
   }
 
   disposePlugin(pluginId: string): void {
