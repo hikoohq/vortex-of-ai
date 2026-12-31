@@ -384,7 +384,9 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
           : selectedCand?.isNative || entry.id === `acct:native-${targetId}`
             ? "harness"
             : "account";
-      const lockedModelId = basePool ? resolveUniqueLockedModel(basePool, item.supply).lockedModelId : null;
+      const lockedModelId =
+        (basePool ? resolveUniqueLockedModel(basePool, item.supply).lockedModelId : null) ??
+        (entry.kind === "gateway" ? entry.lockedModelId : null);
       map.set(id, {
         sourceLabel,
         sourceKind,

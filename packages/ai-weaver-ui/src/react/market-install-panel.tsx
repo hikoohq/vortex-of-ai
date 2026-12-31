@@ -566,11 +566,11 @@ function SeatIdentitySection({ title, plan, gateways, staticSeats, seatExtras, o
           <div className="market-binding-body">
             {newBindChoice && routes.length > 0 ? (
               <>
-                <div className={selectedRoute ? "market-binding-grid" : undefined}>
+                <div className="market-binding-grid">
                   <PaperSelect size="small" block allowEmpty={false} disabled={!interactive} label={en ? "Engine / Gateway" : "引擎 / 网关路线"}
                     placeholder={selectedRoute ? undefined : isPreservedAccountRoute
-                      ? (en ? `Preserved account route "${fallbackRouteLabel}" — pick another to switch` : `当前保留订阅号路线「${fallbackRouteLabel}」，重选即切换`)
-                      : (en ? `Previous route "${fallbackRouteLabel}" unavailable — pick another` : `原路线「${fallbackRouteLabel}」当前不可用，请重选`)}
+                      ? (en ? `${fallbackRouteLabel} (preserved)` : `${fallbackRouteLabel}（当前保留）`)
+                      : (en ? `${fallbackRouteLabel} (unavailable)` : `${fallbackRouteLabel}（暂不可用）`)}
                     options={routeSelectOptions} values={selectedRoute ? [selectedRoute.routeKey] : []} onChange={pickRoute} />
                   {selectedRoute?.canOverrideModel && modelSelectOptions.length > 0 && (
                     <PaperSelect size="small" block allowEmpty={false} searchable={modelSelectOptions.length >= 8} disabled={!interactive}

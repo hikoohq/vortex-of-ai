@@ -380,6 +380,10 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     assert.deepEqual(groups.flatMap((g) => g.children.map((c) => c.id)), ["f06-id"]);
     const chips = describeIdentityOverrides(item, new Map(), new Map([["gw-f06", { id: "gw-f06", name: "F06 GW", entryKind: "provider" }]]));
     assert.equal(chips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
+    // Multi-entry whitelist (account + gateway) still shows the active gateway's locked model when resolved.
+    const comboItem = normalizeWorkbenchItem({ ...item, supply: { mode: "locked-whitelist", whitelist: ["acct:f03", "gw:gw-f06:claude-opus-4-6"] } });
+    const comboChips = describeIdentityOverrides(comboItem, new Map(), new Map(), { lockedModelId: "claude-opus-4-6" });
+    assert.equal(comboChips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
     const specs = resolveDerivedCoreSpecs({
       draft: createDraftFromIdentity("claude-main", item),
       engineName: "Claude",

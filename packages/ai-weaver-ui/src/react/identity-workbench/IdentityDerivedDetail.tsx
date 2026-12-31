@@ -678,9 +678,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         ? "account"
         : "native"
     : draft.supplyMode;
+  const activeLockedModelId =
+    lockedModelInfo.lockedModelId ??
+    (activeSupplyEntry?.kind === "gateway" ? activeSupplyEntry.lockedModelId : null);
 
   const effectiveModel =
-    lockedModelInfo.lockedModelId ||
+    activeLockedModelId ||
     draft.model.trim() ||
     gatewayDefaultModel ||
     inheritedBaseModel ||
@@ -1481,7 +1484,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               ? nativeHarnessAccountSlotLabel()
               : tr("shared.identity.supplyAccountShort", "官方账号")
         : "";
-  const detailModelSummary = lockedModelInfo.lockedModelId || draft.model.trim() || inheritedBaseModel || "";
+  const detailModelSummary = activeLockedModelId || draft.model.trim() || inheritedBaseModel || "";
   const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
     .filter(Boolean)
     .join(" · ");
@@ -1532,16 +1535,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       harnessDefaultModel: inheritedBaseModel,
       harnessDefaultEffort: inheritedBaseEffort,
       supplyProviderOverride,
-      lockedModelId: lockedModelInfo.lockedModelId,
+      lockedModelId: activeLockedModelId,
     });
   }, [
     accountPoolView,
+    activeLockedModelId,
     draft,
     effectiveCapability,
     harnessTitle,
     isAccountPoolMode,
     locale,
-    lockedModelInfo.lockedModelId,
     matchedAdapter?.displayName,
     modelEffort.candidates,
     modelEffort.discovered,

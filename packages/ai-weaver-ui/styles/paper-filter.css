@@ -19,7 +19,7 @@
   background: var(--sp-paper-raised);
   box-shadow: var(--sp-shadow-pop);
   overscroll-behavior: contain;
-  animation: paper-popover-in 140ms var(--sp-ease-out-fast) both;
+  animation: paper-popover-in 100ms var(--sp-ease-out-fast) both;
 }
 
 .paper-popover:not([data-placed]) { visibility: hidden; }
@@ -30,8 +30,8 @@
 
 @keyframes paper-popover-in {
   from {
-    opacity: 0;
-    transform: translate3d(0, var(--sp-pop-y, -4px), 0) scale(0.96);
+    opacity: 1;
+    transform: translate3d(0, var(--sp-pop-y, -4px), 0) scale(0.98);
   }
   to {
     opacity: 1;
