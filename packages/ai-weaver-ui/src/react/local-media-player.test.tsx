@@ -2,10 +2,12 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { getReactProps, withFakeDom, type FakeElement } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
+import { ChatImageLightbox } from "./chat-attachments.js";
 import { formatVortexError } from "./errors.js";
 import {
   applyMediaRestoreSnapshot,
@@ -491,5 +493,89 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
       assert.equal(findElements(host, (el) => el.getAttribute("data-local-media-action") === "retry-stream").length, 1);
       await act(async () => { root.unmount(); });
     });
+  });
+
+  it("renders explicit remote on-demand CTA (32.0 MB), >64 MB desktop notice, and blob: playsInline video without auto-loading", async () => {
+    const prevLocale = i18n.get();
+    await withFakeDom(async ({ container: host }) => {
+      i18n.set("zh-CN");
+      const root = createRoot(host as unknown as Element);
+      const bridge = makeMockBridge("darwin", "hk_host_remote");
+      let loadClicks = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <LocalMediaPlayer
+              kind="video"
+              mimeType="video/mp4"
+              fileName="animatic.mp4"
+              fileSize={32 * 1024 * 1024}
+              remoteLoad={{
+                status: "idle",
+                maxBytes: 64 * 1024 * 1024,
+                totalBytes: 32 * 1024 * 1024,
+                onLoad: () => { loadClicks += 1; },
+              }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.equal(findElements(host, (el) => el.tagName === "VIDEO").length, 0);
+      assert.equal(loadClicks, 0);
+      const loadBtn = findElements(host, (el) => el.getAttribute("data-local-media-action") === "load-remote-media")[0]!;
+      assert.ok(loadBtn);
+      assert.match(loadBtn.textContent, /加载视频预览（32\.0 MB）/);
+      await act(async () => { triggerReactHandler(loadBtn, "onClick"); });
+      assert.equal(loadClicks, 1);
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <LocalMediaPlayer
+              kind="video"
+              mimeType="video/mp4"
+              fileName="huge.mp4"
+              fileSize={80 * 1024 * 1024}
+              remoteLoad={{ status: "too-large", maxBytes: 64 * 1024 * 1024, totalBytes: 80 * 1024 * 1024 }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.equal(findElements(host, (el) => el.getAttribute("data-media-state") === "remote-too-large").length, 1);
+      assert.match(host.textContent, /请在桌面端审阅/);
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <LocalMediaPlayer
+              kind="video"
+              src="blob:https://hikoo.local/animatic-1"
+              mimeType="video/mp4"
+              fileName="animatic.mp4"
+              fileSize={32 * 1024 * 1024}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      const videos = findElements(host, (el) => el.tagName === "VIDEO");
+      assert.equal(videos.length, 1);
+      assert.equal(videos[0]?.src, "blob:https://hikoo.local/animatic-1");
+      await act(async () => { root.unmount(); });
+      i18n.set(prevLocale);
+    });
+  });
+
+  it("ChatImageLightbox renders closed with empty images without crashing on null loadedDims", () => {
+    const html = renderToStaticMarkup(
+      <ChatImageLightbox
+        open={false}
+        images={[]}
+        index={0}
+        resolveSrc={() => ({ status: "missing" })}
+        onIndexChange={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    assert.equal(typeof html, "string");
   });
 });

@@ -40,8 +40,8 @@ export interface ChatImageLightboxProps {
   onRetry?: (attachment: ChatAttachmentItem) => void;
 }
 
-function formatAttachmentBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+export function formatAttachmentBytes(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
   if (kb < 1024) return `${Math.round(kb)} KB`;
@@ -215,9 +215,15 @@ export function ChatImageLightbox({
   const scopeActive = useSurfaceScopeActive();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [brokenSrc, setBrokenSrc] = useState<string | null>(null);
+  const [actualSize, setActualSize] = useState(false);
+  const [loadedDims, setLoadedDims] = useState<{ id: string; width: number; height: number } | null>(null);
   const safeIndex = images.length > 0 ? Math.max(0, Math.min(index, images.length - 1)) : 0;
   const current = images[safeIndex];
   const canNavigate = images.length > 1;
+
+  useEffect(() => {
+    setActualSize(false);
+  }, [open, safeIndex, current?.id]);
 
   useEffect(() => {
     if (!open || !scopeActive || !canNavigate) return;
@@ -252,9 +258,13 @@ export function ChatImageLightbox({
         total: images.length,
       })
     : tr("shared.chatAttach.previewEyebrow", "图片附件");
+  const matchedLoadedDims = current && loadedDims && loadedDims.id === current.id ? loadedDims : null;
+  const displayWidth = current?.width || matchedLoadedDims?.width;
+  const displayHeight = current?.height || matchedLoadedDims?.height;
   const metaParts = [
-    current?.width && current?.height ? `${current.width}×${current.height}` : "",
+    displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : "",
     current ? formatAttachmentBytes(current.bytes) : "",
+    actualSize ? tr("shared.chatAttach.actualSizeMeta", "100% 原寸 · 可滚动查看") : "",
   ].filter(Boolean);
 
   return (
@@ -268,38 +278,70 @@ export function ChatImageLightbox({
       footer={
         <div className="spt-lightbox-foot">
           <span className="spt-lightbox-meta">{metaParts.join(" · ")}</span>
-          {canNavigate && (
-            <div className="spt-lightbox-nav">
+          <div className="spt-lightbox-actions">
+            {isReady && (
               <Button
                 size="small"
                 variant="quiet"
-                aria-label={tr("shared.chatAttach.prev", "上一张")}
-                onClick={() => onIndexChange((safeIndex - 1 + images.length) % images.length)}
+                className={actualSize ? "spt-lightbox-zoom-btn is-active" : "spt-lightbox-zoom-btn"}
+                data-lightbox-control="image-mode"
+                aria-pressed={actualSize}
+                onClick={() => setActualSize((v) => !v)}
               >
-                ← {tr("shared.chatAttach.prev", "上一张")}
+                {actualSize
+                  ? tr("shared.chatAttach.zoomFit", "适配窗口")
+                  : tr("shared.chatAttach.zoomActual", "1:1 原寸")}
               </Button>
-              <span className="spt-lightbox-count">
-                {safeIndex + 1} / {images.length}
-              </span>
-              <Button
-                size="small"
-                variant="quiet"
-                aria-label={tr("shared.chatAttach.next", "下一张")}
-                onClick={() => onIndexChange((safeIndex + 1) % images.length)}
-              >
-                {tr("shared.chatAttach.next", "下一张")} →
-              </Button>
-            </div>
-          )}
+            )}
+            {canNavigate && (
+              <div className="spt-lightbox-nav">
+                <Button
+                  size="small"
+                  variant="quiet"
+                  aria-label={tr("shared.chatAttach.prev", "上一张")}
+                  onClick={() => onIndexChange((safeIndex - 1 + images.length) % images.length)}
+                >
+                  ← {tr("shared.chatAttach.prev", "上一张")}
+                </Button>
+                <span className="spt-lightbox-count">
+                  {safeIndex + 1} / {images.length}
+                </span>
+                <Button
+                  size="small"
+                  variant="quiet"
+                  aria-label={tr("shared.chatAttach.next", "下一张")}
+                  onClick={() => onIndexChange((safeIndex + 1) % images.length)}
+                >
+                  {tr("shared.chatAttach.next", "下一张")} →
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
       }
     >
-      <div className="spt-lightbox-stage" ref={stageRef}>
+      <div
+        className={`spt-lightbox-stage${actualSize ? " is-actual" : ""}`}
+        data-image-mode={actualSize ? "actual" : "fit"}
+        ref={stageRef}
+      >
         {isReady ? (
           <img
-            className="spt-lightbox-img"
+            className={`spt-lightbox-img${actualSize ? " is-actual" : ""}`}
             src={state.src}
             alt={title}
+            title={
+              actualSize
+                ? tr("shared.chatAttach.clickZoomFit", "点击切回适配窗口")
+                : tr("shared.chatAttach.clickZoomActual", "点击查看 1:1 原始分辨率")
+            }
+            onClick={() => setActualSize((v) => !v)}
+            onLoad={(event) => {
+              const img = event.currentTarget;
+              if (current && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setLoadedDims({ id: current.id, width: img.naturalWidth, height: img.naturalHeight });
+              }
+            }}
             onError={() => setBrokenSrc(state.src)}
           />
         ) : state.status === "loading" ? (

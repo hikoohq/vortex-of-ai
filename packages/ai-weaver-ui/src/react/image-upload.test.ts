@@ -93,7 +93,7 @@ describe("#6 image-upload helpers and prepareAvatarUpload", () => {
     assert.deepEqual([gifRes.mimeType, gifRes.compressed, gifRes.name], ["image/gif", false, "anim.gif"]);
     const bigGif = new Uint8Array(CHAT_IMAGE_MAX_UPLOAD_BYTES + 16);
     bigGif.set(GIF_HEADER, 0);
-    await assert.rejects(() => prepareChatImageUpload(new Blob([bigGif], { type: "image/gif" })), /GIF 图片超过 2 MB/);
+    await assert.rejects(() => prepareChatImageUpload(new Blob([bigGif], { type: "image/gif" })), /GIF 图片超过 10 MB/);
     await assert.rejects(() => prepareChatImageUpload({ size: CHAT_IMAGE_MAX_INPUT_BYTES + 1, type: "image/png" } as Blob), /超过 12 MB/);
     await assert.rejects(() => prepareChatImageUpload(new Blob(["<svg/>"], { type: "image/svg+xml" })), /仅支持 PNG/);
     const atts = [
@@ -113,5 +113,45 @@ describe("#6 image-upload helpers and prepareAvatarUpload", () => {
     }));
     assert.match(lb, /1 \/ 2/);
     assert.match(lb, /800×600/);
+    assert.match(lb, /data-lightbox-control="image-mode"/);
+  });
+
+  it("preserves 6.5 MiB high-res original without forced compression when browser decoder is present and closes bitmap", async () => {
+    const raw = new Uint8Array(Math.round(6.5 * 1024 * 1024));
+    raw.set(PNG_HEADER, 0);
+    const prev = (globalThis as Record<string, unknown>).createImageBitmap;
+    let closed = 0;
+    (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
+      width: 4096,
+      height: 3072,
+      close: () => { closed += 1; },
+    });
+    try {
+      const res = await prepareChatImageUpload(new File([raw], "storyboard.png", { type: "image/png" }), {
+        preserveOriginal: true,
+      });
+      assert.equal(res.compressed, false);
+      assert.equal(res.mimeType, "image/png");
+      assert.equal(res.bytes, raw.byteLength);
+      assert.equal(res.width, 4096);
+      assert.equal(res.height, 3072);
+      assert.equal(res.name, "storyboard.png");
+      assert.equal(closed, 1);
+      // BEAR-03: rawBytes exposed directly so chunked upload skips full-image Base64 encode+decode roundtrip
+      assert.ok(res.rawBytes instanceof Uint8Array);
+      assert.equal(res.rawBytes.byteLength, raw.byteLength);
+      assert.equal(Buffer.from(res.rawBytes.subarray(0, 8)).equals(Buffer.from(PNG_HEADER)), true);
+    } finally {
+      if (prev === undefined) delete (globalThis as Record<string, unknown>).createImageBitmap;
+      else (globalThis as Record<string, unknown>).createImageBitmap = prev;
+    }
+  });
+
+  it("rejects > 10 MiB images in preserveOriginal mode with clear size limit message", async () => {
+    const oversized = { size: CHAT_IMAGE_MAX_UPLOAD_BYTES + 1, type: "image/png" } as Blob;
+    await assert.rejects(
+      () => prepareChatImageUpload(oversized, { preserveOriginal: true }),
+      /图片超过 10 MB 上限/,
+    );
   });
 });
