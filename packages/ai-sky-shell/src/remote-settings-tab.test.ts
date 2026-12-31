@@ -2746,16 +2746,19 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
         }
       });
 
-      // Track 1 real RemoteJobRecord contract normalization from hikoo.as-ai-has-written remote.jobs.list
+      // Track 1 real RemoteJobRecord contract normalization from hikoo.as-ai-has-written remote.jobs.list,
+      // including remote web client where gateway blocks delegated remote.env.job.list with FORBIDDEN.
       await withFakeDom(async ({ container }) => {
         const { bridge } = makeRemoteBridge({
-          capabilities: { container: "electron", runtimeLocation: "local" },
+          capabilities: { container: "web", runtimeLocation: "remote" },
           status: { enabled: true, allowEnvBorrow: true },
         });
         const origInvoke = bridge.invoke.bind(bridge);
         bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
           if (method === "throne.call") {
-            if (params.method === "remote.env.job.list") return [] as T;
+            if (params.method === "remote.env.job.list") {
+              throw { code: "FORBIDDEN", message: "Use an authenticated group member to invoke this operation." };
+            }
             if (params.pluginId === "hikoo.as-ai-has-written" && params.method === "remote.jobs.list") {
               return [
                 {
@@ -2789,11 +2792,16 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
             await flushMicrotasks(10);
           });
           const card = container.findAll((el) => el.getAttribute("data-async-job-id") === "job-real-ledger-1")[0];
-          assert.ok(card, "real Track 1 RemoteJobRecord without nested summary must render");
+          assert.ok(card, "real Track 1 RemoteJobRecord without nested summary must render on remote viewer");
           assert.equal(card.getAttribute("data-async-job-source"), "hub");
           assert.match(card.textContent, /job-real-ledger-1/);
           assert.equal(card.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel").length, 0);
           assert.equal(card.findAll((el) => el.getAttribute("data-action") === "remote-async-job-discard").length, 0);
+          assert.equal(
+            container.findAll((el) => /无权执行|FORBIDDEN|authenticated group member/.test(el.textContent)).length,
+            0,
+            "delegated FORBIDDEN on remote.env.job.list must not show error banner on remote web viewer",
+          );
         } finally {
           await act(async () => {
             root.unmount();

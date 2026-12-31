@@ -64,6 +64,12 @@ function isAbsoluteHostMountPath(raw: string): boolean {
   return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
 }
 
+function isRpcForbiddenError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; details?: { code?: unknown } };
+  return e.code === "FORBIDDEN" || e.details?.code === "FORBIDDEN";
+}
+
 function isRpcUnsupportedError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { code?: unknown; details?: { code?: unknown }; message?: unknown };
@@ -610,33 +616,34 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
           (res) => ({ ok: true as const, list: extractAsyncJobsArray(res) }),
           (err) => ({ ok: false as const, err }),
         ),
-        isViewingRemote
-          ? Promise.resolve<{ ok: true; list: DisplayAsyncJobSummary[] | null }>({ ok: true, list: [] })
-          : bridge
-              .invoke<unknown>("throne.call", {
-                pluginId: WRITTEN_PLUGIN_ID,
-                method: "remote.jobs.list",
-                params: {},
-              })
-              .then(
-                (res) => ({ ok: true as const, list: extractHubLedgerJobs(res) }),
-                (err) => ({ ok: false as const, err }),
-              ),
+        bridge
+          .invoke<unknown>("throne.call", {
+            pluginId: WRITTEN_PLUGIN_ID,
+            method: "remote.jobs.list",
+            params: {},
+          })
+          .then(
+            (res) => ({ ok: true as const, list: extractHubLedgerJobs(res) }),
+            (err) => ({ ok: false as const, err }),
+          ),
       ]);
       if (!mountedRef.current || jobEpoch !== jobsEpochRef.current || lastNodeIdRef.current !== expectedNodeId) {
         return;
       }
 
       const nodeUnsupported = !nodeOutcome.ok && isRpcUnsupportedError(nodeOutcome.err);
+      const nodeForbiddenOnRemote = isViewingRemote && !nodeOutcome.ok && isRpcForbiddenError(nodeOutcome.err);
       const hubUnsupported = !hubOutcome.ok && isRpcUnsupportedError(hubOutcome.err);
       const nodeList = nodeOutcome.ok && nodeOutcome.list ? nodeOutcome.list : [];
       const hubList = hubOutcome.ok && hubOutcome.list ? hubOutcome.list : [];
 
       const errors: string[] = [];
-      if (!nodeOutcome.ok && !nodeUnsupported) errors.push(formatVortexError(nodeOutcome.err));
+      if (!nodeOutcome.ok && !nodeUnsupported && !nodeForbiddenOnRemote) {
+        errors.push(formatVortexError(nodeOutcome.err));
+      }
       if (!hubOutcome.ok && !hubUnsupported) errors.push(formatVortexError(hubOutcome.err));
 
-      if (isViewingRemote && nodeUnsupported) {
+      if (isViewingRemote && nodeUnsupported && hubList.length === 0) {
         setAsyncJobs([]);
         setAsyncJobsUnsupported(true);
         setAsyncJobsError("");
@@ -651,7 +658,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
       }
 
       setAsyncJobsError(errors[0] ?? "");
-      if (nodeOutcome.ok || hubOutcome.ok) {
+      if (nodeOutcome.ok || hubOutcome.ok || nodeForbiddenOnRemote) {
         const merged = mergeAsyncJobLists(nodeList, hubList);
         if (!opts.preserveExistingOnError || errors.length === 0 || merged.length > 0) {
           setAsyncJobs(merged);
