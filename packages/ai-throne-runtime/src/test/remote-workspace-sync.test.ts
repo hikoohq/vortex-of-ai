@@ -25,6 +25,68 @@ test("remote paths preserve Windows and macOS repository topology", () => {
     assert.throws(() => remoteRepoRelativePath(root, path, "win32"), { code: "INVALID_ARGUMENT" });
 });
 
+test("clean Git dispatches reuse concurrent cache availability", async t => {
+  const root = await realpath(await temporaryDirectory(t, "Dispatch Availability "));
+  const hub = join(root, "Hub"), source = join(hub, "repo");
+  await mkdir(source, { recursive: true });
+  await git(source, "init", "-b", "work");
+  await writeFile(join(source, "code.txt"), "baseline\n");
+  await git(source, "add", "code.txt");
+  await git(source, "-c", "user.name=Hikoo", "-c", "user.email=test@hikoo.invalid", "commit", "-m", "baseline");
+  const workspace = { id: "project", name: "Project", specVersion: "1", repos: [{ id: "repo", path: source }] };
+  const outgoing = new RemoteWorkspaceSync(), incoming = new RemoteWorkspaceSync();
+  const snapshots = await outgoing.snapshot(hub, workspace);
+  const [{ pin }] = snapshots;
+  assert.equal(pin.hubHeadOid, pin.dispatchBaseOid);
+  const previous = { workspaceId: workspace.id, memberId: "qa", dispatchId: "previous", repos: [pin] };
+  const coordinates = { workspaceId: workspace.id, memberId: "qa", repoId: pin.repoId, pin };
+
+  const dispatch = async (cache: string, memberId: string,
+    availability?: () => Promise<{ tip: boolean; head: boolean; previous?: string }>) => {
+    const worker = join(root, memberId);
+    await mkdir(worker);
+    let bundles = 0;
+    const call = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+      if (method === "remote.workspace.bundle.has" && availability) return await availability() as T;
+      if (method === "remote.workspace.applyBaseline") {
+        await incoming.checkout(cache, worker, params as unknown as DispatchBaselineManifest, undefined, async () => {});
+        return params as T;
+      }
+      if (method === "remote.workspace.bundle.begin") bundles++;
+      return await incoming.bundle(cache, worker, method.slice("remote.workspace.bundle.".length), params, previous) as T;
+    };
+    await outgoing.sync(hub, workspace, memberId, "dispatch", call, snapshots);
+    assert.equal(await git(join(worker, pin.relativePath), "rev-parse", "HEAD"), pin.dispatchBaseOid);
+    return bundles;
+  };
+
+  await t.test("both callers reuse the commit learned from an older receiver", { concurrency: true }, async t => {
+    const cache = join(root, "cache");
+    await mkdir(cache);
+    await incoming.bundle(cache, root, "has", coordinates);
+    await git(join(cache, "repos", pin.repoId), "fetch", source, "HEAD:refs/heads/work");
+    assert.deepEqual(await incoming.bundle(cache, root, "has", coordinates, previous),
+      { tip: true, head: true, previous: pin.dispatchBaseOid });
+    let probes = 0, release!: () => void;
+    const bothProbed = new Promise<void>(resolve => { release = resolve; });
+    const responses = [{ tip: false, head: true }, { tip: false, head: false, previous: pin.dispatchBaseOid }];
+    await Promise.all(responses.map((response, index) => t.test(index === 0 ? "split probe" : "previous pin", async () => {
+      const bundles = await dispatch(cache, `seat-${index}`, async () => {
+        if (++probes === responses.length) release();
+        await bothProbed;
+        return response;
+      });
+      assert.equal(bundles, 0);
+    })));
+  });
+
+  await t.test("a missing cache object still gets a complete bundle", async () => {
+    const cache = join(root, "missing-cache");
+    await mkdir(cache);
+    assert.equal(await dispatch(cache, "new-seat"), 1);
+  });
+});
+
 test("a shared lane preserves S3 across unchanged dispatches and fast-forwards acknowledged dirty work", async t => {
   const root = await realpath(await temporaryDirectory(t, "Persistent Lane "));
   const hub = join(root, "Hub"), lane = join(root, "Storage", "lanes", "platform"), cache = join(root, "Storage", "cache");

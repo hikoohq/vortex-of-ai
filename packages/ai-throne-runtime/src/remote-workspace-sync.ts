@@ -222,9 +222,10 @@ type ReturnedRef = {
 type SnapshotSource = { dir: string; pin: RepoBaselinePin };
 
 async function createBundle(repo: string, path: string, commit: string, base?: string) {
+  const effectiveBase = base && base !== commit ? base : undefined;
   const ref = "refs/hikoo/bundle/" + randomUUID();
   await git(repo, ["update-ref", ref, commit]);
-  try { await git(repo, ["bundle", "create", path, ref, ...(base ? ["^" + base] : [])]); }
+  try { await git(repo, ["bundle", "create", path, ref, ...(effectiveBase ? ["^" + effectiveBase] : [])]); }
   finally { await git(repo, ["update-ref", "-d", ref, commit]); }
 }
 
@@ -349,9 +350,10 @@ export class RemoteWorkspaceSync {
     for (const { dir, pin } of repos) {
       const coords = { workspaceId: workspace.id, memberId, repoId: pin.repoId };
       const known = await call<{ tip: boolean; head: boolean; previous?: string }>("remote.workspace.bundle.has", { ...coords, pin });
-      if (known.tip) continue;
+      if (known.tip || (known.head && pin.hubHeadOid === pin.dispatchBaseOid)) continue;
       const previous = known.previous && oid.safeParse(known.previous).success && await exists(dir, known.previous) &&
         await git(dir, ["merge-base", "--is-ancestor", known.previous, pin.dispatchBaseOid]).then(() => true, () => false) ? known.previous : undefined;
+      if (previous === pin.dispatchBaseOid) continue;
       await scratch(async folder => {
         const path = join(folder, "dispatch.bundle");
         await createBundle(dir, path, pin.dispatchBaseOid, known.head ? pin.hubHeadOid : previous);
@@ -712,9 +714,12 @@ export class RemoteWorkspaceSync {
     const path = id && join(transfers, id + ".bundle");
     const metadata = id && join(transfers, id + ".json");
     if (method === "has" && pin) {
-      const [tip, head] = await Promise.all([exists(repo, pin.dispatchBaseOid), exists(repo, pin.hubHeadOid)]);
+      const tipProbe = exists(repo, pin.dispatchBaseOid);
+      const headProbe = pin.hubHeadOid === pin.dispatchBaseOid ? tipProbe : exists(repo, pin.hubHeadOid);
+      const [tip, head] = await Promise.all([tipProbe, headProbe]);
       const previous = manifest?.repos.find(row => row.repoId === repoId)?.dispatchBaseOid;
-      return { tip, head, previous };
+      // A saved pin for the requested tip must agree with its object probe.
+      return { tip, head, previous: !tip && previous === pin.dispatchBaseOid ? undefined : previous };
     }
     if (method === "collect" || method === "snapshot") {
       const pin = manifest?.repos.find(row => row.repoId === repoId);
