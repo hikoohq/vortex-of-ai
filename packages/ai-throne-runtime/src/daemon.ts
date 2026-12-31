@@ -714,7 +714,7 @@ export async function startThroneDaemon(
     unwatch = await watchResources(paths.home, (event) => {
       if (Object.hasOwn(directories, event.kind)) invalidateCatalog(event);
       openDataChanged(event);
-    }, invalidateCatalog);
+    }, invalidateCatalog, invalidateCatalog);
     openResources.enableCatalogWatch();
     service.on("connection", (socket) => {
       connections.add(socket);

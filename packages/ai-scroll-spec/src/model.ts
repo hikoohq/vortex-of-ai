@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import { invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS,
   type ExecutionPermissionMode, type HarnessDefaults, type IdentityMarketRecommendations } from "@hikoo-core/ai-law-contracts";
 import type { Issue } from "./issues.js";
+import { parseIdentitySupply, type IdentitySupplyConfig } from "./identity-supply.js";
 import {
   GATEWAY_PROTOCOL_ORDER,
   isGatewayGroup,
@@ -50,6 +51,7 @@ export interface Identity extends Entry<"identity"> {
   /** @deprecated Legacy permission from an older on-disk identity. */
   readonly permissionMode?: ExecutionPermissionMode;
   tools: Selection[]; gateway?: string; accountId?: string; accountPool?: true;
+  supply?: IdentitySupplyConfig;
   avatar?: string;
   marketRecommendations?: IdentityMarketRecommendations;
 }
@@ -159,9 +161,10 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
   let doc = versioned(value);
   let contextWindowTokens: number | undefined;
   if (kind === "identity") {
-    const { login: _legacyLogin, contextWindowTokens: rawContextWindow, ...identity } = doc;
+    const { login: _legacyLogin, contextWindowTokens: rawContextWindow, supply: rawSupply, ...identity } = doc;
     contextWindowTokens = parseContextWindowTokens(rawContextWindow, allowLegacyContextWindow);
-    doc = { ...identity, ...(contextWindowTokens !== undefined && { contextWindowTokens }) };
+    const supply = parseIdentitySupply(rawSupply);
+    doc = { ...identity, ...(supply && { supply }), ...(contextWindowTokens !== undefined && { contextWindowTokens }) };
   }
   rejectSecretFields(doc, "open " + kind + " document", kind === "mcp" ? { skipKeys: MCP_BINDINGS_KEYS } : undefined);
   const fields = common(id, doc);
@@ -191,6 +194,7 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
       ...(marketRecommendations !== undefined && { marketRecommendations }),
       ...(accountPool === true && { accountPool }),
       ...(accountId && { accountId }),
+      ...(doc.supply !== undefined && { supply: doc.supply as IdentitySupplyConfig }),
       ...(isExecutionPermissionMode(permissionMode) && permissionMode !== "inherit" && { permissionMode }),
       ...(avatar !== undefined ? { avatar } : {}) };
   }

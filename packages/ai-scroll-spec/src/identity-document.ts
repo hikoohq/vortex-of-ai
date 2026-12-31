@@ -6,7 +6,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import {
   checkId, directories, object, parseJson, validateAvatarUri, type Combination, type Document, type Gateway,
-  type GatewayCatalogModel, type GatewayProtocol, type Harness, type Mcp, type Skill,
+  type GatewayCatalogModel, type GatewayProtocol, type Harness, type Identity, type Mcp, type Skill,
 } from "./model.js";
 import type { HarnessAssetSource } from "./native-links.js";
 
@@ -90,6 +90,8 @@ export function identityDocument(id: string, value: unknown, { preservePublicLab
   const avatar = typeof doc.avatar === "string" ? doc.avatar.trim() || undefined : doc.avatar;
   if (avatar === undefined) delete doc.avatar;
   else doc.avatar = validateAvatarUri(avatar);
-  parseJson("identity", id, doc);
+  const { supply } = parseJson("identity", id, doc) as Identity;
+  if (supply) doc.supply = supply;
+  else delete doc.supply;
   return doc;
 }

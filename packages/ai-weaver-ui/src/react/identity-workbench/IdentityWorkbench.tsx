@@ -382,6 +382,8 @@ export function IdentityWorkbench({
           harnessesLoadError={ctrl.harnessesLoadError}
           adapters={ctrl.adapters}
           harnessCapabilities={ctrl.harnessCapabilities}
+          gateways={ctrl.gateways}
+          gatewayQuotasById={ctrl.gatewayQuotasById}
           derivedChildren={selectedBaseChildren}
           issues={ctrl.catalogIssues}
           notice={ctrl.notice}

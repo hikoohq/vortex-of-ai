@@ -3,6 +3,7 @@ import { LOCAL_MEDIA_MESSAGES } from "./local-media-messages.js";
 import { QUOTA_COMPONENTS_MESSAGES } from "./quota-components-messages.js";
 import { QUOTA_FORECAST_MESSAGES } from "./quota-forecast-messages.js";
 import { QUOTA_SUBSCRIPTION_MESSAGES } from "./quota-subscription-messages.js";
+import { SUPPLY_POOL_MESSAGES } from "./supply-pool-messages.js";
 import { USAGE_MESSAGES } from "./usage-messages.js";
 import { WORKSPACE_SERVICES_MESSAGES } from "./workspace-services-messages.js";
 
@@ -2122,6 +2123,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   ...USAGE_MESSAGES,
   ...WORKSPACE_SERVICES_MESSAGES,
   ...LOCAL_MEDIA_MESSAGES,
+  ...SUPPLY_POOL_MESSAGES,
 };
 
 const I18N_ATTRIBUTES = ["placeholder", "title", "aria-label"] as const;

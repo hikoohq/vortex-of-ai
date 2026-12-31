@@ -15,6 +15,7 @@ import type { MemberKeys } from "./member-keys.js";
 import { ensureMemberDirectory, existingLocation, memberWorkspace, type workspaceMember } from "./session-records.js";
 import type { SecretVault } from "./vault.js";
 import type { NetworkService } from "./network-service.js";
+import type { SupplyPools } from "./supply-pools.js";
 
 export interface PluginLease {
   readonly version: string;
@@ -27,9 +28,11 @@ export interface Services {
   home: string; privateRoot: string; vault: SecretVault; memberKeys: MemberKeys; network: NetworkService;
   daemonEndpoint?: string;
   accounts: HarnessAccountManager;
+  supplyPools: SupplyPools;
   chase: Pick<ChaseRuntime, "hasConflictingAccountSession" | "reserveAccountSession">;
   adapterFor(target: string): HarnessAdapter;
   nativeQuotaTarget(targetId: string, harnessId: string): Promise<NonNullable<SessionPlan["quotaScope"]>>;
+  modelReasoningEfforts?(targetId: string, model: string): readonly string[] | undefined;
   canOpenMember(caller: RpcCallContext): boolean;
   canOpenAssessment?(caller: RpcCallContext): boolean;
   memberOwner(caller: RpcCallContext): string;
@@ -56,6 +59,7 @@ export interface Input {
   profileMember?: MemberProfile;
   sandbox?: SessionSandboxSpec;
   poolSwitch?: true;
+  pinnedSupplyId?: string;
   workbench?: true;
 }
 
@@ -178,7 +182,8 @@ const issuedGatewayEndpointSchema = z.object({
     maxOutputTokens: tokenLimit,
   })).optional(),
 });
-export function validateIssuedGatewayEndpoint(gateway: Gateway, raw: unknown, expectedProtocol: GatewayProtocol): HarnessModelEndpoint {
+export function validateIssuedGatewayEndpoint(gateway: Gateway, raw: unknown, expectedProtocol: GatewayProtocol,
+  lockedModelId?: string): HarnessModelEndpoint {
   const invalid = (message: string, extra?: Record<string, unknown>) =>
     failedPrecondition(message, { code: "GATEWAY_ENDPOINT_INVALID", gatewayId: gateway.id, ...extra });
   const parsed = issuedGatewayEndpointSchema.safeParse(raw);
@@ -198,7 +203,11 @@ export function validateIssuedGatewayEndpoint(gateway: Gateway, raw: unknown, ex
   ) {
     throw invalid("Gateway endpoint baseUrl does not match the expected loopback proxy route.");
   }
-  const models = isGatewayGroup(gateway) && gateway.virtualModels?.length
+  if (lockedModelId !== undefined && ep.defaultModelId !== lockedModelId) {
+    throw invalid("Gateway endpoint default model does not match the locked model.", { lockedModelId });
+  }
+  const models = lockedModelId !== undefined ? [ep.models?.find(model => model.id === lockedModelId) ?? { id: lockedModelId }]
+    : isGatewayGroup(gateway) && gateway.virtualModels?.length
     ? gateway.virtualModels.filter(isAvailableVirtualModel).map(({ id }) => ep.models?.find(model => model.id === id) ?? { id })
     : ep.models;
   return {
@@ -229,6 +238,7 @@ export const memberAccountProfile = (privateRoot: string, targetId: string, work
   join(privateRoot, "account-profiles", checkId(targetId), "members", checkId(workspaceId), checkId(memberId), checkId(accountId));
 export const poolAccountProfile = (home: string, targetId: string, identityId: string, accountId: string) =>
   join(accountProfilesPath(home), checkId(targetId), checkId(identityId), checkId(accountId));
+export const poolAccountProfileKey = (identityId: string | undefined, harnessId: string | undefined) => checkId(identityId ?? harnessId);
 
 export function savedPoolAccountId(record: SessionRecord): string {
   return id(object(record["x-vortex"] ?? {}, "record configuration").resolvedAccountId, "resolvedAccountId");
@@ -279,7 +289,8 @@ export async function accountQuotaProfiles(privateRoot: string, account: Pick<Ha
 }
 
 export async function sessionProfile(services: Pick<Services, "home" | "privateRoot" | "accounts">, adapter: HarnessAdapter,
-  route: SessionRoute, member?: MemberProfile, identityId?: string, harness?: Pick<Harness, "id" | "nativeExtensions">, poolAccountId?: string) {
+  route: SessionRoute, member?: MemberProfile, identityId?: string, harness?: Pick<Harness, "id" | "nativeExtensions">, poolAccountId?: string,
+  gatewaySupplyKey?: string) {
   let identityProfileDir: string | undefined;
   const accountId = route.mode === "account" ? route.accountId : route.mode === "account-pool" ? checkId(poolAccountId) : undefined;
   let account: HarnessAccountRecord | undefined;
@@ -304,12 +315,12 @@ export async function sessionProfile(services: Pick<Services, "home" | "privateR
     const base = harnessPath(member.root, member.memberId, adapter.targetId);
     targetDir = managedAccount
       ? memberAccountProfile(services.privateRoot, adapter.targetId, member.workspaceId, member.memberId, managedAccount.id)
-      : gatewayProfilesRoot ? join(base, "gateway") : base;
+      : gatewayProfilesRoot ? join(base, "gateway", gatewaySupplyKey ?? "") : base;
   } else if (accountProfilesRoot) {
-    targetDir = poolAccountId ? poolAccountProfile(services.home, adapter.targetId, checkId(identityId), poolAccountId)
+    targetDir = poolAccountId ? poolAccountProfile(services.home, adapter.targetId, poolAccountProfileKey(identityId, harness?.id), poolAccountId)
       : join(accountProfilesRoot, adapter.targetId, checkId(identityId));
-  } else if (gatewayProfilesRoot && identityId) {
-    targetDir = join(gatewayProfilesRoot, adapter.targetId, identityId);
+  } else if (gatewayProfilesRoot && (identityId || gatewaySupplyKey && harness)) {
+    targetDir = join(gatewayProfilesRoot, adapter.targetId, identityId ?? harness!.id, gatewaySupplyKey ?? "");
   } else if (cleanProfilesRoot && harness) {
     targetDir = join(cleanProfilesRoot, adapter.targetId, harness.id);
   }
@@ -350,11 +361,11 @@ export async function probeHarnessLocation(adapter: HarnessAdapter, entry: strin
 }
 
 export async function sessionLocation(services: Services, input: Input, destination: SessionDestination,
-  route: SessionRoute, identityId?: string, pool?: { accountId: string; installation: HarnessInstallation }) {
+  route: SessionRoute, identityId?: string, pool?: { accountId: string; installation: HarnessInstallation }, gatewaySupplyKey?: string) {
   const { targetId } = destination.harness, adapter = services.adapterFor(targetId);
   const member = input.profileMember ?? (input.member &&
     { root: input.member.root, workspaceId: input.member.registration.id, memberId: input.member.member.id });
-  const profile = await sessionProfile(services, adapter, route, member, identityId, destination.harness, pool?.accountId);
+  const profile = await sessionProfile(services, adapter, route, member, identityId, destination.harness, pool?.accountId, gatewaySupplyKey);
   const { accountProfilesRoot, gatewayProfilesRoot, cleanProfilesRoot, identityProfileDir, targetDir, nativeOptions } = profile;
   const previousDir = input.record?.harnessDir;
   async function checkResumeDir(currentDir: string) {

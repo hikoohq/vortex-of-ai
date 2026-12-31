@@ -3,13 +3,14 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  failedPrecondition, invalidArgument, isExecutionPermissionMode, isLockedSupplyModelId, isSupplyEntryId, isValidHikooId,
+  MAX_WORKSPACE_CLONED_PATHS, nativeHarnessAccountId,
   SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
   validateWorkspaceRelativeMemberCwd,
   type ExecutionPermissionMode, type SandboxPolicy, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
-  type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
+  type SupplyEntryId, type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
-import { checkId, object, parseSelections, string, versioned, type Document, type Selection } from "./model.js";
+import { checkId, object, parseSelections, parseSessionRoute, string, versioned, type Document, type Selection } from "./model.js";
 import { shortLine, validateAvatarUri } from "./primitives.js";
 import { validateDomainPatterns } from "./network-patterns.js";
 import { workspaceRelativePath } from "./workspace-path.js";
@@ -84,7 +85,31 @@ export interface Group extends Document {
 export interface SessionRecord extends Document {
   id: string; identity?: string; harness?: string; harnessId: string; targetId: string;
   harnessDir: string; nativeSessionId: string; createdAt: string;
+  "x-vortex"?: Document & {
+    boundSupplyEntry?: SupplyEntryId;
+    bindingEpoch?: number;
+    activeProviderId?: string;
+    pendingPinnedSupplyId?: string | null;
+    pinnedSupplyId?: string;
+    lastTurnAtMs?: number;
+  };
 }
+
+export function supplyEntryFromSession(record: SessionRecord): SupplyEntryId | undefined {
+  const saved = record["x-vortex"];
+  if (isSupplyEntryId(saved?.boundSupplyEntry)) return saved.boundSupplyEntry;
+  const route = parseSessionRoute(saved?.route);
+  switch (route?.mode) {
+    case "native": return `acct:${nativeHarnessAccountId(record.targetId)}`;
+    case "account": return `acct:${route.accountId}`;
+    case "account-pool": return isValidHikooId(saved?.resolvedAccountId) ? `acct:${saved.resolvedAccountId}` : undefined;
+    case "gateway": {
+      const model = saved?.effectiveModel ?? saved?.model ?? record.model;
+      return isLockedSupplyModelId(model) ? `gw:${route.gatewayId}:${model}` : undefined;
+    }
+  }
+}
+
 export interface SessionIndex extends Document { specVersion: string; current: string; records: SessionRecord[] }
 export type Cursors = Record<string, number>;
 interface EventBase extends Document { seq: number; id: string; ts: string }
@@ -408,7 +433,9 @@ export function validateSessionIndex(value: unknown): SessionIndex {
   const records = array(doc.records, "records").map((value) => {
     const row = object(value, "record");
     string(row.id, "record.id"); reference(row); checkId(row.harnessId); checkId(row.targetId);
-    absolute(row.harnessDir, "harnessDir"); string(row.nativeSessionId, "nativeSessionId");
+    absolute(row.harnessDir, "harnessDir");
+    if (row.nativeSessionId !== "" || typeof (row["x-vortex"] as SessionRecord["x-vortex"])?.boundSupplyEntry !== "string")
+      string(row.nativeSessionId, "nativeSessionId");
     timestamp(row.createdAt, "createdAt");
     return row;
   });

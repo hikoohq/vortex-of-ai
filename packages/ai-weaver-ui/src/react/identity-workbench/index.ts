@@ -1,4 +1,8 @@
 export * from "./model.js";
+export * from "./supply-pool-model.js";
+export * from "./SupplySourceAddDialog.js";
+export * from "./HarnessSupplyPoolPanel.js";
+export * from "./IdentitySupplySection.js";
 export * from "./harness-probe-status.js";
 export * from "./account-pool-view.js";
 export * from "./tool-picker-model.js";
@@ -6,6 +10,7 @@ export * from "./IdentityToolPicker.js";
 export * from "./use-identity-workbench.js";
 export * from "./IdentityWorkbenchDrawers.js";
 export * from "./IdentityCoreSpecsBar.js";
+export * from "./IdentityTreeRow.js";
 export * from "./IdentityTreeSidebar.js";
 export * from "./HarnessBaseDetail.js";
 export * from "./IdentityDerivedDetail.js";

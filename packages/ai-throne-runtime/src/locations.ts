@@ -1,10 +1,10 @@
 import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, isNativeHarnessAccountId, isVortexError, mergeHarnessCapabilities, notFound, notSupported, supportsEmbeddedTerminal, unavailable,
+import { callerKey, DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, isNativeHarnessAccountId, isVortexError, mergeHarnessCapabilities, notFound, notSupported, supportsEmbeddedTerminal, unavailable,
   type HarnessAdapter, type HarnessInstallation,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
-import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
+import { checkId, isExternalGateway, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
   type Harness, type IdentityRef, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import { buildIsolatedEnv, findPathExecutables, runProcess } from "@hikoo-core/ai-tide-core";
 import { ensureSessionProfile, probeHarnessLocation, sessionProfile, type Services } from "./session-helpers.js";
@@ -13,6 +13,8 @@ import { canRestartDesktop } from "./harness-capabilities.js";
 
 import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "./launchers.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
+import { requirePoolSupply, type SupplyPools } from "./supply-pools.js";
+import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import type { EmbeddedTerminals } from "./pty-manager.js";
 import { defaultTerminalShell, defaultTerminalShellArgs, terminalPlatformUnsupported } from "./pty-session.js";
 import { discoverDefaultWindowsTerminal, discoverTerminalApps, launchLinuxTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
@@ -62,8 +64,8 @@ export class Locations {
     private readonly adapterFor: (target: string) => HarnessAdapter,
     private readonly confirm: (harness: Harness) => Promise<{ entry: string }>,
     private readonly accounts: HarnessAccountManager,
-    private readonly chase: Services["chase"],
-    private readonly terminals?: EmbeddedTerminals) {}
+    private readonly chase: Services["chase"] & Partial<Pick<ChaseRuntime, "getSession" | "sessionSupply">>,
+    private readonly terminals?: EmbeddedTerminals, private readonly supplyPools?: SupplyPools) {}
   async openBrowser(params: Record<string, unknown>) {
     if (Object.keys(params).some((key) => key !== "identity" && key !== "accountId"))
       throw invalidArgument("Expected a saved identity or managed account.");
@@ -125,10 +127,12 @@ export class Locations {
         cwd = directory;
       }
     }
-    const resolved = resolveIdentity((await readCatalog(this.home)).resources, ref);
+    const { resources } = await readCatalog(this.home);
+    const resolved = resolveIdentity(resources, ref);
     if (resolved.issues.some((issue) => issue.severity === "error")) throw failedPrecondition(`Resolve identity issues before ${actionLabel}.`, { issues: resolved.issues });
     const harness = resolved.harness!;
-    return { harness, identity: resolved.identity, model: resolved.options.model, route: resolveSessionRoute(resolved.identity), cwd, member, root };
+    return { harness, identity: resolved.identity, gateway: resolved.gateway, model: resolved.options.model,
+      route: resolveSessionRoute(resolved.identity), cwd, member, root, resources };
   }
   private async location(params: Record<string, unknown>) {
     const target = await this.resolveTarget(params, "opening a terminal", "terminal");
@@ -178,10 +182,29 @@ export class Locations {
     return accountId ? this.accounts.withAccountLock(accountId, prepare) : prepare();
   }
   async openDesktop(params: Record<string, unknown>, caller: RpcCallContext) {
-    if (caller.callerKind === "ui" && Object.keys(params).some(key => !["identity", "harness", "cwd"].includes(key)))
+    const { sessionId, ...location } = params;
+    if (caller.callerKind === "ui" && Object.keys(location).some(key => !["identity", "harness", "cwd"].includes(key)))
       throw invalidArgument("Expected an identity or harness.");
     const allowCwd = caller.callerKind === "plugin" || caller.callerKind === "ui" || caller.callerKind === "host";
-    const target = await this.resolveTarget(params, "opening the desktop app", allowCwd ? "desktop" : undefined);
+    const target = await this.resolveTarget(location, "opening the desktop app", allowCwd ? "desktop" : undefined);
+    const { targetId } = target.harness;
+    if (sessionId !== undefined) {
+      if (typeof sessionId !== "string" || !sessionId) throw invalidArgument("Invalid session ID.");
+      const owner = callerKey(caller);
+      const session = this.chase.getSession?.(sessionId, owner);
+      if (!session || session.targetId !== targetId) throw notFound("Harness session not found.");
+      const binding = this.chase.sessionSupply?.(sessionId, owner);
+      if (binding && binding.isNative !== true)
+        throw failedPrecondition("The current session does not use the native desktop login.", { code: DETAIL_CODES.IDENTITY_DESKTOP_UNSUPPORTED });
+      if (binding) target.route = { mode: "native" };
+    } else if (this.supplyPools && !(target.gateway && isExternalGateway(target.gateway)) &&
+        (target.identity?.supply || await this.supplyPools.persisted(targetId))) {
+      const decision = await this.supplyPools.resolve(target.harness, target.identity, target.resources, { mode: "advisory", model: target.model });
+      const entry = requirePoolSupply(decision);
+      const native = decision.candidates.find(row => row.entry.id === entry.id)?.isNative;
+      target.route = entry.kind === "gateway" ? { mode: "gateway", gatewayId: entry.gatewayId }
+        : native ? { mode: "native" } : { mode: "account", accountId: entry.accountId };
+    }
     await this.requireNativeDesktop(target.route, target.harness.targetId);
     const adapter = this.adapterFor(target.harness.targetId);
     if (!adapter.capabilities.openDesktop || !adapter.openDesktop) {

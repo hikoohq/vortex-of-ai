@@ -21,6 +21,7 @@ import {
   type HarnessCapabilities,
   type HarnessesListModelsResult,
   type HarnessNativeAssetsResult,
+  type IdentitySupplyConfig,
   type MarketProvenance,
   type UnifiedQuotaSnapshot,
   type WorkbenchOpenTuiInput,
@@ -37,6 +38,10 @@ import { extractMarketCategories } from "../asset-origin.js";
 import { formatVortexError, type VortexErrorOverrides } from "../errors.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import type { NoticeTone } from "../controls.js";
+import {
+  cleanIdentitySupplyConfig,
+  isIdentitySupplyEqual,
+} from "./supply-pool-model.js";
 import {
   clampReasoningEffort,
   extractGatewayModelCandidates,
@@ -237,6 +242,7 @@ export interface IdentityDraft {
   accountPool: boolean;
   accountId: string;
   gateway: string;
+  supply?: IdentitySupplyConfig;
   systemPrompt: string;
   draftUserTags: string[];
   tools: IdentityToolSelection[];
@@ -354,6 +360,7 @@ export function normalizeWorkbenchItem(item: CoreIdentityItem): IdentityWorkbenc
           ...(item.gateway ? { gateway: item.gateway } : {}),
           ...(item.accountPool ? { accountPool: true } : {}),
           ...(item.accountId ? { accountId: item.accountId } : {}),
+          ...(item.supply ? { supply: item.supply } : {}),
           ...(item.systemPrompt ? { systemPrompt: item.systemPrompt } : {}),
           ...(item.tools ? { tools: item.tools } : {}),
         };
@@ -525,6 +532,9 @@ export function identityErrorOverrides(): VortexErrorOverrides {
     ),
     TUI_RESUME_UNSUPPORTED: tr("shared.tui.resumeUnsupportedHint", "当前引擎暂不支持在终端中续接历史会话。"),
     IDENTITY_TAGS_LIMIT: tr("shared.identity.err.tagsLimit", "源身份标签数量超出上限，请先整理后再复制。"),
+    SUPPLY_POOL_BLOCKED: tr("shared.supplyPool.errSupplyPoolBlocked", "当前身份有效供给池中暂无可用供给源，请检查额度或切换其他接入方。"),
+    GATEWAY_LOCKED_MODEL_REQUIRED: tr("shared.supplyPool.errLockedModelRequired", "请选择一个具体的锁定模型（禁止留空或使用 *）。"),
+    GATEWAY_LEASE_MODEL_LOCKED: tr("shared.supplyPool.errLeaseModelLocked", "当前网关端点已锁定单一模型，不允许调用其他模型。"),
   };
 }
 
@@ -661,6 +671,15 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
           "该引擎账号顺序池暂无剩余额度，请检查账号池或等待周期重置。",
         ),
       };
+    case "GATEWAY_LOCKED_MODEL_REQUIRED":
+      return {
+        title: tr("shared.supplyPool.missingModelTitle", "旧网关身份需要补选锁定模型"),
+        text: tr(
+          "shared.supplyPool.missingModelText",
+          "网关「{gateway}」包含多个模型，为防止盲猜模型计费已保留原绑定。请在下方补选 1 个具体模型并保存。",
+          { gateway: String(d.gatewayId ?? "") },
+        ),
+      };
     case "ACCOUNT_POOL_EMPTY":
       return {
         title: tr("shared.identity.issue.poolEmptyTitle", "账号顺序池为空"),
@@ -710,6 +729,13 @@ export function createDraftFromIdentity(
   const savedContextTokens = item?.default
     ? undefined
     : readIdentityContextWindowTokens(doc, item?.contextWindowTokens);
+  const savedSupply = item?.default
+    ? undefined
+    : item?.supply
+      ? cleanIdentitySupplyConfig(item.supply)
+      : doc.supply && typeof doc.supply === "object" && !Array.isArray(doc.supply)
+        ? cleanIdentitySupplyConfig(doc.supply as IdentitySupplyConfig)
+        : undefined;
   return {
     id: item?.ref.identity ?? "",
     name: typeof doc.name === "string" ? doc.name : "",
@@ -724,6 +750,7 @@ export function createDraftFromIdentity(
     accountPool: supplyMode === "account" ? accountPool : false,
     accountId: supplyMode === "account" && !accountPool ? accountId : "",
     gateway: supplyMode === "gateway" ? gateway : "",
+    ...(savedSupply ? { supply: savedSupply } : {}),
     systemPrompt: typeof doc.systemPrompt === "string" ? doc.systemPrompt : "",
     draftUserTags: item ? readIdentityUserTags(item) : [],
     tools: normalizeToolsList(doc.tools),
@@ -737,11 +764,23 @@ export function isIdentityBasicDirty(draft: IdentityDraft, selected?: IdentityWo
   const savedAccountId = readIdentityAccountId(doc);
   const savedAccountPool = readIdentityAccountPool(doc, selected.accountPool);
   const savedMode = resolveIdentitySupplyMode(savedGateway, savedAccountId, savedAccountPool);
+  const savedSupply = selected.supply
+    ? cleanIdentitySupplyConfig(selected.supply)
+    : doc.supply && typeof doc.supply === "object" && !Array.isArray(doc.supply)
+      ? cleanIdentitySupplyConfig(doc.supply as IdentitySupplyConfig)
+      : undefined;
   const draftGateway = draft.supplyMode === "gateway" ? draft.gateway.trim() : "";
   const draftAccountPool = draft.supplyMode === "account" ? draft.accountPool : false;
   const draftAccountId = draft.supplyMode === "account" && !draftAccountPool ? draft.accountId.trim() : "";
   const savedContextTokens = readIdentityContextWindowTokens(doc, selected.contextWindowTokens);
   const savedContextStr = savedContextTokens !== undefined ? String(savedContextTokens) : "";
+  const supplyDirty =
+    draft.supply !== undefined || savedSupply !== undefined
+      ? !isIdentitySupplyEqual(draft.supply, savedSupply)
+      : draft.supplyMode !== savedMode ||
+        draftGateway !== savedGateway ||
+        draftAccountPool !== savedAccountPool ||
+        draftAccountId !== (savedAccountPool ? "" : savedAccountId);
   return (
     draft.name !== String(doc.name ?? "") ||
     draft.avatar.trim() !== readIdentityAvatar(doc).trim() ||
@@ -749,10 +788,7 @@ export function isIdentityBasicDirty(draft: IdentityDraft, selected?: IdentityWo
     draft.model !== String(doc.model ?? "") ||
     draft.reasoningEffort !== String(doc.reasoningEffort ?? "") ||
     draft.contextWindowTokens.trim() !== savedContextStr ||
-    draft.supplyMode !== savedMode ||
-    draftGateway !== savedGateway ||
-    draftAccountPool !== savedAccountPool ||
-    draftAccountId !== (savedAccountPool ? "" : savedAccountId)
+    supplyDirty
   );
 }
 
@@ -777,21 +813,35 @@ export function isIdentityEntranceDirty(draft: IdentityDraft, selected?: Identit
   const savedAccountId = readIdentityAccountId(selected.document);
   const savedAccountPool = readIdentityAccountPool(selected.document, selected.accountPool);
   const savedMode = resolveIdentitySupplyMode(savedGateway, savedAccountId, savedAccountPool);
+  const savedSupply = selected.supply
+    ? cleanIdentitySupplyConfig(selected.supply)
+    : selected.document.supply && typeof selected.document.supply === "object" && !Array.isArray(selected.document.supply)
+      ? cleanIdentitySupplyConfig(selected.document.supply as IdentitySupplyConfig)
+      : undefined;
   const savedHarness = String(selected.document.harness ?? "");
   const draftGateway = draft.supplyMode === "gateway" ? draft.gateway.trim() : "";
   const draftAccountPool = draft.supplyMode === "account" ? draft.accountPool : false;
   const draftAccountId = draft.supplyMode === "account" && !draftAccountPool ? draft.accountId.trim() : "";
-  return (
-    draft.harness !== savedHarness ||
-    draft.supplyMode !== savedMode ||
-    draftGateway !== savedGateway ||
-    draftAccountPool !== savedAccountPool ||
-    draftAccountId !== (savedAccountPool ? "" : savedAccountId)
-  );
+  const supplyDirty =
+    draft.supply !== undefined || savedSupply !== undefined
+      ? !isIdentitySupplyEqual(draft.supply, savedSupply)
+      : draft.supplyMode !== savedMode ||
+        draftGateway !== savedGateway ||
+        draftAccountPool !== savedAccountPool ||
+        draftAccountId !== (savedAccountPool ? "" : savedAccountId);
+  return draft.harness !== savedHarness || supplyDirty;
 }
 
 function applySupplyToDocument(doc: Record<string, unknown>, draft: IdentityDraft): void {
   delete doc.login;
+  if (draft.supply) {
+    doc.supply = cleanIdentitySupplyConfig(draft.supply);
+    delete doc.gateway;
+    delete doc.accountId;
+    delete doc.accountPool;
+    return;
+  }
+  delete doc.supply;
   if (draft.supplyMode === "gateway") {
     const gw = draft.gateway.trim();
     if (gw) doc.gateway = gw;
@@ -953,7 +1003,8 @@ export function reconcileIdentityDraftAfterCreate(
     currentDraft.supplyMode !== submittedDraft.supplyMode ||
     currentDraft.accountPool !== submittedDraft.accountPool ||
     currentDraft.accountId !== submittedDraft.accountId ||
-    currentDraft.gateway !== submittedDraft.gateway;
+    currentDraft.gateway !== submittedDraft.gateway ||
+    !isIdentitySupplyEqual(currentDraft.supply, submittedDraft.supply);
   const tagsEdited = JSON.stringify(currentDraft.draftUserTags) !== JSON.stringify(submittedDraft.draftUserTags);
   const toolsEdited =
     JSON.stringify(normalizeToolsList(currentDraft.tools)) !==
@@ -976,6 +1027,13 @@ export function reconcileIdentityDraftAfterCreate(
     accountPool: supplyEdited ? currentDraft.accountPool : savedBaseDraft.accountPool,
     accountId: supplyEdited ? currentDraft.accountId : savedBaseDraft.accountId,
     gateway: supplyEdited ? currentDraft.gateway : savedBaseDraft.gateway,
+    ...(supplyEdited
+      ? currentDraft.supply
+        ? { supply: currentDraft.supply }
+        : {}
+      : savedBaseDraft.supply
+        ? { supply: savedBaseDraft.supply }
+        : {}),
     systemPrompt:
       currentDraft.systemPrompt !== submittedDraft.systemPrompt
         ? currentDraft.systemPrompt
@@ -1025,8 +1083,77 @@ export function describeIdentityOverrides(
     });
   }
   const mode = getIdentitySupplyMode(item);
+  const hasMissingLockedModel = item.issues?.some((issue) => issue.code === "GATEWAY_LOCKED_MODEL_REQUIRED");
+  const itemSupply = item.supply;
   let gw: IdentityGatewaySummary | undefined;
-  if (mode === "gateway") {
+  if (hasMissingLockedModel) {
+    chips.push({
+      key: "supply",
+      label: tr("shared.supplyPool.overrideChipMissingModel", "待选锁定模型"),
+      tone: "warn",
+    });
+  } else if (itemSupply && !item.gateway && !item.accountId && !item.accountPool) {
+    if (itemSupply.mode === "locked-whitelist") {
+      const list = itemSupply.whitelist ?? [];
+      if (list.length === 1) {
+        const single = list[0]!;
+        if (single.startsWith("gw:")) {
+          const rest = single.slice(3);
+          const sep = rest.indexOf(":");
+          const gwId = sep >= 0 ? rest.slice(0, sep) : rest;
+          const lockedModel = sep >= 0 ? rest.slice(sep + 1) : "";
+          gw = gatewaysById.get(gwId);
+          chips.push({
+            key: "supply",
+            label: tr("shared.identity.override.gateway", "网关 · {name}", {
+              name: lockedModel ? `${gw?.name ?? gwId} · ${lockedModel}` : (gw?.name ?? gwId),
+            }),
+            tone: gw ? "accent" : "warn",
+          });
+        } else if (single.startsWith("acct:")) {
+          const accId = single.slice(5);
+          if (!isNativeHarnessAccountId(accId)) {
+            const acc = accountsById.get(accId);
+            const accDisplay = acc
+              ? formatHarnessAccountDisplayLabel(acc)
+              : formatHarnessAccountIdDisplay(accId, accountsById);
+            chips.push({
+              key: "supply",
+              label: tr("shared.identity.override.account", "账号 · {name}", { name: accDisplay }),
+              tone: acc ? "accent" : "warn",
+            });
+          } else {
+            chips.push({
+              key: "supply",
+              label: tr("shared.supplyPool.overrideLegacyNative", "锁定白名单（旧原生）"),
+              tone: "default",
+            });
+          }
+        }
+      } else {
+        chips.push({
+          key: "supply",
+          label: tr("shared.supplyPool.overrideChipLockedCount", "锁定 {count} 源", { count: list.length }),
+          tone: list.length > 0 ? "accent" : "warn",
+        });
+      }
+    } else {
+      const hasSupplyOverrides = Boolean(
+        (itemSupply.overrides && Object.keys(itemSupply.overrides).length > 0) ||
+          itemSupply.orderOverride?.length ||
+          itemSupply.strategyOverride ||
+          itemSupply.thresholdsOverride ||
+          (itemSupply.entryThresholdsOverride && Object.keys(itemSupply.entryThresholdsOverride).length > 0),
+      );
+      if (hasSupplyOverrides) {
+        chips.push({
+          key: "supply",
+          label: tr("shared.supplyPool.overrideChipSupply", "供给覆写"),
+          tone: "accent",
+        });
+      }
+    }
+  } else if (mode === "gateway") {
     const gwId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
     gw = gatewaysById.get(gwId);
     chips.push({
@@ -1690,6 +1817,7 @@ export interface BuildQuickLaunchRequestInput {
   cwd?: string;
   recordId?: string | null;
   nativeSessionId?: string | null;
+  pinnedSupplyId?: string | null;
   supportsDesktopDirectory?: boolean;
   workspaceIsolation?: boolean;
 }
@@ -1729,10 +1857,12 @@ export function buildQuickLaunchRequest(input: BuildQuickLaunchRequestInput): Qu
   }
   const trimmedCwd = (input.cwd ?? "").trim();
   const trimmedNativeId = input.nativeSessionId?.trim();
+  const trimmedPinnedSupplyId = input.pinnedSupplyId?.trim();
   const launchTarget = {
     ...input.targetRef,
     cwd: trimmedCwd,
     ...(trimmedNativeId ? { nativeSessionId: trimmedNativeId } : {}),
+    ...(trimmedPinnedSupplyId ? { pinnedSupplyId: trimmedPinnedSupplyId } : {}),
     ...(input.workspaceIsolation === true ? { workspaceIsolation: true } : {}),
   };
   return input.terminalApp === "cli-workbench"
@@ -1912,6 +2042,7 @@ export function resolveDerivedCoreSpecs(input: {
   capabilities?: ModelEffortCapabilities | null;
   harnessDefaultModel?: string;
   harnessDefaultEffort?: string;
+  supplyProviderOverride?: { value: string; sub?: string; muted?: boolean } | null;
 }): readonly IdentityCoreSpecItem[] {
   const {
     draft,
@@ -1926,11 +2057,20 @@ export function resolveDerivedCoreSpecs(input: {
     capabilities,
     harnessDefaultModel,
     harnessDefaultEffort,
+    supplyProviderOverride,
   } = input;
 
   // 1. Provider
   let providerSpec: IdentityCoreSpecItem;
-  if (draft.supplyMode === "gateway") {
+  if (supplyProviderOverride) {
+    providerSpec = {
+      key: "provider",
+      label: tr("shared.identity.specs.provider", "供应商"),
+      value: supplyProviderOverride.value,
+      ...(supplyProviderOverride.sub ? { sub: supplyProviderOverride.sub } : {}),
+      ...(supplyProviderOverride.muted ? { muted: true } : {}),
+    };
+  } else if (draft.supplyMode === "gateway") {
     const gwName = gateway?.name?.trim() || draft.gateway.trim();
     providerSpec = gwName
       ? {

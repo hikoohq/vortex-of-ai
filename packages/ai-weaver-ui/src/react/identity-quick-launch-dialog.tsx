@@ -7,8 +7,13 @@ import {
   type CoreIdentityRef,
   type DefaultTerminalApp,
   type ExternalOpenTuiResult,
+  type HarnessAccountsListResult,
+  type HarnessAccountSummary,
   type HarnessOpenDesktopResult,
+  type HarnessSupplyPoolDocument,
   type OpenTuiResult,
+  type SupplyPoolResolveResult,
+  type SupplyPoolsGetResult,
   type TerminalAppsResult,
 } from "@hikoo-core/ai-law-contracts";
 import { slugifyHikooId, validateHikooIdInput } from "../hikoo-id.js";
@@ -70,10 +75,19 @@ import {
   resolveHandoffResumeIds,
   suggestForkedIdentityId,
   type IdentityCatalogResponse,
+  type IdentityGatewaySummary,
   type IdentityWorkbenchItem,
   type QuickLaunchPrimaryMode,
   type QuickLaunchTarget,
 } from "./identity-workbench/model.js";
+import {
+  describeSupplyEntry,
+  formatCompactSupplyQuotaLabel,
+  formatResolvedBindingSourceLabel,
+  resolveEffectiveIdentitySupplyEntries,
+  resolveSelectedCandidateFromDecision,
+  resolveSupplyEntryQuotaSnapshot,
+} from "./identity-workbench/supply-pool-model.js";
 
 export type IdentityQuickLaunchMode = "identity" | "combination" | "workspace" | "handoff";
 
@@ -86,6 +100,7 @@ export interface IdentityQuickLaunchResult {
   cwd?: string;
   recordId?: string | null;
   nativeSessionId?: string | null;
+  pinnedSupplyId?: string;
   directoryApplied?: boolean;
   workspaceIsolation?: boolean;
 }
@@ -156,9 +171,16 @@ export function IdentityQuickLaunchDialog({
 
   const [identities, setIdentities] = useState<IdentityWorkbenchItem[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessEntry[]>([]);
+  const [gateways, setGateways] = useState<IdentityGatewaySummary[]>([]);
   const [adapters, setAdapters] = useState<HarnessAdapterSummary[]>([]);
   const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
+  const [supplyPool, setSupplyPool] = useState<HarnessSupplyPoolDocument | null>(null);
+  const [supplyResolve, setSupplyResolve] = useState<SupplyPoolResolveResult | null>(null);
+  const [supplyAccounts, setSupplyAccounts] = useState<HarnessAccountSummary[]>([]);
+  const [pinnedSupplyId, setPinnedSupplyId] = useState("");
+  const [showOtherSupplies, setShowOtherSupplies] = useState(false);
+  const supplyLoadSeqRef = useRef(0);
   const [terminalApps, setTerminalApps] = useState<TerminalAppsResult["apps"]>([]);
   const [defaultExternalAppId, setDefaultExternalAppId] = useState<TerminalAppsResult["defaultApp"]>(null);
   const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() =>
@@ -297,6 +319,10 @@ export function IdentityQuickLaunchDialog({
     setCwdError(null);
     setLoginRedirect(null);
     setComboSubmitted(false);
+    setPinnedSupplyId("");
+    setShowOtherSupplies(false);
+    setSupplyPool(null);
+    setSupplyResolve(null);
     setWorkspaceIsolation(Boolean(defaultWorkspaceIsolationPropRef.current));
     setCliTerminalApp(preferredTerminalRef.current);
     setSelectedPrimaryMode(readRememberedLaunchMode(initIdentity) ?? "cli");
@@ -314,6 +340,7 @@ export function IdentityQuickLaunchDialog({
         if (seq !== loadSeqRef.current) return;
         const nextIdentities =
           catRes.status === "fulfilled" ? (catRes.value.identities ?? []).map(normalizeWorkbenchItem) : [];
+        const nextGateways = catRes.status === "fulfilled" ? (catRes.value.gateways ?? []) : [];
         const nextHarnesses = harRes.status === "fulfilled" ? (harRes.value.harnesses ?? []) : [];
         const nextAdapters = harRes.status === "fulfilled" ? (harRes.value.adapters ?? []) : [];
         const nextApps = appsRes.status === "fulfilled" ? (appsRes.value.apps ?? []) : [];
@@ -328,6 +355,7 @@ export function IdentityQuickLaunchDialog({
           catRes.status === "fulfilled" && catRes.value.harnessCapabilities ? catRes.value.harnessCapabilities : {};
 
         setIdentities(nextIdentities);
+        setGateways(nextGateways);
         setHarnesses(nextHarnesses);
         setAdapters(nextAdapters);
         setAdapterCapabilities(nextAdapterCaps);
@@ -689,6 +717,172 @@ export function IdentityQuickLaunchDialog({
     return tr("shared.launch.terminalOverrideHint", "默认沿用全局设置，此处切换仅对本次启动生效。");
   }, [embeddedSupported, locale]);
 
+  const supplyPreviewRef = useMemo<CoreIdentityRef | null>(() => {
+    if (isRecordResume) return null;
+    if (identity) return identity;
+    if (activeIdentityItem?.ref) return activeIdentityItem.ref;
+    if (effectiveHarnessId) return { harness: effectiveHarnessId };
+    return null;
+  }, [activeIdentityItem?.ref, effectiveHarnessId, identity, isRecordResume]);
+
+  const supplyPreviewRefKey = supplyPreviewRef ? identityRefKey(supplyPreviewRef) : "";
+
+  useEffect(() => {
+    setPinnedSupplyId("");
+    setShowOtherSupplies(false);
+    if (!open || loading || !bridge || isRecordResume || launchState.effectiveIsDesktop || !effectiveTargetId || !supplyPreviewRef) {
+      setSupplyPool(null);
+      setSupplyResolve(null);
+      setSupplyAccounts([]);
+      return;
+    }
+    const seq = ++supplyLoadSeqRef.current;
+    void Promise.allSettled([
+      bridge.invoke<SupplyPoolsGetResult>("supplyPools.get", { targetId: effectiveTargetId }),
+      bridge.invoke<SupplyPoolResolveResult>("supplyPools.resolve", {
+        ref: supplyPreviewRef,
+        callerScope: "human",
+        advanceCursor: false,
+      }),
+      bridge.invoke<HarnessAccountsListResult>("harnessAccounts.list", { targetId: effectiveTargetId }),
+    ]).then(([poolRes, resolveRes, accRes]) => {
+      if (seq !== supplyLoadSeqRef.current) return;
+      if (poolRes.status === "fulfilled" && poolRes.value?.pool && Array.isArray(poolRes.value.pool.entries)) {
+        setSupplyPool(poolRes.value.pool);
+      } else {
+        setSupplyPool(null);
+      }
+      if (resolveRes.status === "fulfilled" && resolveRes.value && Array.isArray(resolveRes.value.candidates)) {
+        setSupplyResolve(resolveRes.value);
+      } else {
+        setSupplyResolve(null);
+      }
+      if (accRes.status === "fulfilled" && Array.isArray(accRes.value?.accounts)) {
+        setSupplyAccounts(accRes.value.accounts);
+      } else {
+        setSupplyAccounts([]);
+      }
+    });
+  }, [bridge, effectiveTargetId, isRecordResume, launchState.effectiveIsDesktop, loading, open, supplyPreviewRefKey]);
+
+  const supplyAccountsById = useMemo(
+    () => new Map(supplyAccounts.map((acc) => [acc.id, acc])),
+    [supplyAccounts],
+  );
+  const supplyGatewaysById = useMemo(
+    () => new Map(gateways.map((gw) => [gw.id, gw])),
+    [gateways],
+  );
+
+  const { supplySelectOptions, otherCompatibleSupplyCount } = useMemo(() => {
+    void locale;
+    if (!supplyPool || !effectiveTargetId) {
+      return { supplySelectOptions: [] as SelectOptionItem[], otherCompatibleSupplyCount: 0 };
+    }
+    const ctx = {
+      targetId: effectiveTargetId,
+      accountsById: supplyAccountsById,
+      gatewaysById: supplyGatewaysById,
+    };
+    const candById = new Map((supplyResolve?.candidates ?? []).map((c) => [c.entry.id, c]));
+    const selectedCand = resolveSelectedCandidateFromDecision(supplyResolve);
+    const effectiveEntries =
+      supplyResolve && supplyResolve.candidates.length > 0
+        ? supplyResolve.candidates.map((c) => c.entry)
+        : resolveEffectiveIdentitySupplyEntries(supplyPool, activeIdentityItem?.supply);
+    const effectiveIds = new Set(effectiveEntries.map((entry) => entry.id));
+
+    const formatEntryOption = (
+      entry: HarnessSupplyPoolDocument["entries"][number],
+      group: string,
+      isOther: boolean,
+    ): SelectOptionItem => {
+      const meta = describeSupplyEntry(entry, ctx);
+      const cand = candById.get(entry.id) ?? null;
+      const snap = resolveSupplyEntryQuotaSnapshot(entry, {
+        ...ctx,
+        harnessQuota: effectiveHarness?.quota ?? null,
+        candidate: cand,
+      });
+      const quotaText = formatCompactSupplyQuotaLabel(snap, locale);
+      const displayTitle = isOther
+        ? `${meta.title} (${tr("shared.supplyPool.quickLaunchTempShort", "临时")})`
+        : meta.title;
+      const labelParts = [displayTitle];
+      if (quotaText) labelParts.push(quotaText);
+      const descParts: string[] = [];
+      if (cand?.activeRoute?.providerName?.trim()) descParts.push(cand.activeRoute.providerName.trim());
+      if (cand && !cand.available) descParts.push(tr("shared.supplyPool.unavailableTag", "当前不可用"));
+      if (isOther) descParts.push(tr("shared.supplyPool.quickLaunchTempTag", "仅本次临时使用"));
+      return {
+        value: entry.id,
+        label: labelParts.join(" · "),
+        ...(descParts.length > 0 ? { description: descParts.join(" · ") } : {}),
+        group,
+      };
+    };
+
+    let autoLabel: string;
+    if (selectedCand) {
+      const predictedName =
+        formatResolvedBindingSourceLabel(selectedCand, ctx) ??
+        describeSupplyEntry(selectedCand.entry, ctx).title;
+      const snap = resolveSupplyEntryQuotaSnapshot(selectedCand.entry, {
+        ...ctx,
+        harnessQuota: effectiveHarness?.quota ?? null,
+        candidate: selectedCand,
+      });
+      const quotaText = formatCompactSupplyQuotaLabel(snap, locale);
+      const fullPredicted = quotaText ? `${predictedName} · ${quotaText}` : predictedName;
+      autoLabel = tr("shared.supplyPool.quickLaunchAuto", "自动（当前预计：{label}）", {
+        label: fullPredicted,
+      });
+    } else if (supplyResolve?.poolBlocked) {
+      autoLabel = tr("shared.supplyPool.quickLaunchAutoBlocked", "自动（当前暂无可用源）");
+    } else {
+      autoLabel = tr("shared.supplyPool.quickLaunchAutoEmpty", "自动（按供给池调度）");
+    }
+
+    const opts: SelectOptionItem[] = [{ value: "", label: autoLabel }];
+    const effectiveGroupLabel = tr("shared.supplyPool.quickLaunchGroupEffective", "当前身份有效供给源");
+    for (const entry of effectiveEntries) {
+      opts.push(formatEntryOption(entry, effectiveGroupLabel, false));
+    }
+
+    const otherEntries = supplyPool.entries.filter((entry) => !effectiveIds.has(entry.id));
+    if (otherEntries.length > 0 && (showOtherSupplies || otherEntries.some((entry) => entry.id === pinnedSupplyId))) {
+      const otherGroupLabel = tr(
+        "shared.supplyPool.quickLaunchGroupOther",
+        "同引擎其他供给源（仅本次临时使用）",
+      );
+      for (const entry of otherEntries) {
+        opts.push(formatEntryOption(entry, otherGroupLabel, true));
+      }
+    }
+
+    return {
+      supplySelectOptions: opts,
+      otherCompatibleSupplyCount: otherEntries.length,
+    };
+  }, [
+    activeIdentityItem?.supply,
+    effectiveHarness?.quota,
+    effectiveTargetId,
+    locale,
+    pinnedSupplyId,
+    showOtherSupplies,
+    supplyAccountsById,
+    supplyGatewaysById,
+    supplyPool,
+    supplyResolve,
+  ]);
+
+  const showSupplyPicker =
+    !isRecordResume &&
+    launchState.canLaunch &&
+    !launchState.effectiveIsDesktop &&
+    Boolean(supplyPool && supplyPool.entries.length > 0 && supplySelectOptions.length > 0);
+
   const launchResolvedIdentity = async (
     targetRef: CoreIdentityRef,
     targetName: string,
@@ -709,12 +903,17 @@ export function IdentityQuickLaunchDialog({
     }
     const key = identityRefKey(targetRef);
     const applyWorkspaceIsolation = !useRecordId && !launchState.effectiveIsDesktop && workspaceIsolation;
+    const activePinnedSupplyId =
+      !useRecordId && !launchState.effectiveIsDesktop && pinnedSupplyId.trim()
+        ? pinnedSupplyId.trim()
+        : undefined;
     const request = buildQuickLaunchRequest({
       terminalApp: launchState.resolvedTarget,
       targetRef,
       cwd: trimmedCwd,
       recordId: useRecordId,
       nativeSessionId: useNativeSessionId,
+      pinnedSupplyId: activePinnedSupplyId,
       supportsDesktopDirectory: launchState.desktopDirectorySupported,
       workspaceIsolation: applyWorkspaceIsolation,
     });
@@ -774,6 +973,7 @@ export function IdentityQuickLaunchDialog({
         cwd: res?.session?.cwd ?? trimmedCwd,
         recordId: res?.session?.meta?.recordId ?? useRecordId ?? null,
         nativeSessionId: res?.nativeSessionId ?? useNativeSessionId ?? null,
+        ...(activePinnedSupplyId ? { pinnedSupplyId: activePinnedSupplyId } : {}),
         ...(applyWorkspaceIsolation ? { workspaceIsolation: true } : {}),
       });
       onClose();
@@ -800,6 +1000,7 @@ export function IdentityQuickLaunchDialog({
       cwd: trimmedCwd,
       recordId: extRes?.recordId ?? useRecordId ?? null,
       nativeSessionId: extRes?.nativeSessionId ?? useNativeSessionId ?? null,
+      ...(activePinnedSupplyId ? { pinnedSupplyId: activePinnedSupplyId } : {}),
       ...(applyWorkspaceIsolation ? { workspaceIsolation: true } : {}),
     });
     onClose();
@@ -1578,8 +1779,43 @@ export function IdentityQuickLaunchDialog({
           />
         )}
 
-        {(launchState.showCwdField || showCliTerminalPicker) && (
+        {(launchState.showCwdField || showCliTerminalPicker || showSupplyPicker) && (
           <div className="sp-form sp-iql-env-fields">
+            {showSupplyPicker && (
+              <div data-iql-supply-picker="">
+                <Field
+                  label={tr("shared.supplyPool.quickLaunchField", "接入方 / 供给源")}
+                  htmlFor={`${idPrefix}-supply-pick`}
+                  hint={tr(
+                    "shared.supplyPool.quickLaunchHint",
+                    "仅对本次启动生效，不修改基类或身份永久配置；CLI 运行中途不会自动换源。",
+                  )}
+                >
+                  <Select
+                    id={`${idPrefix}-supply-pick`}
+                    ariaLabel={tr("shared.supplyPool.quickLaunchField", "接入方 / 供给源")}
+                    options={supplySelectOptions}
+                    value={pinnedSupplyId}
+                    disabled={submitBusy || shellBusy}
+                    onChange={setPinnedSupplyId}
+                  />
+                  {otherCompatibleSupplyCount > 0 && (
+                    <button
+                      type="button"
+                      className="sp-iql-supply-extra-toggle"
+                      data-action="iql-toggle-other-supplies"
+                      onClick={() => setShowOtherSupplies((prev) => !prev)}
+                    >
+                      {showOtherSupplies
+                        ? tr("shared.supplyPool.quickLaunchHideOthers", "收起其他兼容源")
+                        : tr("shared.supplyPool.quickLaunchShowOthers", "展开同引擎其他兼容源（{count}）", {
+                            count: otherCompatibleSupplyCount,
+                          })}
+                    </button>
+                  )}
+                </Field>
+              </div>
+            )}
             {launchState.showCwdField && (
               <Field
                 label={tr("shared.launch.fieldCwd", "工作目录")}

@@ -6,6 +6,12 @@ import {
   type AdapterCapabilitySummary,
   type CoreIdentityItem,
   type HarnessCapabilities,
+  type HarnessSupplyPoolDocument,
+  type IdentitySupplyConfig,
+  type SupplyIdentityOverride,
+  type SupplyPoolEntry,
+  type SupplyPoolResolveResult,
+  type SupplyPoolsGetResult,
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
@@ -247,6 +253,24 @@ const MOCK_GATEWAYS: IdentityGatewaySummary[] = [
       { id: "claude-opus-4[1m]", protocol: "anthropic-messages", contextLength: 1_000_000 },
       { id: "custom-reasoning-512k", protocol: "anthropic-messages", contextLength: 512_000 },
     ],
+  },
+  {
+    id: "gw-opencode-single",
+    name: "OpenCode Go · 单模",
+    entryKind: "provider",
+    protocol: "openai-chat",
+    protocols: ["openai-chat"],
+    defaultModel: "kimi-k2.5",
+    models: [{ id: "kimi-k2.5", protocol: "openai-chat", contextLength: 256_000 }],
+  },
+  {
+    id: "gw-ext-legacy",
+    name: "外部直连网关（旧）",
+    entryKind: "external",
+    protocol: "openai-responses",
+    protocols: ["openai-responses"],
+    defaultModel: "gpt-5",
+    models: [{ id: "gpt-5", protocol: "openai-responses", contextLength: 272_000 }],
   },
 ];
 
@@ -563,7 +587,170 @@ function buildInitialIdentities(): CoreIdentityItem[] {
 
 function createMockIdentityBridge(): { bridge: UiBridge } {
   const harnesses = buildInitialHarnesses();
-  let identities = buildInitialIdentities();
+  let identities = buildInitialIdentities().map((item) => {
+    if (item.id === "claude-plain") {
+      return {
+        ...item,
+        supply: { mode: "follow-base" as const },
+        document: { ...item.document, supply: { mode: "follow-base" as const } },
+      };
+    }
+    if (item.id === "claude-reviewer") {
+      const supply: IdentitySupplyConfig = {
+        mode: "follow-base",
+        overrides: { "gw:gw-anthropic:claude-sonnet-4": "on" },
+      };
+      return { ...item, supply, document: { ...item.document, supply } };
+    }
+    if (item.id === "codex-editor") {
+      const supply: IdentitySupplyConfig = {
+        mode: "locked-whitelist",
+        whitelist: ["gw:gw-primary:gpt-5-codex"],
+      };
+      const nextDoc: Record<string, unknown> = { ...item.document, supply };
+      delete nextDoc.gateway;
+      return { ...item, gateway: undefined, gatewayName: undefined, supply, document: nextDoc };
+    }
+    if (item.id === "codex-account") {
+      const supply: IdentitySupplyConfig = {
+        mode: "follow-base",
+        overrides: { "acct:native-codex-cli": "off", "acct:acc-codex-work": "on" },
+      };
+      const nextDoc: Record<string, unknown> = { ...item.document, supply };
+      delete nextDoc.accountId;
+      return { ...item, accountId: undefined, supply, document: nextDoc };
+    }
+    return item;
+  });
+
+  const supplyPoolsByTarget = new Map<string, HarnessSupplyPoolDocument>([
+    [
+      "codex-cli",
+      {
+        specVersion: "1",
+        targetId: "codex-cli",
+        entries: [
+          { id: "acct:native-codex-cli", kind: "account", accountId: "native-codex-cli", enabled: true },
+          { id: "acct:acc-codex-work", kind: "account", accountId: "acc-codex-work", enabled: true },
+          {
+            id: "gw:gw-primary:gpt-5-codex",
+            kind: "gateway",
+            gatewayId: "gw-primary",
+            lockedModelId: "gpt-5-codex",
+            enabled: false,
+          },
+        ],
+        policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
+      },
+    ],
+    [
+      "claude-code-cli",
+      {
+        specVersion: "1",
+        targetId: "claude-code-cli",
+        entries: [
+          { id: "acct:native-claude-code-cli", kind: "account", accountId: "native-claude-code-cli", enabled: true },
+          {
+            id: "gw:gw-anthropic:claude-sonnet-4",
+            kind: "gateway",
+            gatewayId: "gw-anthropic",
+            lockedModelId: "claude-sonnet-4",
+            enabled: true,
+          },
+          {
+            id: "gw:gw-anthropic:claude-opus-4",
+            kind: "gateway",
+            gatewayId: "gw-anthropic",
+            lockedModelId: "claude-opus-4",
+            enabled: false,
+          },
+        ],
+        policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
+      },
+    ],
+  ]);
+
+  const buildMockPoolResult = (targetId: string): SupplyPoolsGetResult => {
+    const existing = supplyPoolsByTarget.get(targetId) ?? {
+      specVersion: "1" as const,
+      targetId,
+      entries: [{ id: `acct:native-${targetId}` as const, kind: "account" as const, accountId: `native-${targetId}`, enabled: true }],
+      policy: { strategy: "priority" as const, softThresholdPercent: 0, hardThresholdPercent: 0 },
+    };
+    const overrides: SupplyIdentityOverride[] = identities
+      .filter((item) => !item.default && item.targetId === targetId && item.supply)
+      .filter(
+        (item) =>
+          item.supply!.mode === "locked-whitelist" ||
+          Object.keys(item.supply!).length > 1,
+      )
+      .map((item) => ({ identityId: item.id, name: item.name, supply: item.supply! }));
+    return { pool: existing, overrides, diagnostics: [] };
+  };
+  const buildMockQuotas = (now: number) => {
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    const ahead = (ms: number) => new Date(now + ms).toISOString();
+    return [
+      {
+        scope: "account" as const,
+        scopeId: "acc-codex-work",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(300_000),
+        windows: [
+          { key: "5h", usedPercent: 100, resetsAt: ago(60_000) },
+          { key: "7d", usedPercent: 32, resetsAt: ahead(3 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "harness" as const,
+        scopeId: "claude",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(120_000),
+        windows: [
+          { key: "5h", usedPercent: 18, resetsAt: ahead(2 * 3_600_000) },
+          { key: "7d", usedPercent: 45, resetsAt: ahead(5 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "harness" as const,
+        scopeId: "codex",
+        state: "ok" as const,
+        source: "harness-event" as const,
+        checkedAt: ago(60_000),
+        windows: [
+          { key: "5h", usedPercent: 20, resetsAt: ahead(3 * 3_600_000) },
+          { key: "7d", usedPercent: 18, resetsAt: ahead(4 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "gateway" as const,
+        scopeId: "gw-primary",
+        state: "ok" as const,
+        source: "adapter-query" as const,
+        checkedAt: ago(90_000),
+        remaining: 42.5,
+        limit: 100,
+        unit: "usd" as const,
+        windows: [
+          { key: "5h", usedPercent: 60, resetsAt: ago(120_000) },
+          { key: "7d", usedPercent: 25, resetsAt: ahead(4 * 86_400_000) },
+        ],
+      },
+      {
+        scope: "gateway" as const,
+        scopeId: "gw-anthropic",
+        state: "ok" as const,
+        source: "adapter-query" as const,
+        checkedAt: ago(90_000),
+        windows: [
+          { key: "5h", usedPercent: 35, resetsAt: ahead(4 * 3_600_000) },
+          { key: "7d", usedPercent: 22, resetsAt: ahead(5 * 86_400_000) },
+        ],
+      },
+    ];
+  };
   let prefs: UiPreferences = {
     locale: "zh-CN",
     theme: "day",
@@ -615,6 +802,9 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           ? MOCK_GATEWAYS.find((g) => g.id === doc.gateway)?.name
           : undefined,
       accountId: typeof doc.accountId === "string" ? doc.accountId : undefined,
+      ...(doc.supply && typeof doc.supply === "object" && !Array.isArray(doc.supply)
+        ? { supply: doc.supply as IdentitySupplyConfig }
+        : {}),
       systemPrompt: typeof doc.systemPrompt === "string" ? doc.systemPrompt : undefined,
       userTags: existing?.userTags ?? [],
       fromMarket: false,
@@ -843,58 +1033,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           return { sessions: [] } as TResult;
         case "quota.list":
         case "quota.refresh": {
-          const now = Date.now();
-          const ago = (ms: number) => new Date(now - ms).toISOString();
-          const ahead = (ms: number) => new Date(now + ms).toISOString();
-          const allQuotas = [
-            {
-              scope: "account",
-              scopeId: "acc-codex-work",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(300_000),
-              windows: [
-                { key: "5h", usedPercent: 100, resetsAt: ago(60_000) },
-                { key: "7d", usedPercent: 32, resetsAt: ahead(3 * 86_400_000) },
-              ],
-            },
-            {
-              scope: "harness",
-              scopeId: "claude",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(120_000),
-              windows: [
-                { key: "5h", usedPercent: 18, resetsAt: ahead(2 * 3_600_000) },
-                { key: "7d", usedPercent: 45, resetsAt: ahead(5 * 86_400_000) },
-              ],
-            },
-            {
-              scope: "harness",
-              scopeId: "codex",
-              state: "ok",
-              source: "harness-event",
-              checkedAt: ago(60_000),
-              windows: [
-                { key: "5h", usedPercent: 0 },
-                { key: "7d", usedPercent: 0 },
-              ],
-            },
-            {
-              scope: "gateway",
-              scopeId: "gw-primary",
-              state: "ok",
-              source: "adapter-query",
-              checkedAt: ago(90_000),
-              remaining: 42.5,
-              limit: 100,
-              unit: "usd",
-              windows: [
-                { key: "5h", usedPercent: 60, resetsAt: ago(120_000) },
-                { key: "7d", usedPercent: 25, resetsAt: ahead(4 * 86_400_000) },
-              ],
-            },
-          ];
+          const allQuotas = buildMockQuotas(Date.now());
           const scopeFilter = typeof params?.scope === "string" ? params.scope : undefined;
           if (method === "quota.refresh") {
             const scopeId = typeof params?.scopeId === "string" ? params.scopeId : "";
@@ -957,6 +1096,112 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
         }
         case "harnesses.discover":
           return { adapters: MOCK_ADAPTERS, discovered: [] } as TResult;
+        case "supplyPools.get": {
+          const targetId = String(params?.targetId ?? "");
+          return buildMockPoolResult(targetId) as TResult;
+        }
+        case "supplyPools.save": {
+          const targetId = String(params?.targetId ?? "");
+          const entries = Array.isArray(params?.entries) ? (params.entries as SupplyPoolEntry[]) : [];
+          const rawPolicy = (params?.policy ?? { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 }) as HarnessSupplyPoolDocument["policy"];
+          supplyPoolsByTarget.set(targetId, {
+            specVersion: "1",
+            targetId,
+            entries,
+            policy: {
+              strategy: rawPolicy.strategy ?? "priority",
+              softThresholdPercent: rawPolicy.softThresholdPercent ?? 0,
+              hardThresholdPercent: rawPolicy.hardThresholdPercent ?? 0,
+            },
+          });
+          return buildMockPoolResult(targetId) as TResult;
+        }
+        case "supplyPools.addEntryFromIdentity": {
+          const identityId = String(params?.identityId ?? "");
+          const rawEntry = params?.entry as { kind: "account"; accountId: string } | { kind: "gateway"; gatewayId: string; lockedModelId: string };
+          const item = identities.find((i) => !i.default && i.id === identityId);
+          const targetId = item?.targetId ?? "codex-cli";
+          const current = buildMockPoolResult(targetId).pool;
+          const entry: SupplyPoolEntry =
+            rawEntry.kind === "account"
+              ? { id: `acct:${rawEntry.accountId}`, kind: "account", accountId: rawEntry.accountId, enabled: false }
+              : { id: `gw:${rawEntry.gatewayId}:${rawEntry.lockedModelId}`, kind: "gateway", gatewayId: rawEntry.gatewayId, lockedModelId: rawEntry.lockedModelId, enabled: false };
+          if (!current.entries.some((e) => e.id === entry.id)) {
+            supplyPoolsByTarget.set(targetId, { ...current, entries: [...current.entries, entry] });
+          }
+          const prevSupply: IdentitySupplyConfig = item?.supply ?? { mode: "follow-base" };
+          const nextSupply: IdentitySupplyConfig =
+            prevSupply.mode === "follow-base"
+              ? { ...prevSupply, overrides: { ...(prevSupply.overrides ?? {}), [entry.id]: "on" } }
+              : { ...prevSupply, whitelist: [...new Set([...(prevSupply.whitelist ?? []), entry.id])] };
+          identities = identities.map((i) =>
+            i.id === identityId ? { ...i, supply: nextSupply, document: { ...i.document, supply: nextSupply } } : i,
+          );
+          return { ...buildMockPoolResult(targetId), supply: nextSupply } as TResult;
+        }
+        case "supplyPools.resetIdentityOverrides": {
+          const identityId = String(params?.identityId ?? "");
+          const entryId = typeof params?.entryId === "string" ? params.entryId : undefined;
+          const item = identities.find((i) => !i.default && i.id === identityId);
+          const targetId = item?.targetId ?? "codex-cli";
+          let nextSupply: IdentitySupplyConfig = { mode: "follow-base" };
+          if (entryId && item?.supply) {
+            nextSupply = { ...item.supply };
+            if (nextSupply.overrides) {
+              const rest = Object.fromEntries(Object.entries(nextSupply.overrides).filter(([k]) => k !== entryId));
+              nextSupply.overrides = Object.keys(rest).length > 0 ? rest : undefined;
+            }
+          }
+          identities = identities.map((i) =>
+            i.id === identityId ? { ...i, supply: nextSupply, document: { ...i.document, supply: nextSupply } } : i,
+          );
+          return { ...buildMockPoolResult(targetId), supply: nextSupply } as TResult;
+        }
+        case "supplyPools.resolve": {
+          const ref = (params?.ref ?? {}) as { identity?: string; harness?: string };
+          const item = ref.identity ? identities.find((i) => !i.default && i.id === ref.identity) : undefined;
+          const harness = harnesses.find((h) => h.id === (ref.harness ?? item?.harnessId));
+          const targetId = harness?.targetId ?? item?.targetId ?? "codex-cli";
+          const pool = buildMockPoolResult(targetId).pool;
+          const supply = item?.supply;
+          // Legacy direct gateway identities without `supply` do not fall back to base native pool.
+          if (item && !supply && item.gateway) {
+            return { candidates: [] } as TResult;
+          }
+          const effective = pool.entries.filter((entry) =>
+            supply?.mode === "locked-whitelist"
+              ? Boolean(supply.whitelist?.includes(entry.id))
+              : (supply?.overrides?.[entry.id] ?? (entry.enabled ? "on" : "off")) === "on",
+          );
+          const allQuotas = buildMockQuotas(Date.now());
+          const lookupEntrySnapshot = (entry: SupplyPoolEntry) => {
+            if (entry.kind === "gateway") {
+              return allQuotas.find((q) => q.scope === "gateway" && q.scopeId === entry.gatewayId);
+            }
+            if (entry.id === `acct:native-${targetId}`) {
+              const hid = harness?.id ?? (targetId === "claude-code-cli" ? "claude" : "codex");
+              return allQuotas.find((q) => q.scope === "harness" && q.scopeId === hid);
+            }
+            return allQuotas.find((q) => q.scope === "account" && q.scopeId === entry.accountId);
+          };
+          const candidates = effective.map((entry) => {
+            const snapshot = lookupEntrySnapshot(entry);
+            return {
+              entry,
+              isNative: entry.id === `acct:native-${targetId}`,
+              available: true,
+              band: "above-soft" as const,
+              quotaClass: "periodic-window" as const,
+              policy: { enabled: false, mode: "advisory" as const, softThresholdPercent: 0, hardThresholdPercent: 0 },
+              ...(snapshot ? { snapshot } : {}),
+            };
+          });
+          const res: SupplyPoolResolveResult = {
+            selectedEntry: candidates[0]?.entry,
+            candidates,
+          };
+          return res as TResult;
+        }
         default:
           return {} as TResult;
       }
@@ -1038,7 +1283,10 @@ export function IdentityWorkbenchShowcase({
 
   return (
     <UiBridgeProvider bridge={bridge} scrollbars="native">
-      <div className="gallery-showcase-bar" style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px" }}>
+      <div
+        className="gallery-showcase-bar"
+        style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px", flexShrink: 0 }}
+      >
         <Button
           size="small"
           variant={showcaseMode === "identities" ? "primary" : "quiet"}
@@ -1088,7 +1336,7 @@ export function IdentityWorkbenchShowcase({
         {showcaseMode === "identities" ? (
           <IdentityWorkbench
             surface={surface}
-            initialRef={{ harness: "codex-chatgpt" }}
+            initialRef={{ harness: "codex" }}
             refreshKey={workbenchRefreshKey}
             onLaunched={(res) => handleLaunched(res, true)}
             onOpenPublish={(item) => setPublishTarget(item)}
