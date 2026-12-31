@@ -545,6 +545,7 @@ test("standalone session predecessors accept only valid IDs from trusted callers
   assert.equal(saved.find((row: { id: string }) => row.id === replacement.recordId)["x-vortex"].predecessorRecordId, previous.recordId);
   const { items } = await f.call<SessionsListRecordsResult>("sessions.listRecords", {}, archive);
   assert.equal(items.find(row => row.recordId === replacement.recordId)?.predecessorRecordId, previous.recordId);
+  assert.partialDeepStrictEqual(items.find(row => row.recordId === replacement.recordId), { ownerHandoffRequired: true });
   for (const recordId of [previous.recordId, standalone.recordId]) {
     const row = items.find(item => item.recordId === recordId);
     assert.ok(row && !Object.hasOwn(row, "predecessorRecordId"));

@@ -31,6 +31,7 @@ import {
   type HarnessSessionOptions,
   type HarnessTuiCleanupOptions,
   type HarnessTuiCleanupResult,
+  type HarnessTuiPreparedLaunch,
   type HarnessTuiPrepareOptions,
   type HarnessTuiPrepareResult,
   type HostMcpCatalog,
@@ -110,7 +111,7 @@ export const adapterMethods = [
 export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginContext): PluginInstance {
   const qoder = adapter.capabilities?.externalKeyConfig === "qoder-pty-wizard";
   const sessions = new Map<string, { session: HarnessSession; offNative?: () => void; offQuota?: () => void }>();
-  const tuiCleanups = new Map<string, () => Promise<void>>();
+  const tuiLaunches = new Map<string, Pick<HarnessTuiPreparedLaunch, "cleanup" | "discoverNativeSession">>();
   const pendingTui = new Set<Promise<unknown>>();
   let disposing = false;
   function trackTui<T>(run: () => Promise<T>) {
@@ -228,25 +229,32 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
             throw forbidden("Only the Harness runtime may prepare a TUI launch.");
           if (disposing) throw unavailable("The adapter is shutting down.");
           return trackTui(async () => {
-            const { cleanup, command, args, cwd, env, mode, nativeSessionId } =
+            const { cleanup, discoverNativeSession, command, args, cwd, env, mode, nativeSessionId } =
               await adapter.prepareTuiLaunch!(p as unknown as HarnessTuiPrepareOptions);
             const result = { args, env, mode, ...(command !== undefined && { command }),
               ...(cwd !== undefined && { cwd }), ...(nativeSessionId !== undefined && { nativeSessionId }) };
-            if (!cleanup) return result;
+            if (!cleanup && !discoverNativeSession) return result;
             const cleanupToken = randomUUID();
-            tuiCleanups.set(cleanupToken, cleanup);
-            return { ...result, cleanupToken };
+            tuiLaunches.set(cleanupToken, { cleanup, discoverNativeSession });
+            return { ...result, cleanupToken, ...(discoverNativeSession && { canDiscoverNativeSession: true as const }) };
           });
+        },
+        "adapter.tui.discover": async (p, caller) => {
+          if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.chase")
+            throw forbidden("Only the Harness runtime may discover a TUI session.");
+          const probe = typeof p.token === "string" && tuiLaunches.get(p.token)?.discoverNativeSession;
+          if (!probe || disposing) return {};
+          return { nativeSessionId: await trackTui(probe) };
         },
         "adapter.tui.cleanup": async (p, caller): Promise<HarnessTuiCleanupResult> => {
           if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.chase")
             throw forbidden("Only the Harness runtime may clean up a TUI launch.");
           const { token } = p as unknown as HarnessTuiCleanupOptions;
           if (typeof token !== "string" || !token.trim()) throw invalidArgument("Expected a TUI cleanup token.");
-          const cleanup = tuiCleanups.get(token);
-          if (!cleanup || disposing) return { cleaned: false };
-          tuiCleanups.delete(token);
-          await trackTui(cleanup);
+          const launch = tuiLaunches.get(token);
+          if (!launch || disposing) return { cleaned: false };
+          tuiLaunches.delete(token);
+          if (launch.cleanup) await trackTui(launch.cleanup);
           return { cleaned: true };
         },
       }),
@@ -346,9 +354,9 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
     async dispose() {
       disposing = true;
       await Promise.allSettled(pendingTui);
-      const cleanups = [...tuiCleanups.values()];
-      tuiCleanups.clear();
-      await Promise.allSettled(cleanups.map(cleanup => Promise.resolve().then(cleanup)));
+      const launches = [...tuiLaunches.values()];
+      tuiLaunches.clear();
+      await Promise.allSettled(launches.map(({ cleanup }) => Promise.resolve().then(cleanup)));
       if (qoder) await closeQoderHandovers();
       await Promise.allSettled(starts);
       await Promise.allSettled(Array.from(flows, (flowId) => adapter.authCancel?.({ flowId })));

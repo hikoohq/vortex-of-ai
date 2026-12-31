@@ -75,6 +75,7 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("OPEN_PATH_UNAVAILABLE", "AP-1148", "NOT_SUPPORTED"),
   entry("UNSAFE_OPEN_BLOCKED", "AP-1159", "FORBIDDEN"),
   entry("LOCAL_FILE_PROTECTED", "AP-1160", "FORBIDDEN"),
+  entry("UNOFFICIAL_BUILD", "AP-1170", "FORBIDDEN"),
   // MB: Remote runtime connection and pairing
   entry("MOBILE_PAIRING_INVALID", "MB-1010", "FAILED_PRECONDITION"),
   entry("MOBILE_HOST_IDENTITY_MISMATCH", "MB-1020", "UNAUTHORIZED"),
@@ -132,6 +133,7 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("TOOLING_PROVIDER_UNAVAILABLE", "ID-1110", "FAILED_PRECONDITION"),
   entry("ISOLATED_PROFILE_INVALID", "ID-1120", "FAILED_PRECONDITION"),
   entry("INVALID_AVATAR_URI", "ID-1131", "INVALID_ARGUMENT"),
+  entry("SUPPLY_POOL_BLOCKED", "ID-1141", "FAILED_PRECONDITION", true),
   // Shared by project members and tool combinations. Keep the original public reference.
   entry("TOOL_CONFLICT", "AW-1646", "INVALID_ARGUMENT"),
   // GW: Model gateways and text completion
@@ -155,6 +157,8 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("GATEWAY_KEY_MISSING", "GW-1177", "FAILED_PRECONDITION"),
   entry("GATEWAY_FORBIDDEN_HEADER", "GW-1180", "INVALID_ARGUMENT"),
   entry("GATEWAY_DUPLICATE_VIRTUAL_MODEL", "GW-1190", "INVALID_ARGUMENT"),
+  entry("GATEWAY_LOCKED_MODEL_REQUIRED", "GW-1201", ["INVALID_ARGUMENT", "FAILED_PRECONDITION"]),
+  entry("GATEWAY_HARD_THRESHOLD_REQUIRES_FULL_CONTEXT", "GW-1212", "FAILED_PRECONDITION", true),
   // SS: Sessions, workspaces, their files, worktrees and services
   entry("ENTRY_ALREADY_EXISTS", "SS-1006", "ALREADY_EXISTS"),
   entry("LOCATION_REMOVED", "SS-1017", "FAILED_PRECONDITION"),

@@ -1,21 +1,24 @@
-import type {
-  PluginHotUpdateBlockReason,
-  PluginHotUpdateItemPhase,
-  PluginHotUpdateItemStatus,
-  PluginHotUpdateRollbackNotice,
-  PluginHotUpdateRollbackReason,
-  PluginHotUpdateState,
-  UpdateCenterMarketBatchResult,
-  UpdateCenterMarketItem,
-  UpdateCenterMarketManualReason,
-  UpdateCenterMarketSingleResult,
-  UpdateCenterMarketSnapshot,
+import {
+  buildTrustForApp,
+  type BuildTrust,
+  type PluginHotUpdateBlockReason,
+  type PluginHotUpdateItemPhase,
+  type PluginHotUpdateItemStatus,
+  type PluginHotUpdateRollbackNotice,
+  type PluginHotUpdateRollbackReason,
+  type PluginHotUpdateState,
+  type UpdateCenterMarketBatchResult,
+  type UpdateCenterMarketItem,
+  type UpdateCenterMarketManualReason,
+  type UpdateCenterMarketSingleResult,
+  type UpdateCenterMarketSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
 import { SHELL_SLOTS, slotTitle } from "./types.js";
 
 export type {
+  BuildTrust,
   PluginHotUpdateBlockReason,
   PluginHotUpdateItemPhase,
   PluginHotUpdateItemStatus,
@@ -28,6 +31,85 @@ export type {
   UpdateCenterMarketSingleResult,
   UpdateCenterMarketSnapshot,
 };
+
+const VALID_BUILD_TRUST_REASONS: ReadonlySet<BuildTrust["reason"]> = new Set([
+  "official",
+  "unpackaged",
+  "ephemeral-key",
+  "missing-key",
+  "third-party-key",
+  "macos-signature-untrusted",
+]);
+
+export function normalizeBuildTrust(raw: unknown): BuildTrust | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.reason !== "string" || !VALID_BUILD_TRUST_REASONS.has(rec.reason as BuildTrust["reason"])) {
+    return null;
+  }
+  const fallback = buildTrustForApp("hikoo", rec.reason as BuildTrust["reason"]);
+  return {
+    reason: fallback.reason,
+    repositoryUrl:
+      typeof rec.repositoryUrl === "string" && isSafeHttpsUrl(rec.repositoryUrl)
+        ? rec.repositoryUrl.trim()
+        : fallback.repositoryUrl,
+    releasesUrl:
+      typeof rec.releasesUrl === "string" && isSafeHttpsUrl(rec.releasesUrl)
+        ? rec.releasesUrl.trim()
+        : fallback.releasesUrl,
+  };
+}
+
+export function isUnofficialBuildTrust(
+  trust: BuildTrust | null | undefined,
+): trust is BuildTrust {
+  return Boolean(trust && trust.reason !== "official");
+}
+
+export function formatUnofficialBuildWarning(): string {
+  return tr(
+    "sky.update.unofficialWarning",
+    "你当前的版本不是官方版本，无法自动更新。请确认你的来源是否保障，避免出现配置信息被窃取的情况。",
+  );
+}
+
+export function isHotUpdateSignatureError(errorCode?: string): boolean {
+  return (
+    errorCode === "PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID" ||
+    errorCode === "PLUGIN_SIGNATURE_INVALID"
+  );
+}
+
+export function formatHotUpdateFailureCopy(errorCode?: string): string {
+  if (errorCode === "PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID") {
+    return tr(
+      "sky.hotUpdate.manifestSignatureError",
+      "官方插件更新清单签名校验未通过，已中止热更新（非网络问题）。请确认客户端来源为官方版本后再试。",
+    );
+  }
+  if (errorCode === "PLUGIN_SIGNATURE_INVALID") {
+    return tr(
+      "sky.hotUpdate.packageSignatureError",
+      "官方插件安装包签名校验未通过，已拒绝安装（非网络问题）。请确认客户端与插件来源为官方版本。",
+    );
+  }
+  if (errorCode === "UNOFFICIAL_BUILD") {
+    return tr(
+      "sky.hotUpdate.unofficialBlocked",
+      "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
+    );
+  }
+  return tr(
+    "sky.hotUpdate.checkError",
+    "检查官方插件热更新失败，请检查网络连接或代理设置后重试。",
+  );
+}
+
+export interface DesktopUpdateCheckError {
+  error?: string;
+  downloadPageUrl?: string;
+}
 
 export interface ShellUpdateState {
   status: "update-available" | "update-required";
@@ -172,6 +254,9 @@ export function formatHotUpdatePhaseCopy(item: PluginHotUpdateItemStatus): strin
   if (item.phase === "quarantined") {
     return tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。");
   }
+  if (isHotUpdateSignatureError(item.errorCode) || item.errorCode === "UNOFFICIAL_BUILD") {
+    return formatHotUpdateFailureCopy(item.errorCode);
+  }
   return tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
 }
 
@@ -199,13 +284,6 @@ export function derivePluginHotUpdateChrome(state: PluginHotUpdateState | null):
     };
   }
   return null;
-}
-
-export function pluginHotUpdateSignature(items: readonly PluginHotUpdateItemStatus[]): string {
-  return items
-    .map((item) => `${item.pluginId}@${item.targetVersion}`)
-    .sort()
-    .join(",");
 }
 
 export type ReleaseNoteBlock =
@@ -289,14 +367,40 @@ export function formatManualChannelCopy({
 }
 
 /**
- * Classifies an update download/install failure into a sanitized, bilingual user-facing message.
+ * Classifies an update check/download/install failure into a sanitized, bilingual user-facing message.
  * Never exposes raw hex digests, expected/got hashes, stack traces, or unlocalized backend strings.
  */
 export function formatUpdateFailureReason(
-  kind: "download" | "install",
+  kind: "check" | "download" | "install",
   rawMessage?: string,
 ): string {
   const msg = typeof rawMessage === "string" ? rawMessage : "";
+  if (/UNOFFICIAL_BUILD/i.test(msg)) {
+    return formatUnofficialBuildWarning();
+  }
+  if (kind === "check") {
+    const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(msg);
+    if (httpMatch) {
+      return tr(
+        "sky.update.errCheckHttp",
+        "检查桌面端更新失败：更新服务暂不可用（HTTP {status}），请稍后重试。",
+        { status: httpMatch[1]! },
+      );
+    }
+    if (/metadata|channel|version|digest/i.test(msg)) {
+      return tr(
+        "sky.update.errCheckMetadata",
+        "检查桌面端更新失败：发布信息无效或与当前渠道不匹配，请稍后重试或前往下载页。",
+      );
+    }
+    if (/timed?\s*out|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|socket|proxy|TLS|SSL|cert/i.test(msg)) {
+      return tr(
+        "sky.update.errCheckNetwork",
+        "检查桌面端更新失败：网络连接异常，请检查网络或代理设置后重试。",
+      );
+    }
+    return tr("sky.update.errCheckGeneric", "检查桌面端更新失败，请检查网络连接后重试。");
+  }
   if (kind === "install") {
     if (/sha-?256|digest|校验/i.test(msg)) {
       return tr("sky.update.errVerifyFailed", "更新安装包校验未通过，请重新下载后重试。");

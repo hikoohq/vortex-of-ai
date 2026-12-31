@@ -521,7 +521,8 @@ test("two daemons keep desktop client preferences on A from the main and pinned 
   }
   const untouchedB = await readFile(fileB);
   await main.preferences.update({ theme: "system", lastPageId: "hikoo.written-chat" });
-  const clientPatch = { sendShortcut: "mod-enter" as const, secretaryCompleteNotification: false, futureCompactPanel: true };
+  const clientPatch = { sendShortcut: "mod-enter" as const, secretaryCompleteNotification: false, futureCompactPanel: true,
+    uiZoom: 1.25, unofficialBuildReminder: false };
   await child.preferences.update(clientPatch);
   assert.deepEqual(requests, []);
   assert.deepEqual(await readFile(fileB), untouchedB);
@@ -531,11 +532,15 @@ test("two daemons keep desktop client preferences on A from the main and pinned 
     assert.equal(prefs.theme, "system");
     assert.equal(prefs.lastPageId, "hikoo.written-chat");
     assert.equal(prefs.sendShortcut, "mod-enter");
+    assert.equal(prefs.uiZoom, 1.25);
+    assert.equal(prefs.unofficialBuildReminder, false);
     assert.equal(prefs.secretaryCompleteNotification, false);
     assert.equal(Reflect.get(prefs, "futureCompactPanel"), true);
   }
   assert.equal(persistedA.theme, "system");
   assert.equal(persistedA.sendShortcut, "mod-enter");
+  assert.equal(persistedA.uiZoom, 1.25);
+  assert.equal(persistedA.unofficialBuildReminder, false);
   assert.equal(persistedA.defaultWorkspacesDir, aLink);
   assert.equal(Reflect.get(persistedA, "futureCompactPanel"), true);
   for (const seen of changes) {

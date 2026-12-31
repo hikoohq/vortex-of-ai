@@ -4,27 +4,28 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
-  isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
+  isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, isVortexError, nativeHarnessAccountId, normalizeModelFamilyBucket,
   type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
-  type HarnessSession, type HarnessSessionOptions, type RpcCallContext, type SessionsActiveInWorkspacesResult,
-  type SessionSandboxSpec, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
+  type GatewayIssueEndpointInput, type GatewayThresholdPolicy, type HarnessSession, type HarnessSessionOptions, type RpcCallContext, type SessionsActiveInWorkspacesResult,
+  type SessionSandboxSpec, type SupplyPoolEntry, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
 import { acquireWorkspaceArtifactLock, canonicalSandboxPath, collectProviderModels, configDigest, freezeTools,
   getGatewayIngressProtocols, getProviderNativeProtocols, harnessPath, isExternalGateway, isGatewayGroup, isLiteralLoopbackHost, isProviderGateway,
-  legacyPermissionIdentity, memberWorkspaceRoot, object, readCatalog, readGroup, readResource,
+  isSupplyEntryId, legacyPermissionIdentity, memberWorkspaceRoot, object, parseSessionRoute, projectIdentitySupply, readCatalog, readGroup, readResource,
   resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, resolveTools, workspacePaths,
-  type GatewayProtocol, type GroupMember, type IdentityExtra, type Issue, type ProviderGateway, type Resource,
+  supplyEntryFromSession, type Gateway, type GatewayProtocol, type GroupMember, type IdentityExtra, type Issue, type ProviderGateway, type Resource,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
-import type { SessionPlan } from "@hikoo-core/ai-chase-runtime";
+import type { SessionPlan, SessionSupplyBinding } from "@hikoo-core/ai-chase-runtime";
 import { isPathWithin, redactLogText, resolveElectronNodeExecPath, unpackedPath } from "@hikoo-core/ai-tide-core";
 import { checkNativeSessionId } from "@hikoo-core/ai-tide-core/adapter";
 import { accountLoginRequired, existingAccountDir } from "./harness-accounts.js";
+import { requirePoolSupply } from "./supply-pools.js";
 import { prepareHarnessEgress, type HarnessEgress } from "./harness-egress.js";
 import { isAgentBrowserMcpServer, isLocalBrowserTool, isPlaywrightMcpServer, playwrightBrowsersPath,
   prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "./harness-workspace-sandbox.js";
 import { privateDirectory } from "./local-security.js";
 import { existingLocation, registeredWorkspace, SessionRecords, workspaceMember, type IndexedSessionRecord } from "./session-records.js";
 import { buildExternalGatewayEndpoint, collectMemberExtraDirs, directCaller, existingQuotaProfile, fields, id, isSessionRecordId,
-  memberAccountProfile, parseHostMcpParam, parseSavedHostMcp, parseSessionSandbox, poolAccountProfile, reference, requireSameSessionRoute, resolveSessionSandbox,
+  memberAccountProfile, parseHostMcpParam, parseSavedHostMcp, parseSessionSandbox, poolAccountProfile, poolAccountProfileKey, reference, requireSameSessionRoute, resolveSessionSandbox,
   requireSavedRoute, savedPoolAccountId, sessionLocation, string, validateIssuedGatewayEndpoint,
   type Input, type PluginLease, type Services, type SessionDestination } from "./session-helpers.js";
 
@@ -35,13 +36,32 @@ type ActiveRecord = { workspaceId?: string; memberId?: string; cwd: string; perm
   pending?: boolean; release: () => Promise<void>; released?: true };
 type PoolBinding = { accountId: string; accountFingerprint?: string; isNative?: true; installation: HarnessInstallation };
 type PreviousPoolTurn = { harnessId: string; targetId: string; memberRoot?: string; recordId?: string; session: HarnessSession };
+type SupplyTurn = PreviousPoolTurn & Parameters<NonNullable<SessionPlan["prepareNextTurn"]>>[0] & {
+  binding: SessionSupplyBinding;
+  protocol?: GatewayProtocol;
+};
+type SelectedSupply = {
+  entry: SupplyPoolEntry;
+  policy: GatewayThresholdPolicy;
+  bindingEpoch: number;
+  pinnedSupplyId?: string;
+  activeProviderId?: string;
+  isNative?: boolean;
+  retryNativeLogin: boolean;
+  account?: PoolBinding;
+  continuation?: string;
+  fullHistory?: boolean;
+  finishAllocation?: (check?: () => void) => Promise<void>;
+  cancelAllocation?: () => Promise<void>;
+};
 const poolHistoryLimit = 20;
 const poolHistoryPrefix = "以下是上一账号的近期对话，仅用于续接。\n";
 
-function continuationFromHistory(history?: HarnessHistoryResult): string | undefined {
+function continuationFromHistory(history?: HarnessHistoryResult, full = false): string | undefined {
   const lines: string[] = [];
-  let remaining = 8_000 - poolHistoryPrefix.length;
-  for (const message of (history?.messages ?? []).slice(-poolHistoryLimit).reverse()) {
+  const prefix = full ? "以下是上一会话的完整对话，仅用于续接。\n" : poolHistoryPrefix;
+  let remaining = full ? Infinity : 8_000 - prefix.length;
+  for (const message of (history?.messages ?? []).slice(full ? 0 : -poolHistoryLimit).reverse()) {
     if (message.role !== "user" && message.role !== "assistant") continue;
     const text = redactLogText(message.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n")
       .replace(/-----BEGIN [^\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]*PRIVATE KEY-----|$)/g, "[REDACTED]")
@@ -49,11 +69,28 @@ function continuationFromHistory(history?: HarnessHistoryResult): string | undef
       .replace(/\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[REDACTED]").trim();
     if (!text) continue;
     const line = (message.role === "user" ? "用户：" : "助手：") + text;
-    lines.unshift(line.slice(0, remaining));
+    lines.push(line.slice(0, remaining));
     remaining -= line.length + 1;
     if (remaining <= 0) break;
   }
-  return lines.length ? poolHistoryPrefix + lines.join("\n") : undefined;
+  return lines.length ? prefix + lines.reverse().join("\n") : undefined;
+}
+
+async function fullSupplyContinuation(read: HarnessSession["history"]): Promise<string | undefined> {
+  if (!read) throw failedPrecondition("Full conversation history is required to reopen the Responses session.");
+  const pages: HarnessHistoryResult["messages"][] = [];
+  const cursors = new Set<string>();
+  let beforeId: string | undefined;
+  for (;;) {
+    const page = await read({ beforeId });
+    pages.push(page.messages);
+    if (!page.truncated) break;
+    const next = page.oldestId ?? page.messages[0]?.id;
+    if (!next || cursors.has(next)) throw failedPrecondition("Could not load full conversation history.");
+    cursors.add(next);
+    beforeId = next;
+  }
+  return continuationFromHistory({ messages: pages.reverse().flat(), truncated: false }, true);
 }
 
 function validateHostMcpOptions(hostMcp: Input["hostMcp"], { omitTools, assessmentWorkspace, relayThreadId }: Record<string, unknown>) {
@@ -186,7 +223,7 @@ export class SessionPlanner {
       await existingLocation(input.cwd, input.cwd);
       input = { ...input, workbench: true, sandbox, extra: {}, permissionMode: undefined, omitTools: false, hostMcp: false };
     }
-    return this.planInput(input, replacing);
+    return (await this.planInput(input, replacing))!;
   }
 
   async requireCurrentTuiPermission(plan: SessionPlan, caller: RpcCallContext,
@@ -207,9 +244,11 @@ export class SessionPlanner {
     if (planned !== current) throw failedPrecondition("Execution permission changed. Rebuild the session before taking it over.");
   }
 
-  private async planInput(input: PlannerInput, replacing?: SessionPlan["release"], previousPool?: PreviousPoolTurn): Promise<SessionPlan> {
+  private async planInput(input: PlannerInput, replacing?: SessionPlan["release"], previousPool?: PreviousPoolTurn,
+    supplyTurn?: SupplyTurn): Promise<SessionPlan | undefined> {
     const { caller } = input;
-    if (previousPool) input = { ...input, member: await this.currentPoolMember(input, previousPool.memberRoot) };
+    const prior = supplyTurn ?? previousPool;
+    if (prior) input = { ...input, member: await this.currentPoolMember(input, prior.memberRoot) };
     const catalog = await readCatalog(this.services.home);
     if (input.record && !catalog.resources.some((r) => r.kind === "harness" && r.id === input.record!.harnessId))
       throw failedPrecondition("The original Harness installation was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
@@ -248,20 +287,16 @@ export class SessionPlanner {
           { code: DETAIL_CODES.SESSION_RECORD_MISSING, nativeSessionId: nativeId });
       }
     }
-    const previousHarness = input.record ?? previousPool;
+    const previousHarness = input.record ?? prior;
     if (previousHarness && (harness.id !== previousHarness.harnessId || harness.targetId !== previousHarness.targetId))
       throw failedPrecondition("The original Harness installation changed.", { code: DETAIL_CODES.LOCATION_REMOVED });
-    const gateway = resolved.gateway;
-    const currentRoute = resolveSessionRoute(resolved.identity);
-    if (input.record) requireSavedRoute(input.record, currentRoute);
-    if (previousPool) requireSameSessionRoute({ mode: "account-pool" }, currentRoute);
     const targetAdapter = this.services.adapterFor(harness.targetId);
-    const requireTuiResume = () => {
-      if (input.workbench && (input.nativeSessionId || input.record?.nativeSessionId) && targetAdapter.capabilities.tuiResume !== true)
-        throw notSupported("This harness does not support resuming an interactive CLI session.",
-          { code: "TUI_RESUME_UNSUPPORTED", targetId: harness.targetId });
-    };
-    if (currentRoute.mode !== "account-pool") requireTuiResume();
+    if (input.record && !resolved.identity?.supply && !input.record["x-vortex"]?.boundSupplyEntry)
+      requireSavedRoute(input.record, resolveSessionRoute(resolved.identity));
+    if (previousPool) requireSameSessionRoute({ mode: "account-pool" }, resolveSessionRoute(resolved.identity));
+    if (input.workbench && (input.nativeSessionId || input.record?.nativeSessionId) && targetAdapter.capabilities.tuiResume !== true)
+      throw notSupported("This harness does not support resuming an interactive CLI session.",
+        { code: "TUI_RESUME_UNSUPPORTED", targetId: harness.targetId });
     if (input.assessmentWorkspace && targetAdapter.capabilities.assessmentWorkspace !== true) {
       throw notSupported("This Harness cannot confine assessment tools to a workspace.");
     }
@@ -275,29 +310,198 @@ export class SessionPlanner {
       if (tools.length) throw notSupported(`Harness "${harness.targetId}" does not support MCP servers.`,
         { code: "ADAPTER_MCP_UNSUPPORTED", targetId: harness.targetId, tools });
     }
-    const destination = await this.services.confirm(harness, resolved.tools, Boolean(input.record));
-    const accounts = this.services.accounts;
+    let approval: Promise<SessionDestination> | undefined;
+    const destination = () => approval ??= this.services.confirm(harness, resolved.tools, Boolean(input.record));
+    const excludedEntries = new Set<string>();
+    for (;;) {
+      const selected = await this.selectSupply(input, resolved, destination, catalog.resources, targetAdapter, excludedEntries, supplyTurn);
+      if (supplyTurn && !selected) return;
+      try {
+        return await this.planSelected(input, resolved, await destination(), catalog.resources, targetAdapter, replacing, previousPool, selected);
+      } catch (error) {
+        await selected?.cancelAllocation?.();
+        if (!selected?.retryNativeLogin || !isVortexError(error) || error.details?.code !== DETAIL_CODES.LOGIN_REQUIRED) throw error;
+        excludedEntries.add(selected.entry.id);
+      }
+    }
+  }
+
+  private async selectSupply(input: PlannerInput, resolved: ReturnType<typeof resolveIdentity>, destination: () => Promise<SessionDestination>,
+    resources: Resource[], adapter: HarnessAdapter, excludedEntries: Set<string>, turn?: SupplyTurn): Promise<SelectedSupply | undefined> {
+    const { supplyPools } = this.services;
+    const { identity, harness, gateway } = resolved;
+    const targetId = harness!.targetId;
+    if (gateway && isExternalGateway(gateway)) {
+      if (input.pinnedSupplyId || turn) throw failedPrecondition("External gateways use their direct endpoint.");
+      return;
+    }
+    let stored = await supplyPools.persisted(targetId);
+    const saved = input.record?.["x-vortex"];
+    if (!stored && !identity?.supply && !input.pinnedSupplyId && !saved?.boundSupplyEntry &&
+        !saved?.pinnedSupplyId && saved?.pendingPinnedSupplyId === undefined && !turn) return;
+    const savedEntry = input.record && (supplyEntryFromSession(input.record) ??
+      projectIdentitySupply(identity, targetId, resources.filter((row): row is Gateway => row.kind === "gateway")).projectedEntry?.id);
+    const pending = turn ? turn.binding.pendingPinnedSupplyId : saved?.pendingPinnedSupplyId;
+    const oldPin = turn ? turn.binding.pinnedSupplyId : input.pinnedSupplyId ?? saved?.pinnedSupplyId;
+    const cooldown = turn?.supplyFailure?.kind === "source" ? turn.supplyFailure : undefined;
+    const recentFailure = turn && cooldown && { entryId: turn.binding.entryId, cooldown };
+    let pin = pending === null ? undefined : pending ?? (cooldown && cooldown.retryAtMs > Date.now() ? undefined : oldPin);
+    const activeBinding = turn?.binding ?? (savedEntry && { entryId: savedEntry, lastTurnAtMs: saved?.lastTurnAtMs, sessionRecordId: input.record?.id });
+    let wanted = input.workbench && input.record ? savedEntry : pin;
+    if (input.workbench && input.record && !wanted) throw failedPrecondition("The original supply binding is missing.");
+    const mode = input.member && !input.workbench ? "enforced" as const : "advisory" as const;
+    const automatic = () => !wanted && !input.nativeSessionId;
+    const decide = () => supplyPools.resolve(harness!, identity, resources, {
+      mode, model: resolved.options.model, capabilities: adapter.capabilities, activeBinding, recentFailure, excludedEntries,
+      pinnedSupplyId: wanted, recoverNativeLogin: automatic(), stored: stored ?? null,
+    });
+    let reservation: Awaited<ReturnType<typeof supplyPools.reserve>> | undefined;
+    const reserve = async () => {
+      reservation = await supplyPools.reserve(targetId);
+      stored = await supplyPools.persisted(targetId);
+    };
+    let held = false;
+    try {
+      if (!activeBinding && !wanted && (identity?.supply?.strategyOverride ?? stored?.policy.strategy) === "session-round-robin")
+        await reserve();
+      for (;;) {
+        let decision = await decide();
+        if (turn && pending === undefined && pin && !decision.selectedEntry) {
+          pin = wanted = undefined;
+          decision = await decide();
+        }
+        const active = decision.candidates.find(row => row.entry.id === activeBinding?.entryId);
+        const hard = mode === "enforced" && active?.band === "below-hard" && active.unavailableReason === "all_below_hard";
+        const full = Boolean(turn && (turn.supplyFailure?.kind === "full-context" && mode === "enforced" && active?.policy.enabled ||
+          hard && turn.protocol === "openai-responses" && turn.binding.lastTurnAtMs !== undefined));
+        const groupSwitch = turn && pending === undefined && hard && active.hasAlternativeInGroup;
+        if (groupSwitch && !full) return;
+        const picked = groupSwitch ? active.entry : decision.selectedEntry;
+        if (turn && !full && picked?.id === turn.binding.entryId &&
+            (picked.kind === "gateway" || active?.isNative === turn.binding.isNative && turn.quotaScopeIsCurrent())) {
+          if (pending !== undefined) {
+            await turn.binding.persist({ pendingPinnedSupplyId: undefined, pinnedSupplyId: pin });
+            turn.binding.pendingPinnedSupplyId = undefined;
+            turn.binding.pinnedSupplyId = pin;
+          }
+          return;
+        }
+        const entry = picked ?? requirePoolSupply(decision);
+        const { isNative, policy, activeRoute } = decision.candidates.find(row => row.entry.id === entry.id)!;
+        const changed = Boolean(turn || savedEntry && entry.id !== savedEntry);
+        const cold = decision.strategy === "session-round-robin" && !wanted && (!activeBinding || changed);
+        if (cold && !reservation) {
+          await reserve();
+          continue;
+        }
+        if (turn) {
+          if (turn.command) throw failedPrecondition("The current supply is unavailable for native commands.");
+          const { state } = await turn.session.status();
+          if (state !== "idle" && state !== "error") throw busy("The current supply session is active.");
+        }
+        let account: PoolBinding | undefined;
+        if (entry.kind === "account" && !isNative) {
+          const installation = await adapter.probe((await destination()).entry);
+          if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
+          try {
+            const { id: accountId, accountFingerprint, isNative: accountIsNative } = await this.services.accounts.resumePoolAccount(adapter, installation,
+              entry.accountId, resolved.options.model, false);
+            account = { accountId, accountFingerprint, isNative: accountIsNative, installation };
+          } catch (error) {
+            if (!automatic() || !isVortexError(error) ||
+                ![DETAIL_CODES.LOGIN_REQUIRED, DETAIL_CODES.ACCOUNT_NOT_FOUND].some(code => code === error.details?.code)) throw error;
+            excludedEntries.add(entry.id);
+            continue;
+          }
+        }
+        if (input.nativeSessionId && !input.record && (identity?.supply?.mode === "follow-base" || !identity) && entry.kind !== "account")
+          throw invalidArgument("Resume a recorded session to attach its gateway supply.");
+        const bindingEpoch = (turn?.binding.bindingEpoch ?? saved?.bindingEpoch ?? 0) + Number(changed);
+        const continuation = turn && (full ? await fullSupplyContinuation(turn.session.history?.bind(turn.session))
+          : continuationFromHistory(await turn.session.history?.({ limit: poolHistoryLimit }).catch(() => undefined)));
+        held = cold;
+        return { entry, policy, bindingEpoch, pinnedSupplyId: pin, account, continuation: continuation || undefined,
+          isNative, retryNativeLogin: isNative === true && automatic(), activeProviderId: activeRoute?.providerId,
+          fullHistory: !turn && hard && saved?.gatewayProtocol === "openai-responses",
+          ...(held && reservation && { finishAllocation: reservation.commit, cancelAllocation: reservation.cancel }) };
+      }
+    } finally { if (!held) await reservation?.cancel(); }
+  }
+
+  private async planSelected(input: PlannerInput, resolved: ReturnType<typeof resolveIdentity>, destination: SessionDestination,
+    resources: Resource[], targetAdapter: HarnessAdapter, replacing?: SessionPlan["release"], previousPool?: PreviousPoolTurn,
+    selected?: SelectedSupply): Promise<SessionPlan> {
+    const { caller } = input;
+    const harness = resolved.harness!;
+    const { accounts, supplyPools } = this.services;
+    const oldRoute = resolveSessionRoute(resolved.identity);
+    const entry = selected?.entry;
+    const saved = input.record;
+    const savedEntry = saved && supplyEntryFromSession(saved);
+    const retained = saved && (!savedEntry || savedEntry === entry?.id) ? parseSessionRoute(saved["x-vortex"]?.route) : undefined;
+    let currentRoute = oldRoute;
+    if (entry?.kind === "gateway") {
+      const gateway = resources.find((row): row is Gateway => row.kind === "gateway" && row.id === entry.gatewayId);
+      if (!gateway || isExternalGateway(gateway)) throw failedPrecondition("The selected gateway was removed.");
+      currentRoute = { mode: "gateway", gatewayId: entry.gatewayId };
+      resolved = { ...resolved, gateway, options: { ...resolved.options, model: entry.lockedModelId } };
+    } else if (entry?.kind === "account") {
+      const fixed = !selected?.isNative && retained?.mode === "account" && retained.accountId === entry.accountId ||
+        !resolved.identity?.supply && oldRoute.mode === "account" && oldRoute.accountId === entry.accountId;
+      currentRoute = fixed ? { mode: "account", accountId: entry.accountId }
+        : selected?.isNative ? { mode: "native" } : { mode: "account-pool" };
+      resolved = { ...resolved, gateway: undefined };
+    }
+    const { gateway } = resolved;
+    if (saved && (!selected || !savedEntry)) requireSavedRoute(saved, currentRoute);
+    if (saved && entry && savedEntry && savedEntry !== entry.id) {
+      if (input.workbench) throw failedPrecondition("The original supply is unavailable.");
+      const owner = this.services.vault.sessionOwner(configDigest([saved.targetId, saved.nativeSessionId]));
+      if (owner && caller.callerKind !== "host" && owner !== callerKey(caller)) throw forbidden("Native session belongs to another caller.");
+      if (this.active.has(saved.id)) throw busy("This session record is already open.");
+      const old = parseSessionRoute(saved["x-vortex"]?.route);
+      if (old?.mode === "account-pool") selected!.continuation = await this.poolContinuation(input, targetAdapter, await targetAdapter.probe(destination.entry), saved);
+      else if (old && saved.nativeSessionId && targetAdapter.readHistory) {
+        const gatewayKey = old.mode === "gateway" && saved["x-vortex"]?.supplyProfile === true ? configDigest(savedEntry).slice(0, 20) : undefined;
+        const prior = await sessionLocation(this.services, input, destination, old, resolved.identity?.id, undefined, gatewayKey);
+        try {
+          const read = (options?: Parameters<NonNullable<HarnessSession["history"]>>[0]) => targetAdapter.readHistory!({
+            ...options, entryPath: prior.installation.entryPath, environment: prior.environment, cwd: input.cwd,
+            nativeSessionId: checkNativeSessionId(saved.nativeSessionId),
+          });
+          selected!.continuation = selected!.fullHistory ? await fullSupplyContinuation(read)
+            : continuationFromHistory(await read({ limit: poolHistoryLimit }).catch(() => undefined));
+        } finally { prior.releaseAccountSession?.(); }
+      } else if (selected!.fullHistory) await fullSupplyContinuation(undefined);
+      input = { ...input, record: undefined, nativeSessionId: undefined, poolSwitch: true, predecessorRecordId: saved.id };
+    }
     let pool: PoolBinding | undefined;
-    let continuation: string | undefined;
+    let continuation = selected?.continuation;
     if (currentRoute.mode === "account-pool") {
       if (!input.record && input.nativeSessionId)
         throw invalidArgument("Resume a recorded session to use an account pool.");
-      const installation = await targetAdapter.probe(destination.entry);
+      const installation = selected?.account?.installation ?? await targetAdapter.probe(destination.entry);
       if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
-      const { id: accountId, accountFingerprint, isNative } = await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
-      pool = { accountId, accountFingerprint, isNative, installation };
+      if (selected?.account) pool = selected.account;
+      else {
+        const { id: accountId, accountFingerprint, isNative } = entry?.kind === "account"
+          ? await accounts.resolveAccount(harness.targetId, entry.accountId) : input.workbench && input.record
+          ? await accounts.resumePoolAccount(targetAdapter, installation, savedPoolAccountId(input.record), resolved.options.model)
+          : await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
+        pool = { accountId, accountFingerprint, isNative, installation };
+      }
+      const { accountId, accountFingerprint } = pool;
       const savedFingerprint = (input.record?.["x-vortex"] as { resolvedAccountFingerprint?: unknown } | undefined)?.resolvedAccountFingerprint;
-      if (input.record && (savedPoolAccountId(input.record) !== accountId ||
+      if (input.record && (!entry && savedPoolAccountId(input.record) !== accountId ||
           (isValidAccountFingerprint(savedFingerprint) && savedFingerprint !== accountFingerprint))) {
+        if (input.workbench) throw failedPrecondition("The original Harness account login changed.");
         const record = input.record;
         const active = this.active.get(record.id);
         if (active && active.release !== replacing) throw busy("This session record is already open.");
-        if (!input.workbench) {
-          const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
-          if (owner && caller.callerKind !== "host" && owner !== callerKey(caller))
-            throw forbidden("Native session belongs to another caller.");
-          continuation = await this.poolContinuation(input, targetAdapter, installation, record);
-        }
+        const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
+        if (owner && caller.callerKind !== "host" && owner !== callerKey(caller))
+          throw forbidden("Native session belongs to another caller.");
+        continuation = await this.poolContinuation(input, targetAdapter, installation, record);
         input = { ...input, record: undefined, nativeSessionId: undefined, predecessorRecordId: record.id,
           title: input.title ?? (typeof record.title === "string" ? record.title : undefined) };
       } else if (previousPool) {
@@ -305,7 +509,6 @@ export class SessionPlanner {
           input.member?.registration.id, input.member?.member.id).catch(() => undefined) : undefined;
         continuation = await this.poolContinuation(input, targetAdapter, installation, record, previousPool.session);
       }
-      requireTuiResume();
     }
     const resumesNativeSession = Boolean(input.nativeSessionId || input.record?.nativeSessionId);
     if (!input.workbench && resumesNativeSession && !targetAdapter.capabilities.resume) {
@@ -318,7 +521,11 @@ export class SessionPlanner {
       }
       if (existingOwner) {
         const existingRecord = await this.records.findByNative(harness.targetId, input.nativeSessionId);
-        if (existingRecord) requireSavedRoute(existingRecord, currentRoute);
+        if (existingRecord) {
+          requireSavedRoute(existingRecord, currentRoute);
+          if (entry && supplyEntryFromSession(existingRecord) !== entry.id)
+            throw failedPrecondition("Resume the original record to use its supply binding.", { code: DETAIL_CODES.SESSION_ROUTE_CHANGED });
+        }
       }
     }
     let sessionProtocol: GatewayProtocol | undefined;
@@ -331,7 +538,7 @@ export class SessionPlanner {
         const modelProtos = model ? collectProviderModels(gateway).find(({ id }) => id === model)?.protocols : undefined;
         preferred = modelProtos?.length ? modelProtos : getProviderNativeProtocols(gateway);
       } else if (isGatewayGroup(gateway)) {
-        const providersById = new Map(catalog.resources
+        const providersById = new Map(resources
           .filter((r): r is ProviderGateway => r.kind === "gateway" && isProviderGateway(r))
           .map(r => [r.id, r]));
         const exposed = gateway.virtualModels?.filter(vm => vm.exposed !== false);
@@ -391,12 +598,21 @@ export class SessionPlanner {
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
     const locate = async () => {
-      const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool);
+      const gatewayKey = entry?.kind === "gateway" && (!input.record || input.record["x-vortex"]?.supplyProfile === true)
+        ? configDigest(entry.id).slice(0, 20) : undefined;
+      const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool, gatewayKey);
       releaseAccountSession = location.releaseAccountSession;
       if (!gateway && !pool) {
         const { adapter, installation, environment } = location;
         const status = await adapter.loginStatus({ installation, environment, model: resolved.options.model });
         if (location.account) await accounts.recordLoginStatus(location.account.id, status);
+        else if (currentRoute.mode === "native" && !location.isolatedNative && adapter.capabilities.identityLogin && status.state !== "unknown") {
+          // Unbound native sessions can probe in parallel. Only the shared slot write needs a lock.
+          const id = nativeHarnessAccountId(harness.targetId);
+          await accounts.withAccountLock(id, async () => {
+            if ((await accounts.findRecord(id))?.isNative) await accounts.recordLoginStatus(id, status);
+          });
+        }
         if (status.state === "logged-out") throw accountLoginRequired(location.account);
       }
       return location;
@@ -416,9 +632,11 @@ export class SessionPlanner {
     const invalidationListeners = new Set<(reason: string) => void>();
     let offPluginExit: (() => void) | undefined;
     let claimed = false;
+    let trackedLease: ReturnType<typeof supplyPools.trackLease> | undefined;
 
     const cleanupPreClaim = async () => {
       releaseAccountSession?.();
+      trackedLease?.release();
       offPluginExit?.();
       offPluginExit = undefined;
       invalidationListeners.clear();
@@ -466,9 +684,11 @@ export class SessionPlanner {
           }
           invalidationListeners.clear();
         });
+        const locked = entry?.kind === "gateway" ? { lockedModelId: entry.lockedModelId, sessionAffinityKey: recordId,
+          thresholdPolicy: selected!.policy } satisfies Pick<GatewayIssueEndpointInput, "lockedModelId" | "sessionAffinityKey" | "thresholdPolicy"> : undefined;
         const issued = await pluginLease.call<{ leaseId?: unknown; endpoint?: unknown }>(
           "gateway.issueEndpoint",
-          { gatewayId: gateway.id, targetId: harness.targetId, protocol: sessionProtocol!,
+          { gatewayId: gateway.id, targetId: harness.targetId, protocol: sessionProtocol!, ...locked,
             ...(resolved.identity && { identityId: resolved.identity.id }),
             workspaceId: input.member?.registration.id ?? input.profileMember?.workspaceId,
             memberId: input.member?.member.id ?? input.profileMember?.memberId,
@@ -485,7 +705,11 @@ export class SessionPlanner {
             gatewayId: gateway.id,
           });
         }
-        modelEndpoint = validateIssuedGatewayEndpoint(gateway, issued.endpoint, sessionProtocol!);
+        modelEndpoint = validateIssuedGatewayEndpoint(gateway, issued.endpoint, sessionProtocol!, locked?.lockedModelId);
+        if (locked && entry && selected) {
+          trackedLease = supplyPools.trackLease(harness.targetId, resolved.identity?.id, entry, selected.policy, pluginLease, gatewayLeaseId);
+          await trackedLease.refresh();
+        }
         if (invalidatedReason !== null) {
           throw unavailable(invalidatedReason);
         }
@@ -496,6 +720,8 @@ export class SessionPlanner {
         if (active.released) return;
         active.released = true;
         releaseAccountSession?.();
+        await selected?.cancelAllocation?.();
+        trackedLease?.release();
         offPluginExit?.();
         offPluginExit = undefined;
         invalidationListeners.clear();
@@ -545,7 +771,7 @@ export class SessionPlanner {
           }
         : undefined;
       try {
-        const scope = await resolveSessionSandbox(this.services.home, input, cwd, catalog.resources);
+        const scope = await resolveSessionSandbox(this.services.home, input, cwd, resources);
         const browserLoopback = scope && !("secretary" in scope) && toolsToFreeze.some(({ tool }) => isLocalBrowserTool(tool));
         const readPolicy = scope && "readPolicy" in scope ? scope.readPolicy : undefined;
         const modelUrl = modelEndpoint && new URL(modelEndpoint.baseUrl);
@@ -571,7 +797,7 @@ export class SessionPlanner {
           } });
         const plan = await this.finish(
           input, destination, egress, location,
-          resolved, frozen, recordId, release, currentRoute, targetAdapter.capabilities, modelEndpoint, onInvalidated, pool?.accountFingerprint,
+          resolved, frozen, recordId, release, currentRoute, targetAdapter.capabilities, modelEndpoint, onInvalidated, pool?.accountFingerprint, selected, sessionProtocol,
         );
         if (skippedSkills.length) (plan.warnings ??= []).push({
           code: "ADAPTER_SKILLS_UNSUPPORTED",
@@ -579,15 +805,17 @@ export class SessionPlanner {
         });
         if (accountId) {
           plan.serializeOpen = work => accounts.withAccountLock(accountId, async () => {
-            const identity = await readResource(this.services.home, "identity", resolved.identity!.id).catch(error => {
+            const identity = resolved.identity && await readResource(this.services.home, "identity", resolved.identity.id).catch(error => {
               if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             });
-            requireSameSessionRoute(currentRoute, resolveSessionRoute(identity?.kind === "identity" ? identity : undefined));
+            if (!selected) requireSameSessionRoute(currentRoute, resolveSessionRoute(identity?.kind === "identity" ? identity : undefined));
+            else if (resolved.identity && !isDeepStrictEqual(resolved.identity.document, identity?.document))
+              throw failedPrecondition("The identity supply changed during startup.", { code: DETAIL_CODES.SESSION_ROUTE_CHANGED });
             const record = await accounts.resolveAccount(targetAdapter.targetId, accountId);
-            if (record.lastAuthState === "logged-out" || (pool && record.enabled === false)) throw accountLoginRequired(record);
+            if (record.lastAuthState === "logged-out" || (!selected && pool && record.enabled === false)) throw accountLoginRequired(record);
             if (pool) {
               const latest = await readResource(this.services.home, "harness", harness.id);
-              if (identity?.kind !== "identity" || identity.harness !== harness.id || latest.kind !== "harness" ||
+              if ((resolved.identity && (identity?.kind !== "identity" || identity.harness !== harness.id)) || latest.kind !== "harness" ||
                   latest.targetId !== harness.targetId || latest.entryPath !== destination.harness.entryPath)
                 throw failedPrecondition("The original Harness installation changed.", { code: DETAIL_CODES.LOCATION_REMOVED });
               if (previousPool && input.member) {
@@ -606,7 +834,16 @@ export class SessionPlanner {
             return work();
           });
         }
-        if (pool && !input.workbench) {
+        if (selected && plan.supply && !input.workbench) {
+          const binding = plan.supply;
+          plan.prepareNextTurn = async current => {
+            const replacement = await this.planInput({ ...input, record: undefined, nativeSessionId: undefined, handoff: undefined,
+              poolSwitch: true, predecessorRecordId: current.recordId }, undefined, undefined, { ...current, binding, protocol: sessionProtocol,
+              harnessId: harness.id, targetId: harness.targetId, memberRoot: scope?.member ? scope.root : undefined });
+            if (!replacement) await trackedLease?.refresh();
+            return replacement;
+          };
+        } else if (pool && !input.workbench) {
           const binding = pool;
           if (continuation) plan.continuation = continuation;
           plan.prepareNextTurn = async current => {
@@ -623,6 +860,7 @@ export class SessionPlanner {
             });
           };
         }
+        if (continuation) plan.continuation = continuation;
         return plan;
       } catch (error) {
         await release();
@@ -684,7 +922,7 @@ export class SessionPlanner {
       if (!native && !identityProfileDir) return;
       const harnessDir = native ? member && harnessPath(member.root, member.memberId, record.targetId)
         : member ? memberAccountProfile(privateRoot, record.targetId, member.workspaceId, member.memberId, accountId)
-          : poolAccountProfile(home, record.targetId, id(record.identity, "identity"), accountId);
+          : poolAccountProfile(home, record.targetId, poolAccountProfileKey(record.identity, record.harnessId), accountId);
       const { environment, nativeDir } = await adapter.resolveLocation({ installation, harnessDir, identityProfileDir });
       const expected = harnessDir ?? nativeDir;
       const root = native ? member?.root ?? nativeDir : member ? privateRoot : home;
@@ -722,8 +960,10 @@ export class SessionPlanner {
 
   private async input(params: Record<string, unknown>, caller: RpcCallContext, mode: "open" | "openMember" | "resume"): Promise<PlannerInput> {
     directCaller(caller);
-    fields(params, mode === "open" ? ["identity", "harness", "cwd", "extra", "hostMcp", "nativeSessionId", "omitTools", "handoff", "relayThreadId", "assessmentWorkspace", "predecessorRecordId", "permissionMode", "secretaryId", "sandbox"] : mode === "openMember"
-      ? ["workspaceId", "memberId", "extra", "hostMcp", "handoff", "predecessorRecordId"] : ["workspaceId", "memberId", "recordId", "permissionMode", "secretaryId", "sandbox"]);
+    fields(params, mode === "open" ? ["identity", "harness", "cwd", "extra", "hostMcp", "nativeSessionId", "omitTools", "handoff", "relayThreadId", "assessmentWorkspace", "predecessorRecordId", "permissionMode", "secretaryId", "sandbox", "pinnedSupplyId"] : mode === "openMember"
+      ? ["workspaceId", "memberId", "extra", "hostMcp", "handoff", "predecessorRecordId", "pinnedSupplyId"] : ["workspaceId", "memberId", "recordId", "permissionMode", "secretaryId", "sandbox", "pinnedSupplyId"]);
+    const { pinnedSupplyId } = params;
+    if (pinnedSupplyId !== undefined && !isSupplyEntryId(pinnedSupplyId)) throw invalidArgument("Invalid pinnedSupplyId.");
     if (params.sandbox !== undefined && !this.services.canOpenMember(caller)) throw forbidden("会话沙箱配置仅允许宿主与官方项目组插件指定。");
     if (params.sandbox !== undefined && params.memberId !== undefined)
       throw invalidArgument("成员会话使用所属工作区的沙箱策略。", { code: "INVALID_SESSION_SANDBOX" });
@@ -808,7 +1048,7 @@ export class SessionPlanner {
       }
       validateHostMcpOptions(hostMcp, params);
       return { caller, ref: reference(params), cwd, extra, title, ...(nativeSessionId ? { nativeSessionId } : {}),
-        hostMcp, relayThreadId, secretaryId, permissionMode, sandbox, omitTools: params.omitTools === true, handoff, predecessorRecordId,
+        hostMcp, relayThreadId, secretaryId, permissionMode, sandbox, omitTools: params.omitTools === true, handoff, predecessorRecordId, pinnedSupplyId,
         ...(params.assessmentWorkspace === true && { assessmentWorkspace: true }) };
     }
     if ((params.workspaceId === undefined) !== (params.memberId === undefined)) throw invalidArgument("workspaceId and memberId must be supplied together.");
@@ -850,7 +1090,7 @@ export class SessionPlanner {
     }
     return { caller, ref: reference(record ?? member!.member), cwd, extra, title: mode === "resume" ? undefined : title,
       member, record, hostMcp, relayThreadId, secretaryId, sandbox: !member ? sandbox ?? parseSessionSandbox(saved?.sandbox) : undefined,
-      omitTools: saved?.omitTools === true, handoff, predecessorRecordId,
+      omitTools: saved?.omitTools === true, handoff, predecessorRecordId, pinnedSupplyId,
       permissionMode: permissionMode ?? (!member && isExecutionPermissionMode(savedPermissionMode) ? savedPermissionMode : undefined),
       ...(saved?.assessmentWorkspace === true && { assessmentWorkspace: true }) };
   }
@@ -859,7 +1099,7 @@ export class SessionPlanner {
     { options, tools, identity, gateway }: Pick<ReturnType<typeof resolveIdentity>, "options" | "tools" | "identity" | "gateway">,
     frozen: Awaited<ReturnType<typeof freezeTools>>, recordId: string, release: () => Promise<void>,
     route: SessionRoute, { quotaBuckets, contextWindowOverride, reasoningEfforts, permissionModes }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
-    onInvalidated?: SessionPlan["onInvalidated"], accountFingerprint?: string): Promise<SessionPlan> {
+    onInvalidated?: SessionPlan["onInvalidated"], accountFingerprint?: string, selected?: SelectedSupply, gatewayProtocol?: GatewayProtocol): Promise<SessionPlan> {
     const mcpServers = await this.services.servers(frozen, destination);
     const env = egress.environment.env;
     if (egress.wrapMcpCommand && env?.HIKOO_SANDBOX_TMP_ROOT && env.TMPDIR) {
@@ -923,12 +1163,25 @@ export class SessionPlanner {
       });
     const predecessorRecordId = input.predecessorRecordId ?? input.handoff?.previousRecordId;
     const previousRecordId = (input.handoff || input.poolSwitch) && predecessorRecordId;
+    const activeProviderId = selected?.activeProviderId ?? (selected?.entry.kind === "gateway" && gateway && isProviderGateway(gateway)
+      ? gateway.id : input.record?.["x-vortex"]?.activeProviderId);
+    const observeGroupProvider = async () => {
+      if (selected?.entry.kind !== "gateway" || !gateway || !isGatewayGroup(gateway)) return;
+      const { id: entryId, gatewayId, lockedModelId } = selected.entry;
+      const observed = await this.services.supplyPools.evaluateGateway([{ entryId, gatewayId, lockedModelId,
+        sessionAffinityKey: recordId, policy: selected.policy }]).catch(() => undefined);
+      return observed?.entries.find(row => row.entryId === entryId)?.activeRoute?.providerId;
+    };
     const record: SessionRecord = { ...input.record, id: recordId, ...input.ref, harnessId: destination.harness.id,
       targetId: destination.harness.targetId, harnessDir, nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId ?? "",
       createdAt: input.record?.createdAt ?? new Date().toISOString(),
       ...(input.title ? { title: input.title } : {}),
       "x-vortex": { ...saved, cwd: input.member ? relative(input.member.root, input.cwd) || "." : input.cwd,
         extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
+        ...(effectiveModel && { effectiveModel }),
+        ...(gatewayProtocol && { gatewayProtocol }),
+        ...(selected && { boundSupplyEntry: selected.entry.id, bindingEpoch: selected.bindingEpoch, pinnedSupplyId: selected.pinnedSupplyId,
+          pendingPinnedSupplyId: undefined, activeProviderId, ...(selected.entry.kind === "gateway" && !input.record && { supplyProfile: true }) }),
         ...(permissionMode !== undefined && { permissionMode }),
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),
@@ -940,6 +1193,9 @@ export class SessionPlanner {
         ...(predecessorRecordId && predecessorRecordId !== recordId && { predecessorRecordId }),
         ...(input.omitTools ? { omitTools: true } : {}),
         ...(input.assessmentWorkspace && { assessmentWorkspace: true }) } };
+    const location = input.member ? { root: input.member.root, memberId: input.member.member.id, previousRecordId } : undefined;
+    const save = () => this.records.save(record, input.caller, input.cwd, location);
+    let nativeBound = false;
     const bindNative = input.workbench && input.record ? undefined : async (nativeSessionId: string) => {
       const key = configDigest([record.targetId, nativeSessionId]);
       const owner = this.services.vault.sessionOwner(key);
@@ -949,15 +1205,45 @@ export class SessionPlanner {
       else if (input.caller.callerKind !== "host" && owner !== callerKey(input.caller)) throw forbidden("Native session belongs to another caller.");
       (record["x-vortex"] as Record<string, unknown>).sessionOwner = owner ?? callerKey(input.caller);
       record.nativeSessionId = nativeSessionId;
-      await this.records.save(record, input.caller, input.cwd, input.member ? { root: input.member.root,
-        memberId: input.member.member.id, previousRecordId } : undefined);
+      if (supply && supply.lastTurnAtMs !== record["x-vortex"]?.lastTurnAtMs) {
+        const state = record["x-vortex"]!;
+        state.lastTurnAtMs = supply.lastTurnAtMs;
+        state.activeProviderId = supply.activeProviderId = await observeGroupProvider() ?? supply.activeProviderId;
+      }
+      await save();
+      nativeBound = true;
       const active = this.active.get(recordId);
       if (active) active.pending = false;
     };
     const member = input.member;
-    const rollbackOpen = member && previousRecordId
-      ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId)
-      : undefined;
+    const restoreCurrent = member && previousRecordId
+      ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId) : undefined;
+    const rollbackOpen = selected && !input.record ? async () => {
+      if (input.handoff && nativeBound && restoreCurrent) await restoreCurrent();
+      else await this.records.discardOpen(recordId, location);
+    } : restoreCurrent;
+    const supply: SessionSupplyBinding | undefined = selected && {
+      entryId: selected.entry.id, sessionRecordId: recordId, bindingEpoch: selected.bindingEpoch,
+      pinnedSupplyId: selected.pinnedSupplyId, lastTurnAtMs: input.record?.["x-vortex"]?.lastTurnAtMs,
+      activeProviderId,
+      ...(selected.entry.kind === "account" && { isNative: route.mode === "native" || account?.isNative === true }),
+      persist: async changes => {
+        const providerId = changes.lastTurnAtMs === undefined ? undefined : await observeGroupProvider();
+        const updated = providerId ? { ...changes, activeProviderId: providerId } : changes;
+        await this.records.patchSupply(recordId, selected.bindingEpoch, updated, location);
+        Object.assign(record["x-vortex"]!, updated);
+        if (providerId) supply!.activeProviderId = providerId;
+      },
+    };
+    const commitOpen = selected && (async (check?: () => void) => {
+      if (!nativeBound && !(input.workbench && input.record)) await save();
+      if (selected.finishAllocation) await selected.finishAllocation(check);
+      else check?.();
+      const active = this.active.get(recordId);
+      if (active) active.pending = false;
+    });
+    const stageOpen = selected && !input.record && input.handoff
+      ? () => this.records.save(record, input.caller, input.cwd, location, false) : undefined;
     const extraDirs = input.member ? await collectMemberExtraDirs(input.member, input.cwd) : [];
     const nativeAccount = account?.isNative === true;
     const quotaScope: SessionPlan["quotaScope"] = nativeAccount || (route.mode === "native" && !isolatedNative)
@@ -965,9 +1251,12 @@ export class SessionPlanner {
       : account ? { scope: "account", scopeId: account.id }
         : route.mode === "native" ? { scope: "harness", scopeId: destination.harness.id } : undefined;
     const workspacePath = member?.root ?? input.profileMember?.root ?? input.cwd;
+    const modelEfforts = selected?.entry.kind === "gateway" && effectiveModel
+      ? this.services.modelReasoningEfforts?.(record.targetId, effectiveModel) ?? reasoningEfforts : reasoningEfforts;
     return {
       targetId: record.targetId,
       recordId,
+      ...(supply && { supply, stageOpen, commitOpen }),
       warnings,
       usageAttribution: {
         workspaceId: member?.registration.id ?? input.profileMember?.workspaceId,
@@ -993,7 +1282,7 @@ export class SessionPlanner {
       ...(configuredContextWindowTokens !== undefined && { configuredContextWindowTokens }),
       options: {
         ...otherOptions,
-        ...(reasoningEffort && (route.mode !== "gateway" || reasoningEfforts?.includes(reasoningEffort)) && { reasoningEffort }),
+        ...(reasoningEffort && (route.mode !== "gateway" || modelEfforts?.includes(reasoningEffort)) && { reasoningEffort }),
         ...(contextWindowOverride === true && configuredContextWindowTokens !== undefined && { contextWindowTokens: configuredContextWindowTokens }),
         ...(permissionMode !== undefined && permissionMode !== "inherit" &&
           (permissionModes === undefined || permissionModes.includes(permissionMode) || input.workbench && permissionMode === "read-only") && { permissionMode }),
@@ -1007,8 +1296,8 @@ export class SessionPlanner {
         cwd: input.cwd,
         ...(input.assessmentWorkspace && { assessmentWorkspace: true }),
         ...(extraDirs.length ? { extraDirs } : {}),
-        action: input.record || input.nativeSessionId ? "resume" : "new",
-        nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId,
+        action: input.record?.nativeSessionId || input.nativeSessionId ? "resume" : "new",
+        nativeSessionId: input.record?.nativeSessionId || input.nativeSessionId,
         skills: frozen.skills.map((s) => {
           const source = tools.find(({ tool }) => tool.kind === "skill" && tool.id === s.id)?.tool;
           const text = source?.description?.replace(/[\p{Cc}\u2028\u2029]+/gu, " ").trim() ?? "";

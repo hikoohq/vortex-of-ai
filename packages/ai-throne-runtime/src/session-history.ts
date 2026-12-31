@@ -13,7 +13,7 @@ import { existingLocation, memberWorkspace, SessionRecords, type IndexedSessionR
 import type { SessionDestination } from "./sessions.js";
 import { existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import { accountProfilesPath, cleanProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
-  poolAccountProfile, savedPoolAccountId } from "./session-helpers.js";
+  poolAccountProfile, poolAccountProfileKey, savedPoolAccountId } from "./session-helpers.js";
 import type { SecretVault } from "./vault.js";
 import { readCommunityHistory } from "./community-history.js";
 
@@ -183,9 +183,9 @@ export class SessionHistory {
       const root = row?.workspace ? this.privateRoot : accountProfilesPath(this.home);
       const expected = row?.workspace
         ? memberAccountProfile(root, harness.targetId, row.workspace.id, row.workspace.memberId, accountId)
-        : row?.record.identity && (route.mode === "account-pool"
-          ? poolAccountProfile(this.home, harness.targetId, row.record.identity, accountId)
-          : join(root, harness.targetId, checkId(row.record.identity)));
+        : row && route.mode === "account-pool"
+          ? poolAccountProfile(this.home, harness.targetId, poolAccountProfileKey(row.record.identity, row.record.harnessId), accountId)
+          : row?.record.identity && join(root, harness.targetId, checkId(row.record.identity));
       // A removed managed account may share its ID with the new native slot.
       if (!native || (harnessDir && harnessDir === expected)) {
         requireAccountLogin(adapter);
@@ -264,6 +264,7 @@ export class SessionHistory {
     const result: SessionsListRecordsResult = { items: [], warnings: [] };
     const items = new Map<string, SessionRecordSummary>(), otherRecords: SessionRecordSummary[] = [];
     const seenRecords = new Set<string>();
+    const archiveCaller = caller.callerKind === "plugin" && this.official(caller, "sessions-archive") ? callerKey(caller) : undefined;
     const registered = rows
       .filter((row) => (!targetId || row.record.targetId === targetId) && (scoped || this.visible(caller, row)))
       .map((row): SessionRecordSummary & { recordId: string } => {
@@ -278,6 +279,8 @@ export class SessionHistory {
         else if (scoped) cwd = row.cwd ?? cwd;
         return {
           sourceKind: row.workspace ? "workspace" : relayThreadId ? "relay" : "standalone", recordId: id, targetId, harnessId, nativeSessionId,
+          ...(archiveCaller && !row.workspace &&
+            (row.owner !== archiveCaller || this.savedOwner(targetId, nativeSessionId) !== archiveCaller) && { ownerHandoffRequired: true }),
           ...(predecessorRecordId && { predecessorRecordId }),
           identityRef: identity ? { identity } : { harness: harness ?? harnessId },
           ...(row.workspace ? { workspaceId: row.workspace.id, memberId: row.workspace.memberId } : {}),

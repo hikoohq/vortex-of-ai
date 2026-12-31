@@ -9,7 +9,7 @@ import { originBadgeLabel } from "../asset-origin.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { useUiLocale } from "../bridge.js";
 import type { HarnessEntry } from "../harness-manager.js";
-import { QuotaInlineBadge } from "../quota-components/index.js";
+import { QuotaInlineBadge, type QuotaDisplaySnapshot } from "../quota-components/index.js";
 import {
   accountQuotaToDisplaySnapshot,
   quotaToDisplaySnapshot,
@@ -40,6 +40,13 @@ export interface IdentityTreeRowProps {
   pool?: ReturnType<typeof buildAccountPoolView>;
   /** Quota of the gateway or of the engine itself; a fixed account brings its own. */
   quota?: UnifiedQuotaSnapshot | null;
+  /** Resolved active or previewed supply pool binding (source label + live quota snapshot for `5H 80%`). */
+  resolvedSupply?: {
+    sourceLabel: string;
+    sourceKind: "harness" | "account" | "gateway" | "pool";
+    snapshot: QuotaDisplaySnapshot | null;
+    fullSnapshot?: QuotaDisplaySnapshot | null;
+  } | null;
   accountsLoaded: boolean;
   nowMs: number;
   selected: boolean;
@@ -57,6 +64,7 @@ export const IdentityTreeRow = memo(function IdentityTreeRow({
   gateway,
   pool,
   quota = null,
+  resolvedSupply = null,
   accountsLoaded,
   nowMs,
   selected,
@@ -140,6 +148,7 @@ export const IdentityTreeRow = memo(function IdentityTreeRow({
             account={account}
             pool={pool}
             quota={quota}
+            resolvedSupply={resolvedSupply}
             accountsLoaded={accountsLoaded}
             nowMs={nowMs}
           />
@@ -183,9 +192,28 @@ function SupplyQuotaBadge({
   account,
   pool,
   quota,
+  resolvedSupply,
   accountsLoaded,
   nowMs,
-}: Pick<IdentityTreeRowProps, "item" | "account" | "pool" | "quota" | "accountsLoaded" | "nowMs">) {
+}: Pick<IdentityTreeRowProps, "item" | "account" | "pool" | "quota" | "resolvedSupply" | "accountsLoaded" | "nowMs">) {
+  if (resolvedSupply) {
+    return (
+      <QuotaInlineBadge
+        mode="single"
+        snapshot={resolvedSupply.snapshot}
+        fullSnapshot={resolvedSupply.fullSnapshot ?? null}
+        omitBucketPrefix
+        showSourceBadge
+        sourceKind={resolvedSupply.sourceKind}
+        sourceLabel={resolvedSupply.sourceLabel}
+        emptyLabel={resolvedSupply.sourceLabel}
+        hideWhenEmpty={!resolvedSupply.snapshot && !resolvedSupply.sourceLabel}
+        focusable={false}
+        hoverSummaryTitle={`${item.name} · ${resolvedSupply.sourceLabel}`}
+        className="sp-idw-quota-badge is-resolved-supply"
+      />
+    );
+  }
   const mode = getIdentitySupplyMode(item);
   if (mode === "account" && readIdentityAccountPool(item.document, item.accountPool)) {
     if (pool && pool.inlineItems.length > 0) {

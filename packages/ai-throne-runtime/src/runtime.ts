@@ -92,7 +92,7 @@ interface RegisteredPlugin {
   active?: ActiveInstance;
   instanceId?: string;
   error?: string;
-  gatewayPort?: number;
+  gatewayPort?: GatewayPort;
 }
 
 const adapterEvent = (topic: string) =>
@@ -107,6 +107,18 @@ const exclusivePlugin = (manifest: PluginManifest) =>
 
 type GatewayStatus = { running?: boolean; configuredPort?: number; actualPort?: number; portFallback?: boolean;
   inFlight?: number; activeLeases?: number };
+
+type GatewayPort = { configuredPort: number; portFallback: boolean };
+const gatewayPortSnapshot = (status?: GatewayStatus): GatewayPort | undefined =>
+  status?.running && status.configuredPort !== undefined
+    ? { configuredPort: status.configuredPort, portFallback: status.portFallback === true } : undefined;
+
+function retainedGatewayPort(before: GatewayPort, after?: GatewayStatus) {
+  if (!after?.running || after.configuredPort !== before.configuredPort) return false;
+  if (after.actualPort === before.configuredPort) return after.portFallback === false;
+  const port = after.actualPort;
+  return before.portFallback && after.portFallback === true && port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535;
+}
 
 export const GATEWAY_PORT_NOT_RETAINED = "PLUGIN_HOT_UPDATE_GATEWAY_PORT_NOT_RETAINED";
 
@@ -254,7 +266,7 @@ export class ThroneRuntime {
     try { return await pending; } finally { if (entry.starting === pending) entry.starting = undefined; }
   }
 
-  private async startEntry(entry: RegisteredPlugin, requiredGatewayPort?: number): Promise<PluginStatus> {
+  private async startEntry(entry: RegisteredPlugin, requiredGatewayPort?: GatewayPort): Promise<PluginStatus> {
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     const pluginId = entry.manifest.id;
     if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
@@ -286,16 +298,15 @@ export class ThroneRuntime {
       const active = await this.activateEntry(entry, context);
       if (pluginId === gatewayPluginId) {
         const gateway = await this.gatewayStatus(active.instance);
-        if (requiredGatewayPort !== undefined && (!gateway?.running || gateway.configuredPort !== requiredGatewayPort ||
-            gateway.actualPort !== requiredGatewayPort || gateway.portFallback !== false)) {
+        if (requiredGatewayPort && !retainedGatewayPort(requiredGatewayPort, gateway)) {
           this.notifyInstanceExit(active);
           await Promise.resolve().then(() => active.instance.dispose?.()).catch(error => context.logger.error(String(error)));
           throw failedPrecondition("The gateway could not retain its configured port.", {
-            code: GATEWAY_PORT_NOT_RETAINED, configuredPort: requiredGatewayPort, actualPort: gateway?.actualPort,
+            code: GATEWAY_PORT_NOT_RETAINED, configuredPort: requiredGatewayPort.configuredPort, actualPort: gateway?.actualPort,
           });
         }
         if (active.exited) throw unavailable("The gateway exited during activation.");
-        entry.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+        entry.gatewayPort = gatewayPortSnapshot(gateway);
       }
       entry.active = active;
       entry.instance = active.instance;
@@ -608,7 +619,7 @@ export class ThroneRuntime {
           const gateway = await this.gatewayStatus(old.instance);
           check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
           if (!gateway) throw unavailable("Gateway status is unavailable during plugin replacement.");
-          gatewayPort = old.gatewayPort = gateway.running ? gateway.configuredPort : undefined;
+          gatewayPort = old.gatewayPort = gatewayPortSnapshot(gateway);
         }
         if (exclusive) {
           await exclusive.lifecycle.run(async () => {
@@ -617,7 +628,7 @@ export class ThroneRuntime {
             if (gatewayHandoff && checkActivity && exclusive.instance) {
               const gateway = await this.gatewayStatus(exclusive.instance);
               check(gateway?.inFlight !== 0 || gateway.activeLeases !== 0);
-              gatewayPort = exclusive.gatewayPort = gateway?.running ? gateway.configuredPort : undefined;
+              gatewayPort = exclusive.gatewayPort = gatewayPortSnapshot(gateway);
             }
             restartOld = Boolean(exclusive.active);
             if (restartOld) await this.stopEntry(exclusive);
@@ -710,10 +721,11 @@ export class ThroneRuntime {
   private recordGatewayPort(entry: RegisteredPlugin, method: string, result: unknown) {
     if (method === "gateway.status" || method === "gateway.port.set") {
       const status = result as GatewayStatus | undefined;
-      if (typeof status?.running === "boolean") entry.gatewayPort = status.running ? status.configuredPort : undefined;
+      if (typeof status?.running === "boolean") entry.gatewayPort = gatewayPortSnapshot(status);
     } else if (method === "gateway.network.routing.save") {
       const port = (result as { listenPort?: number } | undefined)?.listenPort;
-      if (typeof port === "number") entry.gatewayPort = port;
+      if (typeof port === "number" && port !== entry.gatewayPort?.configuredPort)
+        entry.gatewayPort = { configuredPort: port, portFallback: false };
     }
   }
 

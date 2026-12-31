@@ -118,9 +118,14 @@ export interface SubscriptionOverride {
   renewalMode: SubscriptionRenewalMode;
 }
 export interface SubscriptionExpiry extends SubscriptionOverride {
+  /** Whole days remaining for manual dates; signed whole days (truncated) for automatic timestamps. */
   daysRemaining: number;
   status: "normal" | "expiring" | "expired";
   source: "manual" | "auto";
+  /** Exact automatic expiry timestamp (ISO); absent for manual date-only overrides. */
+  expiresAt?: string;
+  /** Exact signed milliseconds until expiry (negative once expired); absent for manual date-only overrides. */
+  remainingMs?: number;
 }
 
 /** A subscription without a quota observation must sort before every real reading. */
@@ -158,6 +163,8 @@ function nextMonthlyExpiry(anchor: string, today: string): string {
   return current >= today ? current : inMonth(month + 1);
 }
 
+const DAY_MS = 86_400_000;
+
 export function resolveSubscriptionExpiry(meta: Pick<QuotaMetadata, "subscriptionExpiresAt" | "subscriptionOverride"> | null | undefined,
   nowMs = Date.now()): SubscriptionExpiry | null {
   const now = new Date(nowMs);
@@ -165,18 +172,33 @@ export function resolveSubscriptionExpiry(meta: Pick<QuotaMetadata, "subscriptio
   const { subscriptionOverride: override, subscriptionExpiresAt: automatic } = meta;
   const manual = override && (override.renewalMode === "once" || override.renewalMode === "monthly") &&
     validCalendarDate(override.date) ? override : undefined;
-  const anchor = manual?.date ?? (isSubscriptionTimestamp(automatic) ? localDay(new Date(automatic)) : undefined);
-  if (!anchor) return null;
-  const today = localDay(now);
-  const renewalMode = manual?.renewalMode ?? "once";
-  const date = renewalMode === "monthly" ? nextMonthlyExpiry(anchor, today) : anchor;
-  // Date-only ISO strings use UTC, so local DST transitions cannot shorten or lengthen a day here.
-  const daysRemaining = (Date.parse(date) - Date.parse(today)) / 86_400_000;
-  return { date, daysRemaining, source: manual ? "manual" : "auto", renewalMode,
-    status: daysRemaining < 0 ? "expired" : daysRemaining <= 3 ? "expiring" : "normal" };
+  if (manual) {
+    const today = localDay(now);
+    const renewalMode = manual.renewalMode;
+    const date = renewalMode === "monthly" ? nextMonthlyExpiry(manual.date, today) : manual.date;
+    // Date-only ISO strings use UTC, so local DST transitions cannot shorten or lengthen a day here.
+    const daysRemaining = (Date.parse(date) - Date.parse(today)) / DAY_MS;
+    return { date, daysRemaining, source: "manual", renewalMode,
+      status: daysRemaining < 0 ? "expired" : daysRemaining <= 3 ? "expiring" : "normal" };
+  }
+  if (!isSubscriptionTimestamp(automatic)) return null;
+  const remainingMs = Date.parse(automatic) - nowMs;
+  return {
+    date: localDay(new Date(automatic)),
+    daysRemaining: Math.trunc(remainingMs / DAY_MS) || 0,
+    source: "auto",
+    renewalMode: "once",
+    expiresAt: automatic,
+    remainingMs,
+    status: remainingMs <= 0 ? "expired" : remainingMs <= 3 * DAY_MS ? "expiring" : "normal",
+  };
 }
 
 export interface QuotaMetadata {
+  /** Gateway scope only. The provider itself or the available group route supplying these metrics. */
+  activeGatewayId?: string;
+  /** Configured provider name, when present. The scope ID still identifies the original binding. */
+  activeGatewayName?: string;
   planLabel?: string;
   subscriptionExpiresAt?: string;
   subscriptionOverride?: SubscriptionOverride;

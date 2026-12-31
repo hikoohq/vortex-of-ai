@@ -65,10 +65,14 @@ import {
 import { RemoteSettingsTab } from "./RemoteSettingsTab.js";
 import { SingleNodeScopeBar } from "./RuntimeSwitcherControl.js";
 import {
+  formatHotUpdateFailureCopy,
   formatHotUpdatePhaseCopy,
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
+  formatUnofficialBuildWarning,
   formatUpdateFailureReason,
+  isUnofficialBuildTrust,
+  normalizeBuildTrust,
   normalizePluginHotUpdateState,
   parseReleaseNotesBlocks,
   resolveHotUpdatePluginTitle,
@@ -1082,6 +1086,7 @@ function SystemUpdatesSettingsTab({
   const bridge = useUiBridge();
   const capabilities = useShellCapabilities();
   const toast = usePaperToast();
+  const { preferences, setPreferences } = useUiPreferences();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const settingsContentRef = useRef<HTMLDivElement | null>(null);
   const appUpdatesRowRef = useRef<HTMLDivElement | null>(null);
@@ -1431,6 +1436,9 @@ function SystemUpdatesSettingsTab({
         version: stripVersionPrefix(updateInfo.currentVersion),
       })
     : tr("sky.settings.updateCurrentLoading", "当前版本：—");
+  const buildTrust = normalizeBuildTrust(updateInfo?.buildTrust);
+  const isUnofficial = isUnofficialBuildTrust(buildTrust);
+  const unofficialReminderEnabled = preferences?.unofficialBuildReminder !== false;
 
   if (!capabilities.nativeWindowControls) {
     return (
@@ -1613,8 +1621,15 @@ function SystemUpdatesSettingsTab({
           <h2>{tr("sky.settings.updateTitle", "应用版本与更新")}</h2>
           <fieldset>
             <div className="sky-update-header">
-              <strong className="sky-update-version">{currentVersionLabel}</strong>
-              {updateInfo && (
+              <div className="sky-uc-card-title-row">
+                <strong className="sky-update-version">{currentVersionLabel}</strong>
+                {isUnofficial && (
+                  <StatusBadge tone="waiting">
+                    {tr("sky.update.unofficialBadge", "非官方版本")}
+                  </StatusBadge>
+                )}
+              </div>
+              {updateInfo && !isUnofficial && (
                 <div className="sky-update-channels" role="group" aria-label={tr("sky.settings.updateTitle", "应用版本与更新")}>
                   <Button
                     size="small"
@@ -1636,10 +1651,47 @@ function SystemUpdatesSettingsTab({
               )}
             </div>
 
+            {isUnofficial && (
+              <div className="sky-unofficial-guide" data-unofficial-build-guide="true" data-build-trust-reason={buildTrust.reason}>
+                <Notice tone="warn" text={formatUnofficialBuildWarning()} />
+                <p className="sky-uc-repo-line">
+                  <span>{tr("sky.update.officialRepoLabel", "官方仓库：")}</span>
+                  <code data-unofficial-repo-url={buildTrust.repositoryUrl}>{buildTrust.repositoryUrl}</code>
+                </p>
+                <div className="sky-update-toolbar">
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="update-open-official-releases"
+                    onClick={() => void bridge?.openExternal?.(buildTrust.releasesUrl)}
+                  >
+                    {tr("sky.update.openOfficialReleasesBtn", "前往官方仓库更新")}
+                  </Button>
+                </div>
+                <label className="sky-unofficial-reminder-toggle">
+                  <input
+                    type="checkbox"
+                    data-setting-toggle="unofficialBuildReminder"
+                    checked={unofficialReminderEnabled}
+                    onChange={(e) => void setPreferences({ unofficialBuildReminder: e.target.checked })}
+                  />
+                  <span>
+                    <strong>{tr("sky.update.unofficialReminderLabel", "非官方版本提醒")}</strong>
+                    <small>
+                      {tr(
+                        "sky.update.unofficialReminderHint",
+                        "开启时在顶栏右上角显示提醒入口；关闭后不再主动提醒，但不会解除自动更新与官方插件热更新拦截。",
+                      )}
+                    </small>
+                  </span>
+                </label>
+              </div>
+            )}
+
             <div className="sky-update-toolbar">
               <Button
                 size="small"
-                variant="primary"
+                variant={isUnofficial ? "default" : "primary"}
                 className="sky-update-check-btn"
                 busy={updateInfo?.status === "checking"}
                 disabled={!bridge || updateInfo?.status === "checking" || updateInfo?.downloadState === "downloading"}
@@ -1649,7 +1701,7 @@ function SystemUpdatesSettingsTab({
                   ? tr("sky.settings.updateCheckingBtn", "检查中…")
                   : tr("sky.settings.updateCheckBtn", "检查更新")}
               </Button>
-              {updateInfo?.downloadPageUrl && (
+              {!isUnofficial && updateInfo?.downloadPageUrl && (
                 <Button
                   size="small"
                   variant="quiet"
@@ -1660,7 +1712,7 @@ function SystemUpdatesSettingsTab({
               )}
             </div>
 
-            {updateInfo?.status === "up-to-date" && (() => {
+            {!isUnofficial && updateInfo?.status === "up-to-date" && (() => {
               const current = stripVersionPrefix(updateInfo.currentVersion);
               const latest = updateInfo.latest?.version ? stripVersionPrefix(updateInfo.latest.version) : "";
               const isAhead = Boolean(latest && (compareDisplaySemver(current, latest) ?? 0) > 0);
@@ -1677,7 +1729,7 @@ function SystemUpdatesSettingsTab({
                 </p>
               );
             })()}
-            {updateInfo?.status === "unavailable" && (
+            {!isUnofficial && updateInfo?.status === "unavailable" && (
               <p className="paper-settings-status">
                 {tr("sky.settings.updateUnavailable", "当前平台（{os}/{arch}）暂未发布该渠道安装包。", {
                   os: updateInfo.os,
@@ -1685,7 +1737,7 @@ function SystemUpdatesSettingsTab({
                 })}
               </p>
             )}
-            {updateInfo?.status === "error" && updateInfo.error && (
+            {!isUnofficial && updateInfo?.status === "error" && updateInfo.error && (
               <ActionableErrorNotice
                 error={Object.assign(new Error(updateInfo.error), { code: "UNAVAILABLE" })}
                 overrides={{
@@ -1695,7 +1747,7 @@ function SystemUpdatesSettingsTab({
               />
             )}
 
-            {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
+            {!isUnofficial && (updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
               updateInfo.latest && (() => {
                 const latest = updateInfo.latest;
                 const isManualChannel = Boolean(updateInfo.manualChannelUpgradeOnly);
@@ -1911,17 +1963,26 @@ function SystemUpdatesSettingsTab({
 
             <div className="sky-hot-update-section" data-update-section="pluginHotUpdates">
               <h3 className="sky-hot-update-heading">{tr("sky.hotUpdate.settingsTitle", "官方插件热更新")}</h3>
-              <p className="paper-settings-note">
-                {tr(
-                  "sky.hotUpdate.settingsDesc",
-                  "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
-                )}{" "}
-                {tr(
-                  "sky.hotUpdate.unifiedCheckHint",
-                  "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
-                )}
-              </p>
-              {pluginHotUpdate && pluginHotUpdate.items.filter((item) => item.phase === "ready").length > 1 && (
+              {isUnofficial ? (
+                <p className="paper-settings-note" data-hot-update-unofficial="true">
+                  {tr(
+                    "sky.hotUpdate.unofficialSettingsNote",
+                    "当前为非官方构建，不支持官方插件自动更新。点击上方「检查更新」仅刷新市场已装扩展。",
+                  )}
+                </p>
+              ) : (
+                <p className="paper-settings-note">
+                  {tr(
+                    "sky.hotUpdate.settingsDesc",
+                    "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+                  )}{" "}
+                  {tr(
+                    "sky.hotUpdate.unifiedCheckHint",
+                    "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
+                  )}
+                </p>
+              )}
+              {!isUnofficial && pluginHotUpdate && pluginHotUpdate.items.filter((item) => item.phase === "ready").length > 1 && (
                 <div className="sky-update-toolbar">
                   <Button
                     size="small"
@@ -1936,10 +1997,10 @@ function SystemUpdatesSettingsTab({
                 </div>
               )}
 
-              {pluginHotUpdate?.status === "error" && (
+              {!isUnofficial && pluginHotUpdate?.status === "error" && (
                 <Notice
                   tone="error"
-                  text={tr("sky.hotUpdate.checkError", "检查官方插件热更新失败，请检查网络连接或代理设置后重试。")}
+                  text={formatHotUpdateFailureCopy(pluginHotUpdate.errorCode)}
                   actions={
                     <Button size="small" variant="default" onClick={() => void handleCheckUpdate()}>
                       {tr("sky.settings.updateCheckBtn", "检查更新")}
@@ -1948,7 +2009,7 @@ function SystemUpdatesSettingsTab({
                 />
               )}
 
-              {pluginHotUpdate && pluginHotUpdate.items.length === 0 && pluginHotUpdate.status !== "checking" && pluginHotUpdate.status !== "error" && (
+              {!isUnofficial && pluginHotUpdate && pluginHotUpdate.items.length === 0 && pluginHotUpdate.status !== "checking" && pluginHotUpdate.status !== "error" && (
                 <p className="paper-settings-status">
                   {tr("sky.hotUpdate.upToDate", "所有已安装的官方插件均为最新版本。")}
                   {pluginHotUpdate.checkedAt
@@ -1959,7 +2020,7 @@ function SystemUpdatesSettingsTab({
                 </p>
               )}
 
-              {pluginHotUpdate && pluginHotUpdate.items.length > 0 && (
+              {!isUnofficial && pluginHotUpdate && pluginHotUpdate.items.length > 0 && (
                 <ul className="sky-hot-update-list" data-plugin-hot-update-list="true">
                   {pluginHotUpdate.items.map((item: PluginHotUpdateItemStatus) => {
                     const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);

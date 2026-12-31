@@ -17,9 +17,10 @@ import { guardNavigation, sameDocument } from "./ipc.js";
 import { capturePageWithTimeout, createCaptureGate, sharedCaptureGate, type CaptureGate } from "./capture-image.js";
 import { SKY_IPC } from "./channels.js";
 import { settleWithin } from "./settle.js";
+import { applyZoomFactor, normalizeZoomFactor, scaleBoundsToDip } from "./zoom.js";
 
 export interface EmbeddedViewFactory {
-  createView(options: { preloadPath: string; partition: string; official: boolean }): WebContentsView;
+  createView(options: { preloadPath: string; partition: string; official: boolean; zoomFactor: number }): WebContentsView;
 }
 
 export interface MountEmbeddedViewOptions {
@@ -34,6 +35,12 @@ export interface MountEmbeddedViewOptions {
 /** Longest a plugin page may take to bind and load before the mount fails with a retryable error. */
 export const MOUNT_TIMEOUT_MS = 15_000;
 const MAIN_APP_VIEW_ID = "plugin-hikoo-as-ai-has-written";
+export const GATEWAY_QUOTA_CHANGED_EVENT = "hikoo.gate-of-ai.quota.changed";
+
+export function canReceiveGatewayQuota(ownerCallerId: string | undefined, pluginId: string | undefined, standalone = false): boolean {
+  return ownerCallerId === "plugin:hikoo.gate-of-ai" &&
+    ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai" || pluginId === "hikoo.as-ai-has-written");
+}
 
 export type ShellOverlayLayer =
   | "terminal-drawer"
@@ -120,6 +127,8 @@ export class EmbeddedViewManager {
   private readonly overlayViews = new Map<ShellOverlayLayer, WebContentsView>();
   private activeTarget: "host" | string = "host";
   private blurTarget: "host" | string | null = null;
+  /** Global page zoom; saved view bounds stay in renderer CSS pixels and are scaled on apply. */
+  private zoomFactor: number;
 
   private readonly onHostBlur = (): void => {
     this.blurTarget = this.activeTarget;
@@ -154,9 +163,11 @@ export class EmbeddedViewManager {
     reclaimRetainCount?: number;
     reclaimIdleMs?: number;
     reclaimIntervalMs?: number;
+    zoomFactor?: number;
     now?: () => number;
   }) {
     this.hostWindow = options.window;
+    this.zoomFactor = normalizeZoomFactor(options.zoomFactor);
     this.bindView = options.bindView;
     this.preloadPath = options.preloadPath;
     this.createView = options.createView;
@@ -222,13 +233,15 @@ export class EmbeddedViewManager {
       preloadPath: this.preloadPath,
       partition: `persist:vortex-view-${id}`,
       official: isOfficialPluginId(options.pluginId?.trim()),
+      zoomFactor: this.zoomFactor,
     });
+    applyZoomFactor(view.webContents, this.zoomFactor);
 
     guardNavigation(view.webContents, parsed);
 
     const bounds: EmbeddedViewBounds = options.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     view.setBackgroundColor?.("#00000000");
-    view.setBounds(bounds);
+    view.setBounds(scaleBoundsToDip(bounds, this.zoomFactor));
     view.setVisible(options.visible !== false);
     this.hostWindow.contentView.addChildView(view);
     this.ensureOverlayOnTop();
@@ -287,6 +300,7 @@ export class EmbeddedViewManager {
     const report = (event: EmbeddedViewEvent) => {
       if (this.views.get(id) === managed) this.onViewEvent?.(id, event);
     };
+    view.webContents.on("did-finish-load", () => applyZoomFactor(view.webContents, this.zoomFactor));
     view.webContents.on("did-fail-load", (_event, errorCode, _desc, _url, isMainFrame) => {
       if (this.views.get(id) !== managed || !isMainFrame || errorCode === -3) return;
       managed.pendingHealth = false;
@@ -356,7 +370,33 @@ export class EmbeddedViewManager {
 
   previewParentBounds(webContentsId: number): EmbeddedViewBounds | undefined {
     const managed = [...this.views.values()].find(item => item.view.webContents.id === webContentsId);
-    if (managed?.visible && managed.loaded && !managed.modalOpen) return managed.bounds;
+    if (managed?.visible && managed.loaded && !managed.modalOpen) return scaleBoundsToDip(managed.bounds, this.zoomFactor);
+  }
+
+  getZoomFactor(): number {
+    return this.zoomFactor;
+  }
+
+  /** Applies a global zoom change to every mounted view and repositions them without a remount. */
+  setZoomFactor(zoom: number): void {
+    const next = normalizeZoomFactor(zoom);
+    const previous = this.zoomFactor;
+    this.zoomFactor = next;
+    // Stored CSS bounds still reflect the previous zoom until the renderer re-reports its layout.
+    const ratio = previous / next;
+    for (const managed of this.views.values()) {
+      if (managed.view.webContents.isDestroyed()) continue;
+      if (previous !== next) {
+        managed.bounds = {
+          x: managed.bounds.x * ratio,
+          y: managed.bounds.y * ratio,
+          width: managed.bounds.width * ratio,
+          height: managed.bounds.height * ratio,
+        };
+      }
+      applyZoomFactor(managed.view.webContents, next);
+      managed.view.setBounds(scaleBoundsToDip(managed.bounds, next));
+    }
   }
 
   sendToWebContents(webContentsId: number, topic: string, payload: unknown): boolean {
@@ -366,6 +406,7 @@ export class EmbeddedViewManager {
     return false;
   }
 
+  /** `bounds` arrive in host renderer CSS pixels and are stored unscaled for zoom re-application. */
   setBounds(id: string, bounds: EmbeddedViewBounds): void {
     const managed = this.views.get(id);
     if (!managed) return;
@@ -375,7 +416,7 @@ export class EmbeddedViewManager {
       width: Math.max(0, Math.round(bounds.width)),
       height: Math.max(0, Math.round(bounds.height)),
     };
-    managed.view.setBounds(managed.bounds);
+    managed.view.setBounds(scaleBoundsToDip(managed.bounds, this.zoomFactor));
   }
 
   show(id: string): void {
@@ -520,10 +561,11 @@ export class EmbeddedViewManager {
     for (const view of ordered) content.addChildView(view);
   }
 
+  /** Bounds are reported in DIP so they align with DIP window captures (feedback composite, overlays). */
   getVisibleViewInfo(): { id: string; bounds: EmbeddedViewBounds } | null {
     for (const managed of Array.from(this.views.values()).reverse()) {
       if (managed.visible && !managed.view.webContents.isDestroyed() && managed.bounds.width > 0 && managed.bounds.height > 0)
-        return { id: managed.id, bounds: { ...managed.bounds } };
+        return { id: managed.id, bounds: scaleBoundsToDip(managed.bounds, this.zoomFactor) };
     }
     return null;
   }
@@ -537,10 +579,11 @@ export class EmbeddedViewManager {
         ? await capturePageWithTimeout(() => managed.view.webContents.capturePage(), timeoutMs)
         : await this.captureGate(() => managed.view.webContents.capturePage(), managed.view.webContents.id);
       if (!image || image.isEmpty() || managed.view.webContents.isDestroyed()) return null;
+      const dip = scaleBoundsToDip(managed.bounds, this.zoomFactor);
       return {
         dataUrl: this.encodeCapture?.(image) ?? image.toDataURL(),
-        width: managed.bounds.width,
-        height: managed.bounds.height,
+        width: dip.width,
+        height: dip.height,
       };
     } catch {
       return null;
@@ -576,9 +619,12 @@ export class EmbeddedViewManager {
     if (topic === NOTIFICATIONS_CHANGED_EVENT) return;
     const officialOnly = topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT;
     const targets = [...this.views.values()]
-      .filter((managed) => managed.pluginId &&
-        (!officialOnly || isOfficialPluginId(managed.pluginId)) &&
-        (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: managed.pluginId })))
+      .filter(({ pluginId }) => {
+        if (!pluginId) return false;
+        if (topic === GATEWAY_QUOTA_CHANGED_EVENT) return canReceiveGatewayQuota(ownerCallerId, pluginId);
+        return (!officialOnly || isOfficialPluginId(pluginId)) &&
+          (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: pluginId }));
+      })
       .sort((a, b) => Number(b.visible) - Number(a.visible));
     targets.forEach((managed, index) => {
       if (!staggerMs || index === 0) this.sendEvent(managed.id, topic, payload);

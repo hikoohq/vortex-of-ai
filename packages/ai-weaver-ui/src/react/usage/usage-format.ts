@@ -163,8 +163,10 @@ export function formatRowQuotaConsumption(quota?: RowQuotaConsumptionSummary | n
 
 export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true): string {
   if (!known || unpricedRequests > 0) {
-    if (value === 0 && unpricedRequests > 0) {
-      return tr("shared.usage.fmt.unpricedCount", "未定价（{n} 次）", { n: unpricedRequests });
+    if (value === 0) {
+      return unpricedRequests > 0
+        ? tr("shared.usage.fmt.unpricedCount", "未定价（{n} 次）", { n: unpricedRequests })
+        : tr("shared.usage.fmt.incompleteCost", "未知（含未完整计费请求）");
     }
     return tr("shared.usage.fmt.pricedSubtotal", "已定价 {usd}（{extra}）", {
       usd: fmtUsd(value),
@@ -175,6 +177,18 @@ export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true):
     });
   }
   return fmtUsd(value);
+}
+
+/** Returns `null` when billing is incomplete with no positive known burn, so callers avoid displaying `$0.00`. */
+export function fmtProjectedBudgetUsd(
+  projectedUsd: number,
+  unpricedRequests = 0,
+  known = true,
+): string | null {
+  const incomplete = !known || unpricedRequests > 0;
+  if (incomplete && projectedUsd <= 0) return null;
+  const formatted = fmtUsd(projectedUsd);
+  return incomplete ? `${formatted}*` : formatted;
 }
 
 export function fmtRate(rate: number): string {

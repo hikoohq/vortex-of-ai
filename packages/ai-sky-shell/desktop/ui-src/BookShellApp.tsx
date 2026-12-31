@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import {
   FEEDBACK_PREFILL_EVENT,
   HARNESS_ACCOUNTS_CHANGED_EVENT,
+  HOST_MCP_STALE_EVENT,
   MARKET_PLUGIN_ID,
   NOTIFICATIONS_CHANGED_EVENT,
   SHELL_MOBILE_DETAIL_CHANGED_EVENT,
@@ -18,6 +19,9 @@ import {
   type FeedbackOriginPageId,
   type FeedbackPrefillPayload,
   type HarnessAccountSummary,
+  type HarnessRecoverResult,
+  type HarnessRecoveryAction,
+  type HostMcpStaleStatus,
   type NotificationCenterSnapshot,
   type ShellRuntimeState,
   type ShellViewsBridge,
@@ -106,12 +110,14 @@ import {
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
+  isUnofficialBuildTrust,
+  normalizeBuildTrust,
   normalizePluginHotUpdateState,
   normalizeUpdateCenterMarketSnapshot,
-  pluginHotUpdateSignature,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
-  summarizeHotUpdateItems,
+  type BuildTrust,
+  type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
   type UpdateCenterMarketBatchResult,
@@ -151,7 +157,6 @@ const subscribeTheme = (onChange: () => void) => theme.subscribe(() => onChange(
 /** Rapid browsing writes the landing page once it settles, not once per page turned. */
 const LAST_PAGE_WRITE_DELAY_MS = 800;
 const NON_MANUAL_REFRESH_DEBOUNCE_MS = 450;
-const DISMISSED_UPDATE_BANNER_STORAGE_KEY = "hikoo.sky.dismissedUpdateBannerVersion";
 const getResolvedTheme = () => theme.mode();
 
 interface ShellUpdateEventPayload {
@@ -170,6 +175,8 @@ interface ShellUpdateEventPayload {
   canAutoInstall?: boolean;
   installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
+  error?: string;
+  buildTrust?: BuildTrust;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -220,32 +227,22 @@ function buildShellUpdateState(
   };
 }
 
-function readDismissedUpdateVersion(): string | null {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeDismissedUpdateVersion(version: string | null): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    if (version) window.localStorage.setItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY, version);
-    else window.localStorage.removeItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY);
-  } catch {
-    // Ignore storage restrictions in headless or restricted contexts.
-  }
-}
-
 function normalizeUpdateDownloadState(raw: unknown): ShellUpdateState["downloadState"] {
   return raw === "downloading" || raw === "verified" || raw === "error" ? raw : "idle";
 }
 
 function normalizeUpdateInstallState(raw: unknown): ShellUpdateState["installState"] {
   return raw === "installing" || raw === "error" ? raw : "idle";
+}
+
+function collectStaleHostMcpItems(items: readonly HostMcpStaleStatus[]): HostMcpStaleStatus[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (!item || item.stale !== true || typeof item.targetId !== "string" || !item.targetId.trim()) return false;
+    if (seen.has(item.targetId)) return false;
+    seen.add(item.targetId);
+    return true;
+  });
 }
 
 function resolveStartupPageId(
@@ -338,11 +335,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
   const [updateState, setUpdateState] = useState<ShellUpdateState | null>(null);
-  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
+  const [buildTrust, setBuildTrust] = useState<BuildTrust | null>(null);
+  const [desktopCheckError, setDesktopCheckError] = useState<DesktopUpdateCheckError | null>(null);
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
   updateStateRef.current = updateState;
   const updateEventSeqRef = useRef(0);
   const [pluginHotUpdateState, setPluginHotUpdateState] = useState<PluginHotUpdateState | null>(null);
+  const [hostMcpStaleItems, setHostMcpStaleItems] = useState<HostMcpStaleStatus[]>([]);
+  const hostMcpStaleItemsRef = useRef<HostMcpStaleStatus[]>(hostMcpStaleItems);
+  hostMcpStaleItemsRef.current = hostMcpStaleItems;
+  const hostMcpSeqRef = useRef(0);
   const [marketUpdates, setMarketUpdates] = useState<UpdateCenterMarketSnapshot | null>(null);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
   const updateCenterRef = useRef<HTMLDivElement | null>(null);
@@ -351,7 +353,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [marketBusyLocalId, setMarketBusyLocalId] = useState<string | null>(null);
   const [marketBatchBusy, setMarketBatchBusy] = useState(false);
   const [marketBatchSummary, setMarketBatchSummary] = useState<UpdateCenterMarketBatchResult | null>(null);
-  const [dismissedHotUpdateSig, setDismissedHotUpdateSig] = useState<string | null>(null);
   const autoReloadPluginIdsRef = useRef<Set<string>>(new Set());
   const lastUpdateNotifKeyRef = useRef<string | null>(null);
   const lastUpdateChannelRef = useRef<string | null>(null);
@@ -907,7 +908,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         }
       };
 
+      const normalizedTrust = normalizeBuildTrust(next.buildTrust);
+      if (normalizedTrust !== null) {
+        setBuildTrust(normalizedTrust);
+      }
+      if (isUnofficialBuildTrust(normalizedTrust)) {
+        clearUpdateUi();
+        setDesktopCheckError(null);
+        void bridge.invoke("notifications.resolve", { dedupKey }).catch(() => undefined);
+        return;
+      }
+
       if (next.status === "update-required" || next.status === "update-available") {
+        setDesktopCheckError(null);
         const version = normalizeUpdateVersion(next.latest?.version);
         const sha256 = normalizeUpdateSha256(next.latest?.sha256);
         const required = next.status === "update-required";
@@ -969,10 +982,20 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             .catch(() => undefined);
         }
       } else if (next.status === "checking" || next.status === "error") {
+        const buildCheckFailure = (): DesktopUpdateCheckError => ({
+          ...(typeof next.error === "string" && next.error.trim() ? { error: next.error.trim() } : {}),
+          ...(typeof next.downloadPageUrl === "string" && next.downloadPageUrl.trim()
+            ? { downloadPageUrl: next.downloadPageUrl.trim() }
+            : {}),
+        });
         const version = normalizeUpdateVersion(next.latest?.version);
         if (!version) {
-          if (next.status === "error" || channelChanged) {
+          if (next.status === "error") {
             clearUpdateUi();
+            setDesktopCheckError(buildCheckFailure());
+          } else if (channelChanged) {
+            clearUpdateUi();
+            setDesktopCheckError(null);
           }
           return;
         }
@@ -985,9 +1008,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         const isRequiredByMin = minCmp !== null && minCmp < 0;
         const isSameVersion = Boolean(lastUpdateVersionRef.current && lastUpdateVersionRef.current === version);
         if (!isSameVersion && !isHigherThanCurrent && !isRequiredByMin) {
-          if (next.status === "error") clearUpdateUi();
+          if (next.status === "error") {
+            clearUpdateUi();
+            setDesktopCheckError(buildCheckFailure());
+          }
           return;
         }
+        setDesktopCheckError(null);
         lastUpdateVersionRef.current = version;
         syncArtifactKey(`${nextChannel ?? ""}:${version}:${sha256 ?? ""}`);
         setUpdateState((prev) => {
@@ -1007,9 +1034,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         });
       } else if (next.status === "up-to-date" || next.status === "unavailable") {
         clearUpdateUi();
+        setDesktopCheckError(null);
         if (next.status === "up-to-date") {
-          setDismissedUpdateVersion(null);
-          writeDismissedUpdateVersion(null);
           void bridge.invoke("notifications.resolve", { dedupKey }).catch(() => undefined);
         }
       }
@@ -1022,10 +1048,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const opSeq = ++downloadOpSeqRef.current;
     const activeVersion = updateStateRef.current?.version;
     const activeSha256 = updateStateRef.current?.sha256;
-    if (activeVersion && dismissedUpdateVersion === activeVersion) {
-      setDismissedUpdateVersion(null);
-      writeDismissedUpdateVersion(null);
-    }
     setUpdateState((prev) =>
       prev && (prev.downloadState === "idle" || prev.downloadState === "error")
         ? { ...prev, downloadState: "downloading", downloadError: undefined }
@@ -1048,7 +1070,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             : prev,
         );
       });
-  }, [bridge, dismissedUpdateVersion, syncUpdateNotification]);
+  }, [bridge, syncUpdateNotification]);
 
   const handleInstallAndRestartUpdate = useCallback(() => {
     if (!bridge) return;
@@ -1127,20 +1149,58 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [bridge],
   );
 
+  const refreshHostMcpStatus = useCallback(async () => {
+    if (!bridge || !localUpdatesEnabled) return undefined;
+    const seq = ++hostMcpSeqRef.current;
+    try {
+      const res = await bridge.invoke<{ items?: HostMcpStaleStatus[] }>("hostMcp.status", {});
+      if (seq !== hostMcpSeqRef.current) return undefined;
+      if (Array.isArray(res?.items)) {
+        const stale = collectStaleHostMcpItems(res.items);
+        hostMcpStaleItemsRef.current = stale;
+        setHostMcpStaleItems(stale);
+        return stale;
+      }
+    } catch {
+      // Host environments without hostMcp.status stay quiet.
+    }
+    return undefined;
+  }, [bridge, localUpdatesEnabled]);
+
+  const handleReloadHostMcp = useCallback(
+    async (targetId: string, action: HarnessRecoveryAction, confirmed?: boolean) => {
+      if (!bridge) return undefined;
+      const res = await bridge.invoke<HarnessRecoverResult>("hostMcp.reload", {
+        targetId,
+        action,
+        ...(confirmed === true ? { confirmed: true } : {}),
+      });
+      const refreshed = await refreshHostMcpStatus();
+      const latestItems = refreshed ?? hostMcpStaleItemsRef.current;
+      return res ? { ...res, items: latestItems } : { items: latestItems };
+    },
+    [bridge, refreshHostMcpStatus],
+  );
+
   const handleCheckAllUpdates = useCallback(async () => {
     if (!bridge || checkingAllUpdates) return;
     setCheckingAllUpdates(true);
     setMarketBatchSummary(null);
+    void refreshHostMcpStatus();
     const seqBefore = updateEventSeqRef.current;
     try {
       const res = await bridge.invoke<ShellUpdateEventPayload>("shell.update.check", {});
       if (res && updateEventSeqRef.current === seqBefore) syncUpdateNotification(res);
     } catch (error) {
+      if (!updateStateRef.current) {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        setDesktopCheckError({ ...(rawMessage.trim() ? { error: rawMessage.trim() } : {}) });
+      }
       toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setCheckingAllUpdates(false);
     }
-  }, [bridge, checkingAllUpdates, syncUpdateNotification, toast]);
+  }, [bridge, checkingAllUpdates, refreshHostMcpStatus, syncUpdateNotification, toast]);
 
   const handleMarketUpdateAllSafe = useCallback(async () => {
     if (!bridge || marketBatchBusy || marketBusyLocalId !== null) return;
@@ -1160,63 +1220,88 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setUpdateCenterOpen((open) => !open);
   }, []);
 
-  const handleDismissUpdateBanner = useCallback(() => {
-    const cur = updateStateRef.current;
-    if (!cur || cur.status === "update-required") return;
-    const version = cur.version?.trim();
-    if (!version) return;
-    setDismissedUpdateVersion(version);
-    writeDismissedUpdateVersion(version);
-  }, []);
-
   const pluginHotUpdateChrome = useMemo(
     () => derivePluginHotUpdateChrome(pluginHotUpdateState),
     [pluginHotUpdateState],
   );
 
   const marketUpdateCount = marketUpdates?.items.length ?? 0;
+  const unofficialBuild = isUnofficialBuildTrust(buildTrust);
+  const unofficialReminderOn = preferences?.unofficialBuildReminder !== false;
 
   const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
     if (!localUpdatesEnabled) return null;
-    if (updateState) {
-      const version = updateState.version ?? updateState.minSupportedVersion ?? "";
-      if (version) {
+    const baseSummary = ((): SkyUpdateChromeSummary | null => {
+      if (unofficialBuild) {
+        if (pluginHotUpdateChrome?.phase === "rollback") {
+          return {
+            kind: "plugin-hot-update",
+            ...pluginHotUpdateChrome,
+          };
+        }
+        if (unofficialReminderOn) {
+          return {
+            kind: "unofficial-build",
+            marketCount: marketUpdateCount,
+          };
+        }
+        if (marketUpdateCount > 0) {
+          return {
+            kind: "market-subtle",
+            count: marketUpdateCount,
+          };
+        }
+        return null;
+      }
+      if (updateState) {
+        const version = updateState.version ?? updateState.minSupportedVersion ?? "";
+        if (version) {
+          return {
+            kind: "desktop",
+            status: updateState.status,
+            version,
+            downloadState: updateState.downloadState,
+            downloadedBytes: updateState.downloadedBytes,
+            totalBytes: updateState.totalBytes,
+            installState: updateState.installState,
+            canAutoInstall: updateState.canAutoInstall,
+            installFormat: updateState.installFormat,
+            manualChannelUpgradeOnly: updateState.manualChannelUpgradeOnly,
+          };
+        }
+      }
+      if (pluginHotUpdateChrome) {
         return {
-          kind: "desktop",
-          status: updateState.status,
-          version,
-          downloadState: updateState.downloadState,
-          downloadedBytes: updateState.downloadedBytes,
-          totalBytes: updateState.totalBytes,
-          installState: updateState.installState,
-          canAutoInstall: updateState.canAutoInstall,
-          installFormat: updateState.installFormat,
-          manualChannelUpgradeOnly: updateState.manualChannelUpgradeOnly,
+          kind: "plugin-hot-update",
+          ...pluginHotUpdateChrome,
         };
       }
-    }
-    if (pluginHotUpdateChrome) {
+      if (marketUpdateCount > 0) {
+        return {
+          kind: "market-subtle",
+          count: marketUpdateCount,
+        };
+      }
+      return null;
+    })();
+
+    if (baseSummary) return baseSummary;
+    if (hostMcpStaleItems.length > 0) {
       return {
-        kind: "plugin-hot-update",
-        ...pluginHotUpdateChrome,
-      };
-    }
-    if (marketUpdateCount > 0) {
-      return {
-        kind: "market-subtle",
-        count: marketUpdateCount,
+        kind: "host-mcp-subtle",
+        count: hostMcpStaleItems.length,
       };
     }
     return null;
-  }, [localUpdatesEnabled, updateState, pluginHotUpdateChrome, marketUpdateCount]);
-
-  const updateBannerVisible = Boolean(
-    localUpdatesEnabled &&
-      updateState &&
-      (updateState.status === "update-required" ||
-        (updateState.status === "update-available" &&
-          (!updateState.version || dismissedUpdateVersion !== updateState.version))),
-  );
+  }, [
+    localUpdatesEnabled,
+    unofficialBuild,
+    unofficialReminderOn,
+    updateState,
+    pluginHotUpdateChrome,
+    marketUpdateCount,
+    hostMcpStaleItems.length,
+  ]);
 
   const effectiveMobileDetail = Boolean(
     isMobileCompact &&
@@ -1235,34 +1320,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   }, [effectiveMobileDetail]);
 
+  const updateBannerVisible = Boolean(localUpdatesEnabled && updateState?.status === "update-required");
   const activeRollbackNotice = pluginHotUpdateState?.recentRollbacks?.[0] ?? null;
-  const queuedHotUpdateItems = useMemo(
-    () => (pluginHotUpdateState?.items ?? []).filter((item) => item.phase === "queued-apply"),
-    [pluginHotUpdateState],
-  );
-  const readyHotUpdateItems = useMemo(
-    () => (pluginHotUpdateState?.items ?? []).filter((item) => item.phase === "ready"),
-    [pluginHotUpdateState],
-  );
-  const readyHotUpdateSig = useMemo(
-    () => (readyHotUpdateItems.length > 0 ? pluginHotUpdateSignature(readyHotUpdateItems) : ""),
-    [readyHotUpdateItems],
-  );
-  const pluginHotUpdateBannerMode: "rollback" | "queued" | "ready" | null =
-    !localUpdatesEnabled
-      ? null
-      : updateState?.status === "update-required"
-        ? null
-        : activeRollbackNotice
-          ? "rollback"
-          : updateBannerVisible
-            ? null
-            : queuedHotUpdateItems.length > 0
-              ? "queued"
-              : readyHotUpdateItems.length > 0 && dismissedHotUpdateSig !== readyHotUpdateSig
-                ? "ready"
-                : null;
-  const anyBannerVisible = updateBannerVisible || pluginHotUpdateBannerMode !== null;
+  const rollbackBannerVisible = Boolean(localUpdatesEnabled && !updateBannerVisible && activeRollbackNotice);
+  const anyBannerVisible = updateBannerVisible || rollbackBannerVisible;
 
   const overlaySuspendsViewRef = useRef(false);
 
@@ -1855,7 +1916,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         });
         if (res?.requiresManual) {
           setUpdateCenterOpen(false);
-          handleGotoPage("market", { tab: "installed", itemId: `adopted:${item.type}/${item.localId}` });
+          handleGotoPage("market", {
+            tab: "installed",
+            itemId: `adopted:${item.type}/${item.localId}`,
+            action: "preview-upgrade",
+          });
           return;
         }
         if (res?.ok) {
@@ -1882,7 +1947,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const handleMarketReviewItem = useCallback(
     (item: UpdateCenterMarketItem) => {
       setUpdateCenterOpen(false);
-      handleGotoPage("market", { tab: "installed", itemId: `adopted:${item.type}/${item.localId}` });
+      handleGotoPage("market", {
+        tab: "installed",
+        itemId: `adopted:${item.type}/${item.localId}`,
+        action: "preview-upgrade",
+      });
     },
     [handleGotoPage],
   );
@@ -2481,12 +2550,28 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const normalized = normalizePluginHotUpdateState(payload);
     if (normalized) setPluginHotUpdateState(normalized);
   });
-
+  useUiEvent(HOST_MCP_STALE_EVENT, (raw) => {
+    if (!localUpdatesEnabled) return;
+    hostMcpSeqRef.current += 1;
+    const payload = raw as { items?: HostMcpStaleStatus[] } | undefined;
+    if (Array.isArray(payload?.items)) {
+      const stale = collectStaleHostMcpItems(payload.items);
+      hostMcpStaleItemsRef.current = stale;
+      setHostMcpStaleItems(stale);
+    } else {
+      void refreshHostMcpStatus();
+    }
+  });
   useEffect(() => {
     if (!bridge || !localUpdatesEnabled) {
       setUpdateCenterOpen(false);
       setUpdateState(null);
+      setBuildTrust(null);
+      setDesktopCheckError(null);
       setPluginHotUpdateState(null);
+      setHostMcpStaleItems([]);
+      hostMcpStaleItemsRef.current = [];
+      hostMcpSeqRef.current += 1;
       setMarketUpdates(null);
       setMarketBatchSummary(null);
       lastUpdateNotifKeyRef.current = null;
@@ -2516,10 +2601,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         if (alive && normalized) setMarketUpdates(normalized);
       })
       .catch(() => {});
+    void refreshHostMcpStatus();
     return () => {
       alive = false;
     };
-  }, [bridge, localUpdatesEnabled, syncUpdateNotification]);
+  }, [bridge, localUpdatesEnabled, refreshHostMcpStatus, syncUpdateNotification]);
   useUiEvent("throne.reconnected", () => {
     setServiceOffline(false);
     dirtyFlagsRef.current.resources = true;
@@ -2527,6 +2613,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     void syncHostTerminalCount();
     void syncWorkbenchTerminals();
     void syncNotificationUnread();
+    void refreshHostMcpStatus();
     const onCatalog = activePageRef.current === "catalog";
     const onMarket = activePageRef.current === "market";
     scheduleRefresh({
@@ -3051,7 +3138,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         )}
 
       {(slots?.updateBannerSlot ?? slots?.workArea) &&
-        pluginHotUpdateBannerMode === "rollback" &&
+        rollbackBannerVisible &&
         activeRollbackNotice &&
         createPortal(
           <div
@@ -3084,80 +3171,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         )}
 
       {(slots?.updateBannerSlot ?? slots?.workArea) &&
-        pluginHotUpdateBannerMode === "queued" &&
-        createPortal(
-          <div
-            className="sky-update-banner is-available"
-            role="status"
-            data-hot-update-banner="queued"
-          >
-            <span className="sky-update-banner-copy">
-              {tr("sky.hotUpdate.bannerQueued", "已准备应用热更新，待当前回合结束或保存草稿后自动生效。")}
-            </span>
-            <div className="sky-update-banner-actions">
-              <Button
-                size="small"
-                variant="quiet"
-                data-action="hot-update-open-settings"
-                onClick={handleOpenSettingsUpdates}
-              >
-                {tr("sky.hotUpdate.bannerDetailsBtn", "查看详情")}
-              </Button>
-            </div>
-          </div>,
-          (slots?.updateBannerSlot ?? slots?.workArea)!,
-        )}
-
-      {(slots?.updateBannerSlot ?? slots?.workArea) &&
-        pluginHotUpdateBannerMode === "ready" &&
-        createPortal(
-          <div
-            className="sky-update-banner is-ready"
-            role="status"
-            data-hot-update-banner="ready"
-          >
-            <span className="sky-update-banner-copy">
-              {tr("sky.hotUpdate.bannerReady", "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。", {
-                summary: summarizeHotUpdateItems(readyHotUpdateItems),
-              })}
-            </span>
-            <div className="sky-update-banner-actions">
-              <Button
-                size="small"
-                variant="primary"
-                data-action="hot-update-apply-now"
-                onClick={() => handleApplyPluginHotUpdates()}
-              >
-                {tr("sky.hotUpdate.bannerApplyBtn", "点击应用")}
-              </Button>
-              <Button
-                size="small"
-                variant="quiet"
-                data-action="hot-update-open-settings"
-                onClick={handleOpenSettingsUpdates}
-              >
-                {tr("sky.hotUpdate.bannerDetailsBtn", "查看详情")}
-              </Button>
-              <Button
-                size="small"
-                variant="quiet"
-                data-action="hot-update-dismiss-ready"
-                aria-label={tr("sky.hotUpdate.bannerLaterAria", "稍后应用插件热更新（顶栏入口仍保留）")}
-                onClick={() => setDismissedHotUpdateSig(readyHotUpdateSig)}
-              >
-                {tr("sky.update.bannerLater", "稍后")}
-              </Button>
-            </div>
-          </div>,
-          (slots?.updateBannerSlot ?? slots?.workArea)!,
-        )}
-
-      {(slots?.updateBannerSlot ?? slots?.workArea) &&
-        pluginHotUpdateBannerMode !== "rollback" &&
         updateBannerVisible &&
         updateState &&
         (() => {
-          const required = updateState.status === "update-required";
           const isManualChannel = Boolean(updateState.manualChannelUpgradeOnly);
           const manualUpgradeUrl = resolveManualUpgradeUrl(updateState.githubReleaseUrl, updateState.downloadPageUrl);
           const version = updateState.version ?? updateState.minSupportedVersion ?? "";
@@ -3176,7 +3192,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             : "";
           const copy = isManualChannel
             ? formatManualChannelCopy({
-                required,
+                required: true,
                 version,
                 minSupportedVersion: updateState.minSupportedVersion,
                 installFormat: updateState.installFormat,
@@ -3186,38 +3202,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   version,
                   reason: errorReason,
                 })
-              : required
-                ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
-                    min: updateState.minSupportedVersion ?? version,
-                    version,
-                  })
-                : isReady
-                  ? updateState.canAutoInstall
-                    ? tr("sky.update.bannerReady", "Hikoo v{version} 已准备就绪，点击立即重启更新。", {
-                        version,
-                      })
-                    : updateState.installFormat === "tar.gz"
-                      ? tr(
-                          "sky.update.bannerReadyTarGz",
-                          "Hikoo v{version} 更新包已校验完成，点击打开压缩包并退出，请解压后运行 install.sh 原地升级。",
-                          { version },
-                        )
-                      : tr(
-                          "sky.update.bannerReadyManual",
-                          "Hikoo v{version} 安装包已校验完成，点击打开安装包并退出完成升级。",
-                          { version },
-                        )
-                  : isDownloading
-                    ? tr("sky.update.bannerDownloading", "正在下载 Hikoo v{version}{progress}…", {
-                        version,
-                        progress: pct !== null ? ` (${pct}%)` : "",
-                      })
-                    : tr("sky.update.bannerAvailableCompact", "发现新版本 v{version}，点击立即下载并自动校验更新。", {
-                        version,
-                      });
+              : tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+                  min: updateState.minSupportedVersion ?? version,
+                  version,
+                });
           const bannerClasses = [
             "sky-update-banner",
-            required ? "is-required" : "is-available",
+            "is-required",
             isReady ? "is-ready" : "",
             isError ? "is-error" : "",
           ]
@@ -3226,7 +3217,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           return createPortal(
             <div
               className={bannerClasses}
-              role={required ? "alert" : "status"}
+              role="alert"
               data-update-status={updateState.status}
               data-update-version={version}
             >
@@ -3308,26 +3299,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                       : tr("sky.update.bannerNotesSettings", "更新说明")}
                   </Button>
                 )}
-                {!isManualChannel && required && updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl) && (
+                {!isManualChannel && updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl) && (
                   <Button
                     size="small"
                     variant="quiet"
                     onClick={() => void bridge?.openExternal?.(updateState.downloadPageUrl!)}
                   >
                     {tr("sky.update.bannerDownloadPage", "下载页")}
-                  </Button>
-                )}
-                {!required && (
-                  <Button
-                    size="small"
-                    variant="quiet"
-                    data-action="dismiss-update-banner"
-                    aria-label={tr("sky.update.bannerDismissAria", "稍后提醒 v{version} 更新（顶栏入口仍保留）", {
-                      version,
-                    })}
-                    onClick={handleDismissUpdateBanner}
-                  >
-                    {tr("sky.update.bannerLater", "稍后")}
                   </Button>
                 )}
               </div>
@@ -3344,7 +3322,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             containerRef={updateCenterRef}
             checking={checkingAllUpdates}
             desktopUpdate={updateState}
+            buildTrust={buildTrust}
+            desktopCheckError={desktopCheckError}
             pluginHotUpdate={pluginHotUpdateState}
+            hostMcpStaleItems={hostMcpStaleItems}
             marketUpdates={marketUpdates}
             marketBusyLocalId={marketBusyLocalId}
             marketBatchBusy={marketBatchBusy}
@@ -3357,6 +3338,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             onDesktopInstallAndRestart={handleInstallAndRestartUpdate}
             onApplyHotUpdate={(id) => handleApplyPluginHotUpdates(id)}
             onDismissRollbackNotice={handleDismissPluginRollbackNotice}
+            onReloadHostMcp={handleReloadHostMcp}
             onMarketUpdateOne={(item) => void handleMarketUpdateOne(item)}
             onMarketReviewItem={handleMarketReviewItem}
             onMarketUpdateAllSafe={() => void handleMarketUpdateAllSafe()}

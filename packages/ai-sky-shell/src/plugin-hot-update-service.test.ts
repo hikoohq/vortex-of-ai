@@ -29,7 +29,14 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
+test("blocked builds neither fetch the official plugin manifest nor apply updates", async t => {
+  const { service, requests } = await fixture(t, undefined, true);
+  assert.equal((await service.checkForUpdates()).status, "idle");
+  await assert.rejects(service.requestApply(), { details: { code: "UNOFFICIAL_BUILD" } });
+  assert.equal(requests.length, 0);
+});
+
+async function fixture(t: TestContext, revalidateTimeoutMs?: number, updatesBlocked = false) {
   const dir = await mkdtemp(join(tmpdir(), "plugin-update-service-"));
   const events = new EventEmitter();
   const keys = generateKeyPairSync("ed25519");
@@ -37,6 +44,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   const requests: IncomingMessage[] = [];
   const updates: PluginHotUpdateState[] = [];
   const uiActivity: PluginSwitchRequest[] = [];
+  const dismissedReleases: typeof previous[] = [];
   let downloads = 0, stages = 0, commits = 0, discards = 0, rolledBack = 0;
   let revision = 1, recommend = true, allow = false;
   let withdrawals: OfficialPluginWithdrawnEntry[] = [];
@@ -48,6 +56,8 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
   let staged: OfficialPluginHotUpdateEntry | undefined;
   let observing: PluginHotUpdateDaemonState["plugins"][number]["observing"];
   let expectedWithdrawal = identity.version;
+  let rollbackMissed = false;
+  let versions = [previous];
   const makeManifest = (): OfficialPluginHotUpdateManifest => {
     const manifest = { schemaVersion: 1 as const, channel: "stable" as const, revision, generatedAt: instant,
       repo: "hikoohq/market-of-ai" as const, entries: recommend ? [entry] : [], withdrawn: withdrawals };
@@ -75,6 +85,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     commitSha: "a".repeat(40), sizeBytes: fixtureBytes.length,
     downloadUrl: origin + "/archive", releaseTag: "plugin-hot-hikoo.service-test-v2.0.0-rc.1-aaaaaaaa", publishedAt: instant };
   const service = new PluginHotUpdateService({
+    updatesBlocked,
     origin, releasePublicKeyPem: key, downloadsDir: dir, allowLoopbackHttp: true, revalidateTimeoutMs,
     checkShellUiIdle: () => ({ idle: allow, reasons: allow ? [] : ["dirty-view"] }),
     onChange: state => { updates.push(state); events.emit("change"); },
@@ -84,7 +95,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async getPluginHotUpdateDaemonState() {
         return { platformTarget: "darwin-arm64", noAutoInstall: [], recentRollbacks: [], withdrawals,
-          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], versions: [previous] }] };
+          plugins: [{ pluginId, active, staged, observing, enabled: true, quarantinedReleases: [], dismissedReleases, versions }] };
       },
       async stagePluginHotUpdate({ entry: row, source }) {
         assert.equal(row.sha256, entry.sha256);
@@ -118,6 +129,10 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
       },
       async applyWithdrawnPluginRollback(request) {
         assert.equal(request.version, expectedWithdrawal);
+        if (versions[0]?.version !== previous.version) {
+          rollbackMissed = true;
+          return { applied: false, blockedReasons: [] };
+        }
         rolledBack++;
         active = previous;
         return { applied: true, blockedReasons: [], version: previous.version };
@@ -134,8 +149,9 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     await rm(dir, { recursive: true, force: true });
   });
   return {
-    service, requests, updates, uiActivity, waitFor, entry,
+    service, requests, updates, uiActivity, waitFor, entry, dismissedReleases,
     stats: () => ({ downloads, stages, commits, discards, rolledBack }),
+    rollbackMissed: () => rollbackMissed,
     allow: (value: boolean) => { allow = value; },
     slow: (handler: typeof slowArchive) => { slowArchive = handler; },
     fresh: (handler: typeof onFresh) => { onFresh = handler; },
@@ -168,6 +184,16 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     },
     useNewest: () => { active = identity; },
     usePriorRc: () => { active = { ...previous, version: "2.0.0-rc.0" }; },
+    withdrawPair(repair: boolean) {
+      active = { ...identity, version: "2.0.0-rc.0" };
+      expectedWithdrawal = active.version;
+      versions = [{ ...previous, version: "1.1.0-rc.1" }];
+      withdrawals = [...versions, active].map(({ version }) =>
+        ({ pluginId, version, action: "rollback", reason: "Withdrawn", withdrawnAt: instant }));
+      versions.push(previous); // Still listed, but no installable copy remains on disk.
+      revision++;
+      recommend = repair;
+    },
     withdrawWhileStaged() {
       expectedWithdrawal = "2.0.0-rc.0";
       revision++;
@@ -178,6 +204,30 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     },
   };
 }
+
+test("checks skip the exact release dismissed by rollback before downloading", async t => {
+  const f = await fixture(t);
+  f.dismissedReleases.push(identity);
+  await f.service.checkForUpdates();
+  await f.service.checkForUpdates();
+  assert.deepEqual(f.service.getState().items, []);
+  assert.equal(f.stats().downloads, 0);
+  f.dismissedReleases[0] = { ...identity, version: "2.0.0-rc.0" };
+  await f.service.checkForUpdates();
+  await f.waitFor(() => f.stats().stages === 1);
+});
+
+test("a repair replaces an unfulfillable rollback even with a withdrawn local version", async t => {
+  const f = await fixture(t);
+  f.allow(true);
+  f.withdrawPair(false);
+  await f.service.checkForUpdates();
+  await f.waitFor(f.rollbackMissed);
+  f.withdrawPair(true);
+  await f.service.checkForUpdates();
+  assert.equal(f.service.getState().items[0]?.targetVersion, identity.version);
+  await f.waitFor(() => f.stats().commits === 1);
+});
 
 test("304 is conditional and pre-commit no-cache invalidates a queued update after the user clicks", async t => {
   const f = await fixture(t);

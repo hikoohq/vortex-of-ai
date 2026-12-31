@@ -13,7 +13,7 @@ export async function openAuthTerminal(privateRoot: string, entry: string, env: 
   if (terminals?.pty.supported && terminals.shellOnline()) {
     const { terminalId } = await terminals.pty.open({
       kind: "auth", title: "Harness login", cwd: homedir(), command: entry, args, env, focus: true,
-    }, ({ exitCode }) => onExit(exitCode === 0));
+    }, ({ exitCode, signal }) => onExit(exitCode === 0 && !signal));
     return async (stop: boolean) => { if (stop) await terminals.pty.kill(terminalId); };
   }
   if (process.platform === "win32" || process.platform === "linux") {

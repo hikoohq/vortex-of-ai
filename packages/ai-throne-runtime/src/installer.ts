@@ -15,6 +15,7 @@ import {
   MARKET_PLUGIN_ID,
   THRONE_PLUGIN_HOT_UPDATE_OBSERVING_CLEARED_EVENT,
   THRONE_PLUGIN_HOT_UPDATE_ROLLED_BACK_EVENT,
+  busy,
   canonicalHotUpdateJson,
   compareStrictSemver,
   conflict,
@@ -41,7 +42,7 @@ import {
   type UiPreferences,
   type VortexError,
 } from "@hikoo-core/ai-law-contracts";
-import { communityMaterialSchema, communitySpkiSha256, isPathWithin, readJsonFile, resolvePluginUiFiles, SerialQueue, writeJsonAtomic,
+import { communityMaterialSchema, communitySpkiSha256, isOfficialReleaseKey, isPathWithin, readJsonFile, resolvePluginUiFiles, SerialQueue, writeJsonAtomic,
   type CommunityMaterial, type SignedCommunityRevocations } from "@hikoo-core/ai-tide-core";
 import {
   archiveLimit, boundedArchive, checkReleaseSource, digestArchive, keyFingerprint,
@@ -91,6 +92,7 @@ export interface PluginInventoryItem {
 
 export interface PluginInventory {
   officialKeyConfigured: boolean;
+  officialKeyTrusted?: boolean;
   officialKeyFingerprint?: string;
   platformTarget: string;
   plugins: PluginInventoryItem[];
@@ -144,6 +146,7 @@ export interface PluginHotUpdateDaemonState {
   plugins: Array<{
     pluginId: string; title?: string; enabled: boolean; active?: ReleaseIdentity;
     versions: ReleaseIdentity[]; staged?: ReleaseIdentity; quarantinedReleases: ReleaseIdentity[];
+    dismissedReleases?: ReleaseIdentity[];
     observing?: { candidate: ReleaseIdentity; deadlineMs: number };
   }>;
 }
@@ -159,6 +162,7 @@ type ActivationOptions = {
   updateRecord?: (record: RecordOfPlugin, instanceId?: string) => RecordOfPlugin;
 };
 type PluginHotUpdateOptions = {
+  ephemeralKey?: boolean;
   allowLoopbackHttp?: boolean;
   packagedMac?: boolean;
   checkActivity?: (id: string) => PluginHotUpdateBlockReason[];
@@ -575,6 +579,7 @@ export class PluginInstaller {
           staged: record.staged && releaseIdentity(record.staged.entry),
           observing: record.observing && { candidate: record.observing.candidate, deadlineMs: record.observing.deadlineMs },
           quarantinedReleases: record.quarantinedReleases ?? [],
+          dismissedReleases: record.dismissedReleases,
         };
       }),
     };
@@ -1215,6 +1220,7 @@ export class PluginInstaller {
     }
     return {
       officialKeyConfigured: Boolean(this.official),
+      officialKeyTrusted: !this.hotUpdateOptions.ephemeralKey && isOfficialReleaseKey(this.official),
       officialKeyFingerprint: publisherFingerprint(this.official),
       platformTarget, plugins, trustedPublishers,
     };
@@ -1704,13 +1710,21 @@ export class PluginInstaller {
         this.isSelectableRelease(id, row))
       .sort((a, b) => semver.rcompare(a.version, b.version));
     const rollback = candidates.find(row => semver.lt(row.version, active.version)) ?? candidates[0];
+    // Consecutive RCs can both be withdrawn. Keep one stable release behind them.
+    const stable = isHotUpdatableOfficialPluginId(id) && semver.prerelease(active.version)
+      ? installedVersions(record).filter(row => semver.valid(row.version) && !semver.prerelease(row.version) &&
+        semver.lt(row.version, active.version) && this.isSelectableRelease(id, row) &&
+        !record.dismissedReleases?.some(item => sameIdentity(item, row)) &&
+        !this.hotUpdates.withdrawal({ pluginId: id, ...releaseIdentity(row) }))
+        .sort((a, b) => semver.rcompare(a.version, b.version))[0]
+      : undefined;
     const pluginsDir = this.throne.layout.pluginsDir;
     const pluginDir = join(pluginsDir, id);
     const realPluginsDir = await realpath(pluginsDir).catch(() => null);
     if (!realPluginsDir) return;
     const removed = new Set<InstalledRelease>();
     for (const row of record.versions) {
-      if ([active, rollback, record.previousHealthy, record.observing?.previousHealthy, record.staged?.entry]
+      if ([active, rollback, stable, record.previousHealthy, record.observing?.previousHealthy, record.staged?.entry]
         .some(keep => sameIdentity(keep, row))) continue;
       if (!semver.valid(row.version) || !/^[a-z0-9-]+$/.test(row.target)) continue;
       const directory = this.directory(id, row);
@@ -1824,7 +1838,8 @@ export class PluginInstaller {
       );
     }
   }
-  async rollback(id: string, version: string, target: string, expectedActive?: InstalledRelease) {
+  async rollback(id: string, version: string, target: string, expectedActive?: InstalledRelease,
+    activity: PluginSwitchRequest = { pluginId: id, uiIdle: true }) {
     if (!isValidPluginId(id)) throw invalidArgument("Invalid plugin ID.");
     return this.runRelease(id, async () => {
       if (expectedActive && !isDeepStrictEqual(this.activeRelease(id), expectedActive)) return null;
@@ -1839,9 +1854,16 @@ export class PluginInstaller {
       }
       const previous = this.installedActive(id);
       if (!previous || !isDeepStrictEqual(releaseIdentity(previous), releaseIdentity(v))) {
-        await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, {
-          runtimeTarget: v.community?.release.target_id, selection: previous && releaseIdentity(previous),
-        });
+        try {
+          await this.activate(await this.manifest(this.directory(id, v), id, v), v, this.state[id].enabled !== false, {
+            runtimeTarget: v.community?.release.target_id, selection: previous && releaseIdentity(previous),
+            // An expected release identifies compensation for a failed market install.
+            replacement: expectedActive ? undefined : { checkActivity: this.activity(activity), rolledBack: true },
+          });
+        } catch (error) {
+          if (error instanceof PluginSwitchBlocked) throw busy(error.message, { blockedReasons: error.reasons });
+          throw error;
+        }
       } else if (id === telegramPluginId) await this.resumeTelegram();
       return v;
     });

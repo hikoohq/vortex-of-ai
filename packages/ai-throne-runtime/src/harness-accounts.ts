@@ -64,6 +64,7 @@ type Flow = Available & {
   browser?: string;
   browserOpenShimDir?: string;
   terminal?: (stop: boolean) => Promise<void>;
+  terminalStart?: HarnessLoginStatus;
   finish?: Promise<void>;
 };
 
@@ -247,10 +248,36 @@ export class HarnessAccountManager {
     return resolveHarnessAccountPool(targetId, await this.withQuota(records), Date.now(), buckets);
   }
 
+  async resumePoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, accountId: string, model?: string, legacyOrder = true) {
+    requireAccountLogin(adapter);
+    return this.withAccountLock(accountId, async () => {
+      const account = await this.findRecord(accountId);
+      if (!account || account.targetId !== adapter.targetId || legacyOrder && account.enabled === false)
+        throw failedPrecondition("The original Harness account is unavailable.");
+      const dir = account.isNative ? undefined : await existingAccountDir(this.options.privateRoot, account);
+      if (!account.isNative && !dir) throw accountLoginRequired(account);
+      const status = await readLoginStatus({ adapter, installation }, dir, model);
+      const updated = await this.recordLoginStatus(accountId, status);
+      if (status.state === "logged-out") throw accountLoginRequired(account);
+      return { ...updated, accountFingerprint: status.accountFingerprint };
+    });
+  }
+
   async selectPoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, model?: string): Promise<HarnessAccountRecord> {
     requireAccountLogin(adapter);
     const { targetId } = adapter;
-    const decision = await this.resolvePool(targetId, { model });
+    let decision = await this.resolvePool(targetId, { model });
+    const nativeId = nativeHarnessAccountId(targetId);
+    let recovered: HarnessAccountRecord | undefined;
+    if (decision.candidates.some(row => row.accountId === nativeId && row.reason === "logged-out")) {
+      recovered = await this.withAccountLock(nativeId, async () => {
+        const account = await this.findRecord(nativeId);
+        if (!account?.isNative || account.enabled === false || account.lastAuthState !== "logged-out") return;
+        const status = await readLoginStatus({ adapter, installation }, undefined, model).catch(() => undefined);
+        if (status?.state === "logged-in") return this.recordLoginStatus(nativeId, status);
+      });
+      if (recovered) decision = await this.resolvePool(targetId, { model });
+    }
     const rejected = new Map<string, HarnessAccountPoolCandidate["reason"]>();
     for (const tier of ["free-window", "paid-credits"] as const) {
       for (const { accountId } of decision.candidates.filter(candidate => candidate.tier === tier)) {
@@ -261,6 +288,7 @@ export class HarnessAccountManager {
           if (!account || account.targetId !== targetId) { rejected.set(accountId, "profile-unavailable"); return; }
           if (account.enabled === false) { rejected.set(accountId, "disabled"); return; }
           if (account.lastAuthState === "logged-out") { rejected.set(accountId, "logged-out"); return; }
+          if (account.isNative && recovered && account.updatedAt === recovered.updatedAt) return account;
           const native = account.isNative === true;
           const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account).catch(() => undefined);
           if (!native && !dir) { rejected.set(accountId, "profile-unavailable"); return; }
@@ -395,6 +423,8 @@ export class HarnessAccountManager {
     if (refresh !== true) return this.authStatus(await this.requireRecord(accountId));
     return this.withAccountLock(accountId, async () => {
       const account = await this.requireRecord(accountId);
+      // Only the terminal exit may settle an interactive login, even when an old login still works.
+      if (this.flows.get(accountId)?.result?.kind === "terminal") return this.authStatus(account);
       let status: HarnessLoginStatus = { state: "logged-out" };
       const native = account.isNative === true;
       const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account);
@@ -408,7 +438,7 @@ export class HarnessAccountManager {
       }
       const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
       // The account captured at start may still be signed in while a replacement login is pending.
-      if (flow && flow.result?.kind !== "terminal" && flow.account.lastAuthState === "logged-in" &&
+      if (flow && flow.account.lastAuthState === "logged-in" &&
           (!isValidAccountFingerprint(flow.account.accountFingerprint) || !isValidAccountFingerprint(status.accountFingerprint) ||
             status.accountFingerprint === flow.account.accountFingerprint)) {
         return this.authStatus(account);
@@ -422,6 +452,7 @@ export class HarnessAccountManager {
   async recordLoginStatus(accountId: string, status: HarnessLoginStatus,
     { notify = true, reauthenticated = false, forceClear = false } = {}): Promise<HarnessAccountRecord> {
     const previous = await this.requireRecord(accountId);
+    if (!reauthenticated && this.flows.get(accountId)?.result?.kind === "terminal") return previous;
     const loggedOut = status.state === "logged-out";
     const fingerprint = isValidAccountFingerprint(status.accountFingerprint) ? status.accountFingerprint : undefined;
     const updated = await this.updateRecord(accountId, { lastAuthState: status.state, lastCheckedAt: new Date().toISOString(),
@@ -522,13 +553,23 @@ export class HarnessAccountManager {
   }
 
   private async usage() {
-    const { resources } = await readCatalog(this.options.home, ["identity"]);
+    const { resources } = await readCatalog(this.options.home, ["identity", "harness"]);
     const usage = new Map<string, HarnessAccountUsageRef[]>();
+    const targets = new Map(resources.flatMap(row => row.kind === "harness" ? [[row.id, row.targetId] as const] : []));
     for (const identity of resources) {
-      if (identity.kind !== "identity" || !identity.accountId || !identity.harness) continue;
-      const rows = usage.get(identity.accountId) ?? [];
-      rows.push({ identityId: identity.id, identityName: identity.name, harnessId: identity.harness });
-      usage.set(identity.accountId, rows);
+      if (identity.kind !== "identity" || !identity.harness) continue;
+      const { supply, harness: harnessId } = identity;
+      const targetId = targets.get(harnessId);
+      const native = targetId && `acct:${nativeHarnessAccountId(targetId)}`;
+      const entries = supply?.mode === "locked-whitelist" ? supply.whitelist ?? []
+        : Object.entries(supply?.overrides ?? {}).flatMap(([entryId, value]) => value === "on" ? [entryId] : []);
+      const accountIds = new Set(entries.flatMap(entryId => entryId.startsWith("acct:") && entryId !== native ? [entryId.slice(5)] : []));
+      if (!supply && identity.accountId) accountIds.add(identity.accountId);
+      for (const accountId of accountIds) {
+        const rows = usage.get(accountId) ?? [];
+        rows.push({ identityId: identity.id, identityName: identity.name, harnessId });
+        usage.set(accountId, rows);
+      }
     }
     return usage;
   }
@@ -632,6 +673,9 @@ export class HarnessAccountManager {
         result.warnings = [{ code: "BROWSER_NOT_ISOLATED" }];
       }
     } else if (!flow.finish && kind === "terminal") {
+      if (adapter.targetId === "opencode-cli") {
+        flow.terminalStart = await adapter.loginStatus({ installation, environment }).catch(() => ({ state: "unknown" as const }));
+      }
       flow.browserOpenShimDir = await writeBrowserOpenShimDir(privateRoot, flow.browser);
       const basePath = environment.env?.PATH ?? process.env.PATH ?? "";
       const terminalEnv = buildIsolatedEnv(process.env, {
@@ -669,6 +713,19 @@ export class HarnessAccountManager {
           reason = "STATUS_READ_FAILED";
           await this.options.clearQuota?.(await this.requireRecord(account.id));
           return;
+        }
+        const before = flow.terminalStart;
+        if (before) {
+          const previous = before.accountFingerprint ?? (before.state === "unknown" ? account.accountFingerprint : undefined);
+          if (status.state === "unknown" || (status.state === "logged-in" && !isValidAccountFingerprint(status.accountFingerprint)) ||
+              (before.state !== "logged-out" && !isValidAccountFingerprint(previous))) {
+            reason = "STATUS_READ_FAILED";
+            return;
+          }
+          if (status.state !== "logged-in" || status.accountFingerprint === previous) {
+            reason = "LOGIN_FAILED";
+            return;
+          }
         }
         await this.recordLoginStatus(account.id, status, { notify: false, reauthenticated: true });
         authState = status.state;

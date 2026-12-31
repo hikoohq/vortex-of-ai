@@ -48,6 +48,14 @@ export type SkyUpdateChromeSummary =
   | {
       kind: "market-subtle";
       count: number;
+    }
+  | {
+      kind: "host-mcp-subtle";
+      count: number;
+    }
+  | {
+      kind: "unofficial-build";
+      marketCount: number;
     };
 
 export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
@@ -174,7 +182,93 @@ export function useSkyChrome({
           "is-error",
           "is-hot-update",
           "is-market-subtle",
+          "is-host-mcp-subtle",
+          "is-unofficial",
         );
+      } else if (updateSummary.kind === "unofficial-build") {
+        const count = Math.max(0, updateSummary.marketCount);
+        const fullText = count > 0
+          ? tr("sky.update.pillUnofficialWithMarket", "非官方版本 · {count} 项扩展更新", { count })
+          : tr("sky.update.pillUnofficial", "非官方版本 · 安全提示");
+        const shortText = count > 0
+          ? tr("sky.update.pillUnofficialWithMarketShort", "非官方 · {count}", { count })
+          : tr("sky.update.pillUnofficialShort", "非官方版");
+        const titleText = count > 0
+          ? tr(
+              "sky.update.pillUnofficialWithMarketTitle",
+              "当前为非官方构建，另有 {count} 项市场已装扩展可更新；点击打开更新中心",
+              { count },
+            )
+          : tr(
+              "sky.update.pillUnofficialTitle",
+              "当前为非官方构建，无法自动更新；点击打开更新中心查看安全警示与官方仓库",
+            );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "unofficial-build");
+        updateBtn.setAttribute("data-update-tier", "medium");
+        updateBtn.setAttribute("data-update-phase", "unofficial");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", true);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
+      } else if (updateSummary.kind === "host-mcp-subtle") {
+        const count = Math.max(1, updateSummary.count);
+        const fullText = count > 1
+          ? tr("sky.updateCenter.pillHostMcpMulti", "宿主 MCP 待刷新 · {count}", { count })
+          : tr("sky.updateCenter.pillHostMcpSingle", "宿主 MCP 待刷新");
+        const shortText = count > 1
+          ? tr("sky.updateCenter.pillHostMcpMultiShort", "MCP · {count}", { count })
+          : tr("sky.updateCenter.pillHostMcpSingleShort", "宿主 MCP");
+        const titleText = count > 1
+          ? tr(
+              "sky.updateCenter.pillHostMcpTitleMulti",
+              "有 {count} 个运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+              { count },
+            )
+          : tr(
+              "sky.updateCenter.pillHostMcpTitleSingle",
+              "运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+            );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "host-mcp-subtle");
+        updateBtn.setAttribute("data-update-tier", "subtle");
+        updateBtn.setAttribute("data-update-phase", "host-mcp");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", true);
+        updateBtn.classList.toggle("is-unofficial", false);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "market-subtle") {
         const count = Math.max(1, updateSummary.count);
         const fullText = tr("sky.updateCenter.pillMarketSubtle", "更新 · {count}", { count });
@@ -204,6 +298,8 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", true);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "plugin-hot-update") {
@@ -262,6 +358,8 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", true);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else {
@@ -368,6 +466,8 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", phase === "error");
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       }

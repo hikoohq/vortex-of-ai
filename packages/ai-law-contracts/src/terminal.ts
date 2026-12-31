@@ -52,7 +52,7 @@ export interface TerminalAppsResult {
   workspaceSandbox?: WorkspaceSandboxCapabilitySummary;
 }
 
-export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string }) & {
+export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string; pinnedSupplyId?: string }) | { recordId: string }) & {
   workspaceIsolation?: boolean;
 };
 export type WorkbenchOpenTuiInput = WorkbenchLaunchTarget & {
@@ -158,6 +158,8 @@ export interface TerminalExitEvent {
 
 export interface TerminalStateEvent {
   terminalId: string;
+  /** Present when a running workbench launch acquires its native thread. */
+  nativeSessionId?: string;
   activity: TerminalActivityState;
   lastOutputAt?: string;
   workbench?: true;

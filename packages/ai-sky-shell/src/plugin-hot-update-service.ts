@@ -33,6 +33,7 @@ type HotUpdateThrone = Pick<ThroneClient,
 
 export interface PluginHotUpdateServiceOptions {
   throne: HotUpdateThrone;
+  updatesBlocked: boolean;
   origin?: string;
   channel?: PluginHotUpdateChannel;
   allowLoopbackHttp?: boolean;
@@ -102,6 +103,7 @@ async function readManifest(response: IncomingMessage) {
 }
 
 export class PluginHotUpdateService {
+  readonly updatesBlocked: boolean;
   private readonly origin: string;
   private readonly throne: HotUpdateThrone;
   private readonly lifetime = new AbortController();
@@ -126,6 +128,7 @@ export class PluginHotUpdateService {
   private localAdmissionRetry?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: PluginHotUpdateServiceOptions) {
+    this.updatesBlocked = options.updatesBlocked;
     this.origin = releaseUrl(options.origin ?? DEFAULT_PLATFORM_ORIGIN, options.allowLoopbackHttp === true).origin;
     this.channel = options.channel ?? "stable";
     this.throne = options.throne;
@@ -147,7 +150,7 @@ export class PluginHotUpdateService {
   checkForUpdates({ channel = this.channel, forceNoCache = false }: {
     channel?: PluginHotUpdateChannel; forceNoCache?: boolean;
   } = {}): Promise<PluginHotUpdateState> {
-    if (this.lifetime.signal.aborted) return Promise.resolve(this.getState());
+    if (this.updatesBlocked || this.lifetime.signal.aborted) return Promise.resolve(this.getState());
     if (channel !== this.channel) {
       this.channelLifetime.abort();
       this.channelLifetime = new AbortController();
@@ -178,6 +181,7 @@ export class PluginHotUpdateService {
   }
 
   async requestApply(pluginId?: string): Promise<PluginHotUpdateState> {
+    if (this.updatesBlocked) throw forbidden("Unofficial builds cannot apply official plugin updates.", { code: "UNOFFICIAL_BUILD" });
     for (const plan of this.plans.values()) {
       if (pluginId !== undefined && pluginId !== plan.status.pluginId) continue;
       plan.status = { ...plan.status, userRequestedApply: true, silentAutoApply: undefined };
@@ -343,6 +347,7 @@ export class PluginHotUpdateService {
     const entries = new Map<string, OfficialPluginHotUpdateEntry[]>();
     for (const entry of manifest.entries) {
       if (entry.target !== "any" && entry.target !== daemon.platformTarget ||
+        installed.get(entry.pluginId)?.dismissedReleases?.some(row => sameIdentity(row, entry)) ||
         daemon.withdrawals.some(rule => matchesOfficialPluginWithdrawal(rule, entry))) continue;
       const versions = entries.get(entry.pluginId) ?? [];
       versions.push(entry);
@@ -356,14 +361,18 @@ export class PluginHotUpdateService {
         matchesOfficialPluginWithdrawal(row, { pluginId: plugin.pluginId, ...active }));
       if (!rule) continue;
       const candidates = entries.get(plugin.pluginId)?.sort(compareEntries) ?? [];
-      const entry = plugin.enabled ? candidates.find(row => row.version === rule.rollbackToVersion) : undefined;
-      const fallback = entry ?? plugin.versions.filter(row => compareStrictSemver(row.version, active.version) < 0)
+      const usable = (row: ReleaseIdentity) => !plugin.quarantinedReleases.some(item => sameIdentity(item, row)) &&
+        !plugin.dismissedReleases?.some(item => sameIdentity(item, row)) &&
+        !daemon.withdrawals.some(item => matchesOfficialPluginWithdrawal(item, { pluginId: plugin.pluginId, ...row }));
+      const entry = plugin.enabled ? candidates.find(row => row.version === rule.rollbackToVersion && usable(row)) : undefined;
+      const fallback = entry ?? plugin.versions.filter(row => compareStrictSemver(row.version, active.version) < 0 && usable(row))
         .sort((a, b) => compareStrictSemver(b.version, a.version))[0];
+      if (!fallback) continue;
       const rollback = { rule, active };
       next.set(plugin.pluginId, { rollback, entry, key: canonicalHotUpdateJson({ rollback, entry }),
         staged: entry && sameIdentity(entry, plugin.staged), status: {
           pluginId: plugin.pluginId, title: plugin.title, currentVersion: active.version,
-          targetVersion: fallback?.version ?? rule.rollbackToVersion ?? active.version, target: fallback?.target ?? active.target,
+          targetVersion: fallback.version, target: fallback.target,
           phase: "ready",
         } });
     }
@@ -371,13 +380,16 @@ export class PluginHotUpdateService {
     const excluded = new Set(daemon.noAutoInstall);
     for (const [pluginId, candidates] of entries) {
       const plugin = installed.get(pluginId);
-      if (next.has(pluginId) || excluded.has(pluginId) || plugin?.enabled === false || plugin?.observing) continue;
+      if (excluded.has(pluginId) || plugin?.enabled === false || plugin?.observing) continue;
       const versions = candidates.filter(row => !plugin?.active || compareStrictSemver(row.version, plugin.active.version) > 0)
         .sort(compareEntries);
       const entry = versions.find(row => !plugin?.quarantinedReleases.some(release => sameIdentity(release, row))) ?? versions[0];
       if (!entry) continue;
       const phase = plugin?.quarantinedReleases.some(row => sameIdentity(row, entry)) ? "quarantined" :
         sameIdentity(plugin?.staged, entry) ? "staged" : "downloading";
+      const rollback = next.get(pluginId), current = this.plans.get(pluginId);
+      const stalled = current?.rollback && current.key === rollback?.key && current.status.phase === "ready";
+      if (rollback && (phase === "quarantined" || !stalled && !sameIdentity(current?.entry, entry))) continue;
       next.set(pluginId, { key: canonicalHotUpdateJson(entry), entry, staged: phase === "staged",
         status: this.forwardStatus(entry, plugin, phase) });
     }

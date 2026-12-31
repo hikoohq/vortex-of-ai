@@ -8,6 +8,8 @@ import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_UI_PREFERENCES,
+  HOST_MCP_STALE_EVENT,
+  type HostMcpStaleStatus,
   type ShellViewsBridge,
   type UiBridge,
   type UiPreferences,
@@ -26,7 +28,11 @@ interface LoadedUpdateUiModule {
     onOpenPath: () => void;
   }>;
   SHELL_SLOTS: readonly { pageId: string }[];
-  formatUpdateFailureReason: (kind: "download" | "install", rawMessage?: string) => string;
+  formatUpdateFailureReason: (kind: "check" | "download" | "install", rawMessage?: string) => string;
+  formatHotUpdateFailureCopy: (errorCode?: string) => string;
+  formatUnofficialBuildWarning: () => string;
+  isUnofficialBuildTrust: (trust: unknown) => boolean;
+  normalizeBuildTrust: (raw: unknown) => { reason: string; repositoryUrl: string; releasesUrl: string } | null;
   parseReleaseNotesBlocks: (notesMd: string) => Array<{ kind: string; text?: string; items?: string[] }>;
   registerSkyI18n: () => void;
 }
@@ -45,7 +51,7 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
           'export { BookShellApp } from "./BookShellApp.tsx";',
           'export { SettingsView } from "./SettingsView.tsx";',
           'export { SHELL_SLOTS } from "./types.ts";',
-          'export { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
+          'export { formatHotUpdateFailureCopy, formatUnofficialBuildWarning, formatUpdateFailureReason, isUnofficialBuildTrust, normalizeBuildTrust, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
           'export * from "./i18n.ts";',
         ].join("\n"),
         resolveDir: uiSrcDir,
@@ -300,7 +306,12 @@ async function mountUpdateShell(
   mod: LoadedUpdateUiModule,
   options?: {
     initialUpdateStatus?: Record<string, unknown>;
+    initialHostMcpItems?: HostMcpStaleStatus[];
+    initialPreferences?: Partial<UiPreferences>;
+    onCheck?: () => Promise<unknown> | unknown;
     onDownload?: () => Promise<unknown> | unknown;
+    onMarketUpdateAll?: () => Promise<unknown> | unknown;
+    onHostMcpReload?: (params: unknown) => Promise<unknown> | unknown;
     tools?: Array<Record<string, unknown>>;
     views?: unknown;
   },
@@ -312,8 +323,14 @@ async function mountUpdateShell(
   const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
   const invoked: Array<{ method: string; params: unknown }> = [];
   const openedExternalUrls: string[] = [];
-  const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
+  const prefs: UiPreferences = {
+    ...DEFAULT_UI_PREFERENCES,
+    locale: "zh-CN",
+    startupLanding: "catalog",
+    ...options?.initialPreferences,
+  };
   let initialUpdateStatus: Record<string, unknown> = options?.initialUpdateStatus ?? makeUpdatePayload();
+  let hostMcpItems: HostMcpStaleStatus[] = options?.initialHostMcpItems ?? [];
 
   const bridge: UiBridge = {
     platform: "darwin",
@@ -342,8 +359,12 @@ async function mountUpdateShell(
       if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
       if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
       if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+      if (method === "shell.update.check") return (await options?.onCheck?.()) as T;
       if (method === "shell.update.download") return (await options?.onDownload?.()) as T;
+      if (method === "shell.update.marketUpdateAll") return (await options?.onMarketUpdateAll?.()) as T;
       if (method === "shell.update.installAndRestart") return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
+      if (method === "hostMcp.status") return { items: hostMcpItems } as T;
+      if (method === "hostMcp.reload") return (await options?.onHostMcpReload?.(params)) as T;
       return {} as T;
     },
     onEvent: (topic, cb) => {
@@ -374,6 +395,10 @@ async function mountUpdateShell(
       initialUpdateStatus = normalized;
       for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(normalized);
       return;
+    }
+    if (topic === HOST_MCP_STALE_EVENT && payload && typeof payload === "object") {
+      const items = (payload as { items?: HostMcpStaleStatus[] }).items;
+      if (Array.isArray(items)) hostMcpItems = items;
     }
     for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
   };
@@ -455,7 +480,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
             assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
 
-            // 1. Optional update-available shows topbar capsule + dismissible top banner
+            // 1. Optional update-available shows topbar capsule only (zero top workspace banner)
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -471,37 +496,13 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.7 · 立即更新");
             assert.equal(dom.updateLabelShort.textContent, "更新 v0.1.7");
-            const banner1 = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
-            assert.ok(banner1, "update-available must render top workspace banner");
-            assert.equal(banner1.classList.contains("is-available"), true);
-            assert.doesNotMatch(banner1.textContent, /SHA-256/, "normal banner must avoid SHA-256 engineering jargon");
-            const dismissBtn = banner1.findAll((el) => el.getAttribute("data-action") === "dismiss-update-banner")[0];
-            assert.ok(dismissBtn, "optional update banner must offer Later dismiss button");
+            assert.equal(
+              dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length,
+              0,
+              "optional update-available must not render top workspace banner",
+            );
 
-            // 2. Clicking Later dismisses banner for v0.1.7, remembers version, keeps topbar capsule
-            await act(async () => {
-              clickReactElement(dismissBtn);
-              await flushMicrotasks();
-            });
-            assert.equal(dom.storage.get("hikoo.sky.dismissedUpdateBannerVersion"), "0.1.7");
-            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
-            assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
-
-            // Same version re-polled stays dismissed
-            await act(async () => {
-              emit("shell.update.changed", {
-                status: "update-available",
-                latest: { version: "0.1.7" },
-                downloadState: "idle",
-                downloadedBytes: 0,
-                totalBytes: 1000,
-                installState: "idle",
-              });
-              await flushMicrotasks();
-            });
-            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
-
-            // Higher version v0.1.8 re-opens the banner automatically
+            // 2. Higher optional version v0.1.8 updates topbar capsule while still keeping top workspace clean
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-available",
@@ -513,7 +514,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               });
               await flushMicrotasks();
             });
-            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 1);
+            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.8 · 立即更新");
 
             // 3. Clicking topbar capsule opens the split-column Update Center popover (does not auto-trigger download);
@@ -592,7 +593,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               await flushMicrotasks();
             });
 
-            // 6. Error state via real rejected download call: zero blocking toast, sanitized reason in banner & Update Center column 1 + formatted notes & retry CTA, plus Settings jump
+            // 6. Error state via real rejected download call: zero blocking toast, zero top banner for optional update, sanitized reason in Update Center column 1 + formatted notes & retry CTA, plus Settings jump
             rejectNextDownloadWith = new Error(rawHashError);
             await act(async () => {
               emit("shell.update.changed", {
@@ -613,10 +614,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
               });
               await flushMicrotasks();
             });
+            await clickUpdateCenterAction(document, dom, "update-download-now");
             await act(async () => {
-              const bannerDownloadBtn = dom.updateBannerSlot.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
-              assert.ok(bannerDownloadBtn);
-              clickReactElement(bannerDownloadBtn);
               await flushMicrotasks(8);
             });
             await act(async () => {
@@ -643,10 +642,11 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "error");
             assert.equal(dom.updateLabelFull.textContent, "更新失败 · 查看详情");
             assert.equal(dom.updateLabelShort.textContent, "更新失败");
-            const errBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
-            assert.ok(errBanner && errBanner.classList.contains("is-error"));
-            assert.match(errBanner.textContent, /校验未通过/);
-            assert.doesNotMatch(errBanner.textContent, /ece7934d|73cf1b23|expected|got/);
+            assert.equal(
+              dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length,
+              0,
+              "non-required download error must not render top workspace banner",
+            );
 
             // Clicking error capsule opens Update Center column 1 with sanitized red error notice, formatted notes & retry CTA
             await act(async () => {
@@ -702,7 +702,6 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.doesNotMatch(notesBox.textContent, /##\s|-\s/);
 
             // 7. update-required is non-dismissible with alert role AND distinct required pill wording
-            dom.storage.set("hikoo.sky.dismissedUpdateBannerVersion", "0.1.8");
             await act(async () => {
               emit("shell.update.changed", {
                 status: "update-required",
@@ -876,9 +875,19 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
             assert.equal(dom.updatePill.disabled, false);
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.9 · 立即更新");
-            const retryBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
-            assert.ok(retryBanner);
-            assert.equal(retryBanner.findAll((el) => el.getAttribute("data-action") === "update-download-now").length, 1);
+            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+            const retryUc = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+            assert.ok(retryUc);
+            const retryUcBtn = retryUc.findAll((el) => el.getAttribute("data-action") === "update-download-now")[0];
+            assert.ok(retryUcBtn && retryUcBtn.disabled === false);
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
 
             // Sub-scenario D: downloadError during status="error" transitions banner & capsule to error state
             await act(async () => {
@@ -1317,18 +1326,19 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             "clicking pill in manualChannelUpgradeOnly mode must never trigger shell.update.download",
           );
 
-          // 2) Banner renders tar.gz install.sh guidance, hides update-download-now, and opens release URL
-          const banner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
-          assert.ok(banner, "expected update banner");
-          assert.match(banner.textContent, /tar\.gz/);
-          assert.match(banner.textContent, /install\.sh/);
+          // 2) Optional manual-channel update renders zero top banner; Update Center renders tar.gz install.sh guidance, hides update-download-now, and opens release URL
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+          const ucManual = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0];
+          assert.ok(ucManual, "expected Update Center popover");
+          assert.match(ucManual.textContent, /tar\.gz/);
+          assert.match(ucManual.textContent, /install\.sh/);
           assert.equal(
-            banner.findAll((el) => el.getAttribute("data-action") === "update-download-now").length,
+            ucManual.findAll((el) => el.getAttribute("data-action") === "update-download-now").length,
             0,
-            "banner must not show direct download button for mismatched format",
+            "Update Center must not show direct download button for mismatched format",
           );
-          const openDownloadBtn = banner.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
-          assert.ok(openDownloadBtn, "banner should render open-download-page primary CTA");
+          const openDownloadBtn = ucManual.findAll((el) => el.getAttribute("data-action") === "update-open-download-page")[0];
+          assert.ok(openDownloadBtn, "Update Center should render open-download-page primary CTA");
           await act(async () => {
             clickReactElement(openDownloadBtn);
             await flushMicrotasks();
@@ -1550,10 +1560,15 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
           assert.match(dom.updateLabelFull.textContent, /打开更新包.*install\.sh/);
           assert.doesNotMatch(dom.updateLabelFull.textContent, /重启更新/);
-          const bannerZh = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
-          assert.match(bannerZh.textContent, /打开压缩包并退出/);
-          assert.match(bannerZh.textContent, /install\.sh/);
-          assert.doesNotMatch(bannerZh.textContent, /重启更新/);
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks(4);
+          });
+          const ucZh = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0]!;
+          assert.match(ucZh.textContent, /打开压缩包并退出/);
+          assert.match(ucZh.textContent, /install\.sh/);
+          assert.doesNotMatch(ucZh.textContent, /重启更新/);
 
           // Verify English locale too
           await act(async () => {
@@ -1563,9 +1578,236 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
           });
           assert.match(dom.updateLabelFull.textContent, /Open Archive.*install\.sh/);
           assert.doesNotMatch(dom.updateLabelFull.textContent, /Restart to Update/);
-          const bannerEn = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0]!;
-          assert.match(bannerEn.textContent, /Open Archive & Quit/);
-          assert.match(bannerEn.textContent, /install\.sh/);
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+          const ucEn = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0]!;
+          assert.match(ucEn.textContent, /Open Archive & Quit/);
+          assert.match(ucEn.textContent, /install\.sh/);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("F-05: shows bilingual check failure reason and retry CTA in Update Center instead of 'up to date', then recovers on retry", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      assert.match(mod.formatUpdateFailureReason("check", "Release service returned HTTP 503."), /HTTP 503/);
+      assert.match(mod.formatUpdateFailureReason("check", "fetch failed: ECONNREFUSED"), /网络/);
+      assert.match(mod.formatUpdateFailureReason("check", "HTTPS proxy connection failed"), /网络/);
+      assert.match(mod.formatUpdateFailureReason("check", "Release metadata is missing"), /发布信息/);
+
+      await withFakeDom(async ({ document, container }) => {
+        let nextCheckResponse: Record<string, unknown> = makeUpdatePayload({
+          status: "up-to-date",
+          latest: { version: "0.1.6", sha256: "a".repeat(64) },
+        });
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: makeUpdatePayload({
+            status: "error",
+            latest: undefined,
+            error: "Release service returned HTTP 503.",
+          }),
+          onCheck: () => nextCheckResponse,
+          onMarketUpdateAll: () => Promise.reject(new Error("market batch failed")),
+        });
+        try {
+          // Expose Tier-3 market pill so user opens Update Center while desktop check failed
+          await act(async () => {
+            emit("shell.update.marketChanged", {
+              items: [{ localId: "s1", marketId: "skills/s1", type: "skill", name: "S1", currentVersion: "1.0.0", targetVersion: "1.1.0", targetCommit: "a".repeat(40), modified: false, batchEligible: true }],
+            });
+            await flushMicrotasks();
+          });
+          await act(async () => {
+            dom.triggerDomClick(dom.updatePill);
+            await flushMicrotasks();
+          });
+          const panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0]!;
+          const deskErrZh = panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error")[0];
+          assert.ok(deskErrZh, "F-05: Update Center desktop block must render error state instead of up-to-date");
+          assert.match(deskErrZh.textContent, /HTTP 503/);
+          assert.doesNotMatch(deskErrZh.textContent, /已是最新/);
+
+          // Bilingual en check
+          await act(async () => {
+            i18n.set("en");
+            await flushMicrotasks();
+          });
+          const deskErrEn = panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error")[0]!;
+          assert.match(deskErrEn.textContent, /HTTP 503/);
+          assert.match(deskErrEn.textContent, /Retry Check/);
+          assert.doesNotMatch(deskErrEn.textContent, /up to date/i);
+          assert.doesNotMatch(deskErrEn.textContent, /[\u4e00-\u9fff]/);
+
+          // Clicking retry invokes shell.update.check and recovers cleanly to up-to-date
+          const retryBtn = deskErrEn.findAll((el) => el.getAttribute("data-action") === "update-center-retry-check")[0]!;
+          await act(async () => {
+            clickReactElement(retryBtn);
+            await flushMicrotasks(4);
+          });
+          assert.equal(invoked.some((c) => c.method === "shell.update.check"), true);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+
+          // Market batch failure must not pollute desktopCheckError into desktop error card
+          const batchBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-batch")[0]!;
+          await act(async () => {
+            clickReactElement(batchBtn);
+            await flushMicrotasks(4);
+          });
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "up-to-date").length, 1);
+          assert.equal(panel.findAll((el) => el.getAttribute("data-update-center-desktop") === "error").length, 0);
+        } finally {
+          await unmount();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("unofficial build trust helpers and hot-update signature errors", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(
+        mod.formatUnofficialBuildWarning(),
+        "你当前的版本不是官方版本，无法自动更新。请确认你的来源是否保障，避免出现配置信息被窃取的情况。",
+      );
+      assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID"), /清单签名校验未通过.*非网络问题/);
+      assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_SIGNATURE_INVALID"), /安装包签名校验未通过.*非网络问题/);
+      assert.match(mod.formatHotUpdateFailureCopy("UNOFFICIAL_BUILD"), /非官方构建/);
+      assert.match(mod.formatHotUpdateFailureCopy("NETWORK_ERROR"), /网络连接或代理/);
+      const trust = mod.normalizeBuildTrust({ reason: "ephemeral-key" });
+      assert.deepEqual(trust, {
+        reason: "ephemeral-key",
+        repositoryUrl: "https://github.com/hikoohq/hikoo",
+        releasesUrl: "https://github.com/hikoohq/hikoo/releases",
+      });
+      assert.equal(mod.isUnofficialBuildTrust(trust), true);
+      assert.equal(mod.isUnofficialBuildTrust(mod.normalizeBuildTrust({ reason: "official" })), false);
+      assert.equal(mod.normalizeBuildTrust({ reason: "unknown" }), null);
+
+      i18n.set("en");
+      assert.doesNotMatch(mod.formatUnofficialBuildWarning(), /[\u4e00-\u9fff]/);
+      assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_SIGNATURE_INVALID"), /signature verification failed/i);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("banner cleanup + Update Center Host MCP: hides ready/queued banners, keeps rollback banner, aligns running host MCP with 0-stale silence, and respects summary priority including unofficialBuild fallback", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const step = (fn: () => void, ticks = 4) => act(async () => { fn(); await flushMicrotasks(ticks); });
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const reloadCalls: Array<Record<string, unknown>> = [];
+        const { dom, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialHostMcpItems: [{ targetId: "antigravity", displayName: "Antigravity Desktop", stale: false }],
+          onHostMcpReload: (params) => {
+            reloadCalls.push((params ?? {}) as Record<string, unknown>);
+            return { recovered: false, action: (params as { action?: string })?.action ?? "reload-mcp", suggestedAction: "reopen-desktop" };
+          },
+        });
+        const findHostSections = () => document.body.findAll((el) => el.getAttribute("data-update-center-section") === "host-mcp");
+        const findBanners = () => dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"));
+        try {
+          // Boundary 1: 0 stale host items -> hidden capsule, 0 Host MCP section; ready/queued hot-updates render 0 top banners; rollback keeps top banner
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
+          await step(() => emit("shell.pluginHotUpdate.changed", {
+            channel: "stable", status: "ready", revision: 1, recentRollbacks: [],
+            items: [
+              { pluginId: "hikoo.gate-of-ai", targetVersion: "0.1.12", target: "any", phase: "ready" },
+              { pluginId: "hikoo.as-ai-has-written", targetVersion: "0.1.12", target: "any", phase: "queued-apply", blockedReasons: ["active-turn"] },
+            ],
+          }));
+          assert.equal(findBanners().length, 0);
+          await step(() => dom.triggerDomClick(dom.updatePill));
+          assert.equal(findHostSections().length, 0);
+
+          await step(() => emit("shell.pluginHotUpdate.changed", {
+            channel: "stable", status: "idle", revision: 2, items: [],
+            recentRollbacks: [{ id: "rb-clean-1", pluginId: "hikoo.gate-of-ai", pluginTitle: "网关", failedVersion: "0.1.12", rollbackVersion: "0.1.11", reason: "watchdog-exit", at: "2026-12-31T00:00:00.000Z" }],
+          }));
+          assert.equal(dom.updateBannerSlot.findAll((el) => el.getAttribute("data-hot-update-banner") === "rollback").length, 1);
+
+          await step(() => {
+            emit("shell.pluginHotUpdate.changed", { channel: "stable", status: "idle", revision: 3, items: [], recentRollbacks: [] });
+            dom.triggerDomClick(dom.updatePill);
+          });
+          assert.equal(findBanners().length, 0);
+
+          // Positive case: running stale host MCP lights gentle capsule, renders Update Center section, reloads & gates reopen behind ConfirmDialog, then auto-clears
+          await step(() => emit(HOST_MCP_STALE_EVENT, {
+            items: [{ targetId: "antigravity", displayName: "Antigravity Desktop", stale: true, reason: "BRIDGE_VERSION_MISMATCH", adapterVersion: "0.1.12", suggestedAction: "reopen-desktop" }],
+          }));
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "host-mcp-subtle");
+          assert.equal(dom.updatePill.getAttribute("data-update-tier"), "subtle");
+          assert.equal(dom.updateLabelFull.textContent, "宿主 MCP 待刷新");
+          assert.equal(findBanners().length, 0);
+
+          await step(() => dom.triggerDomClick(dom.updatePill));
+          const hostSection = findHostSections()[0];
+          assert.ok(hostSection && /Antigravity Desktop/.test(hostSection.textContent));
+          const hostBtns = hostSection.findAll((el) => el.tagName === "BUTTON");
+          const reloadBtn = hostBtns.find((b) => b.textContent.includes("刷新宿主 MCP"))!;
+          const reopenBtn = hostBtns.find((b) => b.textContent.includes("重启宿主以刷新"))!;
+          await step(() => clickReactElement(reloadBtn));
+          assert.deepEqual(reloadCalls.at(-1), { targetId: "antigravity", action: "reload-mcp" });
+
+          // Reopen confirm: opening dialog and cancelling must both produce 0 reload calls; confirm passes confirmed: true
+          const callsBeforeReopen = reloadCalls.length;
+          await step(() => clickReactElement(reopenBtn));
+          assert.equal(reloadCalls.length, callsBeforeReopen);
+          const cancelBtn = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0]!
+            .findAll((el) => el.tagName === "BUTTON").find((b) => b.textContent.includes("取消"))!;
+          await step(() => clickReactElement(cancelBtn));
+          assert.equal(reloadCalls.length, callsBeforeReopen);
+
+          await step(() => clickReactElement(reopenBtn));
+          const confirmBtn = document.body.findAll((el) => el.getAttribute("role") === "alertdialog")[0]!
+            .findAll((el) => el.tagName === "BUTTON").find((b) => b.textContent.includes("确认重启宿主"))!;
+          await step(() => clickReactElement(confirmBtn));
+          assert.deepEqual(reloadCalls.at(-1), { targetId: "antigravity", action: "reopen-desktop", confirmed: true });
+
+          // Boundary 2a: market update preempts topbar pill while Host MCP stays actionable in Update Center; clearing market shows EN pill; alignment auto-clears both
+          await step(() => emit("shell.update.marketChanged", {
+            items: [{ localId: "s1", marketId: "skills/s1", type: "skill", name: "S1", currentVersion: "1.0.0", targetVersion: "1.1.0", targetCommit: "a".repeat(40), modified: false, batchEligible: true }],
+          }));
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "market-subtle");
+          assert.equal(findHostSections().length, 1);
+
+          await step(() => { emit("shell.update.marketChanged", { items: [] }); i18n.set("en"); });
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "host-mcp-subtle");
+          assert.equal(dom.updateLabelFull.textContent, "Host MCP Refresh");
+          assert.doesNotMatch(dom.updateLabelFull.textContent, /[\u4e00-\u9fff]/);
+
+          await step(() => emit(HOST_MCP_STALE_EVENT, { items: [{ targetId: "antigravity", stale: false }] }));
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
+          assert.equal(findHostSections().length, 0);
+        } finally {
+          await unmount();
+        }
+      });
+
+      // Boundary 2b: unofficialBuild with reminder off & 0 market updates still falls back to host-mcp-subtle
+      await withFakeDom(async ({ document, container }) => {
+        const { dom, unmount } = await mountUpdateShell(document, container, mod, {
+          initialPreferences: { unofficialBuildReminder: false },
+          initialUpdateStatus: makeUpdatePayload({ status: "unavailable", buildTrust: { reason: "ephemeral-key" } }),
+          initialHostMcpItems: [{ targetId: "antigravity", stale: true, reason: "TOOLS_STALE" }],
+        });
+        try {
+          assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "host-mcp-subtle");
         } finally {
           await unmount();
         }

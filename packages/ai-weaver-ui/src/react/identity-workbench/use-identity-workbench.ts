@@ -125,6 +125,7 @@ const RELEVANT_OPENDATA_KINDS = new Set([
   "combination",
   "gateway",
   "user-tags",
+  "supply-pools",
 ]);
 
 const SELF_EVENT_TTL_MS = 1500;
@@ -216,7 +217,7 @@ export function runIdentityNavigationGuard(
 
 /**
  * Restores the active derived/create draft back to its persisted baseline once the user
- * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix or Market).
+ * explicitly confirms discarding unsaved edits (e.g. before opening Capability Matrix).
  */
 export function resolveDraftAfterConfirmedDiscard(input: {
   selection: WorkbenchSelection;
@@ -563,6 +564,7 @@ export function useIdentityWorkbenchController(options: {
                         accountPool: prev.accountPool,
                         accountId: prev.accountId,
                         gateway: prev.gateway,
+                        ...(prev.supply ? { supply: prev.supply } : {}),
                       }
                     : {}),
                   ...(keepTools ? { tools: prev.tools, systemPrompt: prev.systemPrompt } : {}),
@@ -835,12 +837,26 @@ export function useIdentityWorkbenchController(options: {
         createSeqRef.current += 1;
         setCreateSeq(createSeqRef.current);
       }
+    } else if (sel?.kind === "register-harness") {
+      setCreateHarnessLabelDraft("");
     }
     setCreateDirty(false);
     setHarnessPaneDirty(false);
     setNotice(null);
     fn?.();
   }, [pendingNav, setNotice]);
+
+  const exitCreationMode = useCallback(() => {
+    const sel = selectionRef.current;
+    if (sel?.kind !== "register-harness" && sel?.kind !== "create-derived") return;
+    selectionVersionRef.current += 1;
+    setNotice(null);
+    setCreateHarnessLabelDraft("");
+    setHarnessPaneDirty(false);
+    setCreateDirty(false);
+    const fallback = harnessesRef.current[0];
+    setSelection(fallback ? { kind: "base", harnessId: fallback.id } : null);
+  }, [setNotice]);
 
   const selectBase = useCallback(
     (harnessId: string) => {
@@ -1819,6 +1835,7 @@ export function useIdentityWorkbenchController(options: {
     pendingNav,
     setPendingNav,
     confirmPendingNav,
+    exitCreationMode,
     guardNavigation,
     loadAll,
     runDiscover,

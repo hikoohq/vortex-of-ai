@@ -322,6 +322,12 @@ export function resolvePendingResumeOutcome(
 export function formatAccountError(error: unknown): string {
   const err = error as VortexErrorLike | null;
   const detailCode = typeof err?.details?.code === "string" ? err.details.code : undefined;
+  if (detailCode === "ACCOUNT_NOT_FOUND") {
+    return tr(
+      "shared.harnessAccounts.accountNotFound",
+      "该官方账号已失效或已被删除，请刷新账号列表后重试。",
+    );
+  }
   if (detailCode === "ACCOUNT_IN_USE") {
     const usedBy = Array.isArray(err?.details?.usedBy)
       ? (err.details.usedBy as Array<{ identityName?: string; identityId?: string }>)

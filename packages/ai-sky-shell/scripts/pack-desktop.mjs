@@ -1,16 +1,16 @@
 import { packager } from "@electron/packager";
 import { isValidPluginId } from "@hikoo-core/ai-law-contracts";
-import { createPublicKey } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { TRAY_BOOK_FRAMES } from "../dist/tray-book.js";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
 import { resolveLinuxPtyHelperArtifact, resolveWindowsPtyHelperArtifact } from "../../ai-throne-runtime/scripts/build-pty-helper.mjs";
-import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
+import { assertSingleSpkiPublicKeyPem, findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
 import { packMacosArtifacts } from "../../../scripts/release/sign-and-pack-release.mjs";
 
 const { values } = parseArgs({
@@ -51,15 +51,13 @@ if (values.unsigned && (values.key || values["revocations-key"] || values.identi
   throw Error("Unsigned desktop staging does not accept keys, native signing, installers, or bundled plugins.");
 }
 if (!values.unsigned && !values.key) throw Error("Supply the approved Ed25519 publisher PUBLIC key via --key.");
-async function readPublicKey(file, option) {
+async function readPublicKey(file) {
   const text = await readFile(resolve(file), "utf8");
-  if (!text.startsWith("-----BEGIN PUBLIC KEY-----") || createPublicKey(text).asymmetricKeyType !== "ed25519") {
-    throw Error("Expected an Ed25519 public key for --" + option + ".");
-  }
+  assertSingleSpkiPublicKeyPem(text);
   return text;
 }
-const keyText = values.key && await readPublicKey(values.key, "key");
-const revocationsKey = values["revocations-key"] && await readPublicKey(values["revocations-key"], "revocations-key");
+const keyText = values.key && await readPublicKey(values.key);
+const revocationsKey = values["revocations-key"] && await readPublicKey(values["revocations-key"]);
 const root = fileURLToPath(new URL("../", import.meta.url)),
   workspace = resolve(root, "../..");
 const out = resolve(values.out ?? join(workspace, "out"));
@@ -148,7 +146,7 @@ try {
   }
   const ptyHelper = values.unsigned && platform === "darwin" ? join(temp, "hikoo-pty-helper") : undefined;
   if (ptyHelper) await rename(join(runtime, "dist", "hikoo-pty-helper"), ptyHelper);
-  if (keyText) await writeFile(join(runtime, "official-key.pem"), keyText, { mode: 0o644 });
+  await rm(join(runtime, "official-key.pem"), { force: true });
   if (revocationsKey) await writeFile(join(runtime, "revocations-key.pem"), revocationsKey, { mode: 0o644 });
   const product = JSON.parse(await readFile(join(root, "desktop", "package.json"), "utf8"));
   const appName = values.name?.trim() || product.productName || "Hikoo";
@@ -185,6 +183,13 @@ try {
     ...(hasStandaloneRuntimeIcon ? { runtimeIcon: standaloneRuntimeIconFile } : {}),
   };
   await writeFile(join(stage, "desktop", "package.json"), JSON.stringify(stagedProduct) + "\n");
+  const trayFiles = ["tray", ...TRAY_BOOK_FRAMES.map(frame => `tray-book-${frame}`)]
+    .flatMap(name => [`desktop/${name}.png`, `desktop/${name}@2x.png`]);
+  if (!standalonePlugin) {
+    for (const file of trayFiles) {
+      if (!existsSync(join(stage, file))) throw Error(`Missing desktop tray image: ${file}`);
+    }
+  }
   for (const file of [
     "pnpm-lock.yaml",
     "node_modules/.modules.yaml",
@@ -196,7 +201,7 @@ try {
     "desktop/Hikoo.ico",
     "desktop/Hikoo.png",
     ...(standalonePlugin
-      ? ["desktop/Hikoo-open.png", "desktop/Hikoo-open.ico", "desktop/tray.png", "desktop/tray@2x.png"]
+      ? ["desktop/Hikoo-open.png", "desktop/Hikoo-open.ico", ...trayFiles]
       : platform === "win32"
         ? ["desktop/Hikoo-open.png"]
         : ["desktop/Hikoo-open.ico"]),
@@ -246,6 +251,11 @@ try {
     await readFile(join(root, "node_modules", "electron", "package.json"), "utf8"),
   ).version;
   const extraResource = [];
+  if (keyText) {
+    const file = join(temp, "official-key.pem");
+    await writeFile(file, keyText, { mode: 0o644 });
+    extraResource.push(file);
+  }
   if (values.bundled) {
     const source = resolve(values.bundled), bundled = join(temp, "bundled-plugins");
     const releases = (await readdir(source, { withFileTypes: true }))
@@ -295,7 +305,7 @@ try {
     extraResource,
     icon: iconPath,
     // ASAR matches basenames for patterns without a slash, including under hidden staging directories.
-    asar: { unpack: "{*.node,hikoo-pty-helper,hikoo-pty-helper.exe,module-worker.mjs,host-mcp.mjs,external-mcp.mjs,daemon-entry.mjs,official-key.pem,main.mjs,service-entry.mjs}" },
+    asar: { unpack: "{*.node,hikoo-pty-helper,hikoo-pty-helper.exe,module-worker.mjs,host-mcp.mjs,external-mcp.mjs,daemon-entry.mjs,main.mjs,service-entry.mjs}" },
     prune: false,
     derefSymlinks: false,
     overwrite: values.overwrite,

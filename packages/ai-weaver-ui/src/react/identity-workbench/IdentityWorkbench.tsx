@@ -205,10 +205,8 @@ export function IdentityWorkbench({
       onConsumeFocusRequestRef.current?.(focusRequest.seq);
       const openMarket = onOpenMarketRef.current;
       if (openMarket) {
-        ctrl.guardNavigation(() => {
-          setMatrixOpen(false);
-          openMarket();
-        });
+        setMatrixOpen(false);
+        openMarket();
       }
       return;
     }
@@ -271,6 +269,7 @@ export function IdentityWorkbench({
     startCreateDerived,
     startScanHarness,
     startRegisterHarness,
+    exitCreationMode,
     guardNavigation,
     loadAll,
   } = ctrl;
@@ -307,10 +306,17 @@ export function IdentityWorkbench({
     startRegisterHarness();
     revealDetail();
   }, [revealDetail, startRegisterHarness]);
-  const handleOpenMatrix = useCallback(() => guardNavigation(() => setMatrixOpen(true)), [guardNavigation]);
+  const handleOpenMatrix = useCallback(
+    () =>
+      guardNavigation(() => {
+        exitCreationMode();
+        setMatrixOpen(true);
+      }),
+    [exitCreationMode, guardNavigation],
+  );
   const handleOpenMarket = useCallback(() => {
-    if (onOpenMarket) guardNavigation(onOpenMarket);
-  }, [guardNavigation, onOpenMarket]);
+    onOpenMarket?.();
+  }, [onOpenMarket]);
   const handleTreeRefresh = useCallback(() => void loadAll(), [loadAll]);
 
   const existingIdentityIds = useMemo(() => {
@@ -359,10 +365,7 @@ export function IdentityWorkbench({
           isMobile={tier === "mobile"}
           labelDraft={ctrl.createHarnessLabelDraft}
           onLabelDraftChange={ctrl.setCreateHarnessLabelDraft}
-          onCancel={() => {
-            if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.setSelection(null);
-          }}
+          onCancel={() => ctrl.guardNavigation(ctrl.exitCreationMode)}
           onSaved={handleHarnessSaved}
           onDirtyChange={ctrl.setHarnessPaneDirty}
         />
@@ -379,6 +382,8 @@ export function IdentityWorkbench({
           harnessesLoadError={ctrl.harnessesLoadError}
           adapters={ctrl.adapters}
           harnessCapabilities={ctrl.harnessCapabilities}
+          gateways={ctrl.gateways}
+          gatewayQuotasById={ctrl.gatewayQuotasById}
           derivedChildren={selectedBaseChildren}
           issues={ctrl.catalogIssues}
           notice={ctrl.notice}
@@ -473,10 +478,7 @@ export function IdentityWorkbench({
           getIdentityMoreActions={getIdentityMoreActions}
           onOpenPublish={onOpenPublish}
           onBack={() => setMobileView("list")}
-          onCancelCreate={() => {
-            if (ctrl.harnesses[0]) ctrl.selectBase(ctrl.harnesses[0].id);
-            else ctrl.setSelection(null);
-          }}
+          onCancelCreate={() => ctrl.guardNavigation(ctrl.exitCreationMode)}
           onDraftChange={ctrl.updateDraft}
           onSaveAll={() => ctrl.saveDerivedIdentity()}
           onResetAll={ctrl.resetDerivedIdentity}
@@ -550,7 +552,7 @@ export function IdentityWorkbench({
                   </Button>
                 )}
                 {onOpenMarket && ctrl.harnesses.length === 0 && (
-                  <Button size="small" variant="quiet" data-action="open-identity-market" onClick={() => ctrl.guardNavigation(onOpenMarket)}>
+                  <Button size="small" variant="quiet" data-action="open-identity-market" onClick={handleOpenMarket}>
                     {tr("shared.market.installFromMarket", "从市场安装")}
                   </Button>
                 )}
@@ -711,8 +713,8 @@ export function IdentityWorkbench({
       <ConfirmDialog
         open={Boolean(ctrl.pendingNav)}
         title={tr("shared.identity.discardTitle", "放弃未保存的改动？")}
-        text={tr("shared.identity.discardText", "当前表单存在未保存修改，切换节点将丢失这些改动。")}
-        confirmLabel={tr("shared.identity.discardConfirm", "放弃并切换")}
+        text={tr("shared.identity.discardText", "当前表单存在未保存修改，离开后将丢失这些改动。")}
+        confirmLabel={tr("shared.identity.discardConfirm", "放弃并离开")}
         cancelLabel={tr("shared.identity.discardCancel", "继续编辑")}
         danger
         onCancel={() => ctrl.setPendingNav(null)}

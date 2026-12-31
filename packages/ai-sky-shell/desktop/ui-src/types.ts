@@ -8,6 +8,7 @@ import {
   normalizeLegacyBookmarkPageId,
   normalizeScenarioRef,
   SHELL_BOOKMARK_PAGE_IDS,
+  type BuildTrust,
   type QuickSwitchShortcut,
   type SendShortcut,
   type ShellBookmarkPageId,
@@ -18,7 +19,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 
-export type { QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
+export type { BuildTrust, QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
 export type MainAppSection = ShellMainSection;
 
 export type DesktopUpdateInstallFormat = "deb" | "tar.gz" | "appimage" | (string & {});
@@ -55,6 +56,7 @@ export interface DesktopUpdateStatus {
   canAutoInstall?: boolean;
   installFormat?: DesktopUpdateInstallFormat;
   manualChannelUpgradeOnly?: boolean;
+  buildTrust?: BuildTrust;
 }
 
 export interface ToolEntry {
@@ -145,6 +147,7 @@ export interface TrustedPublisherRecord {
 
 export interface PluginInventory {
   officialKeyConfigured: boolean;
+  officialKeyTrusted?: boolean;
   officialKeyFingerprint?: string;
   platformTarget: string;
   plugins: PluginInventoryItem[];

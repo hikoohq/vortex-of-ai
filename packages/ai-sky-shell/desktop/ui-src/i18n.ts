@@ -717,16 +717,27 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "更新安装包下载或校验未完成，请查看详情并重试。",
     en: "Update download or verification did not complete. Open details to retry.",
   },
+  "sky.update.errCheckHttp": {
+    "zh-CN": "检查桌面端更新失败：更新服务暂不可用（HTTP {status}），请稍后重试。",
+    en: "Failed to check for Hikoo Desktop updates: update service is unavailable (HTTP {status}). Please try again later.",
+  },
+  "sky.update.errCheckMetadata": {
+    "zh-CN": "检查桌面端更新失败：发布信息无效或与当前渠道不匹配，请稍后重试或前往下载页。",
+    en: "Failed to check for Hikoo Desktop updates: release metadata is invalid or does not match the selected channel. Retry later or open the download page.",
+  },
+  "sky.update.errCheckNetwork": {
+    "zh-CN": "检查桌面端更新失败：网络连接异常，请检查网络或代理设置后重试。",
+    en: "Failed to check for Hikoo Desktop updates: network error. Check your connection or proxy settings and try again.",
+  },
+  "sky.update.errCheckGeneric": {
+    "zh-CN": "检查桌面端更新失败，请检查网络连接后重试。",
+    en: "Failed to check for Hikoo Desktop updates. Check your connection and try again.",
+  },
   "sky.update.bannerUpdateNow": { "zh-CN": "立即更新", en: "Update Now" },
   "sky.update.bannerRestartNow": { "zh-CN": "重启更新", en: "Restart to Update" },
   "sky.update.bannerOpenArchiveNow": { "zh-CN": "打开压缩包并退出", en: "Open Archive & Quit" },
   "sky.update.bannerOpenInstallerNow": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
   "sky.update.bannerNotesSettings": { "zh-CN": "更新说明", en: "Release Notes" },
-  "sky.update.bannerLater": { "zh-CN": "稍后", en: "Later" },
-  "sky.update.bannerDismissAria": {
-    "zh-CN": "稍后提醒 v{version} 更新（顶栏入口仍保留）",
-    en: "Dismiss v{version} banner for now (top-bar update button stays visible)",
-  },
   "sky.update.pillAvailable": { "zh-CN": "发现新版本 v{version} · 立即更新", en: "New v{version} · Update" },
   "sky.update.pillAvailableShort": { "zh-CN": "更新 v{version}", en: "Update v{version}" },
   "sky.update.pillRequired": { "zh-CN": "强制更新 v{version} · 立即更新", en: "Required v{version} · Update" },
@@ -783,6 +794,54 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "点击前往「设置 → 系统与更新」查看原渠道升级指引（v{version}）",
     en: "Open Settings → System & Updates for original-channel upgrade instructions (v{version})",
   },
+  "sky.update.unofficialBadge": {
+    "zh-CN": "非官方版本",
+    en: "Unofficial Build",
+  },
+  "sky.update.unofficialWarning": {
+    "zh-CN": "你当前的版本不是官方版本，无法自动更新。请确认你的来源是否保障，避免出现配置信息被窃取的情况。",
+    en: "Your current version is not an official build and cannot auto-update. Please verify that your source is trustworthy to avoid risking theft of your configuration data.",
+  },
+  "sky.update.officialRepoLabel": {
+    "zh-CN": "官方仓库：",
+    en: "Official repository:",
+  },
+  "sky.update.openOfficialReleasesBtn": {
+    "zh-CN": "前往官方仓库更新",
+    en: "Get Official Release",
+  },
+  "sky.update.unofficialReminderLabel": {
+    "zh-CN": "非官方版本提醒",
+    en: "Unofficial build reminder",
+  },
+  "sky.update.unofficialReminderHint": {
+    "zh-CN": "开启时在顶栏右上角显示提醒入口；关闭后不再主动提醒，但不会解除自动更新与官方插件热更新拦截。",
+    en: "Shows a reminder entry in the top-right bar. Turning this off hides proactive reminders only; automatic updates and official plugin hot updates remain blocked.",
+  },
+  "sky.update.pillUnofficial": {
+    "zh-CN": "非官方版本 · 安全提示",
+    en: "Unofficial Build · Warning",
+  },
+  "sky.update.pillUnofficialShort": {
+    "zh-CN": "非官方版",
+    en: "Unofficial",
+  },
+  "sky.update.pillUnofficialTitle": {
+    "zh-CN": "当前为非官方构建，无法自动更新；点击打开更新中心查看安全警示与官方仓库",
+    en: "Unofficial build cannot auto-update. Click to open Update Center for security details and the official repository.",
+  },
+  "sky.update.pillUnofficialWithMarket": {
+    "zh-CN": "非官方版本 · {count} 项扩展更新",
+    en: "Unofficial · {count} updates",
+  },
+  "sky.update.pillUnofficialWithMarketShort": {
+    "zh-CN": "非官方 · {count}",
+    en: "Unofficial · {count}",
+  },
+  "sky.update.pillUnofficialWithMarketTitle": {
+    "zh-CN": "当前为非官方构建，另有 {count} 项市场已装扩展可更新；点击打开更新中心",
+    en: "Unofficial build; {count} installed Market extensions have updates available. Click to open Update Center.",
+  },
   // Official Plugin Hot Updates
   "sky.hotUpdate.pillReady": {
     "zh-CN": "有插件热更新就绪 · 点击应用",
@@ -820,18 +879,6 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "应用中…",
     en: "Applying…",
   },
-  "sky.hotUpdate.bannerQueued": {
-    "zh-CN": "已准备应用热更新，待当前回合结束或保存草稿后自动生效。",
-    en: "Update queued · Will apply once active task or draft finishes.",
-  },
-  "sky.hotUpdate.bannerReady": {
-    "zh-CN": "有插件热更新就绪（{summary}），点击应用即可平滑生效，无需重启。",
-    en: "Plugin hot update ready ({summary}). Click Apply to update without restarting.",
-  },
-  "sky.hotUpdate.bannerApplyBtn": {
-    "zh-CN": "点击应用",
-    en: "Apply Now",
-  },
   "sky.hotUpdate.bannerDetailsBtn": {
     "zh-CN": "查看详情",
     en: "Details",
@@ -839,10 +886,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.hotUpdate.bannerDismissBtn": {
     "zh-CN": "知道了",
     en: "Got it",
-  },
-  "sky.hotUpdate.bannerLaterAria": {
-    "zh-CN": "稍后应用插件热更新（顶栏入口仍保留）",
-    en: "Remind later about plugin hot updates (top bar button stays available)",
   },
   "sky.hotUpdate.rollbackWatchdog": {
     "zh-CN": "「{pluginTitle}」新版本启动自检未通过，已自动回退至上一稳定版本（v{rollbackVersion}），当前工作不受影响。",
@@ -879,6 +922,22 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.hotUpdate.checkError": {
     "zh-CN": "检查官方插件热更新失败，请检查网络连接或代理设置后重试。",
     en: "Failed to check official plugin hot updates. Check your network or proxy settings and try again.",
+  },
+  "sky.hotUpdate.manifestSignatureError": {
+    "zh-CN": "官方插件更新清单签名校验未通过，已中止热更新（非网络问题）。请确认客户端来源为官方版本后再试。",
+    en: "Official plugin update manifest signature verification failed (not a network error). Verify you are using an official Hikoo build before retrying.",
+  },
+  "sky.hotUpdate.packageSignatureError": {
+    "zh-CN": "官方插件安装包签名校验未通过，已拒绝安装（非网络问题）。请确认客户端与插件来源为官方版本。",
+    en: "Plugin package signature verification failed and installation was blocked (not a network error). Verify the client and package source.",
+  },
+  "sky.hotUpdate.unofficialBlocked": {
+    "zh-CN": "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
+    en: "Unofficial builds do not support automatic official plugin hot updates. Download an official release from the official repository.",
+  },
+  "sky.hotUpdate.unofficialSettingsNote": {
+    "zh-CN": "当前为非官方构建，不支持官方插件自动更新。点击上方「检查更新」仅刷新市场已装扩展。",
+    en: "Unofficial builds do not support automatic updates for official plugins. Clicking Check for Updates above only refreshes installed Market extensions.",
   },
   "sky.hotUpdate.phaseDownloading": {
     "zh-CN": "正在静默下载并校验…",
@@ -989,9 +1048,17 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "桌面端本体当前已是最新版本。",
     en: "Hikoo Desktop is up to date.",
   },
+  "sky.updateCenter.desktopChecking": {
+    "zh-CN": "正在检查桌面端更新…",
+    en: "Checking for Hikoo Desktop updates…",
+  },
+  "sky.updateCenter.retryCheckBtn": {
+    "zh-CN": "重试检查",
+    en: "Retry Check",
+  },
   "sky.updateCenter.openSettingsBtn": {
     "zh-CN": "前往设置详情",
-    en: "Open in Settings",
+    en: "Settings",
   },
   "sky.updateCenter.hotPluginsHeading": {
     "zh-CN": "官方插件热更新",
@@ -1032,6 +1099,10 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.updateCenter.marketUpdateOneBtn": {
     "zh-CN": "更新",
     en: "Update",
+  },
+  "sky.updateCenter.marketInspectBtn": {
+    "zh-CN": "查看更新",
+    en: "View Changes",
   },
   "sky.updateCenter.marketReviewBtn": {
     "zh-CN": "查看合并",
@@ -1076,6 +1147,38 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.updateCenter.pillMarketSubtleTitle": {
     "zh-CN": "有 {count} 项市场已装扩展可更新，点击打开更新中心",
     en: "{count} installed Market extensions have updates available. Click to open Update Center.",
+  },
+  "sky.updateCenter.hostMcpSectionTitle": {
+    "zh-CN": "桌面宿主 MCP 对齐",
+    en: "Desktop Host MCP Alignment",
+  },
+  "sky.updateCenter.hostMcpCount": {
+    "zh-CN": "{count} 项待刷新",
+    en: "{count} pending",
+  },
+  "sky.updateCenter.pillHostMcpSingle": {
+    "zh-CN": "宿主 MCP 待刷新",
+    en: "Host MCP Refresh",
+  },
+  "sky.updateCenter.pillHostMcpMulti": {
+    "zh-CN": "宿主 MCP 待刷新 · {count}",
+    en: "Host MCP · {count}",
+  },
+  "sky.updateCenter.pillHostMcpSingleShort": {
+    "zh-CN": "宿主 MCP",
+    en: "Host MCP",
+  },
+  "sky.updateCenter.pillHostMcpMultiShort": {
+    "zh-CN": "MCP · {count}",
+    en: "MCP · {count}",
+  },
+  "sky.updateCenter.pillHostMcpTitleSingle": {
+    "zh-CN": "运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+    en: "A running desktop host needs MCP refresh. Click to open Update Center.",
+  },
+  "sky.updateCenter.pillHostMcpTitleMulti": {
+    "zh-CN": "有 {count} 个运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+    en: "{count} running desktop hosts need MCP refresh. Click to open Update Center.",
   },
   "sky.updateCenter.pillRollback": {
     "zh-CN": "插件已自动回退 · 查看",

@@ -27,6 +27,23 @@ export function parseExternalHttpUrl(raw: unknown): string {
 export type ThemeMode = "day" | "night" | "system";
 export type ResolvedTheme = "day" | "night";
 export type DensityMode = "compact" | "comfortable";
+/** Discrete page-zoom steps (maps onto Electron `webContents.setZoomFactor`). */
+export const UI_ZOOM_LEVELS = Object.freeze([0.85, 0.9, 1, 1.1, 1.25, 1.5] as const);
+export type UiZoomLevel = (typeof UI_ZOOM_LEVELS)[number];
+export const DEFAULT_UI_ZOOM: UiZoomLevel = 1;
+export type UiZoomAction = "in" | "out" | "reset";
+export function sanitizeUiZoom(value: unknown, fallback: number = DEFAULT_UI_ZOOM): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return UI_ZOOM_LEVELS.find(level => Math.abs(level - value) < 1e-6) ?? fallback;
+}
+/** Steps to an adjacent zoom preset; never wraps past the ends. `reset` returns 100%. */
+export function stepUiZoom(current: unknown, action: UiZoomAction): UiZoomLevel {
+  const zoom = sanitizeUiZoom(current);
+  if (action === "reset") return DEFAULT_UI_ZOOM;
+  const index = UI_ZOOM_LEVELS.indexOf(zoom as UiZoomLevel);
+  const next = action === "in" ? index + 1 : index - 1;
+  return UI_ZOOM_LEVELS[Math.max(0, Math.min(UI_ZOOM_LEVELS.length - 1, next))] ?? DEFAULT_UI_ZOOM;
+}
 export type MotionPreference = "system" | "reduced";
 export type ViewportTier = "mobile" | "tablet" | "desktop";
 export type StartupLanding = "catalog" | "written-chat" | "last";
@@ -233,6 +250,8 @@ export interface UiPreferences {
   locale: string;
   theme: ThemeMode;
   density: DensityMode;
+  /** Global page zoom factor applied to the shell window, embedded plugin views and overlays. */
+  uiZoom?: number;
   motion: MotionPreference;
   sound?: boolean;
   secretaryCompleteSound?: boolean;
@@ -264,6 +283,7 @@ export interface UiPreferences {
    * set to false; `HIKOO_DISABLE_INSTALL_PING=1` also turns it off.
    */
   marketInstallPing?: boolean;
+  unofficialBuildReminder?: boolean;
   confirmBeforeSave?: boolean;
   feedbackOrb?: boolean;
   feedbackOrbBottomRatio?: number;
@@ -284,6 +304,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   locale: "zh-CN",
   theme: "day",
   density: "compact",
+  uiZoom: DEFAULT_UI_ZOOM,
   motion: "system",
   sound: false,
   secretaryCompleteSound: true,
@@ -309,6 +330,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   quotaForecastWindowPolicy: "auto",
   quotaForecastDisabledItemIds: [],
   marketInstallPing: true,
+  unofficialBuildReminder: true,
   confirmBeforeSave: false,
   feedbackOrb: true,
   defaultTerminalApp: "cli-workbench",
@@ -401,6 +423,9 @@ export function sanitizeUiPreferences(
     input?.density === "compact" || input?.density === "comfortable"
       ? input.density
       : base.density;
+  const uiZoom = typeof input?.uiZoom === "number"
+    ? sanitizeUiZoom(input.uiZoom, sanitizeUiZoom(base.uiZoom))
+    : sanitizeUiZoom(base.uiZoom);
   const motion: MotionPreference =
     input?.motion === "system" || input?.motion === "reduced"
       ? input.motion
@@ -482,6 +507,8 @@ export function sanitizeUiPreferences(
     ? input.defaultTerminalApp
     : base.defaultTerminalApp ?? "cli-workbench";
   const feedbackOrb = typeof input?.feedbackOrb === "boolean" ? input.feedbackOrb : base.feedbackOrb !== false;
+  const unofficialBuildReminder = typeof input?.unofficialBuildReminder === "boolean"
+    ? input.unofficialBuildReminder : base.unofficialBuildReminder !== false;
   const ratio = input?.feedbackOrbBottomRatio;
   const savedRatio = typeof ratio === "number" && Number.isFinite(ratio) ? ratio : base.feedbackOrbBottomRatio;
   const configuredDir = input?.defaultWorkspacesDir;
@@ -496,10 +523,10 @@ export function sanitizeUiPreferences(
   const unknown = { ...unknownUiPreferences(base), ...unknownUiPreferences(input) };
   // Apply explicit clears before limiting the merged snapshot. Existing keys keep their slots.
   return {
-    locale, theme, density, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
+    locale, theme, density, uiZoom, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    externalMcpEnabled, preventSleepWhileRunning, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
+    externalMcpEnabled, preventSleepWhileRunning, quotaAutoRefresh, feedbackOrb, defaultTerminalApp, unofficialBuildReminder,
     quotaForecastLookback, quotaForecastCapsuleVisible, quotaForecastWindowPolicy, quotaForecastDisabledItemIds,
     ...(quotaForecastPinnedItemId !== undefined && { quotaForecastPinnedItemId }),
     ...(lastPageId ? { lastPageId } : {}),
@@ -545,6 +572,7 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
   const aDisabledIds = a.quotaForecastDisabledItemIds ?? [];
   const bDisabledIds = b.quotaForecastDisabledItemIds ?? [];
   return a.locale === b.locale && a.theme === b.theme && a.density === b.density &&
+    sanitizeUiZoom(a.uiZoom) === sanitizeUiZoom(b.uiZoom) &&
     a.motion === b.motion && a.sound === b.sound && a.startupLanding === b.startupLanding &&
     a.secretaryCompleteSound === b.secretaryCompleteSound &&
     a.secretaryCompleteNotification === b.secretaryCompleteNotification &&
@@ -566,6 +594,7 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.quotaForecastPinnedItemId === b.quotaForecastPinnedItemId &&
     aDisabledIds.length === bDisabledIds.length && aDisabledIds.every((id, index) => id === bDisabledIds[index]) &&
     a.marketInstallPing === b.marketInstallPing &&
+    a.unofficialBuildReminder === b.unofficialBuildReminder &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&
     a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir &&

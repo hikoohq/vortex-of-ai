@@ -11,11 +11,13 @@ import { connect as connectTcp, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { unavailable } from "@hikoo-core/ai-law-contracts";
+import { buildTrustForApp, unavailable } from "@hikoo-core/ai-law-contracts";
+import { smokeUpdateOrigin } from "@hikoo-core/ai-tide-core";
 import { probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { configureProcessLogFile, PlatformAccountGateway, SecretVault } from "@hikoo-core/ai-throne-runtime";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, detectLinuxInstallFormat, installMacosDmgUpdate, isValidFullSemver,
-  loadOrCreateClientKey, sweepMacosUpdateStaging, verifyNativeInstallerSignature, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+  loadOrCreateClientKey, resolveDesktopRelease, sweepMacosUpdateStaging, verifyNativeInstallerSignature,
+  type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 
 function isolateHikooHome(t: TestContext, homeDir: string): void {
   const before = process.env.HIKOO_HOME;
@@ -25,6 +27,46 @@ function isolateHikooHome(t: TestContext, homeDir: string): void {
     else process.env.HIKOO_HOME = before;
   });
 }
+
+test("the official key alone cannot authorize a re-signed Mac app or an ephemeral build", async t => {
+  const root = await mkdtemp(join(tmpdir(), "release-key-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bundle = join(root, "Gate of AI.app"), resources = join(bundle, "Contents", "Resources");
+  await mkdir(resources, { recursive: true });
+  await writeFile(join(resources, "official-key.pem"),
+    "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAG2biS9pzVKaNswmP+02YPxtl4a/5/aQFu1/YxIHP764=\n-----END PUBLIC KEY-----\n");
+  const verify = t.mock.fn(async (_file: string, _args: string[]) => { throw Error("wrong team"); });
+  const mac = await resolveDesktopRelease(resources, "hikoo.gate-of-ai", "darwin", verify);
+  assert.equal(mac.buildTrust.reason, "macos-signature-untrusted");
+  assert.equal(mac.buildTrust.releasesUrl, "https://github.com/hikoohq/gate-of-ai/releases");
+  assert.equal(verify.mock.calls[0].arguments[1].at(-1), bundle);
+  assert.match(verify.mock.calls[0].arguments[1].join(" "), /--verify .*subject\.OU\] = "6ZXW7D33SG"/);
+  assert.equal((await resolveDesktopRelease(resources, undefined, "linux")).buildTrust.reason, "official");
+  await writeFile(join(resources, "release-key.json"), '{"releaseKeyMode":"ephemeral"}');
+  assert.equal((await resolveDesktopRelease(resources, undefined, "linux")).buildTrust.reason, "ephemeral-key");
+});
+
+test("the smoke exception needs both opt-in and an explicit loopback source", () => {
+  const local = { HIKOO_MARKET_ORIGIN: "http://127.0.0.1:2345" };
+  assert.equal(smokeUpdateOrigin(local), undefined);
+  assert.equal(smokeUpdateOrigin({ HIKOO_ENABLE_SMOKE_UPDATES: "1", HIKOO_MARKET_ORIGIN: "https://example.invalid" }), undefined);
+  assert.equal(smokeUpdateOrigin({ ...local, HIKOO_ENABLE_SMOKE_UPDATES: "1" }), local.HIKOO_MARKET_ORIGIN);
+});
+
+test("an unofficial build refuses desktop updates before any network or installer action", async t => {
+  const network = t.mock.fn(async () => { throw unavailable("Unexpected network access"); });
+  const options = { currentVersion: "0.1.0", downloadsDir: tmpdir(), egressEndpoint: network,
+    buildTrust: buildTrustForApp("desktop-main", "third-party-key"), installAndRestart: async () => true };
+  const service = new DesktopUpdateService(options);
+  assert.partialDeepStrictEqual(await service.checkForUpdates(), {
+    status: "unavailable", buildTrust: options.buildTrust, canAutoInstall: false,
+  });
+  for (const method of ["downloadVerifiedUpdate", "openDownloadedUpdate", "installAndRestart"] as const)
+    await assert.rejects(service[method](), { details: { code: "UNOFFICIAL_BUILD" } });
+  const unassessed = new DesktopUpdateService({ ...options, buildTrust: undefined, origin: "https://example.invalid" });
+  assert.equal((await unassessed.checkForUpdates()).buildTrust?.reason, "unpackaged");
+  assert.equal(network.mock.callCount(), 0);
+});
 
 test("SemVer parser and comparator handle stable and prerelease versions", () => {
   assert.equal(isValidFullSemver("0.3.10"), true);
@@ -211,6 +253,7 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
   t.after(() => rm(downloadsDir, { force: true, recursive: true }));
   isolateHikooHome(t, join(downloadsDir, "hikoo-home"));
   const options = { currentVersion: "0.3.9", origin, downloadsDir, platform: "darwin" as const, arch: "arm64",
+    buildTrust: buildTrustForApp("desktop-main", "official"),
     releasePublicKeyPem: signing.publicKey.export({ format: "pem", type: "spki" }).toString(),
     egressEndpoint: async () => ({ mode: "proxy" as const, nodeId: null, url: "http://127.0.0.1:" + (proxy.address() as AddressInfo).port }),
   };

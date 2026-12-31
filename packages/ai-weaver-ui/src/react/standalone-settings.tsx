@@ -3,7 +3,9 @@ import {
   DEFAULT_WORKSPACES_DIR_NAME,
   defaultWorkspacesDirPath,
   resolveDefaultWorkspacesDir,
+  sanitizeUiZoom,
   supportsEmbeddedTerminal,
+  UI_ZOOM_LEVELS,
   type AiContextBadgeIcon,
   type DefaultTerminalApp,
   type TerminalAppsResult,
@@ -406,7 +408,7 @@ interface SettingOption {
 }
 
 interface SettingRow {
-  name: "theme" | "windowFrame" | "feedbackOrb" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
+  name: "theme" | "windowFrame" | "feedbackOrb" | "density" | "uiZoom" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
   heading: string;
   helpTip?: string;
   note?: string;
@@ -439,6 +441,7 @@ export function StandaloneSettingsPanel({
   const zh = isZh(preferences.locale);
   const t = (cn: string, en: string) => (zh ? cn : en);
   const tabTransition: TabDissolveMode = preferences.tabTransition ?? "partition";
+  const uiZoom = sanitizeUiZoom(preferences.uiZoom);
   const windowFrame = preferences.windowFrame === "borderless" ? "borderless" : "book";
   const transcriptLayout: TranscriptLayout = preferences.transcriptLayout === "editorial" ? "editorial" : "bubble";
   const aiContextBadgeIcon: AiContextBadgeIcon = normalizeAiContextBadgeIcon(preferences.aiContextBadgeIcon);
@@ -462,6 +465,19 @@ export function StandaloneSettingsPanel({
         { value: "compact", checked: preferences.density === "compact", title: t("紧凑工作台", "Compact") },
         { value: "comfortable", checked: preferences.density === "comfortable", title: t("宽松书页", "Comfortable") },
       ],
+    },
+    {
+      name: "uiZoom",
+      heading: t("界面缩放", "Interface Zoom"),
+      helpTip: t(
+        "将整个 Hikoo 界面（主窗口、插件页与浮层）等比缩放，也可以使用 ⌘ / Ctrl + = / - / 0 调整。",
+        "Scales the entire Hikoo interface (host window, plugin pages and overlays). You can also use Cmd/Ctrl + = / - / 0.",
+      ),
+      options: UI_ZOOM_LEVELS.map((level) => ({
+        value: String(level),
+        checked: uiZoom === level,
+        title: `${Math.round(level * 100)}%${level === 1 ? t("（默认）", " (default)") : ""}`,
+      })),
     },
     {
       name: "locale",
@@ -661,6 +677,10 @@ export function StandaloneSettingsPanel({
     }
     if (name === "confirmBeforeSave") {
       void setPreferences({ confirmBeforeSave: value === "on" });
+      return;
+    }
+    if (name === "uiZoom") {
+      void setPreferences({ uiZoom: sanitizeUiZoom(Number(value)) });
       return;
     }
     void setPreferences({ [name]: value } as Partial<UiPreferences>);

@@ -19,6 +19,7 @@ import {
   fmtEquivUsd,
   fmtMs,
   fmtPercent,
+  fmtProjectedBudgetUsd,
   formatQuotaWindowConsumption,
   fmtToken,
   fmtTps,
@@ -159,22 +160,32 @@ export function UsageKpiGrid({
     if (totals.estimatedCostUsd === null && totals.unpricedRequests > 0) {
       const n = fmtCount(totals.unpricedRequests);
       if (totals.requests > 0 && totals.unpricedRequests >= totals.requests) {
-        return tr("shared.usage.kpi.allUnpriced", "{n} 次请求均未匹配参考单价", { n });
+        return totals.unpricedRequests === 1
+          ? tr("shared.usage.kpi.allUnpricedOne", "1 次请求未匹配参考单价")
+          : tr("shared.usage.kpi.allUnpriced", "{n} 次请求均未匹配参考单价", { n });
       }
-      return tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未匹配参考单价", { n });
+      return totals.unpricedRequests === 1
+        ? tr("shared.usage.kpi.moreUnpricedOne", "另有 1 次请求未匹配参考单价")
+        : tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未匹配参考单价", { n });
     }
     if (perspective === "account-pool") {
       return tr("shared.usage.kpi.subBill", "按 API 参考价折算，不代表实际扣款");
     }
     if (perspective === "gateway" && budgetStatus) {
+      const projected = fmtProjectedBudgetUsd(
+        budgetStatus.projectedMonthUsd,
+        budgetStatus.monthUnpricedRequests,
+        budgetStatus.monthUsdKnown,
+      );
       const hasPredictableCost =
+        projected !== null &&
         (totals.requests > 0 || budgetStatus.monthUsd > 0 || budgetStatus.projectedMonthUsd > 0) &&
         (totals.estimatedCostUsd !== null || budgetStatus.monthUsd > 0);
       if (!hasPredictableCost) {
         return tr("shared.usage.kpi.noProjection", "暂无可预测用量");
       }
       return tr("shared.usage.kpi.projected", "真实 API 预测月底 {usd}{saved}{suffix}", {
-        usd: fmtUsd(budgetStatus.projectedMonthUsd),
+        usd: projected,
         saved: totals.cacheSavedUsd
           ? tr("shared.usage.kpi.savedSuffix", " · 缓存省 {usd}", { usd: fmtUsd(totals.cacheSavedUsd) })
           : "",

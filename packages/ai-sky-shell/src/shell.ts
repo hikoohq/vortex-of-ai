@@ -40,6 +40,7 @@ import {
   SHELL_MOBILE_DETAIL_CHANGED_EVENT,
   SHELL_NODE_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
+  stepUiZoom,
   type MarketPage,
   type OfficialPrivilege,
   type PluginHotUpdateBlockReason,
@@ -87,7 +88,7 @@ import {
   type PluginPage,
   type SkyThrone,
 } from "./plugin-page.js";
-import { communityPinSchema } from "@hikoo-core/ai-tide-core";
+import { communityPinSchema, smokeUpdateOrigin } from "@hikoo-core/ai-tide-core";
 import { SKY_IPC } from "./channels.js";
 import { feedbackOriginPageId, FeedbackService } from "./feedback-service.js";
 import { loadIdentityReferences } from "./identity-references.js";
@@ -115,9 +116,11 @@ import {
 } from "./plugin-hot-update-service.js";
 import { UpdateCenterMarketService } from "./update-center-market.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
-import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
-import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
+import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, resolveDesktopRelease,
+  UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+import { canReceiveGatewayQuota, EmbeddedViewManager, GATEWAY_QUOTA_CHANGED_EVENT, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
+import { applyZoomFactor, installZoomApplicationMenu, normalizeZoomFactor } from "./zoom.js";
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const MARKET_MUTATION_METHODS = new Set([
@@ -173,6 +176,7 @@ const QUICK_FEEDBACK_CHANNELS = new Set<string>([
   SKY_IPC.PREFS_GET,
   SKY_IPC.OPEN_EXTERNAL,
   SKY_IPC.VIEW_KEEP_ALIVE,
+  SKY_IPC.ZOOM_COMMAND,
 ]);
 const FEEDBACK_FILE_METHODS = new Set([
   "shell.feedback.pickImages",
@@ -278,7 +282,8 @@ export interface LaunchSkyShellOptions {
   pluginHotUpdatePollIntervalMs?: number;
   /** Optional clock override for update polling (useful for virtual-clock tests). */
   updatePollClock?: Partial<UpdatePollerClock>;
-  /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
+  desktopRelease?: ReturnType<typeof resolveDesktopRelease>;
+  /** Optional key for a loopback smoke source. */
   releasePublicKeyPem?: string;
   /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
   verifyNativeUpdateSignature?: boolean;
@@ -368,9 +373,7 @@ export function canMainWindowReceiveEvent(
 ): boolean {
   const platformAccount = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
   if (topic === NOTIFICATIONS_CHANGED_EVENT) return !ownerCallerId && !standalone && !pluginId;
-  if (topic === "hikoo.gate-of-ai.quota.changed") {
-    return ownerCallerId === "plugin:hikoo.gate-of-ai" && ((!standalone && !pluginId) || pluginId === "hikoo.gate-of-ai");
-  }
+  if (topic === GATEWAY_QUOTA_CHANGED_EVENT) return canReceiveGatewayQuota(ownerCallerId, pluginId, standalone);
   if (topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT)
     return !ownerCallerId && (!pluginId || isOfficialPluginId(pluginId));
   if (!ownerCallerId) return !platformAccount;
@@ -449,6 +452,9 @@ export async function launchSkyShell(
     reset?.();
   };
   syncNativeTheme(nativeTheme, initialPrefs);
+  let appliedUiZoom = normalizeZoomFactor(initialPrefs.uiZoom);
+  installZoomApplicationMenu(electron, preferences);
+  let appliedMenuLocale = initialPrefs.locale;
 
   let targetUrl = options.entry.entryUrl;
   const standalone = options.entry.mode === "standalone";
@@ -526,8 +532,12 @@ export async function launchSkyShell(
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      zoomFactor: appliedUiZoom,
     },
   });
+  applyZoomFactor(mainWindow.webContents, appliedUiZoom);
+  // Reloads (Cmd+R, plugin hot reload, watchdog) recreate the renderer; re-assert the live zoom.
+  mainWindow.webContents.on("did-finish-load", () => applyZoomFactor(mainWindow.webContents, appliedUiZoom));
 
   const bindNativeContextMenu = (contents: Electron.WebContents) =>
     bindContextMenu(contents, mainWindow, electron, () => activePreferences().get().locale);
@@ -636,6 +646,7 @@ export async function launchSkyShell(
     window: mainWindow,
     preloadPath,
     encodeCapture,
+    zoomFactor: appliedUiZoom,
     onViewEvent(id, event) {
       if (event.state === "reclaimed") {
         logShell("info", `view reclaimed: id=${id} idleMs=${event.idleMs}`);
@@ -695,7 +706,7 @@ export async function launchSkyShell(
       bindWindowIpc(ipcMain, view.webContents, url, handlers);
       watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
     },
-    createView: ({ preloadPath: viewPreload, partition, official }) => {
+    createView: ({ preloadPath: viewPreload, partition, official, zoomFactor }) => {
       const view = new WebContentsView({
         webPreferences: {
           preload: viewPreload,
@@ -705,6 +716,7 @@ export async function launchSkyShell(
           nodeIntegration: false,
           sandbox: true,
           spellcheck: false,
+          zoomFactor,
         },
       });
       return view;
@@ -721,11 +733,12 @@ export async function launchSkyShell(
     preview = new PreviewViewManager({
       create: partition => {
         const view = new WebContentsView({
-          webPreferences: { partition, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false },
+          webPreferences: { partition, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false, zoomFactor: appliedUiZoom },
         });
         bindNativeContextMenu(view.webContents);
         return view;
       },
+      getZoom: () => appliedUiZoom,
       mount: view => { mainWindow.contentView.addChildView(view); views.ensureOverlayOnTop(); },
       unmount: view => { if (!mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(view); },
       isCurrent: ({ webContentsId, documentId }) => !mainWindow.isDestroyed() && documentId ===
@@ -816,7 +829,8 @@ export async function launchSkyShell(
         onChange: (snapshot) => { if (localUpdates()) sendMainEvent(UPDATE_CENTER_MARKET_CHANGED_EVENT, snapshot); },
       })
     : undefined;
-  const smokeUpdatesEnabled = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1";
+  const smokeOrigin = smokeUpdateOrigin();
+  const smokeUpdatesEnabled = !!smokeOrigin;
   const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
     const reasons = new Set<PluginHotUpdateBlockReason>();
     if (pageTurnInFlight) reasons.add("page-turn");
@@ -895,10 +909,14 @@ export async function launchSkyShell(
     );
   };
   if (ownsUpdates) {
-    const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
     const isPackaged = Boolean(app.isPackaged);
-    const envOrigin = process.env.HIKOO_MARKET_ORIGIN?.trim();
-    const allowLoopbackHttp = smokeUpdatesEnabled && Boolean(envOrigin && /^http:\/\/127\.0\.0\.1(:\d+)?(?:\/|$)/.test(envOrigin));
+    const release = await (options.desktopRelease ?? resolveDesktopRelease(isPackaged ? process.resourcesPath : undefined, options.standalonePlugin));
+    const buildTrust = smokeUpdatesEnabled ? undefined : release.buildTrust;
+    const updatesBlocked = !!buildTrust && buildTrust.reason !== "official";
+    const envOrigin = updatesBlocked ? undefined : smokeOrigin || process.env.HIKOO_MARKET_ORIGIN?.trim() || undefined;
+    const resolvedReleasePubKey = smokeUpdatesEnabled
+      ? options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || release.releasePublicKeyPem
+      : release.releasePublicKeyPem;
     const egressEndpoint = async () => await localThrone?.call("vortex.core", "network.egress.endpoint", {},
       { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined;
     if (options.updateService) {
@@ -907,6 +925,7 @@ export async function launchSkyShell(
       const resolvedVersion = options.appVersion ?? app.getVersion();
       try {
         updateService = new DesktopUpdateService({
+          buildTrust, origin: envOrigin, allowLoopbackHttp: smokeUpdatesEnabled,
           currentVersion: resolvedVersion,
           standalonePlugin: options.standalonePlugin,
           linuxInstallFormat: process.platform === "linux"
@@ -915,7 +934,7 @@ export async function launchSkyShell(
           clientKeyPath: defaultClientKeyPath(hikooHome),
           egressEndpoint,
           releasePublicKeyPem: resolvedReleasePubKey,
-          requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
+          requireSignature: isPackaged,
           verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
           requireWindowsAuthenticode: options.requireWindowsAuthenticode,
           onChange: (state) => { if (localUpdates()) sendMainEvent(UPDATE_CHANGED_EVENT, state); },
@@ -955,9 +974,9 @@ export async function launchSkyShell(
         const envChannel = process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
         pluginHotUpdateService = new PluginHotUpdateService({
           throne: hotThrone,
-          origin: envOrigin || undefined,
+          origin: envOrigin, updatesBlocked,
           channel: updateService?.getState().channel ?? envChannel,
-          allowLoopbackHttp,
+          allowLoopbackHttp: smokeUpdatesEnabled,
           releasePublicKeyPem: resolvedReleasePubKey,
           downloadsDir: join(hikooHome, "cache", "plugin-hot-updates"),
           egressEndpoint,
@@ -980,6 +999,7 @@ export async function launchSkyShell(
       staticProtocol,
       preloadPath,
       homeArguments,
+      zoomFactor: () => appliedUiZoom,
       hasQuickFeedbackOverlay: ["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]
         .every(file => existsSync(join(overlayRoot, file))),
       initialPrefsArg: () => {
@@ -1066,6 +1086,14 @@ export async function launchSkyShell(
     });
     mainWindow.on("resize", () => overlayViews?.refreshBounds());
   }
+  // One global zoom factor drives the host shell, embedded views, overlays and previews together.
+  const applyUiZoom = (zoom: number) => {
+    appliedUiZoom = normalizeZoomFactor(zoom);
+    if (!mainWindow.isDestroyed()) applyZoomFactor(mainWindow.webContents, appliedUiZoom);
+    views.setZoomFactor(appliedUiZoom);
+    overlayViews?.applyZoom(appliedUiZoom);
+    preview?.setZoomFactor(appliedUiZoom);
+  };
   const navigateWithOverlays = async (
     payload: ShellFocusPayload, evaluationOverlay: boolean, originLayer?: ManagedOverlayLayer | null,
   ) => {
@@ -1356,6 +1384,12 @@ export async function launchSkyShell(
   const onPreferences = (nextPrefs: UiPreferences) => {
     if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
+    if (nextPrefs.locale !== appliedMenuLocale) {
+      appliedMenuLocale = nextPrefs.locale;
+      installZoomApplicationMenu(electron, preferences);
+    }
+    const nextZoom = normalizeZoomFactor(nextPrefs.uiZoom);
+    if (nextZoom !== appliedUiZoom) applyUiZoom(nextZoom);
     if (!mainWindow.isDestroyed() && sameDocument(currentDocumentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
     }
@@ -1473,6 +1507,10 @@ export async function launchSkyShell(
     const action = method.slice("throne.plugins.".length);
     const changesPages = PLUGIN_CHANGE_ACTIONS.has(action);
     const id = action === "install" ? (params.signature as { pluginId?: unknown } | undefined)?.pluginId : params.id;
+    if (action === "rollback" && isValidPluginId(id)) {
+      const { idle, reasons } = checkShellUiIdle(id);
+      params = { ...params, uiIdle: idle, uiBlockReasons: reasons };
+    }
     if (changesPages) invalidatePluginPages(throne);
     let response: unknown;
     try {
@@ -2280,6 +2318,11 @@ export async function launchSkyShell(
       },
     ],
     [SKY_IPC.PREFS_GET, () => activePreferences().get()],
+    [SKY_IPC.ZOOM_COMMAND, async (_event: Electron.IpcMainInvokeEvent, action: unknown) => {
+      if (action !== "in" && action !== "out" && action !== "reset") return activePreferences().get();
+      const nextZoom = stepUiZoom(activePreferences().get().uiZoom, action);
+      return activePreferences().update({ uiZoom: nextZoom });
+    }],
     [SKY_IPC.VIEW_KEEP_ALIVE, (event: Electron.IpcMainInvokeEvent, keepAlive: unknown, reason: unknown, modalOpen: unknown, blockingModalOpen?: unknown) => {
       const nextKeepAlive = Boolean(keepAlive);
       const nextModalOpen = Boolean(modalOpen);
@@ -2484,8 +2527,9 @@ export async function launchSkyShell(
   guardNavigation(mainWindow.webContents, () => currentDocumentUrl);
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
+  const pollUpdates = process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled);
   const updatePoller =
-    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+    pollUpdates && updateService && !updateService.updatesBlocked
       ? new DesktopUpdatePoller({
           service: updateService,
           intervalMs: options.updatePollIntervalMs ?? UPDATE_POLL_INTERVAL_MS,
@@ -2496,7 +2540,7 @@ export async function launchSkyShell(
       : undefined;
   const envHotPollMs = Number(process.env.HIKOO_PLUGIN_HOT_UPDATE_POLL_MS);
   const pluginHotUpdatePoller =
-    pluginHotUpdateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+    pollUpdates && pluginHotUpdateService && !pluginHotUpdateService.updatesBlocked
       ? new PluginHotUpdatePoller({
           service: pluginHotUpdateService,
           intervalMs: options.pluginHotUpdatePollIntervalMs ??

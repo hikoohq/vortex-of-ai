@@ -19,6 +19,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { harnessPath, putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { packRelease, sandbox, setTestEnv } from "./daemon-fixture.js";
+import { PtyManager } from "../pty-manager.js";
 import { QuotaStore } from "../quota-store.js";
 import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
@@ -31,6 +32,43 @@ const document = { specVersion: "1", harness: "local", accountId };
 const poolDocument = { specVersion: "1", harness: "local", accountPool: true };
 const poolMember = { workspaceId: "project", memberId: "lead" };
 type OpenedPoolSession = { id: string; recordId: string; nativeSessionId: string | null };
+
+test("terminal re-login survives background refresh and requires a new OpenCode login", async t => {
+  const f = await setupSessions(t, undefined, undefined, "opencode-cli");
+  await f.confirm();
+  let exit!: (event: { exitCode: number; signal?: number }) => void;
+  t.mock.method(PtyManager.prototype, "open", async (_: unknown, done: typeof exit) => {
+    exit = done;
+    return { terminalId: "login" };
+  });
+  const kill = t.mock.method(PtyManager.prototype, "kill", async () => {});
+  let status: HarnessLoginStatus = { state: "logged-in", accountFingerprint: "a".repeat(16) };
+  Object.assign(f.adapter, { authStart: async () => ({ kind: "terminal", flowId: "login" }), loginStatus: async () => status });
+  await f.core(method("create"), { id: accountId, targetId: f.adapter.targetId, label: "Work" });
+  const refresh = () => f.core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  await refresh();
+  const start = () => f.core(method("auth.start"), account);
+  const finish = () => new Promise<HarnessAccountsChangedEvent>(resolve => {
+    const off = f.runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => { off(); resolve(event as HarnessAccountsChangedEvent); });
+    exit({ exitCode: 0 });
+  });
+  await start();
+  assert.equal((await refresh()).pendingFlow?.flowId, "login");
+  assert.equal(kill.mock.callCount(), 0);
+  assert.equal((await finish()).reason, "LOGIN_FAILED");
+  status = { state: "logged-in" };
+  await start();
+  status = { state: "logged-in", accountFingerprint: "b".repeat(16) };
+  assert.equal((await finish()).reason, "STATUS_READ_FAILED");
+  status = { state: "unknown" };
+  await start();
+  assert.equal((await refresh()).state, "logged-in");
+  status = { state: "logged-in", accountFingerprint: "b".repeat(16) };
+  const event = await finish();
+  assert.equal(event.state, "logged-in");
+  assert.equal(event.reason, undefined);
+  assert.equal((await f.core<HarnessAccountAuthStatusResult>(method("auth.status"), account)).accountFingerprint, status.accountFingerprint);
+});
 
 async function setupPool(t: TestContext, member = false) {
   const f = await setupSessions(t);
@@ -66,6 +104,53 @@ function capturePoolTurns(t: TestContext, adapter: FakeAdapter) {
   });
   return sent;
 }
+
+test("workbench migration resumes its original pool account after a priority change or fails closed", async t => {
+  const f = await setupPool(t), planner = f.resources["sessions"];
+  Object.assign(f.adapter.capabilities, { openTui: true, tuiResume: true });
+  const live = await planner.plan({ identity: "pool", cwd: f.workspace }, host, "workbenchOpen");
+  await live.bindNative!("original-thread");
+  await f.core(method("setPrimary"), { accountId: "next" });
+  const resume = () => planner.plan({ recordId: live.recordId }, host, "workbenchResume", live.release);
+  f.adapter.login = "unknown";
+  const move = await resume();
+  assert.deepEqual([move.recordId, move.options.action, move.options.nativeSessionId, move.options.environment?.configDir],
+    [live.recordId, "resume", "original-thread", live.options.environment?.configDir]);
+  await move.release!();
+  f.adapter.login = "logged-out";
+  await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
+  f.adapter.login = "logged-in";
+  await f.core(method("update"), { accountId: "first", enabled: false });
+  await assert.rejects(resume(), { code: "FAILED_PRECONDITION" });
+  assert.equal(planner["active"].get(live.recordId!)?.release, live.release);
+  await live.release!();
+});
+
+test("a native login recovers the pool after stale logout without automatic probes", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  const targetId = f.adapter.targetId, accountId = nativeHarnessAccountId(targetId);
+  await f.confirm();
+  await writeResource(f.home, "identity", "pool", poolDocument);
+  const status = (refresh = false) => f.core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId, refresh });
+  const logout = async () => { f.adapter.login = "logged-out"; await status(true); f.adapter.login = "logged-in"; };
+  const plan = (identity: boolean) => f.resources.plan({ cwd: f.workspace, ...(identity ? { identity: "pool" } : { harness: "local" }) }, host, "open");
+  await logout();
+  const checks = f.adapter.loginChecks.length;
+  await f.core(method("pool.refresh"), { targetId, auto: true });
+  assert.equal(f.adapter.loginChecks.length, checks);
+  f.adapter.login = "logged-out";
+  await assert.rejects(plan(true), error => isVortexError(error) && error.code === "FAILED_PRECONDITION" &&
+    error.details?.code === "ACCOUNT_POOL_EXHAUSTED");
+  f.adapter.login = "logged-in";
+  await (await plan(true)).release!();
+  assert.equal((await status()).state, "logged-in");
+  await logout();
+  await (await plan(false)).release!();
+  assert.equal((await status()).state, "logged-in");
+  await logout();
+  await f.core(method("pool.refresh"), { targetId, auto: false });
+  assert.equal((await status()).state, "logged-in");
+});
 
 test("fixed and pooled sessions use the native Codex login without changing its credentials", async t => {
   const f = await setupSessions(t, undefined, undefined, "codex-cli");

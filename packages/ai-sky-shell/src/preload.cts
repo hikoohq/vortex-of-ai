@@ -39,6 +39,7 @@ const CH_EVENT = "vortex:event";
 const CH_PREFS_GET = "vortex:prefs:get";
 const CH_PREFS_SET = "vortex:prefs:set";
 const CH_PREFS_CHANGED = "vortex:prefs:changed";
+const CH_ZOOM_COMMAND = "vortex:zoom:command";
 const CH_DIALOG_DIRECTORY = "vortex:dialog:directory";
 const CH_DIALOG_DIRECTORY_TARGET = "vortex:dialog:directoryTarget";
 const CH_DIALOG_FILE = "vortex:dialog:file";
@@ -243,5 +244,51 @@ const bridge: ShellHostBridge = {
     },
   }),
 };
+
+type ZoomShortcutEvent = {
+  key?: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+  defaultPrevented?: boolean;
+  target?: unknown;
+  composedPath?: () => unknown[];
+  preventDefault?: () => void;
+  stopPropagation?: () => void;
+};
+
+function zoomShortcutAction(event: ZoomShortcutEvent): "in" | "out" | "reset" | null {
+  const isMac = process.platform === "darwin";
+  const modifier = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!modifier || event.altKey || event.isComposing) return null;
+  if (event.code === "Equal" || event.code === "NumpadAdd" || event.key === "=" || event.key === "+") return "in";
+  if (event.code === "Minus" || event.code === "NumpadSubtract" || event.key === "-" || event.key === "_") return "out";
+  if (event.code === "Digit0" || event.code === "Numpad0" || event.key === "0") return "reset";
+  return null;
+}
+
+function isTerminalShortcutEvent(event: ZoomShortcutEvent): boolean {
+  const nodes = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
+  return nodes.some((node) => {
+    const classList = (node as { classList?: { contains?: (name: string) => boolean } } | null)?.classList;
+    return Boolean(classList && typeof classList.contains === "function" && classList.contains("xterm"));
+  });
+}
+
+// Global desktop zoom shortcuts. The built-in terminal owns these chords for its own font size, so
+// events originating inside xterm (or already handled by the page) are left untouched.
+const keyboardTarget = globalThis as unknown as {
+  addEventListener?: (type: string, listener: (event: ZoomShortcutEvent) => void) => void;
+};
+keyboardTarget.addEventListener?.("keydown", (event) => {
+  if (event.defaultPrevented) return;
+  const action = zoomShortcutAction(event);
+  if (!action || isTerminalShortcutEvent(event)) return;
+  event.preventDefault?.();
+  event.stopPropagation?.();
+  void ipcRenderer.invoke(CH_ZOOM_COMMAND, action).catch(() => undefined);
+});
 
 contextBridge.exposeInMainWorld(BRIDGE_GLOBAL, Object.freeze(bridge));

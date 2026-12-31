@@ -19,12 +19,49 @@ const periodic = (usedPercent, values = {}) => ({ key: "5h", usedPercent, ...val
 const points = (values, kind = "percent") => ({ kind, points: values.map(([t, v]) => ({ t, v })) });
 const forecast = (series, values = {}) => computeQuotaLinearForecast({ series, lookback: "1h", nowMs: now, ...values });
 
-test("subscription expiry counts local calendar dates and distinguishes today from yesterday", () => {
+test("manual subscription overrides count local calendar dates and distinguish today from yesterday", () => {
   const at = new Date(2026, 2, 7, 23, 55).getTime();
-  const expiry = offset => resolveSubscriptionExpiry({ subscriptionExpiresAt: new Date(2026, 2, 7 + offset).toISOString() }, at);
+  const localDate = offset => {
+    const date = new Date(2026, 2, 7 + offset);
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  };
+  const expiry = offset => resolveSubscriptionExpiry({ subscriptionOverride: { date: localDate(offset), renewalMode: "once" } }, at);
   assert.deepEqual([4, 3, 0, -1].map(n => [expiry(n).daysRemaining, expiry(n).status]),
     [[4, "normal"], [3, "expiring"], [0, "expiring"], [-1, "expired"]]);
   assert.equal(resolveSubscriptionExpiry({ subscriptionExpiresAt: "2026-02-30T00:00:00Z" }, at), null);
+});
+
+test("automatic subscription timestamps expire at the exact instant without midnight jumps", () => {
+  const expiresAt = "2026-12-28T07:40:47.000Z";
+  const expiresMs = Date.parse(expiresAt);
+  const at = ms => resolveSubscriptionExpiry({ subscriptionExpiresAt: expiresAt }, ms);
+  // 32.8h after expiry (Beijing 12-30 00:26:57): overdue 1 day, not 2.
+  const overdueAt = Date.parse("2026-12-30T00:26:57+08:00");
+  const overdue = at(overdueAt);
+  assert.equal(overdue.status, "expired");
+  assert.equal(overdue.daysRemaining, -1);
+  assert.equal(overdue.remainingMs, expiresMs - overdueAt);
+  assert.equal(overdue.expiresAt, expiresAt);
+  // Still before the exact cutoff on expiry day (Beijing 10:00, 5h40m47s left): expiring, not expired.
+  const before = at(Date.parse("2026-12-28T10:00:00+08:00"));
+  assert.equal(before.status, "expiring");
+  assert.equal(before.remainingMs, expiresMs - Date.parse("2026-12-28T10:00:00+08:00"));
+  // Just expired under 24h (Beijing 19:00): expired without a whole day elapsed.
+  const justExpired = at(Date.parse("2026-12-28T19:00:00+08:00"));
+  assert.equal(justExpired.status, "expired");
+  assert.equal(justExpired.daysRemaining, 0);
+  // Status boundaries: >3d normal, <=3d expiring, <=0 expired.
+  assert.equal(at(expiresMs - 3 * 86_400_000 - 1).status, "normal");
+  assert.equal(at(expiresMs - 3 * 86_400_000).status, "expiring");
+  assert.equal(at(expiresMs).status, "expired");
+  // Manual date-only override keeps calendar semantics and does not inherit the precise timestamp.
+  const manual = resolveSubscriptionExpiry({
+    subscriptionExpiresAt: expiresAt,
+    subscriptionOverride: { date: "2026-12-28", renewalMode: "once" },
+  }, overdueAt);
+  assert.equal(manual.source, "manual");
+  assert.equal(manual.remainingMs, undefined);
+  assert.equal(manual.expiresAt, undefined);
 });
 
 test("monthly subscription expiry keeps its original anchor through February", () => {

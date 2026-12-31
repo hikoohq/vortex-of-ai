@@ -3,6 +3,7 @@ import { LOCAL_MEDIA_MESSAGES } from "./local-media-messages.js";
 import { QUOTA_COMPONENTS_MESSAGES } from "./quota-components-messages.js";
 import { QUOTA_FORECAST_MESSAGES } from "./quota-forecast-messages.js";
 import { QUOTA_SUBSCRIPTION_MESSAGES } from "./quota-subscription-messages.js";
+import { SUPPLY_POOL_MESSAGES } from "./supply-pool-messages.js";
 import { USAGE_MESSAGES } from "./usage-messages.js";
 import { WORKSPACE_SERVICES_MESSAGES } from "./workspace-services-messages.js";
 
@@ -468,6 +469,19 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   },
   "shared.harnessAccounts.checkAll": { "zh-CN": "检查状态", en: "Check Status" },
   "shared.harnessAccounts.checkOne": { "zh-CN": "检查状态", en: "Check" },
+  "shared.harnessAccounts.openBrowser": { "zh-CN": "打开浏览器", en: "Open Browser" },
+  "shared.harnessAccounts.accountNotFound": {
+    "zh-CN": "该官方账号已失效或已被删除，请刷新账号列表后重试。",
+    en: "This official account is no longer available. Refresh the account list and try again.",
+  },
+  "shared.harnessAccounts.browserOpened": {
+    "zh-CN": "已打开账号「{label}」的专属浏览器。",
+    en: "Opened the dedicated browser for “{label}”.",
+  },
+  "shared.harnessAccounts.browserFallback": {
+    "zh-CN": "未检测到支持隔离配置目录的浏览器，已回退系统默认浏览器。",
+    en: "No profile-isolating browser detected; fell back to the system default browser.",
+  },
   "shared.harnessAccounts.emptyTitle": { "zh-CN": "尚未托管官方账号", en: "No official accounts yet" },
   "shared.harnessAccounts.emptyText": { "zh-CN": "新增一个独立托管的官方账号，登录后即可在多个身份中直接复用，互不抢占登录态。", en: "Add a managed official account here, then reuse it across multiple identities without session conflicts." },
   "shared.harnessAccounts.loading": { "zh-CN": "正在读取账号列表…", en: "Loading accounts…" },
@@ -870,18 +884,19 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.tui.resumeUnsupportedHint": { "zh-CN": "当前引擎暂不支持在终端中续接历史会话。", en: "This engine does not support resuming historical sessions in a terminal." },
   "shared.tui.unsupportedBadge": { "zh-CN": "暂不支持 CLI", en: "CLI N/A" },
   "shared.tui.desktopOnlyBadge": { "zh-CN": "仅桌面端", en: "Desktop Only" },
-  "shared.hostMcp.bridgeMismatch": { "zh-CN": "宿主端仍运行 {oldVer} 桥接进程（已升级至 {newVer}）{countText}；刷新或重启宿主应用后将自动对齐并隐藏此提示。", en: "Host is still running {oldVer} bridge (upgraded to {newVer}){countText}; refresh or restart the host app to align." },
+  "shared.hostMcp.bridgeMismatch": { "zh-CN": "当前宿主仍使用 {oldVer} MCP 连接（已升级至 {newVer}{countSuffix}）；刷新或重启宿主应用后将自动对齐并隐藏此提示。", en: "Host is still using {oldVer} MCP connection (upgraded to {newVer}{countSuffix}); refresh or restart the host app to align." },
+  "shared.hostMcp.mismatchCountsSuffix": { "zh-CN": "，含{counts}工具", en: ", {counts} tools" },
   "shared.hostMcp.dismiss": { "zh-CN": "稍后", en: "Later" },
   "shared.hostMcp.grpTools": { "zh-CN": "群聊 {count} 项", en: "Group {count}" },
   "shared.hostMcp.relayTools": { "zh-CN": "接力 {count} 项", en: "Relay {count}" },
-  "shared.hostMcp.newBridge": { "zh-CN": "新版", en: "new" },
+  "shared.hostMcp.newBridge": { "zh-CN": "新版", en: "latest" },
   "shared.hostMcp.oldBridge": { "zh-CN": "旧版", en: "older" },
   "shared.hostMcp.reloadButton": { "zh-CN": "刷新宿主 MCP", en: "Reload Host MCP" },
-  "shared.hostMcp.reloadedNeedReopen": { "zh-CN": "已刷新工具清单缓存；如需切换新版桥接进程，请点击「重启宿主以刷新」。", en: "Tool catalog refreshed; click Restart Host to load the updated bridge process." },
+  "shared.hostMcp.reloadedNeedReopen": { "zh-CN": "已刷新工具清单缓存；如需切换到新版 MCP 连接，请点击「重启宿主以刷新」。", en: "Tool catalog refreshed; click Restart Host to switch to the updated MCP connection." },
   "shared.hostMcp.reopenButton": { "zh-CN": "重启宿主以刷新", en: "Restart Host" },
   "shared.hostMcp.reopenConfirmAction": { "zh-CN": "确认重启宿主", en: "Restart Host" },
-  "shared.hostMcp.reopenConfirmText": { "zh-CN": "将关闭并重新打开「{name}」，使其载入新版 mcp-bridge 与完整工具清单。重连对齐后本提示会自动消失。", en: "Close and reopen “{name}” so it loads the new mcp-bridge and full tool catalog. This banner disappears once aligned." },
-  "shared.hostMcp.reopenConfirmTitle": { "zh-CN": "重启宿主应用以刷新 MCP 桥接？", en: "Restart host app to refresh MCP bridge?" },
+  "shared.hostMcp.reopenConfirmText": { "zh-CN": "将关闭并重新打开「{name}」，使其载入新版 MCP 连接与完整工具清单。重连对齐后本提示会自动消失。", en: "Close and reopen “{name}” so it loads the updated MCP connection and full tool catalog. This notice disappears once aligned." },
+  "shared.hostMcp.reopenConfirmTitle": { "zh-CN": "重启宿主应用以刷新 MCP 连接？", en: "Restart host app to refresh MCP connection?" },
   "shared.hostMcp.secTools": { "zh-CN": "秘书 {count} 项", en: "Secretary {count}" },
   "shared.hostMcp.countParen": { "zh-CN": "（{counts}工具）", en: " ({counts} tools)" },
   "shared.hostMcp.title": { "zh-CN": "宿主 MCP 工具清单待刷新（{name}）", en: "Host MCP tool catalog needs refresh ({name})" },
@@ -1556,8 +1571,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.override.tools": { "zh-CN": "{count} 项工具", en: { one: "{count} tool", other: "{count} tools" } },
   "shared.identity.override.prompt": { "zh-CN": "系统提示词", en: "Prompt" },
   "shared.identity.discardTitle": { "zh-CN": "放弃未保存的改动？", en: "Discard unsaved changes?" },
-  "shared.identity.discardText": { "zh-CN": "当前表单存在未保存修改，切换节点将丢失这些改动。", en: "Switching now will discard your unsaved edits." },
-  "shared.identity.discardConfirm": { "zh-CN": "放弃并切换", en: "Discard & Switch" },
+  "shared.identity.discardText": { "zh-CN": "当前表单存在未保存修改，离开后将丢失这些改动。", en: "Leaving now will discard your unsaved edits." },
+  "shared.identity.discardConfirm": { "zh-CN": "放弃并离开", en: "Discard & Leave" },
   "shared.identity.discardCancel": { "zh-CN": "继续编辑", en: "Keep Editing" },
   "shared.identity.emptyDetailTitle": { "zh-CN": "选择一个基类引擎或派生身份", en: "Select a Base Harness or Derived Identity" },
   "shared.identity.emptyDetailText": { "zh-CN": "基类引擎负责本机安装、信任、账号池与原生资产；派生身份在其之上按需覆写账号、网关、模型、提示词与工具组合。", en: "Base engines manage installation, trust, accounts, and native assets; derived identities override supply, model, prompt, and tools." },
@@ -2118,6 +2133,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   ...USAGE_MESSAGES,
   ...WORKSPACE_SERVICES_MESSAGES,
   ...LOCAL_MEDIA_MESSAGES,
+  ...SUPPLY_POOL_MESSAGES,
 };
 
 const I18N_ATTRIBUTES = ["placeholder", "title", "aria-label"] as const;

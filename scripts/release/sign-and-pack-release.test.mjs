@@ -201,6 +201,16 @@ syncBuiltinESMExports();
   const ephemeral = sign(ephemeralOut, env, "--ephemeral-key");
   assert.equal(ephemeral.status, 0, ephemeral.stderr);
   await verifyReleaseDir(join(ephemeralOut, "desktop-main"), { requireChecksums: true });
+  const main = join(ephemeralOut, "desktop-main");
+  const installer = (await readJson(join(main, "release-manifest.json"))).desktop.artifacts.find(a => a.format === "tar.gz");
+  const extracted = await mkdtemp(join(root, "ephemeral-app-"));
+  await extract({ cwd: extracted, file: join(main, installer.path), strict: true });
+  const resources = join(extracted, "app", "resources");
+  assert.equal((await readJson(join(resources, "release-key.json"))).releaseKeyMode, "ephemeral");
+  const [archive] = (await readJson(join(resources, "bundled-plugins", "manifest.json"))).releases;
+  const release = await readJson(join(resources, "bundled-plugins", archive + ".signature.json"));
+  assert.ok(verify(null, Buffer.from(releaseStatement(release)), await readFile(join(resources, "official-key.pem")),
+    Buffer.from(release.signature, "base64")));
   await assert.rejects(stat(keyPath), { code: "ENOENT" });
 
   const presetOut = join(root, "preset");

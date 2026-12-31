@@ -216,7 +216,7 @@ async function signMacosApp(app, identity) {
   }
 }
 
-async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fingerprint, macIdentity, windowsSigned, notaryProfile }) {
+async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fingerprint, ephemeral, macIdentity, windowsSigned, notaryProfile }) {
   const { platform, arch, appVersion } = stage;
   const catalog = APPS.find(item => item.appCode === app.appCode);
   const desktopName = catalog.name + "-" + platform + "-" + arch;
@@ -232,6 +232,7 @@ async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fi
     const bundled = join(resources, "bundled-plugins");
     await mkdir(bundled);
     await writeFile(join(resources, "official-key.pem"), pem, { flag: "wx", mode: 0o644 });
+    if (ephemeral) await writeFile(join(resources, "release-key.json"), json({ releaseKeyMode: "ephemeral" }), { flag: "wx" });
 
     const appOut = join(output, catalog.appCode);
     const desktopOut = join(appOut, "desktop");
@@ -356,7 +357,7 @@ async function main() {
 
     for (const app of stage.apps) {
       await writeAppRelease({ stage, stageRoot, app, staging, output: temporaryOutput, pem, fingerprint, macIdentity,
-        windowsSigned, notaryProfile: values["notary-profile"] });
+        ephemeral: values["ephemeral-key"], windowsSigned, notaryProfile: values["notary-profile"] });
     }
     await rename(temporaryOutput, output);
     console.log(output);

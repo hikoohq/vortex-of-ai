@@ -289,7 +289,8 @@ export class SessionRecords {
     }
     return undefined;
   }
-  save(record: SessionRecord, caller: RpcCallContext, cwd: string, location?: { root: string; memberId: string; previousRecordId?: string }) {
+  save(record: SessionRecord, caller: RpcCallContext, cwd: string, location?: { root: string; memberId: string; previousRecordId?: string },
+    activate = true) {
     return this.writer.run(async () => {
       if (location) {
         const index = await readSessionIndex(location.root, location.memberId);
@@ -299,13 +300,53 @@ export class SessionRecords {
         const at = records.findIndex(r => r.id === record.id);
         if (at === -1) records.push(record);
         else records[at] = record;
-        await writeSessionIndex(location.root, location.memberId, { ...index, specVersion: "1", current: record.id, records });
+        const current = activate ? record.id : index?.current ?? record.id;
+        await writeSessionIndex(location.root, location.memberId, { ...index, specVersion: "1", current, records });
       } else {
         const records = await readJsonFile<ExternalSessionRecord[]>(this.file, []);
         const previous = records.find((r) => r.id === record.id);
         await writeJsonAtomic(this.file, [...records.filter((r) => r.id !== record.id),
           { ...record, callerId: previous?.callerId ?? callerKey(caller), cwd }]);
       }
+    });
+  }
+
+  patchSupply(recordId: string, epoch: number, changes: Pick<NonNullable<SessionRecord["x-vortex"]>,
+    "lastTurnAtMs" | "pendingPinnedSupplyId" | "pinnedSupplyId" | "activeProviderId">,
+    location?: { root: string; memberId: string }) {
+    return this.writer.run(async () => {
+      const patch = (rows: SessionRecord[]) => {
+        const record = rows.find(row => row.id === recordId);
+        if (record?.["x-vortex"]?.bindingEpoch !== epoch) return false;
+        Object.assign(record["x-vortex"], changes);
+        return true;
+      };
+      if (location) {
+        const index = await readSessionIndex(location.root, location.memberId);
+        if (index && patch(index.records)) await writeSessionIndex(location.root, location.memberId, index);
+      } else {
+        const records = await readJsonFile<ExternalSessionRecord[]>(this.file, []);
+        if (patch(records)) await writeJsonAtomic(this.file, records);
+      }
+    });
+  }
+
+  discardOpen(recordId: string, location?: { root: string; memberId: string; previousRecordId?: string }) {
+    return this.writer.run(async () => {
+      if (!location) {
+        const records = await readJsonFile<ExternalSessionRecord[]>(this.file, []);
+        const remaining = records.filter(row => row.id !== recordId);
+        if (records.length !== remaining.length) await writeJsonAtomic(this.file, remaining);
+        return;
+      }
+      const { root, memberId, previousRecordId } = location;
+      const index = await readSessionIndex(root, memberId);
+      if (!index?.records.some(row => row.id === recordId)) return;
+      const records = index.records.filter(row => row.id !== recordId);
+      const current = index.current !== recordId ? index.current
+        : records.find(row => row.id === previousRecordId)?.id ?? records.at(-1)?.id;
+      if (current) await writeSessionIndex(root, memberId, { ...index, current, records });
+      else await rm(memberPaths(root, memberId).sessionIndex, { force: true });
     });
   }
 

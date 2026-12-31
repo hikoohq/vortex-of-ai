@@ -61,8 +61,8 @@ import { checkId, directories, groupLaneBranch, inspectWorkspacePath, legacyPerm
   resolveEffectivePermissionMode, resolveMemberExecutionScope, string as nonEmptyString,
   workspaceTransferPath, type Group, type GroupMember, type WorkspaceAssetDirSpec, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
-  JsonRpcPeer, KeyedSerialQueue, LineTransport, mobileIdentityId, mobilePublicKey, parseWithSchema, readJsonFile, z,
-  unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+  JsonRpcPeer, KeyedSerialQueue, LineTransport, mobileIdentityId, mobilePublicKey, parseWithSchema, readBundledReleaseKey, readJsonFile,
+  smokeUpdateOrigin, unpackedPath, writeJsonAtomic, z, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords, workspaceMember } from "./session-records.js";
@@ -211,7 +211,7 @@ export async function startThroneDaemon(
   const rpcLogger = defaultLogger("daemon");
   const rawVersion = Object.hasOwn(options, "version") ? options.version : process.env.HIKOO_APP_VERSION;
   const version = semver.valid(rawVersion?.trim()) ?? undefined;
-  const smokeUpdates = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1" && !!process.env.HIKOO_SMOKE_READY_FILE;
+  const smokeUpdates = !!process.env.HIKOO_SMOKE_READY_FILE && !!smokeUpdateOrigin();
   const thinShellPort = options.thinShellPort ?? (process.env.HIKOO_THIN_SHELL_PORT
     ? Number(process.env.HIKOO_THIN_SHELL_PORT) : process.env.HIKOO_ENABLE_THIN_SHELL === "1" ? 0 : undefined);
   if (thinShellPort !== undefined && (!Number.isInteger(thinShellPort) || thinShellPort < 0 || thinShellPort > 65_535))
@@ -421,22 +421,9 @@ export async function startThroneDaemon(
     const vault = await SecretVault.open(paths.privateRoot);
     const entryPath = fileURLToPath(import.meta.url);
     const bundled = bundledPluginsDirectory(entryPath);
-    let official = options.officialKey ?? (smokeUpdates ? process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() : undefined);
-    if (!official) {
-      const resources = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
-      const keys = [
-        ...(resources ? [join(resources, "official-key.pem")] : []),
-        unpackedPath(fileURLToPath(new URL("../official-key.pem", import.meta.url))),
-      ];
-      for (const key of keys) {
-        try {
-          official = await readFile(key, "utf8");
-          break;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-      }
-    }
+    const resourceDir = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
+    const key = await readBundledReleaseKey(resourceDir ?? fileURLToPath(new URL("../", import.meta.url)));
+    const official = options.officialKey ?? (smokeUpdates && process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || key.pem);
     const revocationAuthority = options.revocationAuthority ?? await readFile(new URL("../revocations-key.pem", import.meta.url), "utf8")
       .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
     const prepareAdapter = adapterInstaller(runtime, chase, providers, {
@@ -453,6 +440,7 @@ export async function startThroneDaemon(
         void hostMcp?.refresh().catch(error => console.error("[throne:daemon] Could not refresh host MCP:", error));
       },
       vault, revocationAuthority, {
+        ephemeralKey: key.ephemeral,
         allowLoopbackHttp: options.allowLoopbackPluginHotUpdate ?? smokeUpdates,
         packagedMac: process.platform === "darwin" && /[\\/]app\.asar(?:\.unpacked)?[\\/]/.test(entryPath),
         checkActivity(id) {
@@ -480,8 +468,8 @@ export async function startThroneDaemon(
         return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);
       },
       uninstall: (p: Record<string, unknown>) => installer.uninstall(nonEmptyString(p.id, "id")),
-      rollback: (p: Record<string, unknown>) =>
-        installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target")),
+      rollback: (p: Record<string, unknown>, activity?: PluginSwitchRequest) =>
+        installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target"), undefined, activity),
     };
     memberKeys = new MemberKeys(paths.home, paths.privateRoot);
     const authority: CoreAuthority = {
@@ -1411,7 +1399,7 @@ export async function startThroneDaemon(
     unwatch = await watchResources(paths.home, (event) => {
       if (Object.hasOwn(directories, event.kind)) invalidateCatalog(event);
       openDataChanged(event);
-    }, invalidateCatalog);
+    }, invalidateCatalog, invalidateCatalog);
     openResources.enableCatalogWatch();
     service.on("connection", (socket) => {
       connections.add(socket);
@@ -1677,7 +1665,8 @@ export async function startThroneDaemon(
           throw invalidArgument("allowAdapter must be a boolean.");
         return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
       }, true);
-      handle("plugins.rollback", pluginHost.rollback, true);
+      handle("plugins.rollback", p => pluginHost.rollback(p,
+        p.uiIdle === undefined ? undefined : switchRequest({ ...p, pluginId: p.id })), true);
       handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id"), p.allowRecoveryDowngrade === true), true);
       handle("plugins.preinstallBundled", async (p) => {
         const dir = nonEmptyString(p.dir, "dir");

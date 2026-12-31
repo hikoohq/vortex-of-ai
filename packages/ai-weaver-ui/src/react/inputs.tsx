@@ -536,7 +536,7 @@ export function validateDirectoryPathFormat(raw: string, homeDir?: string, platf
 
 export function DirectoryPickerField({
   id, name, ariaLabel, value, onChange, onPick, onEnter, onBlur, pickerDefaultPath, title, placeholder, note,
-  invalid = false, createDirectory = false, chooseLabel = "选择目录", disabled = false,
+  invalid = false, createDirectory = false, chooseLabel, disabled = false,
 }: DirectoryPickerFieldProps) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -639,7 +639,7 @@ export function DirectoryPickerField({
         />
         {canPick && (
           <Button size="small" disabled={disabled} onClick={() => void handlePick()}>
-            {chooseLabel}
+            {chooseLabel ?? tr("shared.form.chooseFolder", "选择目录")}
           </Button>
         )}
       </div>

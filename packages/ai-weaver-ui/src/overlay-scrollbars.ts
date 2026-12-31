@@ -41,6 +41,14 @@ function hasLayoutBox(el: Element): boolean {
   return el.getClientRects().length > 0;
 }
 
+function isOccludedByModal(el: Element): boolean {
+  if (typeof el.closest === "function" && el.closest("[inert]")) return true;
+  const topModal = document.querySelector<HTMLElement>(
+    '[data-dialog-stack-layer="true"][data-stack-top="true"]:not([hidden])',
+  );
+  return Boolean(topModal && !topModal.contains(el));
+}
+
 function scrollableOn(el: Element, axis: Axis): boolean {
   if (isDocumentHidden() || !el.isConnected) return false;
   const root = document.scrollingElement;
@@ -116,6 +124,7 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
 
   const candidate = (el: Element, hasPaperIndicator: boolean) => {
     if (el.closest('[data-sp-scrollbar="none"], .sp-scrollbar')) return false;
+    if (isOccludedByModal(el)) return false;
     if (hasPaperIndicator && el.matches(".paper-scroll-body")) return false;
     return true;
   };
@@ -146,7 +155,9 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
 
   const place = () => {
     frame = 0;
-    if (isDocumentHidden() || !target || !hasLayoutBox(target)) {
+    if (isDocumentHidden() || !target || !hasLayoutBox(target) || isOccludedByModal(target)) {
+      pinned = false;
+      target = null;
       hide(true);
       return;
     }
@@ -191,7 +202,9 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
   }
 
   const show = (el: Element) => {
-    if (isDocumentHidden() || !hasLayoutBox(el)) {
+    if (isDocumentHidden() || !hasLayoutBox(el) || isOccludedByModal(el)) {
+      pinned = false;
+      target = null;
       hide(true);
       return;
     }
@@ -333,8 +346,21 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
     }
   };
 
+  const dismissIfOccluded = () => {
+    lastHoverNode = null;
+    lastHoverScrollable = null;
+    if (target && (!hasLayoutBox(target) || isOccludedByModal(target))) {
+      pinned = false;
+      target = null;
+      hide(true);
+    }
+  };
+
   listen(document, "scroll", onScroll, { capture: true, passive: true });
   listen(document, "pointermove", onPointerMove, { passive: true });
+  listen(document, "focusin", dismissIfOccluded, { capture: true, passive: true });
+  listen(document, "pointerdown", dismissIfOccluded, { capture: true, passive: true });
+  listen(window, "sp-dialog-stack-change", dismissIfOccluded);
   listen(document, "visibilitychange", () => {
     if (isDocumentHidden()) clearPendingOnHide();
   });

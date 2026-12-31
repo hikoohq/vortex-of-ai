@@ -3,12 +3,15 @@ import {
   normalizeQuotaBuckets,
   type AdapterCapabilitySummary,
   type HarnessAccountSummary,
+  type HarnessSupplyPoolDocument,
+  type SupplyPoolResolveResult,
+  type SupplyPoolsGetResult,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { buildOriginFilterField } from "../asset-origin.js";
-import { useUiLocale } from "../bridge.js";
+import { useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
 import { formatTargetDisplayLabel } from "../readable-label.js";
 import { Button, EmptyState, StatusBadge } from "../controls.js";
 import { FilterBar, type FilterField } from "../filter-bar.js";
@@ -23,6 +26,13 @@ import {
   useAccountPoolExpiryClock,
 } from "./account-pool-view.js";
 import { IdentityTreeRow, type IdentityTreeRowProps } from "./IdentityTreeRow.js";
+import {
+  describeSupplyEntry,
+  formatResolvedBindingSourceLabel,
+  resolveEffectiveIdentitySupplyEntries,
+  resolveSelectedCandidateFromDecision,
+  resolveSupplyEntryQuotaSnapshot,
+} from "./supply-pool-model.js";
 import {
   buildIdentityInheritanceTree,
   getIdentitySupplyMode,
@@ -141,10 +151,136 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   onQuickLaunch,
 }: IdentityTreeSidebarProps) {
   const locale = useUiLocale();
+  const bridge = useUiBridge();
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [supplyPoolsByTarget, setSupplyPoolsByTarget] = useState<ReadonlyMap<string, HarnessSupplyPoolDocument>>(
+    () => new Map(),
+  );
+  const [supplyResolvesById, setSupplyResolvesById] = useState<ReadonlyMap<string, SupplyPoolResolveResult>>(
+    () => new Map(),
+  );
+  const [supplyRefreshTick, setSupplyRefreshTick] = useState(0);
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
   const derivedItems = useMemo(() => identities.filter((item) => !item.default), [identities]);
+
+  useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
+    if (payload?.kind === "supply-pools" || payload?.kind === "identity" || payload?.kind === "gateway") {
+      setSupplyRefreshTick((n) => n + 1);
+    }
+  });
+
+  const targetIdsKey = useMemo(
+    () => [...new Set(harnesses.map((h) => h.targetId).filter(Boolean))].sort().join("\0"),
+    [harnesses],
+  );
+  const supplyIdentityKeys = useMemo(() => {
+    const targetIds = new Set(supplyPoolsByTarget.keys());
+    return derivedItems
+      .filter((item) => {
+        const id = item.ref.identity;
+        if (!id) return false;
+        if (item.supply) return true;
+        const parentHarnessId =
+          typeof item.document.harness === "string" && item.document.harness.trim()
+            ? item.document.harness.trim()
+            : (item.harnessId ?? "");
+        const targetId =
+          harnesses.find((h) => h.id === parentHarnessId)?.targetId ?? item.targetId ?? "";
+        return Boolean(targetId && targetIds.has(targetId));
+      })
+      .map((item) => `${item.ref.identity}:${JSON.stringify(item.supply ?? null)}`)
+      .sort()
+      .join("\0");
+  }, [derivedItems, harnesses, supplyPoolsByTarget]);
+
+  useEffect(() => {
+    if (!bridge || !targetIdsKey) {
+      setSupplyPoolsByTarget((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    let alive = true;
+    const targets = targetIdsKey.split("\0").filter(Boolean);
+    void Promise.all(
+      targets.map(async (targetId) => {
+        try {
+          const res = await bridge.invoke<SupplyPoolsGetResult>("supplyPools.get", { targetId });
+          if (res?.pool && Array.isArray(res.pool.entries)) {
+            return [targetId, res.pool] as const;
+          }
+        } catch {
+          // Ignore unavailable supply pools.
+        }
+        return null;
+      }),
+    ).then((rows) => {
+      if (!alive) return;
+      const next = new Map<string, HarnessSupplyPoolDocument>();
+      for (const row of rows) {
+        if (row) next.set(row[0], row[1]);
+      }
+      setSupplyPoolsByTarget((prev) => {
+        if (prev.size === 0 && next.size === 0) return prev;
+        return next;
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, supplyRefreshTick, targetIdsKey]);
+
+  useEffect(() => {
+    if (!bridge || !supplyIdentityKeys) {
+      setSupplyResolvesById((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    let alive = true;
+    const targetIds = new Set(supplyPoolsByTarget.keys());
+    const ids = derivedItems
+      .filter((item) => {
+        const id = item.ref.identity;
+        if (!id) return false;
+        if (item.supply) return true;
+        const parentHarnessId =
+          typeof item.document.harness === "string" && item.document.harness.trim()
+            ? item.document.harness.trim()
+            : (item.harnessId ?? "");
+        const targetId =
+          harnesses.find((h) => h.id === parentHarnessId)?.targetId ?? item.targetId ?? "";
+        return Boolean(targetId && targetIds.has(targetId));
+      })
+      .map((item) => item.ref.identity!);
+    void Promise.all(
+      ids.map(async (identityId) => {
+        try {
+          const res = await bridge.invoke<SupplyPoolResolveResult>("supplyPools.resolve", {
+            ref: { identity: identityId },
+            callerScope: "human",
+            advanceCursor: false,
+          });
+          if (res && Array.isArray(res.candidates)) {
+            return [identityId, res] as const;
+          }
+        } catch {
+          // Ignore unavailable resolve previews.
+        }
+        return null;
+      }),
+    ).then((rows) => {
+      if (!alive) return;
+      const next = new Map<string, SupplyPoolResolveResult>();
+      for (const row of rows) {
+        if (row) next.set(row[0], row[1]);
+      }
+      setSupplyResolvesById((prev) => {
+        if (prev.size === 0 && next.size === 0) return prev;
+        return next;
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, derivedItems, supplyIdentityKeys, supplyRefreshTick]);
   const allAccounts = useMemo(
     () => (accounts ? accounts : [...accountsById.values()]),
     [accounts, accountsById],
@@ -205,11 +341,100 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     return map;
   }, [adapterCapabilities, adaptersByTarget, harnessCapabilities, harnesses]);
 
+  const resolvedSupplyByIdentityId = useMemo(() => {
+    void locale;
+    const map = new Map<string, NonNullable<IdentityTreeRowProps["resolvedSupply"]>>();
+    for (const item of derivedItems) {
+      const id = item.ref.identity;
+      if (!id) continue;
+      const parentHarnessId =
+        typeof item.document.harness === "string" && item.document.harness.trim()
+          ? item.document.harness.trim()
+          : (item.harnessId ?? "");
+      const harness = harnessById.get(parentHarnessId) ?? null;
+      const targetId = harness?.targetId ?? item.targetId ?? "";
+      if (!targetId) continue;
+      const basePool = supplyPoolsByTarget.get(targetId);
+      const isLegacyDirect = Boolean(!item.supply && (item.gateway || item.accountId || item.accountPool));
+      if (!item.supply && (!basePool || isLegacyDirect)) continue;
+
+      const resolved = supplyResolvesById.get(id);
+      const selectedCand = resolveSelectedCandidateFromDecision(resolved);
+      const entry =
+        selectedCand?.entry ??
+        (basePool ? resolveEffectiveIdentitySupplyEntries(basePool, item.supply)[0] : undefined);
+      if (!entry) continue;
+
+      const sourceLabel =
+        formatResolvedBindingSourceLabel(selectedCand, { targetId, accountsById, gatewaysById }) ??
+        describeSupplyEntry(entry, { targetId, accountsById, gatewaysById }).title;
+      const harnessQuota = harness ? (harnessQuotasById?.get(harness.id) ?? harness.quota ?? null) : null;
+      const snapshot = resolveSupplyEntryQuotaSnapshot(entry, {
+        targetId,
+        accountsById,
+        harnessQuota,
+        gatewayQuotasById,
+        candidate: selectedCand,
+        nowMs: poolNowMs,
+      });
+      const sourceKind: "harness" | "account" | "gateway" | "pool" =
+        entry.kind === "gateway"
+          ? "gateway"
+          : selectedCand?.isNative || entry.id === `acct:native-${targetId}`
+            ? "harness"
+            : "account";
+      map.set(id, {
+        sourceLabel,
+        sourceKind,
+        snapshot,
+        fullSnapshot: snapshot?.fullSnapshot ?? null,
+      });
+    }
+    return map;
+  }, [
+    accountsById,
+    derivedItems,
+    gatewayQuotasById,
+    gatewaysById,
+    harnessById,
+    harnessQuotasById,
+    locale,
+    poolNowMs,
+    supplyPoolsByTarget,
+    supplyResolvesById,
+  ]);
+
   // One effective layer per identity: gateway, official account (fixed or pool) or the engine itself, never a fallback.
   const resolveRowSupply = (
     item: IdentityWorkbenchItem,
     harness: HarnessEntry | null,
-  ): Pick<IdentityTreeRowProps, "account" | "gateway" | "pool" | "quota"> => {
+  ): Pick<IdentityTreeRowProps, "account" | "gateway" | "pool" | "quota" | "resolvedSupply"> => {
+    const id = item.ref.identity;
+    if (id) {
+      const resolvedSupply = resolvedSupplyByIdentityId.get(id);
+      if (resolvedSupply) {
+        let gwId =
+          (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
+        let accId = readIdentityAccountId(item.document) || item.accountId || "";
+        const singleWl =
+          item.supply?.mode === "locked-whitelist" && item.supply.whitelist?.length === 1
+            ? item.supply.whitelist[0]
+            : undefined;
+        if (!gwId && singleWl?.startsWith("gw:")) {
+          const rest = singleWl.slice(3);
+          const sep = rest.indexOf(":");
+          gwId = sep >= 0 ? rest.slice(0, sep) : rest;
+        }
+        if (!accId && singleWl?.startsWith("acct:")) {
+          accId = singleWl.slice(5);
+        }
+        return {
+          resolvedSupply,
+          gateway: gwId ? gatewaysById.get(gwId) : undefined,
+          account: accId ? accountsById.get(accId) : undefined,
+        };
+      }
+    }
     const mode = getIdentitySupplyMode(item);
     if (mode === "gateway") {
       const gatewayId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";

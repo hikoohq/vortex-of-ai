@@ -33,6 +33,62 @@ export const QUOTA_SUBSCRIPTION_MESSAGES: MessageBundle = {
     "zh-CN": "已过期{days}天",
     en: "Expired {days}d",
   },
+  "shared.quotaSub.hoursLeft": {
+    "zh-CN": "剩余 {hours} 小时到期",
+    en: { one: "Expires in {hours} hour", other: "Expires in {hours} hours" },
+  },
+  "shared.quotaSub.hoursLeftCompact": {
+    "zh-CN": "剩 {hours} 小时",
+    en: "{hours}h left",
+  },
+  "shared.quotaSub.capsuleHoursSoon": {
+    "zh-CN": "{hours}小时后到期",
+    en: "Due in {hours}h",
+  },
+  "shared.quotaSub.minutesLeft": {
+    "zh-CN": "剩余 {minutes} 分钟到期",
+    en: { one: "Expires in {minutes} minute", other: "Expires in {minutes} minutes" },
+  },
+  "shared.quotaSub.minutesLeftCompact": {
+    "zh-CN": "剩 {minutes} 分钟",
+    en: "{minutes}m left",
+  },
+  "shared.quotaSub.capsuleMinutesSoon": {
+    "zh-CN": "{minutes}分钟后到期",
+    en: "Due in {minutes}m",
+  },
+  "shared.quotaSub.dueSoon": {
+    "zh-CN": "即将到期",
+    en: "Expires soon",
+  },
+  "shared.quotaSub.expiredJustNow": {
+    "zh-CN": "刚刚过期",
+    en: "Just expired",
+  },
+  "shared.quotaSub.expiredHours": {
+    "zh-CN": "已过期 {hours} 小时",
+    en: { one: "Expired {hours} hour ago", other: "Expired {hours} hours ago" },
+  },
+  "shared.quotaSub.expiredHoursCompact": {
+    "zh-CN": "过期 {hours} 小时",
+    en: "Expired {hours}h",
+  },
+  "shared.quotaSub.capsuleExpiredHours": {
+    "zh-CN": "已过期{hours}小时",
+    en: "Expired {hours}h",
+  },
+  "shared.quotaSub.expiredMinutes": {
+    "zh-CN": "已过期 {minutes} 分钟",
+    en: { one: "Expired {minutes} minute ago", other: "Expired {minutes} minutes ago" },
+  },
+  "shared.quotaSub.expiredMinutesCompact": {
+    "zh-CN": "过期 {minutes} 分钟",
+    en: "Expired {minutes}m",
+  },
+  "shared.quotaSub.capsuleExpiredMinutes": {
+    "zh-CN": "已过期{minutes}分钟",
+    en: "Expired {minutes}m",
+  },
   "shared.quotaSub.setEntry": {
     "zh-CN": "设置到期日",
     en: "Set expiry",
@@ -75,6 +131,10 @@ export const QUOTA_SUBSCRIPTION_MESSAGES: MessageBundle = {
   },
   "shared.quotaSub.autoDetectedHint": {
     "zh-CN": "自动探测到期日：{date}",
+    en: "Auto-detected expiry: {date}",
+  },
+  "shared.quotaSub.autoDetectedHintPrecise": {
+    "zh-CN": "自动探测到期时间：{date}",
     en: "Auto-detected expiry: {date}",
   },
   "shared.quotaSub.nextCycleHint": {
@@ -167,6 +227,10 @@ export const QUOTA_SUBSCRIPTION_MESSAGES: MessageBundle = {
   },
   "shared.quotaSub.tooltipDetail": {
     "zh-CN": "到期日：{date} · {source}",
+    en: "Expires {date} · {source}",
+  },
+  "shared.quotaSub.tooltipDetailPrecise": {
+    "zh-CN": "到期时间：{date} · {source}",
     en: "Expires {date} · {source}",
   },
   "shared.quotaSub.tooltipDetailMonthly": {

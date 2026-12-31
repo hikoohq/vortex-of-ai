@@ -1252,6 +1252,45 @@
   align-self: center;
 }
 
+.market-inspector[data-upgrade-mode="true"] {
+  gap: 10px;
+  padding-top: 12px;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero {
+  gap: 8px;
+  padding: 10px 14px;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .market-hero-main {
+  gap: 8px 12px;
+  align-items: center;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .sp-avatar {
+  --sp-avatar-size: 40px;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .market-hero-copy {
+  gap: 3px;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .market-hero-title {
+  font-size: 1.08rem;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .market-hero-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-hero .market-hero-metrics {
+  gap: 4px;
+  margin-top: 0;
+}
+.market-inspector[data-upgrade-mode="true"] > .market-actions {
+  margin-top: 2px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
 .market-chip {
   display: inline-flex;
   align-items: center;
