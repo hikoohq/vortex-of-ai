@@ -8,7 +8,7 @@ import type {
   InlineToolSkillDetail,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
-import { useUiBridge, useUiLocale } from "../bridge.js";
+import { useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
 import { AdvancedSection } from "../advanced-section.js";
 import { Button, ConfirmDialog, EmptyState, Notice, StatusBadge } from "../controls.js";
 import { UserTagEditor } from "../dual-tag-fields.js";
@@ -124,6 +124,9 @@ export function IdentityToolConfigDrawer({
 
   const reqSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const loadingRef = useRef(false);
   const triggerElRef = useRef<HTMLElement | null>(null);
   const triggerTargetRef = useRef<InlineToolGetInput | null>(null);
 
@@ -253,6 +256,27 @@ export function IdentityToolConfigDrawer({
     if (detail.kind === "combination" && comboDraft) return isCombinationDrawerDirty(comboDraft, detail);
     return false;
   }, [comboDraft, detail, mcpDraft, refreshFailedName, skillDraft]);
+
+  dirtyRef.current = dirty;
+  savingRef.current = saving || retryingRefresh;
+  loadingRef.current = loading;
+
+  useUiEvent<{ kind?: string; id?: string }>("opendata.changed", (payload) => {
+    if (!bridge || !target || dirtyRef.current || savingRef.current || loadingRef.current) return;
+    if (payload?.kind && payload.kind !== target.kind) return;
+    if (payload?.id && payload.id !== target.id) return;
+    const seq = ++reqSeqRef.current;
+    void bridge
+      .invoke<InlineToolDetail>("identities.tool.get", { kind: target.kind, id: target.id })
+      .then((res) => {
+        if (!mountedRef.current || seq !== reqSeqRef.current || dirtyRef.current || savingRef.current) return;
+        setDetail(res);
+        if (res.kind === "skill") setSkillDraft(createSkillDrawerDraft(res));
+        else if (res.kind === "mcp") setMcpDraft(createMcpDrawerDraft(res));
+        else setComboDraft(createCombinationDrawerDraft(res));
+      })
+      .catch(() => undefined);
+  });
 
   const clientValidationError = useMemo((): string | null => {
     void locale;

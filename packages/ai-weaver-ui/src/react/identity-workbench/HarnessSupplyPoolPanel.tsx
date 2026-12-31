@@ -178,13 +178,26 @@ export function HarnessSupplyPoolPanel({
     [bridge, harness.id, harness.targetId, syncPolicyDraftFromPool],
   );
 
+  const accountsKey = useMemo(
+    () => accounts.map((acc) => acc.id).join("\0"),
+    [accounts],
+  );
+  const prevAccountsKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
     setPool(null);
     setOverrides([]);
     setDiagnostics([]);
     setCandidatesById(new Map());
+    prevAccountsKeyRef.current = accountsKey;
     void loadPool(true);
-  }, [loadPool, accounts.length]);
+  }, [loadPool]);
+
+  useEffect(() => {
+    if (prevAccountsKeyRef.current === accountsKey) return;
+    prevAccountsKeyRef.current = accountsKey;
+    void loadPool(false);
+  }, [accountsKey, loadPool]);
 
   useUiEvent<{ kind?: string; id?: string }>("opendata.changed", (payload) => {
     if (
@@ -192,6 +205,12 @@ export function HarnessSupplyPoolPanel({
       payload?.kind === "identity" ||
       payload?.kind === "gateway"
     ) {
+      void loadPool(false);
+    }
+  });
+
+  useUiEvent<{ targetId?: string }>("harnessAccounts.changed", (payload) => {
+    if (!payload?.targetId || payload.targetId === harness.targetId) {
       void loadPool(false);
     }
   });
