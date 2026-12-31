@@ -46,7 +46,6 @@ import {
   setOwnEntry,
   summarizeCombinationMissingSecrets,
   validateInlineMcpHttpUrl,
-  type InlineToolSkillDetailWithRevision,
 } from "./identity-workbench/inline-tool-model.js";
 import {
   describeIdentityIssue,
@@ -871,7 +870,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
   });
 
   it("W25-D5-01: guards Skill content saves with initial contentRevision, refuses missing-revision overwrites, and resolves SKILL_CONTENT_CONFLICT", () => {
-    const initialDetail: InlineToolSkillDetailWithRevision = {
+    const initialDetail: InlineToolSkillDetail = {
       kind: "skill",
       id: "shared-skill",
       name: "共享技能",
@@ -886,7 +885,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
       readOnly: false,
     };
     const draft = createSkillDrawerDraft(initialDetail);
-    const refreshedDetail: InlineToolSkillDetailWithRevision = {
+    const refreshedDetail: InlineToolSkillDetail = {
       ...initialDetail,
       content: "---\nname: Shared\n---\nV2",
       contentRevision: "rev-v2",
@@ -912,7 +911,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     }
 
     // Boundary 1: missing contentRevision blocks content overwrite, while metadata-only still succeeds
-    const legacyDetail: InlineToolSkillDetailWithRevision = { ...initialDetail, contentRevision: undefined };
+    const legacyDetail: InlineToolSkillDetail = { ...initialDetail, contentRevision: undefined };
     const legacyDraft = createSkillDrawerDraft(legacyDetail);
     assert.deepEqual(
       prepareSkillSave({ ...legacyDraft, content: "---\nname: Shared\n---\nForce?" }, legacyDetail),
@@ -921,8 +920,8 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     const legacyMetaOnly = prepareSkillSave({ ...legacyDraft, name: "仅改名称" }, legacyDetail);
     assert.equal(legacyMetaOnly.ok, true);
 
-    // Boundary 2: SKILL_CONTENT_CONFLICT parses latest content, preserves metadata on adopt, and supports conflict merge save
-    const conflict = parseSkillContentConflict({
+    // Boundary 2: SKILL_CONTENT_CONFLICT parses flat details + 1-layer cause (not .data or deep nesting)
+    const conflictErr = {
       code: "CONFLICT",
       details: {
         code: "SKILL_CONTENT_CONFLICT",
@@ -930,12 +929,17 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
         content: "---\nname: Shared\n---\nV2-from-hand",
         contentRevision: "rev-v2",
       },
-    });
+    };
+    const conflict = parseSkillContentConflict(conflictErr);
     assert.deepEqual(conflict, {
       id: "shared-skill",
       content: "---\nname: Shared\n---\nV2-from-hand",
       contentRevision: "rev-v2",
     });
+    assert.deepEqual(parseSkillContentConflict({ cause: conflictErr }), conflict);
+    assert.equal(parseSkillContentConflict({ data: conflictErr }), null);
+    assert.equal(parseSkillContentConflict({ cause: { cause: conflictErr } }), null);
+
     const mergedPrepared = prepareSkillSave(
       { ...draft, name: "已改名称", content: "---\nname: Shared\n---\nV1+V2" },
       initialDetail,

@@ -491,8 +491,8 @@ export function IdentityToolConfigDrawer({
       if (!prepared.ok) {
         setSubmitError(
           tr(
-            "shared.identity.toolDrawer.skillRevisionMissingSaveError",
-            "缺少 SKILL.md 正文版本号，为避免覆盖外部修改已阻止保存正文。请重新加载或前往「工具」编辑。",
+            "shared.identity.toolDrawer.skillRevisionMissing",
+            "当前工具插件未返回正文版本号，为避免覆盖外部修改，暂不支持在此修改 SKILL.md 正文（名称、说明与标签仍可保存）。请更新「工具」插件或前往「工具」编辑正文。",
           ),
         );
         return;
