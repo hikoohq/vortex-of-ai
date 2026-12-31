@@ -84,11 +84,9 @@ import { EvaluationComingSoon } from "./EvaluationComingSoon.js";
 import { FeedbackView, type FeedbackDraftState } from "./FeedbackView.js";
 import {
   compareDisplaySemver,
-  isExternalMcpFocusTab,
   resolveSettingsTabId,
   SettingsView,
   type CredentialsFocusRequest,
-  type ExternalMcpFocusRequest,
   type SettingsTabId,
   type SystemUpdatesFocusRequest,
 } from "./SettingsView.js";
@@ -309,7 +307,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     returnPageId?: ShellFocusPayload["returnPageId"];
   } | null>(null);
   const [credentialsFocus, setCredentialsFocus] = useState<CredentialsFocusRequest | null>(null);
-  const [externalMcpFocus, setExternalMcpFocus] = useState<ExternalMcpFocusRequest | null>(null);
   const [systemUpdatesFocus, setSystemUpdatesFocus] = useState<SystemUpdatesFocusRequest | null>(null);
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
@@ -400,10 +397,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const prefillSeqRef = useRef(0);
   const harnessFallbackSeqRef = useRef(0);
   const credentialsFocusSeqRef = useRef(0);
-  const externalMcpFocusSeqRef = useRef(0);
   const systemUpdatesFocusSeqRef = useRef(0);
-  const settingsTabRef = useRef<SettingsTabId>(settingsTab);
-  settingsTabRef.current = settingsTab;
   const toolsRef = useRef(tools);
   const prefsRef = useRef<UiPreferences>(preferences);
   const windowFrameRef = useRef<"book" | "borderless">(windowFrame);
@@ -850,10 +844,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (pending && typeof pending.then === "function") {
       void pending.then(() => requestFocus());
     }
-  }, []);
-
-  const requestExternalMcpFocus = useCallback(() => {
-    setExternalMcpFocus({ seq: ++externalMcpFocusSeqRef.current, expandGuide: true });
   }, []);
 
   const syncUpdateNotification = useCallback(
@@ -1803,7 +1793,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
     const slot = slotForPageId(pageId);
     if (slot && redirectMissingWrittenCliGroups(slot.pageId, focus)) return;
-    let shouldFocusExternalMcp = false;
     if (slot?.pageId === "settings") {
       const targetTab = resolveSettingsTabId(focus?.tab);
       if (targetTab) {
@@ -1820,9 +1809,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             itemId: focus.itemId,
             ...(section ? { section } : {}),
           });
-        } else if (isExternalMcpFocusTab(focus?.tab)) {
-          shouldFocusExternalMcp = true;
-          requestExternalMcpFocus();
         }
       }
     }
@@ -1834,15 +1820,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         return;
       }
     }
-    const pendingTurn = bookRef.current?.selectPage(pageId, true);
-    if (shouldFocusExternalMcp && pendingTurn && typeof pendingTurn.then === "function") {
-      void pendingTurn.then(() => {
-        if (mountedRef.current && activePageRef.current === "settings" && settingsTabRef.current === "general") {
-          requestExternalMcpFocus();
-        }
-      });
-    }
-  }, [dispatchFocusForPage, redirectMissingWrittenCliGroups, requestExternalMcpFocus]);
+    void bookRef.current?.selectPage(pageId, true);
+  }, [dispatchFocusForPage, redirectMissingWrittenCliGroups]);
 
   const handleOpenMarketInstalled = useCallback((itemId?: string) => {
     const target = resolveMarketTargetForPlugin(itemId, pluginInventoryRef.current);
@@ -2228,7 +2207,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         });
       }
     };
-    let shouldFocusExternalMcp = false;
     if (focus.pageId === "settings") {
       const targetTab = resolveSettingsTabId(focus.tab);
       if (targetTab === "harness") {
@@ -2258,9 +2236,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             itemId: focus.itemId,
             ...(section ? { section } : {}),
           });
-        } else if (isExternalMcpFocusTab(focus.tab)) {
-          shouldFocusExternalMcp = true;
-          requestExternalMcpFocus();
         }
       }
     }
@@ -2278,14 +2253,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       return;
     }
     pendingFocusRef.current = focus;
-    const pendingTurn = bookRef.current?.selectPage(focus.pageId, true);
-    if (shouldFocusExternalMcp && pendingTurn && typeof pendingTurn.then === "function") {
-      void pendingTurn.then(() => {
-        if (mountedRef.current && activePageRef.current === "settings" && settingsTabRef.current === "general") {
-          requestExternalMcpFocus();
-        }
-      });
-    }
+    void bookRef.current?.selectPage(focus.pageId, true);
   });
   useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
     const kind = typeof payload?.kind === "string" ? payload.kind : "";
@@ -2758,7 +2726,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               }}
               harnessFocusRequest={harnessFallbackFocus}
               credentialsFocusRequest={credentialsFocus}
-              externalMcpFocusRequest={externalMcpFocus}
               systemUpdatesFocusRequest={systemUpdatesFocus}
               onReturnFromHarnessScan={(targetPageId, selectedHarnessId) =>
                 handleGotoPage(

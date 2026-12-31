@@ -53,9 +53,10 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   assert.deepEqual([invalid.sound, invalid.windowFrame, invalid.transcriptLayout], [true, "book", "bubble"]);
   await writeFile(filePath, JSON.stringify({ confirmBeforeSave: true }));
   assert.equal((await reload()).confirmBeforeSave, true);
-  await writeFile(filePath, JSON.stringify({ lastPageId: "harness", defaultTerminalApp: "invalid" }));
+  await writeFile(filePath, JSON.stringify({ lastPageId: "harness", defaultTerminalApp: "invalid", externalMcpEnabled: true }));
   const migrated = await reload();
   assert.deepEqual([migrated.lastPageId, migrated.defaultTerminalApp, migrated.quotaAutoRefresh], ["plugin-hikoo-path-of-ai", "cli-workbench", true]);
+  assert.equal(Object.hasOwn(migrated, "externalMcpEnabled"), false);
   let remote = sanitizeUiPreferences({ theme: "night" }, DEFAULT_UI_PREFERENCES);
   const wtLog: Array<[string, boolean | undefined]> = [];
   const wt = new PreferencesStore({ writeThrough: async patch => (remote = sanitizeUiPreferences(patch, remote)) });
@@ -66,8 +67,8 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   assert.deepEqual(wtLog, [["night", true]]);
 });
 
-test("only the main host can change the persisted external MCP preference", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "hikoo-mcp-prefs-"));
+test("only the main host can change host-restricted persisted preferences", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-host-prefs-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filePath = join(dir, "ui-preferences.json");
   await writeFile(filePath, JSON.stringify({ locale: "en", theme: "night" }));
@@ -103,29 +104,23 @@ test("only the main host can change the persisted external MCP preference", asyn
     mode: "standalone", appId: "example.plugin", pluginId: "example.plugin", title: "Tool", entryUrl: "vortex://example.plugin/",
   } });
   t.after(plugin.close);
-  const harness = await launchSkyShell({ ...options, entry: {
-    mode: "standalone", builtinTarget: "harness", appId: "hikoo.test", title: "Harness", entryUrl: "vortex://app/",
-  } });
-  t.after(harness.close);
   const set = (window: Electron.BrowserWindow, patch: object) => {
     const sender = window.webContents;
     return handlers.get(SKY_IPC.PREFS_SET)!({ sender, senderFrame: sender.mainFrame } as Electron.IpcMainInvokeEvent, patch);
   };
   const changes: Array<boolean | undefined> = [];
-  preferences.subscribe(prefs => changes.push(prefs.externalMcpEnabled));
-  for (const { window } of [plugin, harness]) {
-    const blocked = await set(window, { externalMcpEnabled: true, locale: "zh-CN" });
-    assert.equal(blocked.ok, false);
-    assert.equal(blocked.error?.code, "FORBIDDEN");
-  }
+  preferences.subscribe(prefs => changes.push(prefs.showCommunityExecutablePlugins));
+  const blocked = await set(plugin.window, { showCommunityExecutablePlugins: true, locale: "zh-CN" });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error?.code, "FORBIDDEN");
   assert.equal(preferences.get().locale, "en");
-  assert.equal(preferences.get().externalMcpEnabled, false);
+  assert.equal(preferences.get().showCommunityExecutablePlugins, false);
   for (const enabled of [true, false]) {
-    const saved = await set(main.window, { externalMcpEnabled: enabled });
+    const saved = await set(main.window, { showCommunityExecutablePlugins: enabled });
     assert.equal(saved.ok, true);
     assert.ok(saved.result);
-    assert.equal(saved.result.externalMcpEnabled, enabled);
-    assert.equal((await new PreferencesStore({ filePath }).load()).externalMcpEnabled, enabled);
+    assert.equal(saved.result.showCommunityExecutablePlugins, enabled);
+    assert.equal((await new PreferencesStore({ filePath }).load()).showCommunityExecutablePlugins, enabled);
   }
   assert.deepEqual(changes, [true, false]);
 });
@@ -204,13 +199,13 @@ test("a rejected offline directory save or reset rolls back to the confirmed hos
   }
 });
 
-test("external MCP disk confirmation notifies subscribers even when the draft already matches", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "hikoo-mcp-confirm-"));
+test("disk confirmation notifies subscribers even when the draft already matches", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-pref-confirm-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filePath = join(dir, "ui-preferences.json");
   const disk = new PreferencesStore({ filePath });
   for (const source of ["retry", "broadcast"]) {
-    await disk.update({ externalMcpEnabled: false });
+    await disk.update({ sound: false });
     let online = false;
     const writes = new EventEmitter();
     const store = new PreferencesStore({
@@ -223,9 +218,9 @@ test("external MCP disk confirmation notifies subscribers even when the draft al
       },
     });
     const changes: Array<boolean | undefined> = [];
-    store.subscribe(prefs => changes.push(prefs.externalMcpEnabled));
-    assert.equal((await store.update({ externalMcpEnabled: true })).externalMcpEnabled, true);
-    assert.equal((await disk.load()).externalMcpEnabled, false);
+    store.subscribe(prefs => changes.push(prefs.sound));
+    assert.equal((await store.update({ sound: true })).sound, true);
+    assert.equal((await disk.load()).sound, false);
     await store.update({});
     assert.deepEqual(changes, [true]);
     online = true;
@@ -238,11 +233,11 @@ test("external MCP disk confirmation notifies subscribers even when the draft al
         ]);
       } finally { deadline.abort(); }
     } else {
-      const saved = await disk.update({ externalMcpEnabled: true });
+      const saved = await disk.update({ sound: true });
       await store.applyExternal(saved, { saved: true });
     }
     await store.update({});
-    assert.equal((await new PreferencesStore({ filePath }).load()).externalMcpEnabled, true);
+    assert.equal((await new PreferencesStore({ filePath }).load()).sound, true);
     assert.deepEqual(changes, [true, true], source);
     await store.applyExternal(disk.get(), { saved: true });
     assert.deepEqual(changes, [true, true]);
