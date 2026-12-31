@@ -683,7 +683,7 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
                       const localLbl = conflict ? (localById.get(conflict.localId)?.name || conflict.localId) : "";
                       const upLbl = conflict ? (localById.get(conflict.upstreamId)?.name || conflict.upstreamId) : "";
                       const summary = conflict && !conflict.choice
-                        ? { tone: "waiting" as const, label: en ? "Decision required" : "待确认落点", note: localLbl && upLbl ? (en ? `Local "${localLbl}" vs selected "${upLbl}" — choose below` : `本机「${localLbl}」与所选「${upLbl}」不同，请在下方确认`) : (en ? "Confirm identity choice below" : "请在下方确认最终绑定身份") }
+                        ? { tone: "waiting" as const, label: en ? "Decision required" : "待确认落点", note: localLbl && upLbl ? (en ? `Local "${localLbl}" vs selected "${upLbl}" — choose above` : `本机「${localLbl}」与所选「${upLbl}」不同，请在上方确认`) : (en ? "Confirm identity choice above" : "请在上方确认最终绑定身份") }
                         : conflict?.choice === "keep-local" && localLbl
                           ? { tone: "ok" as const, label: en ? `Keep local "${localLbl}"` : `保留本机「${localLbl}」`, note: localById.get(conflict.localId)?.model }
                           : ident && displayChoice && plan ? formatIdentityChoiceSummary(displayChoice, ident, localById, plan.localReadyRoutes, hasFallback, en) : null;
@@ -943,7 +943,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
   const secIdentityConflict = useMemo(() => resolveSecretaryIdentityConflictState(preview, options), [preview, options]);
   const onlySecIdentityConflict = Boolean(secIdentityConflict && conflictEntries.length === 1 && conflictEntries[0].conflicts.length === 1);
-  const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
+  const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts" || u.fields.some((f) => f.kind === "conflict")));
   const hasMergeUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "three-way" || u.status === "conflicts" || u.fields.some((f) => f.kind !== "upstream")));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
   const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(() => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []), [preview?.reviews, preview?.changes]);
