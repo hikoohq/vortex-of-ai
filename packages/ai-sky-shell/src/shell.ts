@@ -83,7 +83,7 @@ import {
   type PluginPage,
   type SkyThrone,
 } from "./plugin-page.js";
-import { communityPinSchema } from "@hikoo-core/ai-tide-core";
+import { communityPinSchema, smokeUpdateOrigin } from "@hikoo-core/ai-tide-core";
 import { SKY_IPC } from "./channels.js";
 import { feedbackOriginPageId, FeedbackService } from "./feedback-service.js";
 import { loadIdentityReferences } from "./identity-references.js";
@@ -110,7 +110,8 @@ import {
 } from "./plugin-hot-update-service.js";
 import { UpdateCenterMarketService } from "./update-center-market.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
-import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+import { defaultClientKeyPath, DesktopUpdateService, detectLinuxInstallFormat, resolveDesktopRelease,
+  UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { canReceiveGatewayQuota, EmbeddedViewManager, GATEWAY_QUOTA_CHANGED_EVENT, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 import { applyZoomFactor, installZoomApplicationMenu, normalizeZoomFactor } from "./zoom.js";
@@ -258,7 +259,8 @@ export interface LaunchSkyShellOptions {
   pluginHotUpdatePollIntervalMs?: number;
   /** Optional clock override for update polling (useful for virtual-clock tests). */
   updatePollClock?: Partial<UpdatePollerClock>;
-  /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
+  desktopRelease?: ReturnType<typeof resolveDesktopRelease>;
+  /** Optional key for a loopback smoke source. */
   releasePublicKeyPem?: string;
   /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
   verifyNativeUpdateSignature?: boolean;
@@ -743,7 +745,8 @@ export async function launchSkyShell(
         onChange: (snapshot) => sendMainEvent(UPDATE_CENTER_MARKET_CHANGED_EVENT, snapshot),
       })
     : undefined;
-  const smokeUpdatesEnabled = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1";
+  const smokeOrigin = smokeUpdateOrigin();
+  const smokeUpdatesEnabled = !!smokeOrigin;
   const checkShellUiIdle = (targetPluginId: string): { idle: boolean; reasons: PluginHotUpdateBlockReason[] } => {
     const reasons = new Set<PluginHotUpdateBlockReason>();
     if (pageTurnInFlight) reasons.add("page-turn");
@@ -822,10 +825,14 @@ export async function launchSkyShell(
     );
   };
   if (!standalone) {
-    const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
     const isPackaged = Boolean(app.isPackaged);
-    const envOrigin = process.env.HIKOO_MARKET_ORIGIN?.trim();
-    const allowLoopbackHttp = smokeUpdatesEnabled && Boolean(envOrigin && /^http:\/\/127\.0\.0\.1(:\d+)?(?:\/|$)/.test(envOrigin));
+    const release = await (options.desktopRelease ?? resolveDesktopRelease(isPackaged ? process.resourcesPath : undefined, options.standalonePlugin));
+    const buildTrust = smokeUpdatesEnabled ? undefined : release.buildTrust;
+    const updatesBlocked = !!buildTrust && buildTrust.reason !== "official";
+    const envOrigin = updatesBlocked ? undefined : smokeOrigin || process.env.HIKOO_MARKET_ORIGIN?.trim() || undefined;
+    const resolvedReleasePubKey = smokeUpdatesEnabled
+      ? options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || release.releasePublicKeyPem
+      : release.releasePublicKeyPem;
     const egressEndpoint = async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},
       { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined;
     if (options.updateService) {
@@ -834,6 +841,7 @@ export async function launchSkyShell(
       const resolvedVersion = options.appVersion ?? app.getVersion();
       try {
         updateService = new DesktopUpdateService({
+          buildTrust, origin: envOrigin, allowLoopbackHttp: smokeUpdatesEnabled,
           currentVersion: resolvedVersion,
           standalonePlugin: options.standalonePlugin,
           linuxInstallFormat: process.platform === "linux"
@@ -842,7 +850,7 @@ export async function launchSkyShell(
           clientKeyPath: defaultClientKeyPath(hikooHome),
           egressEndpoint,
           releasePublicKeyPem: resolvedReleasePubKey,
-          requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
+          requireSignature: isPackaged,
           verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
           requireWindowsAuthenticode: options.requireWindowsAuthenticode,
           onChange: (state) => sendMainEvent(UPDATE_CHANGED_EVENT, state),
@@ -882,9 +890,9 @@ export async function launchSkyShell(
         const envChannel = process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
         pluginHotUpdateService = new PluginHotUpdateService({
           throne: hotThrone,
-          origin: envOrigin || undefined,
+          origin: envOrigin, updatesBlocked,
           channel: updateService?.getState().channel ?? envChannel,
-          allowLoopbackHttp,
+          allowLoopbackHttp: smokeUpdatesEnabled,
           releasePublicKeyPem: resolvedReleasePubKey,
           downloadsDir: join(hikooHome, "cache", "plugin-hot-updates"),
           egressEndpoint,
@@ -2327,8 +2335,9 @@ export async function launchSkyShell(
   guardNavigation(mainWindow.webContents, () => currentDocumentUrl);
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
+  const pollUpdates = process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled);
   const updatePoller =
-    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+    pollUpdates && updateService && !updateService.updatesBlocked
       ? new DesktopUpdatePoller({
           service: updateService,
           intervalMs: options.updatePollIntervalMs ?? UPDATE_POLL_INTERVAL_MS,
@@ -2339,7 +2348,7 @@ export async function launchSkyShell(
       : undefined;
   const envHotPollMs = Number(process.env.HIKOO_PLUGIN_HOT_UPDATE_POLL_MS);
   const pluginHotUpdatePoller =
-    pluginHotUpdateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && (!process.env.HIKOO_SMOKE_READY_FILE || smokeUpdatesEnabled)
+    pollUpdates && pluginHotUpdateService && !pluginHotUpdateService.updatesBlocked
       ? new PluginHotUpdatePoller({
           service: pluginHotUpdateService,
           intervalMs: options.pluginHotUpdatePollIntervalMs ??

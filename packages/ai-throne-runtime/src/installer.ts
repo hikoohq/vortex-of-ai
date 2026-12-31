@@ -42,7 +42,7 @@ import {
   type UiPreferences,
   type VortexError,
 } from "@hikoo-core/ai-law-contracts";
-import { communityMaterialSchema, communitySpkiSha256, isPathWithin, readJsonFile, resolvePluginUiFiles, SerialQueue, writeJsonAtomic,
+import { communityMaterialSchema, communitySpkiSha256, isOfficialReleaseKey, isPathWithin, readJsonFile, resolvePluginUiFiles, SerialQueue, writeJsonAtomic,
   type CommunityMaterial, type SignedCommunityRevocations } from "@hikoo-core/ai-tide-core";
 import {
   archiveLimit, boundedArchive, checkReleaseSource, digestArchive, keyFingerprint,
@@ -92,6 +92,7 @@ export interface PluginInventoryItem {
 
 export interface PluginInventory {
   officialKeyConfigured: boolean;
+  officialKeyTrusted?: boolean;
   officialKeyFingerprint?: string;
   platformTarget: string;
   plugins: PluginInventoryItem[];
@@ -161,6 +162,7 @@ type ActivationOptions = {
   updateRecord?: (record: RecordOfPlugin, instanceId?: string) => RecordOfPlugin;
 };
 type PluginHotUpdateOptions = {
+  ephemeralKey?: boolean;
   allowLoopbackHttp?: boolean;
   packagedMac?: boolean;
   checkActivity?: (id: string) => PluginHotUpdateBlockReason[];
@@ -1218,6 +1220,7 @@ export class PluginInstaller {
     }
     return {
       officialKeyConfigured: Boolean(this.official),
+      officialKeyTrusted: !this.hotUpdateOptions.ephemeralKey && isOfficialReleaseKey(this.official),
       officialKeyFingerprint: publisherFingerprint(this.official),
       platformTarget, plugins, trustedPublishers,
     };

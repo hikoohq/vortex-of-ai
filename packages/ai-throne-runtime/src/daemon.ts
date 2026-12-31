@@ -46,7 +46,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
-  JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+  JsonRpcPeer, LineTransport, readBundledReleaseKey, readJsonFile, smokeUpdateOrigin, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords } from "./session-records.js";
@@ -169,7 +169,7 @@ export async function startThroneDaemon(
   const rpcLogger = defaultLogger("daemon");
   const rawVersion = Object.hasOwn(options, "version") ? options.version : process.env.HIKOO_APP_VERSION;
   const version = semver.valid(rawVersion?.trim()) ?? undefined;
-  const smokeUpdates = process.env.HIKOO_ENABLE_SMOKE_UPDATES === "1" && !!process.env.HIKOO_SMOKE_READY_FILE;
+  const smokeUpdates = !!process.env.HIKOO_SMOKE_READY_FILE && !!smokeUpdateOrigin();
   const thinShellPort = options.thinShellPort ?? (process.env.HIKOO_THIN_SHELL_PORT
     ? Number(process.env.HIKOO_THIN_SHELL_PORT) : process.env.HIKOO_ENABLE_THIN_SHELL === "1" ? 0 : undefined);
   if (thinShellPort !== undefined && (!Number.isInteger(thinShellPort) || thinShellPort < 0 || thinShellPort > 65_535))
@@ -360,22 +360,9 @@ export async function startThroneDaemon(
     const vault = await SecretVault.open(paths.privateRoot);
     const entryPath = fileURLToPath(import.meta.url);
     const bundled = bundledPluginsDirectory(entryPath);
-    let official = options.officialKey ?? (smokeUpdates ? process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() : undefined);
-    if (!official) {
-      const resources = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
-      const keys = [
-        ...(resources ? [join(resources, "official-key.pem")] : []),
-        unpackedPath(fileURLToPath(new URL("../official-key.pem", import.meta.url))),
-      ];
-      for (const key of keys) {
-        try {
-          official = await readFile(key, "utf8");
-          break;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-      }
-    }
+    const resourceDir = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
+    const key = await readBundledReleaseKey(resourceDir ?? fileURLToPath(new URL("../", import.meta.url)));
+    const official = options.officialKey ?? (smokeUpdates && process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || key.pem);
     const revocationAuthority = options.revocationAuthority ?? await readFile(new URL("../revocations-key.pem", import.meta.url), "utf8")
       .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
     const prepareAdapter = adapterInstaller(runtime, chase, providers, {
@@ -392,6 +379,7 @@ export async function startThroneDaemon(
         void hostMcp?.refresh().catch(error => console.error("[throne:daemon] Could not refresh host MCP:", error));
       },
       vault, revocationAuthority, {
+        ephemeralKey: key.ephemeral,
         allowLoopbackHttp: options.allowLoopbackPluginHotUpdate ?? smokeUpdates,
         packagedMac: process.platform === "darwin" && /[\\/]app\.asar(?:\.unpacked)?[\\/]/.test(entryPath),
         checkActivity(id) {

@@ -33,6 +33,7 @@ type HotUpdateThrone = Pick<ThroneClient,
 
 export interface PluginHotUpdateServiceOptions {
   throne: HotUpdateThrone;
+  updatesBlocked: boolean;
   origin?: string;
   channel?: PluginHotUpdateChannel;
   allowLoopbackHttp?: boolean;
@@ -102,6 +103,7 @@ async function readManifest(response: IncomingMessage) {
 }
 
 export class PluginHotUpdateService {
+  readonly updatesBlocked: boolean;
   private readonly origin: string;
   private readonly throne: HotUpdateThrone;
   private readonly lifetime = new AbortController();
@@ -126,6 +128,7 @@ export class PluginHotUpdateService {
   private localAdmissionRetry?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: PluginHotUpdateServiceOptions) {
+    this.updatesBlocked = options.updatesBlocked;
     this.origin = releaseUrl(options.origin ?? DEFAULT_PLATFORM_ORIGIN, options.allowLoopbackHttp === true).origin;
     this.channel = options.channel ?? "stable";
     this.throne = options.throne;
@@ -147,7 +150,7 @@ export class PluginHotUpdateService {
   checkForUpdates({ channel = this.channel, forceNoCache = false }: {
     channel?: PluginHotUpdateChannel; forceNoCache?: boolean;
   } = {}): Promise<PluginHotUpdateState> {
-    if (this.lifetime.signal.aborted) return Promise.resolve(this.getState());
+    if (this.updatesBlocked || this.lifetime.signal.aborted) return Promise.resolve(this.getState());
     if (channel !== this.channel) {
       this.channelLifetime.abort();
       this.channelLifetime = new AbortController();
@@ -178,6 +181,7 @@ export class PluginHotUpdateService {
   }
 
   async requestApply(pluginId?: string): Promise<PluginHotUpdateState> {
+    if (this.updatesBlocked) throw forbidden("Unofficial builds cannot apply official plugin updates.", { code: "UNOFFICIAL_BUILD" });
     for (const plan of this.plans.values()) {
       if (pluginId !== undefined && pluginId !== plan.status.pluginId) continue;
       plan.status = { ...plan.status, userRequestedApply: true, silentAutoApply: undefined };

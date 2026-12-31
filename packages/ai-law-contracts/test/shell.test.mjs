@@ -68,6 +68,14 @@ test("legacy disabled UI sounds do not disable secretary reminders, and explicit
   }
 });
 
+test("unofficial build reminders default on and persist an explicit opt-out", () => {
+  const initial = sanitizeUiPreferences({});
+  const silent = sanitizeUiPreferences({ unofficialBuildReminder: false }, initial);
+  assert.equal(initial.unofficialBuildReminder, true);
+  assert.equal(uiPreferencesEqual(initial, silent), false);
+  assert.equal(sanitizeUiPreferences(JSON.parse(JSON.stringify(silent))).unofficialBuildReminder, false);
+});
+
 test("external HTTP URLs are normalized and bounded to 4096 characters", () => {
   assert.equal(parseExternalHttpUrl("  HTTPS://Example.test:443/a?q=1#section  "), "https://example.test/a?q=1#section");
   const prefix = "http://127.0.0.1:3000/";

@@ -29,7 +29,14 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
+test("blocked builds neither fetch the official plugin manifest nor apply updates", async t => {
+  const { service, requests } = await fixture(t, undefined, true);
+  assert.equal((await service.checkForUpdates()).status, "idle");
+  await assert.rejects(service.requestApply(), { details: { code: "UNOFFICIAL_BUILD" } });
+  assert.equal(requests.length, 0);
+});
+
+async function fixture(t: TestContext, revalidateTimeoutMs?: number, updatesBlocked = false) {
   const dir = await mkdtemp(join(tmpdir(), "plugin-update-service-"));
   const events = new EventEmitter();
   const keys = generateKeyPairSync("ed25519");
@@ -78,6 +85,7 @@ async function fixture(t: TestContext, revalidateTimeoutMs?: number) {
     commitSha: "a".repeat(40), sizeBytes: fixtureBytes.length,
     downloadUrl: origin + "/archive", releaseTag: "plugin-hot-hikoo.service-test-v2.0.0-rc.1-aaaaaaaa", publishedAt: instant };
   const service = new PluginHotUpdateService({
+    updatesBlocked,
     origin, releasePublicKeyPem: key, downloadsDir: dir, allowLoopbackHttp: true, revalidateTimeoutMs,
     checkShellUiIdle: () => ({ idle: allow, reasons: allow ? [] : ["dirty-view"] }),
     onChange: state => { updates.push(state); events.emit("change"); },

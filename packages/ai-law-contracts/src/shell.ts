@@ -203,6 +203,7 @@ export interface UiPreferences {
    * set to false; `HIKOO_DISABLE_INSTALL_PING=1` also turns it off.
    */
   marketInstallPing?: boolean;
+  unofficialBuildReminder?: boolean;
   confirmBeforeSave?: boolean;
   feedbackOrb?: boolean;
   feedbackOrbBottomRatio?: number;
@@ -241,6 +242,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   quotaForecastWindowPolicy: "auto",
   quotaForecastDisabledItemIds: [],
   marketInstallPing: true,
+  unofficialBuildReminder: true,
   confirmBeforeSave: false,
   feedbackOrb: true,
   defaultTerminalApp: "cli-workbench",
@@ -377,6 +379,8 @@ export function sanitizeUiPreferences(
     ? input.defaultTerminalApp
     : base.defaultTerminalApp ?? "cli-workbench";
   const feedbackOrb = typeof input?.feedbackOrb === "boolean" ? input.feedbackOrb : base.feedbackOrb !== false;
+  const unofficialBuildReminder = typeof input?.unofficialBuildReminder === "boolean"
+    ? input.unofficialBuildReminder : base.unofficialBuildReminder !== false;
   const ratio = input?.feedbackOrbBottomRatio;
   const savedRatio = typeof ratio === "number" && Number.isFinite(ratio) ? ratio : base.feedbackOrbBottomRatio;
   const configuredDir = input?.defaultWorkspacesDir;
@@ -392,7 +396,7 @@ export function sanitizeUiPreferences(
     locale, theme, density, uiZoom, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
+    externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp, unofficialBuildReminder,
     quotaForecastLookback, quotaForecastCapsuleVisible, quotaForecastWindowPolicy, quotaForecastDisabledItemIds,
     ...(quotaForecastPinnedItemId !== undefined && { quotaForecastPinnedItemId }),
     ...(lastPageId ? { lastPageId } : {}),
@@ -426,6 +430,7 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.quotaForecastPinnedItemId === b.quotaForecastPinnedItemId &&
     aDisabledIds.length === bDisabledIds.length && aDisabledIds.every((id, index) => id === bDisabledIds[index]) &&
     a.marketInstallPing === b.marketInstallPing &&
+    a.unofficialBuildReminder === b.unofficialBuildReminder &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&
     a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir;

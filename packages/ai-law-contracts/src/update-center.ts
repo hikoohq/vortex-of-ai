@@ -1,5 +1,22 @@
 export const UPDATE_CENTER_MARKET_CHANGED_EVENT = "shell.update.marketChanged" as const;
 
+export interface BuildTrust {
+  reason: "official" | "unpackaged" | "ephemeral-key" | "missing-key" | "third-party-key" | "macos-signature-untrusted";
+  repositoryUrl: string;
+  releasesUrl: string;
+}
+
+// Keep these in sync with scripts/release/release-catalog.mjs. Retired app codes use the main repository.
+const appRepositories = new Map([
+  ["sub-gateway", "gate-of-ai"], ["sub-skill-mcp", "hand-of-ai"], ["sub-identity", "path-of-ai"],
+  ["sub-workspace", "library-of-ai"], ["sub-session", "echoes-of-ai"],
+]);
+
+export function buildTrustForApp(appCode: string, reason: BuildTrust["reason"]): BuildTrust {
+  const repositoryUrl = "https://github.com/hikoohq/" + (appRepositories.get(appCode) ?? "hikoo");
+  return { reason, repositoryUrl, releasesUrl: repositoryUrl + "/releases" };
+}
+
 export type UpdateCenterMarketManualReason =
   | "modified"
   | "needs-rebind"

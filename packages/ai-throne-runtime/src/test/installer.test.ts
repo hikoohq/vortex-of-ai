@@ -286,6 +286,7 @@ test("inventories installed and bundled releases, preserves files on untrust, an
   const fingerprint = (key: KeyObject) =>
     createHash("sha256").update(key.export({ type: "spki", format: "der" })).digest("hex").slice(0, 16);
   assert.equal(inventory.officialKeyConfigured, true);
+  assert.partialDeepStrictEqual(inventory, { officialKeyTrusted: false });
   assert.equal(inventory.officialKeyFingerprint, fingerprint(fixture.official.publicKey));
   assert.equal(inventory.platformTarget, `${process.platform}-${process.arch}`);
   assert.deepEqual(inventory.trustedPublishers, [{ pluginId: thirdId, fingerprint: fingerprint(third.publicKey) }]);

@@ -9,7 +9,7 @@ export {
 export * from "./config.js";
 export * from "./schema.js";
 export { openPublicUiFile, pluginUiMountKey, resolvePluginUiFiles } from "./plugin-ui-files.js";
-export { verifyEd25519Statement, verifyHotUpdateManifest } from "./release-trust.js";
+export { isOfficialReleaseKey, readBundledReleaseKey, smokeUpdateOrigin, verifyEd25519Statement, verifyHotUpdateManifest } from "./release-trust.js";
 export { limitToolFields, readJsonlWindow } from "./history.js";
 export * from "./market-community.js";
 export * from "./config-edit.js";

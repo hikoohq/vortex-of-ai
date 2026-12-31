@@ -9,10 +9,11 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { failedPrecondition, invalidArgument, isVortexError, unavailable, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
+import { buildTrustForApp, failedPrecondition, forbidden, invalidArgument, isVortexError, unavailable,
+  type BuildTrust, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
 import { isLiteralLoopbackHost, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
-import { redactLogText } from "@hikoo-core/ai-tide-core";
+import { isOfficialReleaseKey, readBundledReleaseKey, redactLogText, resolveOuterMacAppBundlePath } from "@hikoo-core/ai-tide-core";
 import { egressRequestOptions, openProxyConnection, systemProxyFor } from "@hikoo-core/ai-tide-core/net";
 import { waitForProcessExit } from "./autostart.js";
 import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-location.js";
@@ -55,6 +56,7 @@ export interface LatestReleaseInfo {
 }
 
 export interface DesktopUpdateState {
+  buildTrust?: BuildTrust;
   currentVersion: string;
   appCode: string;
   channel: UpdateChannel;
@@ -85,6 +87,7 @@ type DesktopInstallResult = { started: true; mode: "auto-install" | "installer";
 type ActiveDownload = { id: number; target: LatestReleaseInfo; abort: AbortController; promise: Promise<DesktopUpdateState> };
 
 export interface DesktopUpdateServiceOptions {
+  buildTrust?: BuildTrust;
   currentVersion: string;
   standalonePlugin?: string;
   origin?: string;
@@ -196,6 +199,28 @@ export async function loadOrCreateClientKey(filePath: string): Promise<string> {
 export function mapAppCode(standalonePlugin?: string): string {
   const key = standalonePlugin?.trim();
   return (key && PLUGIN_TO_APP_CODE[key]) || "desktop-main";
+}
+
+// Developer ID Application on the Hikoo team. A displayed TeamIdentifier alone does not verify the bundle.
+const macReleaseRequirement = 'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and ' +
+  'certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "6ZXW7D33SG"';
+
+export async function resolveDesktopRelease(resources: string | undefined, standalonePlugin?: string,
+  platform: NodeJS.Platform = process.platform, run: NativeUpdateCommand = execFileAsync) {
+  const appCode = mapAppCode(standalonePlugin);
+  const key = resources ? await readBundledReleaseKey(resources) : undefined;
+  let reason: BuildTrust["reason"] = !key ? "unpackaged" : key.ephemeral ? "ephemeral-key" :
+    !key.pem ? "missing-key" : isOfficialReleaseKey(key.pem) ? "official" : "third-party-key";
+  if (reason === "official" && platform === "darwin" && resources) {
+    const bundle = resolveOuterMacAppBundlePath(resources);
+    try {
+      if (!bundle) throw Error("Missing macOS application bundle");
+      await run("/usr/bin/codesign", ["--verify", "--strict", "-R=" + macReleaseRequirement, bundle], { timeout: 30_000 });
+    } catch {
+      reason = "macos-signature-untrusted";
+    }
+  }
+  return { buildTrust: buildTrustForApp(appCode, reason), releasePublicKeyPem: key?.pem };
 }
 
 export function mapReleasePlatform(platform: NodeJS.Platform = process.platform): "macos" | "windows" | "linux" {
@@ -580,6 +605,7 @@ export async function installMacosDmgUpdate(
 }
 
 export class DesktopUpdateService {
+  readonly updatesBlocked: boolean;
   private readonly allowLoopbackHttp: boolean;
   private readonly downloadsDir: string;
   private readonly clientKeyPath: string;
@@ -608,15 +634,17 @@ export class DesktopUpdateService {
     if (!isValidFullSemver(currentVersion)) {
       throw invalidArgument(`Invalid currentVersion "${options.currentVersion}".`);
     }
-    const envOrigin = process.env.HIKOO_MARKET_ORIGIN;
-    const allowLoopback = options.allowLoopbackHttp ?? Boolean(envOrigin && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(envOrigin));
-    const normalized = normalizeOrigin(options.origin ?? envOrigin, allowLoopback);
+    const appCode = mapAppCode(options.standalonePlugin);
+    const normalized = normalizeOrigin(options.origin, options.allowLoopbackHttp === true);
+    // Only an explicitly enabled local HTTP fixture may run without a host assessment.
+    const buildTrust = options.buildTrust ?? (normalized.allowLoopbackHttp ? undefined : buildTrustForApp(appCode, "unpackaged"));
+    this.updatesBlocked = !!buildTrust && buildTrust.reason !== "official";
     this.allowLoopbackHttp = normalized.allowLoopbackHttp;
     this.downloadsDir = options.downloadsDir;
     this.clientKeyPath = options.clientKeyPath?.trim() || defaultClientKeyPath();
     this.platform = options.platform ?? process.platform;
     this.egressEndpoint = options.egressEndpoint;
-    this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
+    this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || undefined;
     this.requireSignature = Boolean(options.requireSignature || this.releasePublicKeyPem ||
       (options.verifyNativeSignature && (this.platform === "darwin" || this.platform === "linux")));
     this.requireWindowsAuthenticode = options.requireWindowsAuthenticode ?? false;
@@ -636,25 +664,26 @@ export class DesktopUpdateService {
     const arch = mapReleaseArch(options.arch);
     this.state = {
       currentVersion,
-      appCode: mapAppCode(options.standalonePlugin),
+      appCode, buildTrust,
       channel,
       os: osName,
       arch,
       origin: normalized.origin,
       downloadPageUrl: `${normalized.origin}/download?channel=${channel}`,
       ...(this.platform === "linux" && options.linuxInstallFormat ? { installFormat: options.linuxInstallFormat } : {}),
-      status: "idle",
+      status: this.updatesBlocked ? "unavailable" : "idle",
       downloadState: "idle",
       downloadedBytes: 0,
       totalBytes: 0,
       installState: "idle",
-      canAutoInstall: Boolean(this.installAndRestartFn),
+      canAutoInstall: !this.updatesBlocked && Boolean(this.installAndRestartFn),
     };
   }
 
   getState(): DesktopUpdateState {
     return {
       ...this.state,
+      ...(this.state.buildTrust && { buildTrust: { ...this.state.buildTrust } }),
       ...(this.state.latest ? { latest: { ...this.state.latest } } : {}),
     };
   }
@@ -706,7 +735,7 @@ export class DesktopUpdateService {
   }
 
   async checkForUpdates(options?: { channel?: UpdateChannel }): Promise<DesktopUpdateState> {
-    if (this.installInFlight) return this.getState();
+    if (this.updatesBlocked || this.installInFlight) return this.getState();
     const channel = options?.channel ?? this.state.channel;
     if (channel !== "stable" && channel !== "beta") {
       throw invalidArgument("Update channel must be stable or beta.");
@@ -867,7 +896,12 @@ export class DesktopUpdateService {
     }
   }
 
+  private requireOfficialBuild() {
+    if (this.updatesBlocked) throw forbidden("Unofficial builds cannot update automatically.", { code: "UNOFFICIAL_BUILD" });
+  }
+
   async downloadVerifiedUpdate(): Promise<DesktopUpdateState> {
+    this.requireOfficialBuild();
     if (this.installInFlight) return this.getState();
     while (this.checkInFlight) {
       await this.checkInFlight.promise;
@@ -1013,6 +1047,7 @@ export class DesktopUpdateService {
   }
 
   async installAndRestart(): Promise<DesktopInstallResult> {
+    this.requireOfficialBuild();
     if (this.installInFlight) return this.installInFlight;
     const installer = this.getVerifiedInstaller();
     if (!installer) {
@@ -1087,6 +1122,7 @@ export class DesktopUpdateService {
   }
 
   async openDownloadedUpdate(): Promise<{ opened: true; path: string }> {
+    this.requireOfficialBuild();
     const filePath = this.getVerifiedInstaller()?.path;
     if (!filePath) {
       throw failedPrecondition("No SHA-256 verified update installer is ready to open.");
@@ -1102,6 +1138,7 @@ export class DesktopUpdateService {
   }
 
   revealDownloadedUpdate(): { revealed: true; path: string } {
+    this.requireOfficialBuild();
     const filePath = this.getVerifiedInstaller()?.path;
     if (!filePath) {
       throw failedPrecondition("No SHA-256 verified update installer is available.");

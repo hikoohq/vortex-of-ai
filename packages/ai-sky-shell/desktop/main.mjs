@@ -25,6 +25,7 @@ if (process.argv.includes("--throne-service")) {
     readDaemonLockIdentity,
     recoverIncompatibleDaemon,
     relocateMacosAppToFamilyDir,
+    resolveDesktopRelease,
     shutdownDaemonAndManagedService,
     VERSION_HANDOFF_FLAG,
     waitForDaemonRestartExit,
@@ -50,33 +51,6 @@ if (process.argv.includes("--throne-service")) {
   const product = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
   const appVersion = typeof product.version === "string" && product.version.trim() ? product.version.trim() : undefined;
   if (appVersion) process.env.HIKOO_APP_VERSION = appVersion;
-  function loadBundledReleasePublicKey() {
-    if (app.isPackaged) {
-      try {
-        return readFileSync(join(process.resourcesPath, "official-key.pem"), "utf8").trim();
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-    }
-    if (process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim()) {
-      return process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM.trim();
-    }
-    const candidates = [
-      fileURLToPath(new URL("../node_modules/@hikoo-core/ai-throne-runtime/official-key.pem", import.meta.url)),
-      fileURLToPath(new URL("../node_modules/@hikoo-core/ai-throne-runtime/official-key.pem", import.meta.url))
-        .replace(/([/\\])app\.asar([/\\])/, "$1app.asar.unpacked$2"),
-    ];
-    for (const candidate of candidates) {
-      try {
-        if (existsSync(candidate)) {
-          const pem = readFileSync(candidate, "utf8").trim();
-          if (pem.startsWith("-----BEGIN PUBLIC KEY-----")) return pem;
-        }
-      } catch {}
-    }
-    return undefined;
-  }
-  const releasePublicKeyPem = loadBundledReleasePublicKey();
   const standalonePlugin = typeof product.standalonePlugin === "string" && product.standalonePlugin.trim()
     ? product.standalonePlugin.trim()
     : undefined;
@@ -612,7 +586,8 @@ if (process.argv.includes("--throne-service")) {
     electron,
     home,
     appVersion,
-    ...(releasePublicKeyPem ? { releasePublicKeyPem } : {}),
+    // Shared by all windows. The desktop must register its protocol before Electron is ready.
+    desktopRelease: resolveDesktopRelease(app.isPackaged ? process.resourcesPath : undefined, standalonePlugin),
     verifyNativeUpdateSignature: app.isPackaged,
     requireWindowsAuthenticode: Boolean(product.windowsSigned),
     finishVersionHandoff: async () => {
