@@ -209,6 +209,26 @@ describe("4-choice placement & readable label pure helpers", () => {
       { "secretary-templates/chief": { soul: "use-upstream" } },
     );
   });
+
+  it("M-01: same-version secretary identity conflict resolves keep-local and use-upstream even if post-choice status becomes up-to-date", () => {
+    const conflictField = { id: "identity", path: "identity", kind: "conflict" as const, base: "id-a", local: "id-b", upstream: "id-a", defaultChoice: null };
+    const sameVersion = {
+      target: { id: "secretary-templates/chief", type: "secretary_template" } as MarketPackage,
+      upgrades: [{ packageId: "secretary-templates/chief", type: "secretary_template", name: "主秘书", localId: "chief", baseVersion: "1.0.0", targetVersion: "1.0.0", status: "conflicts" as const, fields: [conflictField] }],
+    };
+    assert.equal(resolveSecretaryIdentityConflictState(sameVersion, {})?.choice, null);
+    assert.equal(
+      resolveSecretaryIdentityConflictState(
+        { ...sameVersion, upgrades: [{ ...sameVersion.upgrades[0]!, status: "up-to-date" as const }] },
+        { choices: { "secretary-templates/chief": { identity: "keep-local" } } },
+      )?.resolvedLocalId,
+      "id-b",
+    );
+    assert.equal(
+      resolveSecretaryIdentityConflictState(sameVersion, { choices: { "secretary-templates/chief": { identity: "use-upstream" } } })?.resolvedLocalId,
+      "id-a",
+    );
+  });
 });
 
 describe("Market UI IA overhaul & catalog cleanup", () => {
