@@ -66,10 +66,12 @@ export interface WorkspaceFile extends Document {
 }
 
 const transferControlDirs = new Set([".hikoo", "docs", "worktrees", "lanes", ".git", "node_modules"]);
+const transferControlSegments = new Set([".hikoo", ".git", "node_modules"]);
 
 export function workspaceTransferPath(value: unknown): string {
   const path = workspaceRelativePath(value);
-  if (path.split("/").some(part => transferControlDirs.has(part.toLowerCase()) || isSensitiveTransferFilename(part) ||
+  if (path.split("/").some((part, index) =>
+      (index === 0 ? transferControlDirs : transferControlSegments).has(part.toLowerCase()) || isSensitiveTransferFilename(part) ||
       /[<>:"|?*\p{Cc}]/u.test(part) || /[ .]$/.test(part) ||
       /^(?:aux|con|nul|prn|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part)))
     throw invalidArgument("Expected a portable non-sensitive transfer path.");

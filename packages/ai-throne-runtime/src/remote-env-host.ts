@@ -1,8 +1,9 @@
 import { constants, type Stats } from "node:fs";
-import { open, readdir, realpath, rm, stat } from "node:fs/promises";
+import { open, readdir, realpath, rm, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
-import { busy, failedPrecondition, forbidden, invalidArgument, isValidHikooId, isVortexError, MOBILE_DEVICE_ID, MOBILE_HOST_ID, notFound,
+import { busy, failedPrecondition, forbidden, invalidArgument, isRemoteCallerScopeId, isValidHikooId, isVortexError, MOBILE_DEVICE_ID,
+  MOBILE_HOST_ID, notFound, unavailable,
   REMOTE_ASSET_CHUNK_BYTES, REMOTE_ENV_ARTIFACT_MAX_BYTES, REMOTE_ASYNC_JOB_DEFAULT_TIMEOUT_MS, REMOTE_ASYNC_JOB_MAX_TIMEOUT_MS,
   REMOTE_ASYNC_JOB_MAX_LOG_READ_BYTES, type AuthorizedAssetMountSpec, type DispatchBaselineManifest, type RemoteAsyncJobSummary,
   type RemoteEnvCommandResult, type RemoteEnvTaskSummary, type RemoteExecutionPhase } from "@hikoo-core/ai-law-contracts";
@@ -13,14 +14,15 @@ import { buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, read
 import { assetSource, RemoteAssetBridge, type AssetMount } from "./remote-asset-bridge.js";
 import type { RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 import { adbExecutable, warmAdbServer, type RemoteNodeCapabilities } from "./remote-node-capabilities.js";
-import { existingRemoteDirectory, manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath, RemoteWorkspaceSync } from "./remote-workspace-sync.js";
+import { assertManifestTransferPaths, existingRemoteDirectory, manifestSchema, ownedRemoteDirectory, remoteRepoRelativePath,
+  RemoteWorkspaceSync } from "./remote-workspace-sync.js";
 import type { WakeInhibitor } from "./wake-inhibitor.js";
 
 const id = z.string().refine(isValidHikooId);
 const coordinates = z.object({ runId: z.string().uuid(), workspaceId: id, memberId: id });
 const deviceIds = z.array(z.string().min(1).max(256)).max(32);
 const jobIdSchema = z.string().uuid();
-const scopeSchema = z.string().refine(value => isValidHikooId(value.startsWith("seat-") ? value.slice(5) : value));
+const scopeSchema = z.string().refine(isRemoteCallerScopeId);
 const outputPathsSchema = z.array(z.string().transform(workspaceTransferPath)).default([]);
 const taskSchema = coordinates.extend({
   callerScope: scopeSchema,
@@ -49,7 +51,9 @@ type Job = {
   excludedPaths: string[];
   manifest?: DispatchBaselineManifest;
   logBytes: number;
+  logCursorLost?: boolean;
 };
+type JobLog = { data: FileHandle; cursor: FileHandle };
 type Task = z.infer<typeof taskSchema> & {
   connectionId: string; deviceId: string; root: string; cache: string; controller: AbortController;
   holderKey: string; hubHostId: string; heartbeat?: NodeJS.Timeout;
@@ -58,6 +62,7 @@ type Task = z.infer<typeof taskSchema> & {
   priorArtifacts?: (string | undefined)[];
   artifactVersions?: string[];
   base: string;
+  prepared?: boolean;
   prepareDeadline: number;
   job?: Job;
   releaseWake?(): void;
@@ -67,9 +72,9 @@ type Task = z.infer<typeof taskSchema> & {
 };
 const retainMs = 72 * 60 * 60_000;
 const logLimit = 64 * 1024 * 1024;
+const logCursorSize = 9;
 export const remotePrepareLimitMs = 60 * 60_000;
 const remotePrepareIdleMs = 120_000;
-const outputLimits = { maxFile: 2 * 1024 ** 3, maxTotal: 10 * 1024 ** 3 };
 const missing = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
 const jobPending = (job: Job) => job.summary.execState === "running" || job.summary.deliveryState === "pending_collect";
 const mime = new Map([[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"]]);
@@ -180,6 +185,23 @@ const unixBorrowGuard = [
   '"$@" </dev/null 3<&-',
 ].join("\n");
 
+export async function linuxBorrowArgs(root: string, cwd: string, home: string, mounts: AssetMount[],
+  devicePaths: string[], shell: string[]) {
+  const masks: string[] = [];
+  for (const name of [".hikoo", ".ssh", ".aws", ".gnupg"]) {
+    const directory = join(home, name);
+    if ((await stat(directory).catch(missing))?.isDirectory()) masks.push("--tmpfs", directory);
+  }
+  const args = ["--ro-bind", "/", "/", ...masks, "--bind", root, root, "--dev", "/dev"];
+  for (const mount of mounts) {
+    const destination = await ownedRemoteDirectory(root, join(root, mount.prefix));
+    args.push(mount.readOnly ? "--ro-bind" : "--bind", mount.root, destination);
+  }
+  if (devicePaths.some(path => path.startsWith("/dev/dri/"))) args.push("--dir", "/dev/dri");
+  for (const path of devicePaths) args.push("--dev-bind", path, path);
+  return [...args, "--chdir", cwd, "--", ...shell];
+}
+
 function deferred() {
   let resolve!: () => void, reject!: (error: unknown) => void;
   const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
@@ -199,6 +221,8 @@ export class RemoteEnvHost {
   private readonly retention = new Map<Job, NodeJS.Timeout>();
   private readonly cleaning = new Set<string>();
   private readonly revoking = new Set<string>();
+  private recovery?: Promise<void>;
+  private recovering = false;
 
   constructor(private readonly options: {
     storageRoot(): string;
@@ -234,7 +258,18 @@ export class RemoteEnvHost {
     this.options.changed(summary);
   }
 
-  async recover(pairedDevices?: ReadonlySet<string>) {
+  recover(pairedDevices?: ReadonlySet<string>) {
+    if (this.recovery) return this.recovery;
+    this.recovering = true;
+    this.recovery = this.loadJobs(pairedDevices).then(() => { this.recovering = false; });
+    return this.recovery;
+  }
+
+  assertReady() {
+    if (this.recovering) throw unavailable("The remote job ledger is recovering.", { code: "REMOTE_WORKSPACE_RECOVERING" });
+  }
+
+  private async loadJobs(pairedDevices?: ReadonlySet<string>) {
     const storage = this.options.storageRoot();
     const roots = join(storage, "remote-workspaces");
     const directories = async (path: string) => {
@@ -254,7 +289,9 @@ export class RemoteEnvHost {
           const key = this.key(device, id);
           if (this.jobs.has(key)) continue;
           if (job.summary.execState === "running" && (!pairedDevices || pairedDevices.has(device))) {
-            job.logBytes = (await stat(join(folder, id, "output.log")).catch(missing))?.size ?? 0;
+            const bytes = await this.recoverLogCursor(join(folder, id));
+            job.logCursorLost = bytes === undefined;
+            job.logBytes = bytes ?? 0;
             await this.persist(job, { ...job.summary, execState: "interrupted_by_reboot", deliveryState: "discarded",
               finishedAt: new Date().toISOString(), exitCode: null });
           }
@@ -262,7 +299,7 @@ export class RemoteEnvHost {
           if (!pairedDevices || pairedDevices.has(device)) await this.expire(job);
         }
       }
-      if (pairedDevices && !pairedDevices.has(device)) await this.revokeDevice(device);
+      if (pairedDevices && !pairedDevices.has(device)) await this.clearDevice(device);
     }
   }
 
@@ -300,9 +337,12 @@ export class RemoteEnvHost {
     if (deliveryState === "expired") {
       const report = this.options.error ?? console.error;
       await Promise.all([clearBundles.catch(report), rm(join(path, "output.log"), { force: true }).catch(report),
+        rm(join(path, "output.cursor"), { force: true }).catch(report),
         this.removeExpiredOutputs(job).catch(report)]);
     } else await clearBundles;
     await this.persist(job, { ...job.summary, deliveryState });
+    this.assets.forgetJob(this.jobRoot(job), job.summary.jobId);
+    await this.dropLegacyOutputIndex(this.jobRoot(job), job.summary.jobId);
     clearTimeout(this.retention.get(job));
     this.retention.delete(job);
   }
@@ -310,9 +350,10 @@ export class RemoteEnvHost {
   private async removeExpiredOutputs(job: Job) {
     if (!job.outputPaths.length) return;
     const root = await existingRemoteDirectory(this.options.storageRoot(), this.jobRoot(job));
-    const assets = job.assetDirs.map(asset => asset.path.toLowerCase());
+    const compare = (path: string) => workspaceTransferPath(path).normalize("NFC").toLowerCase();
+    const assets = [...job.assetDirs.map(asset => asset.path), ...(job.excludedPaths ?? [])].map(compare);
     for (const output of job.outputPaths) {
-      const path = output.toLowerCase();
+      const path = compare(output);
       if (assets.some(asset => asset === path || asset.startsWith(path + "/") || path.startsWith(asset + "/"))) continue;
       const entry = await inspectWorkspacePath(root, workspaceTransferPath(output)).catch(error => {
         if (!isVortexError(error) || error.code !== "NOT_FOUND") throw error;
@@ -333,6 +374,9 @@ export class RemoteEnvHost {
       task.unconfirmed = false;
       this.releaseDevices(task);
       task.releaseWake?.();
+      this.assets.forgetJob(task.root, task.runId);
+      this.assets.forgetTarget(key);
+      if (!task.job && task.outputPaths.length) await this.dropLegacyOutputIndex(task.root, task.runId);
       this.tasks.delete(key);
       task.release();
       this.options.changed();
@@ -357,6 +401,11 @@ export class RemoteEnvHost {
   }
 
   async revokeDevice(deviceId: string) {
+    await this.recovery;
+    return this.clearDevice(deviceId);
+  }
+
+  private async clearDevice(deviceId: string) {
     this.revoking.add(deviceId);
     try {
       const tasks = [...this.tasks.values()].filter(task => task.deviceId === deviceId);
@@ -369,6 +418,7 @@ export class RemoteEnvHost {
           clearTimeout(this.retention.get(job));
           this.retention.delete(job);
           await rm(this.jobPath(job), { recursive: true, force: true });
+          this.assets.forgetJob(this.jobRoot(job), job.summary.jobId);
           this.jobs.delete(key);
         });
         this.options.changed(job.summary);
@@ -378,6 +428,7 @@ export class RemoteEnvHost {
   }
 
   async cleanupWorkspace<T>(deviceId: string, workspaceId: string, force: boolean, cleanup: () => Promise<T>) {
+    this.assertReady();
     const base = this.base(deviceId, workspaceId);
     if (this.cleaning.has(base)) throw busy("The remote workspace is being cleaned.");
     this.cleaning.add(base);
@@ -393,6 +444,7 @@ export class RemoteEnvHost {
       for (const job of jobs) {
         clearTimeout(this.retention.get(job));
         this.retention.delete(job);
+        this.assets.forgetJob(this.jobRoot(job), job.summary.jobId);
         this.jobs.delete(this.key(deviceId, job.summary.jobId));
       }
       return result;
@@ -440,12 +492,8 @@ export class RemoteEnvHost {
         task.controller.signal.throwIfAborted();
         task.root = await ownedRemoteDirectory(storage, root);
         task.cache = await ownedRemoteDirectory(storage, cache);
-        if ((task.async && task.assetDirs.length) || [...this.jobs.values()].some(job => job.assetDirs.length &&
-            job.summary.workspaceId === task.workspaceId && job.summary.hubHostId === task.hubHostId && job.summary.callerScope === task.callerScope)) {
-          const metadata = await ownedRemoteDirectory(task.root, join(task.root, ".hikoo"));
-          await writeJsonAtomic(join(metadata, "environment-generation.json"), task.runId, { mode: 0o600 });
-        }
         task.controller.signal.throwIfAborted();
+        task.prepared = true;
         ready.resolve();
         await task.done;
       }).catch(ready.reject);
@@ -473,6 +521,7 @@ export class RemoteEnvHost {
   }
 
   async invoke(deviceId: string, connectionId: string, method: string, raw: Record<string, unknown>) {
+    this.assertReady();
     if (this.revoking.has(deviceId)) throw forbidden("The device pairing is being revoked.");
     if (method.startsWith("job.") && method !== "job.submit") return this.jobOperation(method.slice(4), raw, deviceId);
     if (!this.options.enabled()) throw forbidden("This computer has disabled environment borrowing.");
@@ -503,9 +552,7 @@ export class RemoteEnvHost {
       if (summary.workspaceId !== raw.workspaceId || summary.memberId !== raw.memberId) throw forbidden("The job coordinates do not match.");
       return summary;
     }
-    const ready = this.tasks.has(key) || this.jobs.has(key) ? Promise.resolve()
-      : this.prepare(deviceId, connectionId, { ...raw, runId: jobId, async: true, repoIds: [] });
-    const receipt = ready.then(() => this.operations.run(key, async () => {
+    const receipt = this.operations.run(key, async () => {
       const existing = this.jobs.get(key);
       if (existing) {
         if (existing.summary.workspaceId !== raw.workspaceId || existing.summary.memberId !== raw.memberId)
@@ -513,9 +560,9 @@ export class RemoteEnvHost {
         return existing.summary;
       }
       const task = this.tasks.get(key);
-      if (!task?.async || task.connectionId !== connectionId || task.workspaceId !== raw.workspaceId || task.memberId !== raw.memberId)
+      if (!task?.async || !task.prepared || task.controller.signal.aborted || task.connectionId !== connectionId ||
+          task.workspaceId !== raw.workspaceId || task.memberId !== raw.memberId)
         throw notFound("Prepare the remote job before submitting it.", { code: "JOB_NOT_FOUND" });
-      task.controller.signal.throwIfAborted();
       const { hubHostId, hubAlias, workspaceId, workspaceName, memberId, memberName, callerScope, command, deviceIds } = task;
       const started = Date.now();
       const job: Job = { summary: { jobId, hubHostId, hubAlias, workspaceId, workspaceName, memberId, memberName, callerScope, command, deviceIds,
@@ -528,6 +575,7 @@ export class RemoteEnvHost {
       try { await this.persist(job); }
       catch (error) { task.job = undefined; this.renewPreparation(task); throw error; }
       this.jobs.set(key, job);
+      this.assets.forgetTarget(key);
       task.run = this.run(task, job);
       const complete = (result: RemoteEnvCommandResult | undefined, error?: unknown) => {
         task.outcome = { result, error };
@@ -536,18 +584,23 @@ export class RemoteEnvHost {
       void task.run.then(result => complete(result), error => complete(undefined, error))
         .catch(this.options.error ?? console.error);
       return job.summary;
-    }));
+    });
     this.submitting.set(key, receipt);
     try { return await receipt; }
     finally { if (this.submitting.get(key) === receipt) this.submitting.delete(key); }
   }
 
   async jobOperation(method: string, raw: Record<string, unknown>, deviceId?: string): Promise<unknown> {
+    this.assertReady();
     if (method === "list") return this.listJobs(deviceId);
     const id = parseWithSchema(jobIdSchema, raw.jobId);
-    if (deviceId) await this.submitting.get(this.key(deviceId, id))?.catch(() => {});
     const job = this.findJob(id, deviceId);
-    if (!job) throw notFound("The remote job does not exist.", { code: "JOB_NOT_FOUND" });
+    if (!job) {
+      const key = deviceId && this.key(deviceId, id);
+      if (method === "status" && key && (this.submitting.has(key) || this.tasks.get(key)?.async))
+        throw unavailable("The remote job is being prepared.", { code: "JOB_SUBMITTING" });
+      throw notFound("The remote job does not exist.", { code: "JOB_NOT_FOUND" });
+    }
     const task = this.tasks.get(this.key(job.summary.hubHostId.replace("hk_host_", "hk_dev_"), id));
     if (job.summary.execState === "running" && task?.outcome && !task.unconfirmed)
       await this.completeJob(task, job, task.outcome.result, task.outcome.error);
@@ -618,6 +671,8 @@ export class RemoteEnvHost {
     return this.jobWrites.run(this.jobPath(job), async () => {
       if (job.summary.execState === "running") throw busy("Stop the job before releasing its outputs.", { jobId: job.summary.jobId });
       if (job.summary.deliveryState === "expired") throw notFound("The job outputs expired.", { code: "JOB_OUTPUT_EXPIRED" });
+      if (state === "acknowledged" && job.summary.deliveryState === "pending_collect" && job.collectChanges && job.manifest)
+        await this.sync.assertNoIndependentIndex(this.jobRoot(job), job.manifest, this.transferPaths(job));
       if (job.summary.deliveryState === "pending_collect") await this.releaseJob(job, state);
       return job.summary;
     });
@@ -631,37 +686,43 @@ export class RemoteEnvHost {
   }
 
   async jobAssets(deviceId: string, method: string, raw: Record<string, unknown>, output = false) {
+    this.assertReady();
     const source = parseWithSchema(assetSource, raw);
     if (source.sourceScope.kind !== "remote-job") throw invalidArgument("Expected a remote job asset source.");
     const job = this.findJob(source.sourceScope.jobId, deviceId);
     if (!job || source.workspaceId !== job.summary.workspaceId) throw notFound("The remote job does not exist.");
-    if (output || job.summary.deliveryState !== "acknowledged") this.requirePending(job);
+    this.requirePending(job);
     const asset = output ? undefined : job.assetDirs.find(asset => asset.id === source.assetId);
     if (!output && !asset) throw notFound("The job did not declare this asset.");
     const mount = asset && await this.assetMount(asset);
     const root = await existingRemoteDirectory(this.options.storageRoot(), this.jobRoot(job));
-    const ensureGeneration = async () => {
-      if (asset && await readJsonFile<string>(join(root, ".hikoo", "environment-generation.json")) !== job.summary.jobId)
-        throw failedPrecondition("The borrowed environment has been reused.", { code: "ASSET_SOURCE_CHANGED" });
-    };
-    await ensureGeneration();
     const paths = asset ? [asset.path] : job.outputPaths;
     if (output && source.assetId !== "outputs") throw forbidden("The requested source is not a job output manifest.");
     if (method === "manifest") {
-      const manifest = await this.assets.manifest(root, source, paths,
-        { mount, ...(output && { ...outputLimits, namespace: "outputs-" + job.summary.jobId }) });
-      await ensureGeneration();
-      return manifest;
+      return this.jobWrites.run(this.jobPath(job), async () => {
+        this.requirePending(job);
+        if (job.manifest) await assertManifestTransferPaths(root, job.manifest, paths);
+        return this.assets.manifest(root, source, paths, { mount, output });
+      });
     }
     if (method === "readChunk") {
       const path = workspaceTransferPath(raw.path);
       if (!paths.some(allowed => path === allowed || path.startsWith(allowed + "/")))
         throw forbidden("The file is outside the retained job paths.");
       const chunk = await this.assets.read(root, raw, mount);
-      await ensureGeneration();
+      this.requirePending(job);
       return chunk;
     }
     throw invalidArgument("Unknown job asset operation.");
+  }
+
+  private async dropLegacyOutputIndex(root: string, jobId: string) {
+    try {
+      const index = await existingRemoteDirectory(this.options.storageRoot(), join(root, ".hikoo", "asset-index"));
+      await rm(join(index, "outputs-" + jobId + ".json"), { force: true });
+    } catch (error) {
+      if (!isVortexError(error) || error.code !== "NOT_FOUND") this.options.error?.(error);
+    }
   }
 
   private async taskOperation(task: Task, method: string, raw: Record<string, unknown>) {
@@ -670,7 +731,7 @@ export class RemoteEnvHost {
     if (method.startsWith("asset.") && !task.run) {
       const asset = task.assetDirs.find(asset => asset.id === raw.assetId);
       if (!asset) throw forbidden("This asset is outside the prepared environment.");
-      const result = await this.assets.receive({ root: task.root, cache: task.cache, scope: task.runId, mount: await this.assetMount(asset) },
+      const result = await this.assets.receive({ root: task.root, cache: task.cache, scope: this.key(task.deviceId, task.runId), mount: await this.assetMount(asset) },
         method.slice(6), raw, [asset.path]);
       this.renewPreparation(task);
       return result;
@@ -679,7 +740,7 @@ export class RemoteEnvHost {
       if (!task.run || task.async || !task.outputPaths.length) throw forbidden("There are no output paths for this command.");
       await task.run;
       return method === "output.manifest"
-        ? this.assets.manifest(task.root, parseWithSchema(assetSource, raw), task.outputPaths, { ...outputLimits, namespace: "outputs-" + task.runId })
+        ? this.assets.manifest(task.root, parseWithSchema(assetSource, raw), task.outputPaths, { output: true })
         : this.assets.read(task.root, raw);
     }
     if (method === "artifact" && task.run) return this.artifact(task, parseWithSchema(z.number().int().min(0).max(3), raw.index),
@@ -705,18 +766,58 @@ export class RemoteEnvHost {
     throw invalidArgument("Unknown remote environment operation.");
   }
 
-  private async appendJobLog(job: Job, bytes: Buffer) {
+  private async recoverLogCursor(path: string) {
+    const size = (await stat(join(path, "output.log")).catch(missing))?.size ?? 0;
+    const cursor = await open(join(path, "output.cursor"), constants.O_RDONLY | constants.O_NOFOLLOW).catch(missing);
+    if (!cursor) return size < logLimit ? size : undefined; // Older wrapped logs have no recoverable cursor.
+    try {
+      const record = Buffer.alloc(logCursorSize);
+      const { bytesRead } = await cursor.read(record, 0, record.length, 0);
+      if (!bytesRead && size <= logLimit) return size;
+      if (bytesRead !== logCursorSize || record[0] !== 1 || size !== logLimit) return undefined;
+      const bytes = Number(record.readBigUInt64BE(1));
+      return Number.isSafeInteger(bytes) && bytes > logLimit ? bytes : undefined;
+    } finally { await cursor.close(); }
+  }
+
+  private async openJobLog(job: Job): Promise<JobLog> {
+    const path = this.jobPath(job), flags = constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW;
+    const data = await open(join(path, "output.log"), flags, 0o600);
+    try { return { data, cursor: await open(join(path, "output.cursor"), flags, 0o600) }; }
+    catch (error) { await data.close(); throw error; }
+  }
+
+  private closeJobLog(log: JobLog) {
+    return Promise.all([log.data.close(), log.cursor.close()]);
+  }
+
+  private async appendJobLog(job: Job, bytes: Buffer, opened?: JobLog) {
     const path = this.jobPath(job);
     await this.logWrites.run(path, async () => {
-      const file = await open(join(path, "output.log"), constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+      const log = opened ?? await this.openJobLog(job);
+      const next = job.logBytes + bytes.length, wraps = next > logLimit;
+      const write = async (file: FileHandle, buffer: Buffer, start: number, count: number, offset: number) => {
+        if ((await file.write(buffer, start, count, offset)).bytesWritten !== count)
+          throw failedPrecondition("The remote job log could not be fully written.");
+      };
       try {
+        // Invalidate the cursor before overwriting any retained bytes. Crash recovery can then distinguish an interrupted write.
+        if (wraps) await write(log.cursor, Buffer.of(0), 0, 1, 0);
         const offset = job.logBytes % logLimit;
         const first = Math.min(bytes.length, logLimit - offset);
-        if ((await file.write(bytes, 0, first, offset)).bytesWritten !== first ||
-            (first !== bytes.length && (await file.write(bytes, first, bytes.length - first, 0)).bytesWritten !== bytes.length - first))
-          throw failedPrecondition("The remote job log could not be fully written.");
-        job.logBytes += bytes.length;
-      } finally { await file.close(); }
+        await write(log.data, bytes, 0, first, offset);
+        if (first !== bytes.length) await write(log.data, bytes, first, bytes.length - first, 0);
+        if (wraps && !job.logCursorLost) {
+          const record = Buffer.alloc(8);
+          record.writeBigUInt64BE(BigInt(next));
+          await write(log.cursor, record, 0, record.length, 1);
+          await write(log.cursor, Buffer.of(1), 0, 1, 0);
+        }
+        job.logBytes = next;
+      } catch (error) {
+        if (wraps) job.logCursorLost = true;
+        throw error;
+      } finally { if (!opened) await this.closeJobLog(log); }
     });
   }
 
@@ -727,6 +828,7 @@ export class RemoteEnvHost {
     }), raw);
     const path = this.jobPath(job);
     return this.logWrites.run(path, async () => {
+      if (job.logCursorLost) throw failedPrecondition("An interrupted ring write invalidated the log cursor.", { code: "JOB_LOG_CURSOR_LOST" });
       const { logBytes } = job;
       const offset = Math.max(logBytes - logLimit, Math.min(logBytes, requested), 0);
       const length = Math.min(maxBytes, logBytes - offset);
@@ -750,7 +852,9 @@ export class RemoteEnvHost {
     if (Date.now() >= Date.parse(job.summary.deadlineAt))
       return { code: null, stdout: "", stderr: "", timedOut: true, terminationConfirmed: true };
     const [executable, ...args] = process.platform === "win32" ? command : ["/bin/sh", "-c", unixBorrowGuard, "hikoo-borrow", ...command];
-    const child = await spawnOwned(executable, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], independentLifecycle: true });
+    const log = await this.openJobLog(job);
+    const child = await spawnOwned(executable, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], independentLifecycle: true })
+      .catch(async error => { await this.closeJobLog(log); throw error; });
     child.stdin?.on("error", () => {});
     task.retryStop = () => {
       child.stdin?.destroy();
@@ -758,9 +862,10 @@ export class RemoteEnvHost {
         ? Promise.resolve(true) : stopOwnedPid(child.pid!);
     };
     const drain = async (stream: NodeJS.ReadableStream | null) => {
-      if (stream) for await (const chunk of stream) await this.appendJobLog(job, Buffer.from(chunk));
+      if (stream) for await (const chunk of stream) await this.appendJobLog(job, Buffer.from(chunk), log);
     };
-    const output = Promise.all([drain(child.stdout), drain(child.stderr)]);
+    const drains = [drain(child.stdout), drain(child.stderr)];
+    const output = Promise.all(drains);
     const stop = deferred();
     const abort = () => stop.resolve();
     const exit = new Promise<void>((resolve, reject) => {
@@ -784,7 +889,11 @@ export class RemoteEnvHost {
         child.stdout?.destroy();
         child.stderr?.destroy();
       }
-      await output;
+      try { await output; }
+      finally {
+        await Promise.allSettled(drains);
+        await this.closeJobLog(log);
+      }
     }
     return { code: exitCode, stdout: "", stderr: "", timedOut, terminationConfirmed: !task.unconfirmed };
   }
@@ -813,8 +922,9 @@ export class RemoteEnvHost {
       });
       const adb = await adbExecutable();
       if (adb) {
-        // A server first started inside the PowerShell job would be killed on job close.
-        if (process.platform === "win32" && (deviceIds.some(id => id.startsWith("adb:")) || /(?<![\w-])adb(?:\.exe)?(?![\w-])/i.test(command)))
+        // Keep the ADB server outside the borrowed process tree and filesystem sandbox.
+        if ((process.platform === "win32" || process.platform === "linux") &&
+            (deviceIds.some(id => id.startsWith("adb:")) || /(?<![\w-])adb(?:\.exe)?(?![\w-])/i.test(command)))
           await warmAdbServer(adb);
         const key = Object.keys(env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
         env[key] = [dirname(adb), env[key]].filter(Boolean).join(delimiter);
@@ -842,7 +952,7 @@ export class RemoteEnvHost {
       task.summary = undefined;
       if (!job && !task.unconfirmed) task.timer = setTimeout(() => {
         void this.finish(task).catch(this.options.error ?? console.error);
-      }, task.outputPaths.length ? remotePrepareLimitMs : 60_000).unref();
+      }, task.outputPaths.length || task.collectChanges ? remotePrepareLimitMs : 60_000).unref();
       this.options.changed();
     }
   }
@@ -853,8 +963,8 @@ export class RemoteEnvHost {
     const shell = ["/bin/sh", "-c", task.command];
     const probe = await probeWorkspaceSandbox();
     if (!probe.supported) {
-      if (process.platform === "linux" && (mounts.length || targets.some(target => target.kind === "gpu")))
-        throw failedPrecondition("The Linux sandbox is required for asset mounts and GPU access.");
+      if (process.platform === "linux")
+        throw failedPrecondition("The Linux sandbox is required for environment borrowing.", { code: "WORKSPACE_SANDBOX_UNAVAILABLE" });
       return shell;
     }
     const root = await realpath(task.root);
@@ -863,20 +973,8 @@ export class RemoteEnvHost {
         [root, ...mounts.filter(mount => !mount.readOnly).map(mount => mount.root)].map(path => "(subpath " + JSON.stringify(path) + ")").join(" ") +
         ' (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))', ...shell];
     if ("bwrap" in probe && probe.bwrap) {
-      const bind = [];
-      for (const mount of mounts) {
-        const destination = await ownedRemoteDirectory(root, join(root, mount.prefix));
-        bind.push(mount.readOnly ? "--ro-bind" : "--bind", mount.root, destination);
-      }
       const devicePaths = [...new Set(targets.flatMap(target => target.kind === "gpu" ? target.details?.devicePaths?.split(",") ?? [] : []))];
-      if (devicePaths.some(path => path.startsWith("/dev/dri/"))) bind.push("--dir", "/dev/dri");
-      for (const path of devicePaths) bind.push("--dev-bind", path, path);
-      if (task.async) for (const name of [".hikoo", ".ssh", ".aws", ".gnupg"]) {
-        const directory = join(homedir(), name);
-        if ((await stat(directory).catch(missing))?.isDirectory()) bind.push("--tmpfs", directory);
-      }
-      return [probe.bwrap, "--ro-bind", "/", "/", "--bind", root, root,
-        "--dev", "/dev", "--dev-bind-try", "/dev/bus/usb", "/dev/bus/usb", ...bind, "--chdir", cwd, "--", ...shell];
+      return [probe.bwrap, ...await linuxBorrowArgs(root, cwd, homedir(), mounts, devicePaths, shell)];
     }
     return shell;
   }

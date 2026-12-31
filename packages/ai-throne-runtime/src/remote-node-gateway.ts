@@ -25,6 +25,7 @@ import {
 import { canonicalSandboxPath, isWorkspaceVolumeRoot, probeWorkspaceSandbox } from "@hikoo-core/ai-scroll-spec";
 import { type RemoteAssetStore } from "./remote-assets.js";
 import { remoteEndpoint } from "./remote-node-transport.js";
+import { hostCallTimeoutMs } from "./turn-rpc.js";
 import type { TerminalPeer } from "./pty-session.js";
 
 const maxDevices = 16;
@@ -583,8 +584,12 @@ export class RemoteNodeGateway {
     return [...this.peers].some(peer => peer.connectionId === connectionId && peer.cipher && peer.reverseReady);
   }
   isDeviceConnected(connectionId: string, deviceId: string): boolean {
-    return this.state.devices.some(device => device.deviceId === deviceId) &&
+    return this.isDevicePaired(deviceId) &&
       [...this.peers].some(peer => peer.connectionId === connectionId && peer.deviceId === deviceId && peer.cipher);
+  }
+
+  isDevicePaired(deviceId: string): boolean {
+    return this.state.devices.some(device => device.deviceId === deviceId);
   }
 
   async callPeer<T>(id: string, method: string, params: Record<string, unknown>): Promise<T> {
@@ -595,8 +600,7 @@ export class RemoteNodeGateway {
       const peer = [...this.peers].reverse().find(candidate => candidate.deviceId === id && candidate.reverseReady);
       if (peer) {
         try {
-          const pending = params.params as { tool?: unknown } | undefined;
-          return await peer.reverse.call<T>(method, request, pending?.tool === "run_remote_command" ? 1_050_000 : undefined);
+          return await peer.reverse.call<T>(method, request, hostCallTimeoutMs(method, params));
         }
         catch (error) {
           if (!peer.reverse.isClosed) throw error;

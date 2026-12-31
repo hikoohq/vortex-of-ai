@@ -2,7 +2,8 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  failedPrecondition, forbidden, invalidArgument, isValidHikooId, MOBILE_DEVICE_ID, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, notFound, unavailable,
+  failedPrecondition, forbidden, invalidArgument, isValidHikooId, MOBILE_DEVICE_ID, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS,
+  MOUNTED_TARGET_KINDS, notFound, unavailable,
   type BoundHostProfile, type NodeCapabilitiesProfile, type PairedRemoteNodeSnapshot, type RemoteFeature,
 } from "@hikoo-core/ai-law-contracts";
 import { generateMobileSigningKey, KeyedSerialQueue, mobileIdentityId, mobilePublicKey, parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -26,7 +27,7 @@ const capabilitiesSchema = z.object({
   identities: z.array(z.object({ id: z.string(), name: z.string(), harnessId: z.string().optional(), targetId: z.string().optional(),
     avatar: z.string().optional(), available: z.boolean(), default: z.boolean().optional() })),
   targets: z.array(z.object({
-    id: z.string(), kind: z.enum(["android-device", "android-avd", "ios-simulator", "ios-device", "docker", "wsl"]),
+    id: z.string(), kind: z.enum(MOUNTED_TARGET_KINDS),
     name: z.string(), state: z.enum(["online", "booted", "available", "offline", "unauthorized"]),
     exclusive: z.boolean(), details: z.record(z.string(), z.string()).optional(), redlineNote: z.string().optional(),
     lease: z.object({ holderKey: z.string(), hubHostId: z.string(), workspaceId: z.string(), memberId: z.string(),
@@ -92,6 +93,7 @@ interface PoolOptions {
   local(force?: boolean): Promise<NodeCapabilitiesProfile>;
   changed(hostId: string, removed?: true): void;
   event(hostId: string, topic: string, payload: unknown): void;
+  forcedCleanup?(hostId: string, workspaceId: string, requestedAt: number): void;
   hostMcp(hostId: string, input: Record<string, unknown>): Promise<unknown>;
   warn(message: string, error: unknown): void;
 }
@@ -386,13 +388,16 @@ export class RemoteNodePool {
 
   async cleanup(input: Record<string, unknown>) {
     const entry = parseWithSchema(z.strictObject({ hostId, workspaceId, force: z.boolean().optional() }), input);
+    const requestedAt = Date.now();
     return this.workspaces.run(workspaceKey(entry), async () => {
       await this.queue.run(async () => {
         const pending = this.state.pendingCleanups.find(item => workspaceKey(item) === workspaceKey(entry));
         if (!pending || (!pending.force && entry.force)) await this.save({ ...this.state,
           pendingCleanups: [...this.state.pendingCleanups.filter(item => item !== pending), entry] });
       });
-      return this.finishCleanup(entry);
+      const result = await this.finishCleanup(entry);
+      if (entry.force) this.options.forcedCleanup?.(entry.hostId, entry.workspaceId, requestedAt);
+      return result;
     });
   }
 

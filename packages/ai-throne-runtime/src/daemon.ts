@@ -18,6 +18,7 @@ import {
   forbidden,
   failedPrecondition,
   invalidArgument,
+  isVortexError,
   isMarketCaller,
   isMarketScopedMethod,
   isValidPluginId,
@@ -92,7 +93,7 @@ import { RemoteAssetStore } from "./remote-assets.js";
 import { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { deviceLeaseInput, RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 import { collectRemoteArtifact, RemoteEnvHost } from "./remote-env-host.js";
-import { assetBinding, assetSource, assetSubscribers, checkAssetManifest, relayAsset, RemoteAssetBridge,
+import { assetSource, assetSubscribers, checkAssetManifest, checkOutputManifest, relayAsset, RemoteAssetBridge,
   type AssetManifest, type AssetSource } from "./remote-asset-bridge.js";
 import { holdRemotePreparation } from "./turn-rpc.js";
 import { WakeInhibitor } from "./wake-inhibitor.js";
@@ -748,7 +749,9 @@ export async function startThroneDaemon(
     async function remoteInvoke(method: string, p: Record<string, unknown>, connectionId: string, deviceId: string) {
       const caller = (params: Record<string, unknown>) => shellCaller(params, connectionId);
       if (method.startsWith("remote.asset.")) {
-        if (!remoteMembers || !remoteEnv || !remote?.isDuplex(connectionId)) throw forbidden("Asset transfer requires a paired duplex node.");
+        if (!remoteMembers || !remoteEnv) throw unavailable("Remote workspace storage is starting.", { code: "REMOTE_WORKSPACE_RECOVERING" });
+        remoteEnv.assertReady();
+        if (!remote?.isDuplex(connectionId)) throw forbidden("Asset transfer requires a paired duplex node.");
         await remote.assertStorageReady();
         const hostId = await localHostId();
         if (!remote.isDuplex(connectionId)) throw forbidden("The node connection has ended.");
@@ -761,13 +764,16 @@ export async function startThroneDaemon(
         return remoteMembers.assetOperation(deviceId, op, p, hostId);
       }
       if (method.startsWith("remote.env.") && method !== "remote.env.listActive" && method !== "remote.env.interrupt") {
-        if (!remoteEnv || !remote?.isDuplex(connectionId)) throw forbidden("Environment borrowing requires a paired duplex node.");
+        if (!remoteEnv) throw unavailable("Remote workspace storage is starting.", { code: "REMOTE_WORKSPACE_RECOVERING" });
+        remoteEnv.assertReady();
+        if (!remote?.isDuplex(connectionId)) throw forbidden("Environment borrowing requires a paired duplex node.");
         await remote.assertStorageReady();
         if (!remote.isDuplex(connectionId)) throw forbidden("The node connection has ended.");
         return remoteEnv.invoke(deviceId, connectionId, method.slice("remote.env.".length), p);
       }
       if (method.startsWith("remote.workspace.") || method.startsWith("remote.member.") || method === "remote.leases.manage") {
-        if (!remoteMembers) throw unavailable("Remote member host is starting.");
+        if (!remoteMembers || !remoteEnv) throw unavailable("Remote workspace storage is starting.", { code: "REMOTE_WORKSPACE_RECOVERING" });
+        remoteEnv.assertReady();
         if ((method === "remote.leases.manage" || method === "remote.workspace.snapshot" || (method === "remote.workspace.prepareContext" && p.lane)) &&
             !remote?.isDuplex(connectionId)) throw forbidden("This remote operation requires a paired duplex node.");
         await remote?.assertStorageReady();
@@ -855,7 +861,7 @@ export async function startThroneDaemon(
     });
     const remoteCapabilities = openResources.remoteCapabilities(() => remote?.customTags ?? []);
     const remoteSync = new RemoteWorkspaceSync(), remoteSyncQueue = new KeyedSerialQueue(), assetBridge = new RemoteAssetBridge();
-    const envRequests = new Map<string, { hostId: string; workspaceId: string; memberId: string }>();
+    const envRequests = new Map<string, { hostId: string; workspaceId: string; memberId: string; submit?: Promise<unknown> }>();
     remoteCapabilities.attach({ config: () => remote?.config, leases: deviceLeases, version,
       activeCount: () => remoteEnv?.list().length ?? 0 });
     remoteEnv = new RemoteEnvHost({
@@ -877,6 +883,7 @@ export async function startThroneDaemon(
       storageRoot: () => remote?.storageRoot ?? paths.home,
       wake: remoteWake, leases: deviceLeases, targets: () => remoteCapabilities.targets(),
       mount: key => remote!.authorizedAssetMount(key),
+      authorized: deviceId => remote?.isDevicePaired(deviceId) === true,
       call: (plugin, method, params, caller) => runtime.call(plugin, method, params, caller),
       reverse: (deviceId, method, params) => {
         if (!remote) throw unavailable("Remote gateway is unavailable.");
@@ -897,14 +904,19 @@ export async function startThroneDaemon(
       changed: (hostId, removed) => runtime.emitEvent(REMOTE_NODES_CHANGED_EVENT, { hostId, ...(removed && { removed }) }),
       event: (hostId, topic, payload) => {
         if (topic === remoteMemberEvent) runtime.emitEvent(topic, { ...object(payload, "remote member event"), hostId });
-        if (topic === REMOTE_ENV_TASKS_CHANGED_EVENT) runtime.emitEvent(topic, { ...object(payload, "remote job event"), hostId });
+        if (topic === REMOTE_ENV_TASKS_CHANGED_EVENT) {
+          const { workspaceId, jobId } = object(payload, "remote job event");
+          runtime.emitEvent(topic, { hostId, workspaceId, jobId });
+        }
         if (topic === REMOTE_EXECUTION_PHASE_EVENT) {
           const { runId, phase } = object(payload, "remote environment phase");
           const request = typeof runId === "string" ? envRequests.get(runId) : undefined;
           if (request?.hostId === hostId && (phase === "waiting-device-lease" || phase === "executing"))
-            runtime.emitEvent(topic, { ...request, runId, phase });
+            runtime.emitEvent(topic, { hostId, workspaceId: request.workspaceId, memberId: request.memberId, runId, phase });
         }
       },
+      forcedCleanup: (hostId, workspaceId, requestedAt) => runtime.emitEvent(REMOTE_ENV_TASKS_CHANGED_EVENT,
+        { hostId, workspaceId, forcedCleanupRequestedAt: requestedAt }),
       hostMcp: (hostId, input) => {
         if (!isGroups(WRITTEN_PLUGIN_ID)) throw forbidden("Remote group tools require the official project-group plugin.");
         return runtime.call(WRITTEN_PLUGIN_ID, "remote.hostMcp.invoke", { ...input, hostId }, { callerKind: "host", callerId: "vortex.core" });
@@ -948,7 +960,9 @@ export async function startThroneDaemon(
             adoptLease: true, member: writer, lane: mount, rules: group.rules, sharedTools: group.sharedTools,
             repos: workspace.repos.map(({ id, path, defaultBranch }) => ({ id, relativePath: remoteRepoRelativePath(root, path), defaultBranch })),
             sandbox, services: workspace.services, portRange: workspace.portRange, assetDirs: workspace.assetDirs });
-          await remoteSync.sync(root, workspace, writer.id, coords.dispatchId, call);
+          await remoteSync.sync(root, workspace, writer.id, coords.dispatchId, (method, params) => call(method, {
+            ...params, ...(method === "remote.workspace.applyBaseline" && { outputPaths, assetDirs: workspace.assetDirs }),
+          }), undefined, outputPaths);
           result = await request();
         }
         if ("needsBaseline" in result) throw failedPrecondition("The authoritative lane is not ready.");
@@ -986,6 +1000,7 @@ export async function startThroneDaemon(
         const directory = scope.laneId ? (await inspectWorkspacePath(canonical, "lanes/" + scope.laneId)).path : canonical;
         await assertWorkspaceTransferPaths(root, workspace, directory);
         return { manifest: () => assetBridge.manifest(directory, source, [asset.path]),
+          release: () => assetBridge.forgetSource(directory, source),
           read: (path: string, offset: number, manifestVersion: string) => assetBridge.read(directory, { ...source, path, offset, manifestVersion }) };
       }
       if (scope.kind === "remote-seat") {
@@ -1002,31 +1017,53 @@ export async function startThroneDaemon(
     }
 
     async function transferAsset(root: string, workspace: WorkspaceFile, group: Group, asset: WorkspaceAssetDirSpec, source: AssetSource,
-      target: RemoteCall, expectedVersion?: string) {
+      target: RemoteCall) {
       const reader = await openAssetSource(root, workspace, group, asset, source);
-      const manifest = checkAssetManifest(await reader.manifest());
-      if (JSON.stringify(parseWithSchema(assetSource, manifest)) !== JSON.stringify(source) ||
-          (expectedVersion && manifest.manifestVersion !== expectedVersion))
-        throw failedPrecondition("The requested asset source or manifest version changed.", { code: "ASSET_SOURCE_CHANGED" });
-      await relayAsset(manifest, (path, offset) => reader.read(path, offset, manifest.manifestVersion), target);
-      return manifest.manifestVersion;
+      try {
+        const manifest = checkAssetManifest(await reader.manifest());
+        if (JSON.stringify(parseWithSchema(assetSource, manifest)) !== JSON.stringify(source))
+          throw failedPrecondition("The requested asset source changed.", { code: "ASSET_SOURCE_CHANGED" });
+        await relayAsset(manifest, (path, offset) => reader.read(path, offset, manifest.manifestVersion), target);
+      } finally { reader.release?.(); }
     }
 
     async function collectEnvironmentOutputs(root: string, workspaceId: string, hostId: string, jobId: string, outputPaths: string[],
-      read: RemoteOutputCall) {
-      const base = await ownedRemoteDirectory(root, join(root, ".hikoo", "remote-output-parts", jobId));
+      read: RemoteOutputCall, resumable: boolean) {
       const source = { workspaceId, assetId: "outputs", sourceScope: { kind: "remote-job", hostId, jobId } } as const;
-      const manifest = checkAssetManifest(await read("manifest", source));
+      const manifest = checkOutputManifest(await read("manifest", source));
       if (JSON.stringify(parseWithSchema(assetSource, manifest)) !== JSON.stringify(source))
         throw failedPrecondition("The output manifest belongs to another job.");
-      await relayAsset(manifest, (path, offset) => read("readChunk", { ...source, path, offset, manifestVersion: manifest.manifestVersion }),
-        <T>(method: string, params: Record<string, unknown>) =>
-          assetBridge.receive({ root, cache: base, scope: base, ephemeral: true }, method, params, outputPaths) as Promise<T>);
-      await rm(base, { recursive: true, force: true });
+      const base = await ownedRemoteDirectory(root, join(root, ".hikoo", "remote-output-parts", jobId));
+      let complete = false;
+      try {
+        await relayAsset(manifest, (path, offset) => read("readChunk", { ...source, path, offset, manifestVersion: manifest.manifestVersion }),
+          <T>(method: string, params: Record<string, unknown>) =>
+            assetBridge.receive({ root, cache: base, scope: base, ephemeral: true }, method, params, outputPaths) as Promise<T>);
+        complete = true;
+      } finally {
+        assetBridge.forgetTarget(base);
+        if (complete || !resumable) await rm(base, { recursive: true, force: true });
+      }
       return manifest.files.map(({ path, size, sha256 }) => ({ path, size, sha256 }));
     }
 
     async function invokeRemoteTeam(method: string, p: Record<string, unknown>) {
+      if (method !== "remote.env.job.submit") return dispatchRemoteTeam(method, p);
+      const runId = parseWithSchema(jobIdInput, p.jobId);
+      const hostId = nonEmptyString(p.hostId, "hostId"), workspaceId = checkId(p.workspaceId), memberId = checkId(p.memberId);
+      const existing = envRequests.get(runId);
+      if (existing) {
+        if (existing.submit && existing.hostId === hostId && existing.workspaceId === workspaceId && existing.memberId === memberId)
+          return existing.submit;
+        throw busy("This remote job ID is already in use.", { code: "JOB_SUBMITTING" });
+      }
+      const submit = dispatchRemoteTeam(method, p);
+      envRequests.set(runId, { hostId, workspaceId, memberId, submit });
+      try { return await submit; }
+      finally { envRequests.delete(runId); }
+    }
+
+    async function dispatchRemoteTeam(method: string, p: Record<string, unknown>) {
       if (method === "remote.targets.list") return remoteCapabilities.targets(p.force === true);
       if (method === "remote.env.listActive") return remoteEnv!.list();
       if (method === "remote.env.interrupt") return remoteEnv!.interrupt(nonEmptyString(p.runId, "runId"));
@@ -1057,30 +1094,18 @@ export async function startThroneDaemon(
         const hostId = nonEmptyString(p.hostId, "hostId");
         if (!remotePool) throw unavailable("Remote node pool is unavailable.");
         remotePool.requireFeature(hostId, "async-job-v1");
-        return remoteRequest(hostId)(method, { jobId: p.jobId, ...(op === "logs" && { offset: p.offset, maxBytes: p.maxBytes }) });
+        try { return await remoteRequest(hostId)(method, { jobId: p.jobId, ...(op === "logs" && { offset: p.offset, maxBytes: p.maxBytes }) }); }
+        catch (error) {
+          if (op === "status" && typeof p.jobId === "string" && envRequests.get(p.jobId)?.hostId === hostId &&
+              isVortexError(error) && error.details?.code === "JOB_NOT_FOUND")
+            throw unavailable("The remote job is being submitted.", { code: "JOB_SUBMITTING" });
+          throw error;
+        }
       }
       if (!remotePool) throw unavailable("Remote node pool is unavailable.");
       const workspaceId = checkId(p.workspaceId), memberId = checkId(p.memberId);
       const { root, workspace, member, group } = await workspaceMember(paths.home, workspaceId, memberId);
       const scope = resolveMemberExecutionScope(group, member);
-      if (method.startsWith("remote.asset.")) {
-        const source = parseWithSchema(assetSource, p);
-        const asset = workspace.assetDirs?.find(asset => asset.id === source.assetId);
-        if (!asset) throw invalidArgument("Unknown workspace asset.");
-        const reading = method === "remote.asset.manifest";
-        if (reading) return (await openAssetSource(root, workspace, group, asset, source)).manifest();
-        if (workspace.archived || group.lifecycle === "completed" || member.disabled === true || scope.kind === "lane-mirror" ||
-            member.permissionMode === "read-only") throw forbidden("This seat cannot synchronize assets.");
-        const { manifestVersion } = parseWithSchema(assetBinding, p);
-        const hostId = nonEmptyString(p.hostId, "hostId");
-        if (member.nodeId !== hostId || (asset.nodeIds && !asset.nodeIds.includes(hostId)))
-          throw forbidden("The node is not subscribed to this asset or assigned to this seat.");
-        remotePool.requireFeature(hostId, "asset-sync-v1");
-        const call = remoteRequest(hostId);
-        return remoteSyncQueue.run(workspaceId + ":" + hostId + ":" + (scope.kind === "root-local" ? memberId : scope.laneId), () =>
-          transferAsset(root, workspace, group, asset, source, (op, raw) =>
-            call("remote.asset." + op, { ...raw, memberId, asset }), manifestVersion));
-      }
       if (method === "remote.workspace.laneTargets") {
         if (scope.kind === "root-local" || scope.kind === "legacy-seat" || !scope.lane.targetEnvIds?.length) return [];
         const hostId = scope.lane.executionNodeId;
@@ -1110,10 +1135,12 @@ export async function startThroneDaemon(
         if (outputs.length) remotePool.requireFeature(hostId!, "generic-artifact-v1");
         if (outputs.length) await assertWorkspaceTransferPaths(root, workspace, root, outputs);
         const outputFiles = outputs.length ? await collectEnvironmentOutputs(root, workspaceId, hostId!, jobId, outputs,
-          (op, input) => call("remote.asset.output." + op, input)) : undefined;
+          (op, input) => call("remote.asset.output." + op, input), true) : undefined;
         const returnedRefs = p.collectChanges === true ? await remoteSync.collect(root, workspace, memberId,
           (name, input) => call(name.replace("remote.workspace.", "remote.env.job."), { ...input, jobId }),
           { id: job.callerScope, branch: "env/" + job.callerScope, mode: "lane-writer" }, "env") : undefined;
+        if (returnedRefs?.some(ref => ref.pendingIndex))
+          throw failedPrecondition("远端暂存区仍有未回传的内容，请先保存暂存区。", { code: "JOB_PENDING_INDEX" });
         return { job, outputFiles, returnedRefs };
       }
       if (method === "remote.env.run" || method === "remote.env.job.submit" || method === "remote.leases.manage") {
@@ -1153,7 +1180,15 @@ export async function startThroneDaemon(
         const call = remoteRequest(hostId!);
         const runId = asyncJob ? parseWithSchema(jobIdInput, p.jobId)
           : typeof p.runId === "string" && /^[0-9a-f-]{36}$/.test(p.runId) ? p.runId : randomUUID();
-        if (envRequests.has(runId)) throw invalidArgument("An environment command with that ID is already active.");
+        if (asyncJob) {
+          try {
+            const job = await call<RemoteAsyncJobSummary>("remote.env.job.status", { jobId: runId });
+            if (job.workspaceId !== workspaceId || job.memberId !== memberId) throw forbidden("The remote job belongs to another seat.");
+            return job;
+          } catch (error) {
+            if (!isVortexError(error) || error.details?.code !== "JOB_NOT_FOUND") throw error;
+          }
+        } else if (envRequests.has(runId)) throw invalidArgument("An environment command with that ID is already active.");
         const coords = { runId, workspaceId, memberId };
         const phase = (phase: RemoteExecutionPhase) => runtime.emitEvent(REMOTE_EXECUTION_PHASE_EVENT, { ...coords, hostId, phase });
         const sync = p.syncWorkspace !== false;
@@ -1161,10 +1196,9 @@ export async function startThroneDaemon(
           branch: scope.kind === "root-local" ? "seat/" + memberId : scope.branch, mode: "lane-writer" } as const;
         const envCall = <T>(name: string, params: Record<string, unknown>) =>
           call<T>(name.replace("remote.workspace.", "remote.env."), { ...params, runId });
-        let submitting = false;
         const stopHeartbeat = remotePool.supports(hostId!, "async-job-v1")
           ? holdRemotePreparation(() => call("remote.env.heartbeat", coords)) : undefined;
-        envRequests.set(runId, { hostId: hostId!, workspaceId, memberId });
+        if (!asyncJob) envRequests.set(runId, { hostId: hostId!, workspaceId, memberId });
         try {
           phase("preparing-env");
           const gateway = await remote?.configGet();
@@ -1189,7 +1223,6 @@ export async function startThroneDaemon(
             throw forbidden("The seat can no longer run remote commands.");
           stopHeartbeat?.();
           if (asyncJob) {
-            submitting = true;
             return await call("remote.env.job.submit", { ...coords, jobId: runId, callerScope: mount.id, command: p.command,
               hardTimeoutMs: p.hardTimeoutMs, outputPaths, collectChanges: sync && p.collectChanges === true });
           }
@@ -1208,14 +1241,14 @@ export async function startThroneDaemon(
             }
           }
           const outputFiles = outputPaths.length && !result.interrupted ? await collectEnvironmentOutputs(root, workspaceId, hostId!, runId, outputPaths,
-            (op, input) => call("remote.env.output." + op, { ...input, ...coords })) : undefined;
+            (op, input) => call("remote.env.output." + op, { ...input, ...coords }), false) : undefined;
           const returnedRefs = sync && p.collectChanges === true && !result.interrupted
             ? await remoteSync.collect(root, workspace, memberId, envCall, mount, "env") : undefined;
           return { ...result, artifacts, returnedRefs, ...(outputFiles && { outputFiles }), ...(artifactErrors.length && { artifactErrors }) };
         } finally {
           stopHeartbeat?.();
-          envRequests.delete(runId);
-          if (!submitting) await call("remote.env.finish", coords).catch(() => {});
+          if (!asyncJob) envRequests.delete(runId);
+          await call("remote.env.finish", coords).catch(() => {});
         }
       }
       if (hostId === undefined || (member.nodeId !== hostId && !retiring)) throw forbidden("The remote node is not assigned to this seat.");
@@ -1230,6 +1263,9 @@ export async function startThroneDaemon(
       }
       const mirrorSources = method === "remote.workspace.sync" && scope.kind === "lane-mirror"
         ? await resolveAuthoritativeSnapshot(root, workspace, group, member) : undefined;
+      const assetFields = remotePool.supports(hostId, "asset-sync-v1") ? { assetDirs: workspace.assetDirs ?? [] } : {};
+      const workspaceCall: RemoteCall = (name, input) => call(name, name === "remote.workspace.applyBaseline" ||
+        name === "remote.workspace.bundle.collect" ? { ...input, ...assetFields } : input);
       return remoteSyncQueue.run(workspaceId + ":" + hostId + ":" + (mount?.id ?? memberId), async () => {
         if (method === "remote.workspace.prepareContext") {
           if (workspace.assetDirs?.length) remotePool!.requireFeature(hostId, "asset-sync-v1");
@@ -1239,7 +1275,8 @@ export async function startThroneDaemon(
             ...(scope.kind === "lane-mirror" && { permissionMode: "read-only" }) } });
         }
         if (method === "remote.workspace.sync") {
-          const manifest = await remoteSync.sync(root, workspace, memberId, checkId(p.dispatchId), call, mirrorSources);
+          if (workspace.assetDirs?.length) remotePool!.requireFeature(hostId, "asset-sync-v1");
+          const manifest = await remoteSync.sync(root, workspace, memberId, checkId(p.dispatchId), workspaceCall, mirrorSources);
           const sourceScope = memberAssetSource(group, member);
           if (sourceScope.kind === "hub-local" || sourceScope.hostId !== hostId) {
             for (const asset of assetSubscribers(workspace.assetDirs, hostId)) {
@@ -1252,8 +1289,11 @@ export async function startThroneDaemon(
           const integratedReturns = await remoteSync.integratedReturns(root, workspace, manifest, p.laneReturns);
           return { ...manifest, integratedReturns };
         }
-        if (method === "remote.workspace.collect")
-          return member.permissionMode === "read-only" || scope.kind === "lane-mirror" ? [] : remoteSync.collect(root, workspace, memberId, call, mount);
+        if (method === "remote.workspace.collect") {
+          if (member.permissionMode === "read-only" || scope.kind === "lane-mirror") return [];
+          if (workspace.assetDirs?.length) remotePool!.requireFeature(hostId, "asset-sync-v1");
+          return remoteSync.collect(root, workspace, memberId, workspaceCall, mount);
+        }
         throw notSupported("Unknown remote group operation.");
       });
     }

@@ -5,6 +5,14 @@ const sessionOpenMethods = new Set([
 const sessionOpenTools = new Set(["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]);
 const qoderWizardTargets = new Set(["qoder-cli", "qoder-cn-cli"]);
 const KERNEL_DOWNLOAD_RPC_TIMEOUT_MS = 360_000;
+const REMOTE_TRANSFER_TIMEOUT_MS = 3_615_000;
+const remoteTransferMethods = new Set([
+  "remote.env.prepare", "remote.env.applyBaseline", "remote.env.bundle.finish", "remote.env.bundle.collect", "remote.env.asset.finish",
+  "remote.env.output.manifest", "remote.env.job.submit", "remote.env.job.collect", "remote.env.job.bundle.collect", "remote.env.job.ack",
+  "remote.workspace.prepareLocal", "remote.workspace.applyBaseline", "remote.workspace.bundle.finish",
+  "remote.workspace.bundle.snapshot", "remote.workspace.bundle.collect", "remote.workspace.sync", "remote.workspace.collect",
+  "remote.workspace.snapshot", "remote.asset.sync", "remote.asset.manifest", "remote.asset.finish", "remote.asset.output.manifest",
+]);
 
 /** Covers two ACP launch attempts and their cleanup and backoff. */
 export const SESSION_OPEN_RPC_TIMEOUT_MS = 240_000;
@@ -31,6 +39,8 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
       method === "adapter.session.send" || method === "adapter.session.command") return true;
   if (typeof params !== "object" || params === null) return false;
   const input = params as Record<string, unknown>;
+  if (method === "remote.hostMcp.invoke")
+    return input.action === "mcp" && input.method === "hostMcp.call" && (input.params as { tool?: unknown } | undefined)?.tool === "run_remote_command";
   if (method === "hostMcp.call") return input.tool === "ask_user" || input.tool === "run_remote_command";
   if (method === "sessions.open" || method === "sessions.openMember") return input.handoff !== undefined;
   return typeof method === "string" && privateSendMethods.has(method) && input.commandMode !== "text" &&
@@ -61,12 +71,10 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 }
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
-  if (method === "remote.env.run") return 915_000;
-  if (method === "remote.env.prepare" || method === "remote.env.applyBaseline" || method === "remote.env.bundle.finish" ||
-      method === "remote.workspace.applyBaseline" || method === "remote.workspace.bundle.finish" ||
-      method === "remote.env.job.bundle.collect" || method === "remote.asset.manifest" ||
-      method === "remote.asset.finish" || method === "remote.env.asset.finish" || method === "remote.env.output.manifest" ||
-      method === "remote.asset.output.manifest") return 3_615_000;
+  if (method === "remote.env.run")
+    return typeof (params as { command?: unknown } | undefined)?.command === "string" ? REMOTE_TRANSFER_TIMEOUT_MS + 900_000 : 915_000;
+  if (method === "remote.hostMcp.invoke" && isTurnRpc(method, params)) return REMOTE_TRANSFER_TIMEOUT_MS + 900_000;
+  if (typeof method === "string" && remoteTransferMethods.has(method)) return REMOTE_TRANSFER_TIMEOUT_MS;
   if (method === "remote.member.call" && typeof params === "object" && params !== null) {
     const inner = params as Record<string, unknown>;
     method = inner.method;

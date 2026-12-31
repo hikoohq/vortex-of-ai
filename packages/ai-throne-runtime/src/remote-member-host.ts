@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { busy, callerKey, forbidden, invalidArgument, isValidHikooId, MAX_CHAT_IMAGE_LIMIT, MOBILE_DEVICE_ID,
+import { busy, callerKey, forbidden, invalidArgument, isRemoteCallerScopeId, isValidHikooId, MAX_CHAT_IMAGE_LIMIT, MOBILE_DEVICE_ID,
   CHAT_IMAGE_MIME_TYPES, notFound, notSupported, type DispatchBaselineManifest, type HarnessTurnResult,
   type AuthorizedAssetMountSpec, type RemoteExecutionContext, type RemoteLaneMount, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { legacyPermissionIdentity, readCatalog, readGroup, readResource, removeResource, readSessionIndex, resolveEffectivePermissionMode,
@@ -26,7 +26,7 @@ const id = z.string().refine(isValidHikooId);
 const coordinates = z.object({ workspaceId: id, memberId: id });
 const argsSchema = z.record(z.string(), z.unknown());
 const laneSchema = z.object({
-  id: z.string().refine(value => isValidHikooId(value.startsWith("seat-") ? value.slice(5) : value)),
+  id: z.string().refine(isRemoteCallerScopeId),
   branch: z.string().min(1).max(255), mode: z.enum(["lane-writer", "lane-mirror", "legacy-seat"]),
   targetEnvIds: z.array(z.string().min(1).max(256)).optional(),
 });
@@ -65,6 +65,7 @@ interface HostOptions {
   leases?: RemoteDeviceLeaseTable;
   targets?(): Promise<RemoteTargetsListResult>;
   mount?(key: string): Promise<AuthorizedAssetMountSpec>;
+  authorized?(deviceId: string): boolean;
   call(plugin: string, method: string, params: Record<string, unknown>, caller: RpcCallContext): Promise<unknown>;
   reverse<T>(deviceId: string, method: string, params: Record<string, unknown>): Promise<T>;
   event(deviceId: string, topic: string, params: unknown): void;
@@ -79,6 +80,9 @@ export class RemoteMemberHost {
   private readonly wake: WakeInhibitor;
   private readonly leases: RemoteDeviceLeaseTable;
   private readonly revoking = new Set<string>();
+  private readonly authorization = new Map<string, number>();
+  private readonly preparing = new Map<string, Set<Promise<unknown>>>();
+  private readonly revocationPending = new Map<string, Seat>();
 
   constructor(private readonly options: HostOptions) {
     this.wake = options.wake ?? new WakeInhibitor();
@@ -86,6 +90,15 @@ export class RemoteMemberHost {
   }
 
   private storageRoot() { return this.options.storageRoot?.() ?? this.options.home; }
+
+  private authorized(deviceId: string, generation = this.authorization.get(deviceId) ?? 0) {
+    return !this.revoking.has(deviceId) && this.options.authorized?.(deviceId) !== false &&
+      generation === (this.authorization.get(deviceId) ?? 0);
+  }
+
+  private requireAuthorization(deviceId: string, generation?: number) {
+    if (!this.authorized(deviceId, generation)) throw forbidden("This node pairing is no longer authorized.");
+  }
 
   private base(deviceId: string, workspaceId: string) {
     if (!MOBILE_DEVICE_ID.test(deviceId)) throw forbidden("Remote workspace access requires a paired node.");
@@ -117,7 +130,7 @@ export class RemoteMemberHost {
   }
 
   async invoke(deviceId: string, method: string, raw: Record<string, unknown>): Promise<unknown> {
-    if (this.revoking.has(deviceId)) throw forbidden("This node pairing is being revoked.");
+    this.requireAuthorization(deviceId);
     if (method === "remote.workspace.prepareContext") return this.prepare(deviceId, raw as unknown as RemoteExecutionContext);
     if (method === "remote.workspace.cleanup") return this.cleanup(deviceId, id.parse(raw.workspaceId));
     const { workspaceId, memberId } = parseWithSchema(coordinates, raw);
@@ -147,7 +160,8 @@ export class RemoteMemberHost {
       if (!snapshot && !this.seats.has(seat.seatKey)) throw notFound("Remote seat context has been removed.");
       const previous = await this.manifest(seat);
       if (method === "remote.workspace.applyBaseline") {
-        const manifest = parseWithSchema(manifestSchema, raw);
+        const { assetDirs: _assets, outputPaths: _outputs, ...input } = raw;
+        const manifest = parseWithSchema(manifestSchema, input);
         if (previous?.dispatchId === manifest.dispatchId) return previous;
         if (this.activeInTree(seat)) {
           if (seat.lane?.mode === "lane-writer" && previous) return { ...previous, memberId };
@@ -157,19 +171,20 @@ export class RemoteMemberHost {
           throw busy("The remote seat is running a turn.");
         }
         const workspace = await this.workspace(seat);
+        const paths = this.transferPaths(workspace, raw);
         if (manifest.repos.length !== workspace.repos.length || manifest.repos.some(pin =>
           !workspace.repos.some(repo => repo.id === pin.repoId && join(seat.root, pin.relativePath) === repo.path)))
           throw invalidArgument("Git baseline does not match the prepared remote repositories.");
         if (seat.lane) {
           const undo: Array<() => Promise<unknown>> = [];
           const applied = await this.sync.checkoutLane(seat.cache, seat.root, manifest, seat.lane, previous, false, undo,
-            workspace.assetDirs?.map(asset => asset.path));
+            paths);
           try { await writeJsonAtomic(this.manifestPath(seat), applied, { mode: 0o600 }); }
           catch (error) { return rollbackCheckout(undo, error); }
           return applied;
         }
         await this.sync.checkout(seat.cache, seat.root, manifest, previous,
-          () => writeJsonAtomic(this.manifestPath(seat), manifest, { mode: 0o600 }), workspace.assetDirs?.map(asset => asset.path));
+          () => writeJsonAtomic(this.manifestPath(seat), manifest, { mode: 0o600 }), paths);
         return manifest;
       }
       if (method.startsWith("remote.workspace.bundle.")) {
@@ -180,14 +195,22 @@ export class RemoteMemberHost {
         }
         const workspace = await this.workspace(seat);
         if (!workspace.repos.some(repo => repo.id === raw.repoId)) throw invalidArgument("Unknown remote repository.");
-        return this.sync.bundle(seat.cache, seat.root, operation, raw, previous, seat.lane, workspace.assetDirs?.map(asset => asset.path));
+        return this.sync.bundle(seat.cache, seat.root, operation, raw, previous, seat.lane,
+          operation === "collect" ? this.transferPaths(workspace, raw) : undefined);
       }
       throw notSupported("Unknown remote workspace operation.");
     });
   }
 
+  private transferPaths(workspace: WorkspaceFile, raw: Record<string, unknown>) {
+    const assets = raw.assetDirs === undefined ? workspace.assetDirs ?? [] : validateWorkspaceAssetDirs(raw.assetDirs);
+    const outputs = parseWithSchema(z.array(z.string().transform(workspaceTransferPath)).default([]), raw.outputPaths);
+    return [...assets.map(asset => asset.path), ...outputs];
+  }
+
   async assetOperation(deviceId: string, method: string, raw: Record<string, unknown>, hostId: string) {
-    if (this.revoking.has(deviceId)) throw forbidden("This node pairing is being revoked.");
+    const generation = this.authorization.get(deviceId) ?? 0;
+    this.requireAuthorization(deviceId, generation);
     const source = parseWithSchema(assetSource, raw);
     const read = method === "manifest" || method === "readChunk";
     const scope = source.sourceScope;
@@ -216,10 +239,12 @@ export class RemoteMemberHost {
     if (method === "readChunk") {
       const { root, mount, asset } = await assetFor();
       if (!String(raw.path).startsWith(asset.path + "/")) throw forbidden("The file is outside this asset directory.");
-      return this.assets.read(root, raw, mount);
+      const chunk = await this.assets.read(root, raw, mount);
+      this.requireAuthorization(deviceId, generation);
+      return chunk;
     }
     return this.writes.run(this.base(deviceId, source.workspaceId), async () => {
-      if (this.revoking.has(deviceId)) throw forbidden("This node pairing is being revoked.");
+      this.requireAuthorization(deviceId, generation);
       const { root, workspace, asset, mount } = await assetFor();
       if (method === "manifest" || method === "begin" || method === "finish")
         await assertWorkspaceTransferPaths(seat.root, { ...workspace, assetDirs: [asset] });
@@ -232,10 +257,13 @@ export class RemoteMemberHost {
 
   private async prepare(deviceId: string, context: RemoteExecutionContext & { assetDirs?: unknown }) {
     const workspaceId = id.parse(context.workspaceId), memberId = id.parse(context.member?.id);
-    return this.writes.run(this.base(deviceId, workspaceId), async () => {
-      if (this.revoking.has(deviceId)) throw forbidden("This node pairing is being revoked.");
+    const generation = this.authorization.get(deviceId) ?? 0;
+    const pending = this.preparing.get(deviceId) ?? new Set<Promise<unknown>>();
+    const preparing = this.writes.run(this.base(deviceId, workspaceId), async () => {
+      this.requireAuthorization(deviceId, generation);
       const lane = parseWithSchema(laneSchema.optional(), context.lane);
       let seat = this.resolveSeat(deviceId, workspaceId, memberId, lane);
+      if (this.revocationPending.has(seat.seatKey)) throw busy("Remote seat revocation has not finished.");
       if (lane?.mode === "lane-mirror" && context.member.permissionMode !== "read-only")
         throw forbidden("An out-of-node lane member must be read-only.");
       if (seat.lane?.id !== lane?.id || seat.lane?.branch !== lane?.branch || seat.lane?.mode !== lane?.mode) {
@@ -266,6 +294,7 @@ export class RemoteMemberHost {
       validateWorkspaceFile(config);
       const open = this.seats.get(seat.seatKey);
       const hasBaseline = !config.repos.length || Boolean(await this.manifest(seat));
+      this.requireAuthorization(deviceId, generation);
       if (open?.calls || open?.working) return { workspaceId: seat.workspaceKey, deferred: true, leaseId: open.leaseId, hasBaseline };
       const workspaceBefore = this.activeInTree(seat) && await this.workspace(seat);
       if (workspaceBefore && JSON.stringify(workspaceBefore.repos) !== JSON.stringify(config.repos))
@@ -274,13 +303,25 @@ export class RemoteMemberHost {
       await ownedRemoteDirectory(this.storageRoot(), seat.cache);
       await writeWorkspaceFile(seat.root, config);
       await writeGroup(seat.root, group);
+      this.requireAuthorization(deviceId, generation);
       await writeResource(this.options.home, "workspace", seat.workspaceKey, { name: workspaceName, rootPath: seat.root });
+      if (!this.authorized(deviceId, generation)) {
+        this.revocationPending.set(seat.seatKey, seat);
+        this.requireAuthorization(deviceId, generation);
+      }
       seat.lane = lane;
       seat.leaseId = context.adoptLease === true ? open?.leaseId ?? leaseId : leaseId;
       this.seats.set(seat.seatKey, seat);
       const skipped = [...(sharedTools ?? []), ...(member.tools ?? [])].filter(tool => !known.has(tool.kind + ":" + tool.id));
       return { workspaceId: seat.workspaceKey, leaseId: seat.leaseId, hasBaseline, skippedTools: skipped.map(tool => tool.id) };
     });
+    this.preparing.set(deviceId, pending);
+    pending.add(preparing);
+    try { return await preparing; }
+    finally {
+      pending.delete(preparing);
+      if (!pending.size) this.preparing.delete(deviceId);
+    }
   }
 
   private manifestPath(seat: Seat) { return join(seat.root, ".hikoo", seat.lane?.mode === "lane-writer" ? "lane-baseline.json" : "dispatch.json"); }
@@ -439,11 +480,15 @@ export class RemoteMemberHost {
     const { action, deviceIds } = deviceLeaseInput(input);
     if (!this.options.targets) throw notSupported("Mounted device probes are unavailable.");
     if (action === "list") return { targets: (await this.options.targets()).targets };
+    const generation = this.authorization.get(seat.deviceId) ?? 0;
     if (!await this.canWrite(seat)) throw forbidden("A read-only member cannot change device leases.");
+    this.requireAuthorization(seat.deviceId, generation);
     const holderKey = this.deviceKey(seat);
     if (action === "release") return { released: this.leases.release(holderKey, deviceIds) };
     if (!deviceIds?.length) throw invalidArgument("Pick at least one device.");
     const { targets } = await this.options.targets();
+    this.requireAuthorization(seat.deviceId, generation);
+    if (this.seats.get(seat.seatKey) !== seat) throw forbidden("The remote seat is no longer active.");
     if (!seat.working && !seat.calls) throw busy("A device lease requires an active member turn.");
     const selected = this.leases.acquire(targets, deviceIds, { holderKey, mode: "seat",
       hubHostId: seat.deviceId.replace("hk_dev_", "hk_host_"), workspaceId: seat.workspaceId, memberId: seat.memberId });
@@ -457,15 +502,26 @@ export class RemoteMemberHost {
 
   async revokeDevice(deviceId: string) {
     this.revoking.add(deviceId);
+    this.authorization.set(deviceId, (this.authorization.get(deviceId) ?? 0) + 1);
     try {
-      await Promise.all([...this.seats.values()].filter(seat => seat.deviceId === deviceId).map(seat =>
+      await Promise.allSettled(this.preparing.get(deviceId) ?? []);
+      for (const seat of this.seats.values()) if (seat.deviceId === deviceId) this.revocationPending.set(seat.seatKey, seat);
+      const outcomes = await Promise.allSettled([...this.revocationPending.values()].filter(seat => seat.deviceId === deviceId).map(seat =>
         this.writes.run(this.base(deviceId, seat.workspaceId), async () => {
-          await this.retire(seat);
+          this.assets.forgetDirectory(seat.root);
           const workspace = await this.workspace(seat).catch(() => undefined);
-          await Promise.all(workspace?.services?.map(({ id: serviceId }) =>
-            this.options.call("vortex.core", "workspace.services.stop", { workspaceId: seat.workspaceKey, serviceId }, seat.caller)) ?? []);
-          await this.options.revokeWorkspaceKeys(seat.workspaceKey);
+          const stopped = await Promise.allSettled([
+            this.retire(seat), this.options.revokeWorkspaceKeys(seat.workspaceKey),
+            ...(workspace?.services?.map(({ id: serviceId }) =>
+              this.options.call("vortex.core", "workspace.services.stop", { workspaceId: seat.workspaceKey, serviceId }, seat.caller)) ?? []),
+          ]);
+          const failure = stopped.find(result => result.status === "rejected");
+          if (failure) throw failure.reason;
+          await removeResource(this.options.home, "workspace", seat.workspaceKey);
+          this.revocationPending.delete(seat.seatKey);
         })));
+      const failure = outcomes.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
     } finally { this.revoking.delete(deviceId); }
   }
 
@@ -523,6 +579,7 @@ export class RemoteMemberHost {
         seat.wake?.();
         this.seats.delete(seat.seatKey);
       }
+      this.assets.forgetDirectory(base);
       await rm(base, { recursive: true, force: true });
       return { removed: true };
     });
@@ -532,6 +589,7 @@ export class RemoteMemberHost {
     const seat = [...this.seats.values()].find(row => row.workspaceKey === binding.workspaceId && row.memberId === binding.memberId);
     if (!seat?.leaseId || seat.memberId !== binding.memberId || binding.ownerPluginId !== remoteMemberOwner)
       throw forbidden("Remote member authority is no longer active.");
+    this.requireAuthorization(seat.deviceId);
     const envelope = { workspaceId: seat.workspaceId, memberId: seat.memberId, recordId: binding.recordId, leaseId: seat.leaseId };
     const reverse = (input: Record<string, unknown>) => this.options.reverse(seat.deviceId, "remote.hostMcp.invoke", { ...envelope, ...input });
     const params = raw.arguments === undefined ? raw : parseWithSchema(argsSchema, raw.arguments);

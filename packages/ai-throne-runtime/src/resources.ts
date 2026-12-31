@@ -2032,8 +2032,6 @@ export class OpenResources {
       "remote.env.job.discard": p => remoteCall("remote.env.job.discard", p),
       "remote.env.job.ack": p => remoteCall("remote.env.job.ack", p),
       "remote.env.job.collect": p => remoteCall("remote.env.job.collect", p),
-      "remote.asset.manifest": p => remoteCall("remote.asset.manifest", p),
-      "remote.asset.sync": p => remoteCall("remote.asset.sync", p),
     } satisfies Record<string, RpcHandler>;
     const handlers = { ...baseHandlers, ...remoteTransfers, ...this.terminals?.methods() };
     const guarded = Object.fromEntries(Object.entries(handlers).map(([method, handler]) => {

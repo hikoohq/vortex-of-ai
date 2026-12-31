@@ -1,6 +1,7 @@
 import type { SandboxPolicy } from "./sandbox.js";
 import type { ExecutionPermissionMode } from "./harness.js";
 import type { WorkspacePortRange, WorkspaceServiceSpec } from "./workspace-services.js";
+import { isValidHikooId } from "./ids.js";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
@@ -28,7 +29,12 @@ export const REMOTE_SUPPORTED_FEATURES = ["lanes-v1", "env-borrow-v1", "target-p
   ...SHARED_NEW_REMOTE_FEATURES] as const;
 export type RemoteFeature = (typeof REMOTE_SUPPORTED_FEATURES)[number];
 
-export type MountedTargetKind = "android-device" | "android-avd" | "ios-simulator" | "ios-device" | "docker" | "wsl" | "gpu";
+export const MOUNTED_TARGET_KINDS = ["android-device", "android-avd", "ios-simulator", "ios-device", "docker", "wsl", "gpu"] as const;
+export type MountedTargetKind = (typeof MOUNTED_TARGET_KINDS)[number];
+
+export function isRemoteCallerScopeId(value: string): boolean {
+  return (value.startsWith("seat-") && isValidHikooId(value.slice(5))) || isValidHikooId(value);
+}
 export interface MountedTargetLeaseInfo {
   holderKey: string;
   hubHostId: string;

@@ -90,10 +90,10 @@ async function checkGitTransferPaths(repo: string, specs: string[], tree?: strin
   if (tracked) throw failedPrecondition("A transfer path contains files tracked by Git.", { code: "ASSET_PATH_TRACKED_BY_GIT" });
 }
 
-export async function assertWorkspaceTransferPaths(root: string, workspace: WorkspaceFile, sourceRoot = root, outputs: string[] = []) {
+async function inspectTransferPaths(workspace: WorkspaceFile, sourceRoot: string, outputs: string[]) {
   const assets = new Set((workspace.assetDirs ?? []).map(asset => asset.path));
   const paths = [...assets, ...outputs];
-  if (!paths.length) return;
+  if (!paths.length) return paths;
   const canonical = await realpath(sourceRoot);
   for (const path of paths) {
     const entry = await inspectWorkspacePath(canonical, workspaceTransferPath(path)).catch(error => {
@@ -101,12 +101,27 @@ export async function assertWorkspaceTransferPaths(root: string, workspace: Work
     });
     if (entry && assets.has(path) && !entry.info.isDirectory()) throw invalidArgument("An asset path must be a directory.");
   }
+  return paths;
+}
+
+export async function assertWorkspaceTransferPaths(root: string, workspace: WorkspaceFile, sourceRoot = root, outputs: string[] = []) {
+  const paths = await inspectTransferPaths(workspace, sourceRoot, outputs);
+  if (!paths.length) return;
   for (const repo of workspace.repos) {
     const relative = remoteRepoRelativePath(root, repo.path);
     await checkGitTransferPaths(join(sourceRoot, relative), transferSpecs(relative, paths));
   }
 }
 
+export async function assertManifestTransferPaths(root: string, manifest: DispatchBaselineManifest, paths: string[]) {
+  for (const pin of manifest.repos) {
+    const repo = remoteRepoRelativePath(root, pin.relativePath);
+    const specs = transferSpecs(repo, paths);
+    if (specs.length) await checkGitTransferPaths(await existingRemoteDirectory(root, join(root, repo)), specs);
+  }
+}
+
+const pendingIndexFailure = () => failedPrecondition("远端暂存区仍有未回传的内容，请先保存暂存区。", { code: "JOB_PENDING_INDEX" });
 async function ancestor(repo: string, parent: string, child: string) {
   return git(repo, ["merge-base", "--is-ancestor", parent, child]).then(() => true, error => {
     if (error.code === 1) return false;
@@ -285,8 +300,7 @@ export class RemoteWorkspaceSync {
 
   async snapshot(root: string, workspace: WorkspaceFile, sourceRoot = root, memberCwd?: string, memberId?: string,
     outputs: string[] = []): Promise<SnapshotSource[]> {
-    await assertWorkspaceTransferPaths(root, workspace, sourceRoot, outputs);
-    const transferPaths = [...(workspace.assetDirs ?? []).map(asset => asset.path), ...outputs];
+    const transferPaths = await inspectTransferPaths(workspace, sourceRoot, outputs);
     return Promise.all(workspace.repos.map(async repo => {
       const relativePath = remoteRepoRelativePath(root, repo.path);
       const mounted = memberId && memberCwd && isPathWithin(mountedPath(sourceRoot, memberId, repo.id), memberCwd) &&
@@ -294,10 +308,10 @@ export class RemoteWorkspaceSync {
       const dir = await realpath(mounted && resolve(mounted) === mountedPath(sourceRoot, memberId!, repo.id) ? mounted : resolve(sourceRoot, relativePath));
       if (!isPathWithin(await realpath(sourceRoot), dir) || dir !== await realpath(await git(dir, ["rev-parse", "--show-toplevel"])))
         throw forbidden("Remote sync requires a Git repository inside the workspace.");
-      const hubHeadOid = await git(dir, ["rev-parse", "--verify", "HEAD"]);
-      const headTree = await git(dir, ["rev-parse", hubHeadOid + "^{tree}"]);
       const paths = transferSpecs(relativePath, transferPaths);
       await checkGitTransferPaths(dir, paths);
+      const hubHeadOid = await git(dir, ["rev-parse", "--verify", "HEAD"]);
+      const headTree = await git(dir, ["rev-parse", hubHeadOid + "^{tree}"]);
       await checkGitTransferPaths(dir, paths, hubHeadOid);
       const tree = await currentTree(dir, hubHeadOid, paths);
       const isDirtySnapshot = headTree !== tree;
@@ -307,6 +321,25 @@ export class RemoteWorkspaceSync {
       const pin = { repoId: repo.id, relativePath, branch, hubHeadOid, dispatchBaseOid, isDirtySnapshot };
       return { dir, pin };
     }));
+  }
+
+  async assertNoIndependentIndex(root: string, manifest: DispatchBaselineManifest, transferPaths: string[]) {
+    for (const pin of manifest.repos) {
+      const path = remoteRepoRelativePath(root, pin.relativePath);
+      const owned = await existingRemoteDirectory(root, join(root, path));
+      const mounted = mountedPath(root, manifest.memberId, pin.repoId);
+      const checkouts = [owned];
+      if (await lstat(join(mounted, ".git")).then(() => true, error => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      })) checkouts.push(await existingRemoteDirectory(root, mounted));
+      for (const checkout of checkouts) {
+        const head = await git(checkout, ["rev-parse", "HEAD"]);
+        if (await hasIndependentIndex(checkout, head) &&
+            await hasIndependentIndex(checkout, head, await currentTree(checkout, head, transferSpecs(path, transferPaths))))
+          throw pendingIndexFailure();
+      }
+    }
   }
 
   async sync(root: string, workspace: WorkspaceFile, memberId: string, dispatchId: string, call: Call,
@@ -706,11 +739,13 @@ export class RemoteWorkspaceSync {
           const head = snapshotPin?.hubHeadOid ?? await git(dir, ["rev-parse", "HEAD"]);
           const paths = transferSpecs(baseline.relativePath, transferPaths);
           await checkGitTransferPaths(dir, paths, head);
+          if (!snapshotPin) await checkGitTransferPaths(dir, paths);
           const tree = snapshotPin ? await git(dir, ["rev-parse", snapshotPin.dispatchBaseOid + "^{tree}"]) : await currentTree(dir, head, paths);
           const clean = tree === await git(dir, ["rev-parse", head + "^{tree}"]);
           const preserveHistory = mount !== undefined || method === "snapshot";
           const base = preserveHistory ? await git(dir, ["merge-base", baseline.dispatchBaseOid, head]) : baseline.dispatchBaseOid;
           const pendingIndex = method === "collect" && await hasIndependentIndex(dir, head, tree);
+          if (pendingIndex && transferRoot) throw pendingIndexFailure();
           if (method !== "snapshot" && (preserveHistory ? clean && head === base
             : tree === await git(dir, ["rev-parse", base + "^{tree}"]))) {
             if (pendingIndex) throw failedPrecondition("远端暂存区仍有未回传的内容，请先保存暂存区。");

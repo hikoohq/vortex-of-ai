@@ -2,9 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { copyFile, lstat, open, readdir, realpath, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, MOBILE_HOST_ID, notFound } from "@hikoo-core/ai-law-contracts";
+import { failedPrecondition, forbidden, invalidArgument, isRemoteCallerScopeId, isValidHikooId, MOBILE_HOST_ID, notFound } from "@hikoo-core/ai-law-contracts";
 import { inspectWorkspacePath, workspaceTransferPath, type WorkspaceAssetDirSpec } from "@hikoo-core/ai-scroll-spec";
-import { KeyedSerialQueue, parseWithSchema, readJsonFile, renameWithRetry, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile, renameWithRetry, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import { ownedRemoteDirectory } from "./remote-workspace-sync.js";
 
 export const assetChunkBytes = 1024 * 1024;
@@ -14,7 +14,7 @@ const host = z.string().regex(MOBILE_HOST_ID);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const offsetSchema = z.number().int().nonnegative().safe().multipleOf(assetChunkBytes);
 const filePath = z.string().transform(workspaceTransferPath);
-const lane = z.object({ id, branch: z.string().min(1).max(255), mode: z.enum(["legacy-seat", "lane-writer"]) });
+const lane = z.object({ id: z.string().refine(isRemoteCallerScopeId), branch: z.string().min(1).max(255), mode: z.enum(["legacy-seat", "lane-writer"]) });
 export const assetSourceScope = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("hub-local"), laneId: id.optional() }),
   z.strictObject({ kind: z.literal("remote-seat"), hostId: host, memberId: id, lane: lane.optional() }),
@@ -42,6 +42,13 @@ const drift = () => failedPrecondition("The asset source changed. Obtain a new m
 const missing = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
 const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const version = (info: Stats) => [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+const pathKey = (path: string) => path.normalize("NFC").toLowerCase();
+
+function countOutputBytes(size: number, total: number) {
+  if (size > 2 * 1024 ** 3 || total + size > 10 * 1024 ** 3)
+    throw invalidArgument("Job outputs exceed 2 GiB per file or 10 GiB per job.");
+  return total + size;
+}
 
 async function hashHandle(file: FileHandle) {
   const sha = createHash("sha256");
@@ -83,23 +90,42 @@ export function assetSubscribers(assets: WorkspaceAssetDirSpec[] | undefined, ho
 }
 
 export class RemoteAssetBridge {
-  private readonly sources = new Map<string, AssetManifest>();
-  private readonly targets = new Map<string, AssetManifest>();
+  private readonly sources = new Map<string, { root: string; manifest: AssetManifest }>();
+  private readonly targets = new Map<string, { root: string; scope: string; manifest: AssetManifest }>();
   private readonly writes = new KeyedSerialQueue();
 
-  async manifest(rootPath: string, source: AssetSource, paths: string[], options: {
-    mount?: AssetMount; maxFile?: number; maxTotal?: number; namespace?: string;
-  } = {}) {
+  forgetSource(root: string, source: AssetSource) {
+    this.sources.delete(JSON.stringify([root, sourceKey(source)]));
+  }
+
+  forgetTarget(scope: string) {
+    for (const [key, transfer] of this.targets) if (transfer.scope === scope) this.targets.delete(key);
+  }
+
+  forgetJob(root: string, jobId: string) {
+    for (const [key, row] of this.sources) {
+      const { sourceScope } = row.manifest;
+      if (row.root === root && sourceScope.kind === "remote-job" && sourceScope.jobId === jobId) this.sources.delete(key);
+    }
+  }
+
+  forgetDirectory(root: string) {
+    for (const [key, row] of this.sources) if (isPathWithin(root, row.root)) this.sources.delete(key);
+    for (const [key, row] of this.targets) if (isPathWithin(root, row.root)) this.targets.delete(key);
+  }
+
+  async manifest(rootPath: string, source: AssetSource, paths: string[], options: { mount?: AssetMount; output?: boolean } = {}) {
     const root = await realpath(rootPath);
-    const index = await ownedRemoteDirectory(root, join(root, ".hikoo", "asset-index"));
-    const indexPath = join(index, (options.namespace ?? source.assetId) + ".json");
-    return this.writes.run(indexPath, async () => {
-      const saved = await readJsonFile<AssetManifest>(indexPath);
+    const key = JSON.stringify([root, sourceKey(source)]);
+    const indexPath = options.output ? undefined : join(await ownedRemoteDirectory(root, join(root, ".hikoo", "asset-index")),
+      source.assetId + ".json");
+    return this.writes.run(indexPath ?? key, async () => {
+      const saved = indexPath && await readJsonFile<AssetManifest>(indexPath);
       const old = new Map((saved && sourceKey(saved) === sourceKey(source) ? saved.files : []).map(file => [file.path, file]));
       const files: AssetFile[] = [], seen = new Map<string, string>();
       let total = 0;
       const visit = async (rawPath: string) => {
-        const path = workspaceTransferPath(rawPath), key = path.normalize("NFC").toLowerCase();
+        const path = workspaceTransferPath(rawPath), key = pathKey(path);
         const local = location(root, path, options.mount);
         const { path: actual, info } = await inspectWorkspacePath(local.root, local.path, !local.path);
         if (info.isDirectory()) {
@@ -109,10 +135,8 @@ export class RemoteAssetBridge {
         if (seen.get(key) === path) return;
         if (seen.has(key)) throw invalidArgument("Transfer paths collide on a case-insensitive filesystem.");
         seen.set(key, path);
-        total += info.size;
-        if (info.size > (options.maxFile ?? Infinity) || total > (options.maxTotal ?? Infinity))
-          throw invalidArgument("Job outputs exceed 2 GiB per file or 10 GiB per job.");
         files.push(await regularFile(local.root, local.path, async (file, info) => {
+          if (options.output) total = countOutputBytes(info.size, total);
           const token = version(info), cached = old.get(path);
           return { path, size: info.size, version: token, sha256: cached?.version === token ? cached.sha256 : await hashHandle(file) };
         }));
@@ -120,8 +144,8 @@ export class RemoteAssetBridge {
       for (const path of paths) await visit(path);
       files.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path));
       const manifest = checkAssetManifest({ ...source, files, manifestVersion: manifestVersion(source, files) });
-      await writeJsonAtomic(indexPath, manifest, { mode: 0o600, compact: true });
-      this.sources.set(JSON.stringify([root, sourceKey(source)]), manifest);
+      if (indexPath) await writeJsonAtomic(indexPath, manifest, { mode: 0o600, compact: true });
+      this.sources.set(key, { root, manifest });
       return manifest;
     });
   }
@@ -130,7 +154,7 @@ export class RemoteAssetBridge {
     const binding = parseWithSchema(assetBinding, raw);
     const { path, offset } = parseWithSchema(z.object({ path: filePath, offset: offsetSchema }), raw);
     const root = await realpath(rootPath);
-    const manifest = this.sources.get(JSON.stringify([root, sourceKey(binding)]));
+    const manifest = this.sources.get(JSON.stringify([root, sourceKey(binding)]))?.manifest;
     const entry = manifest?.files.find(file => file.path === path);
     if (!entry || manifest?.manifestVersion !== binding.manifestVersion || offset >= entry.size) throw drift();
     const local = location(root, path, mount);
@@ -153,18 +177,18 @@ export class RemoteAssetBridge {
     const key = JSON.stringify([store.scope, store.mount?.root, store.mount?.prefix, binding.workspaceId, binding.assetId]);
     return this.writes.run(key, async () => {
       if (method === "begin") {
-        const manifest = checkAssetManifest(raw);
+        const manifest = store.ephemeral ? checkOutputManifest(raw) : checkAssetManifest(raw);
         if (manifest.files.some(file => !allowedPaths.some(path => file.path === path || file.path.startsWith(path + "/"))))
           throw forbidden("The transfer includes a file outside the declared paths.");
-        this.targets.set(key, manifest);
+        this.targets.set(key, { root: store.root, scope: store.scope, manifest });
         return true;
       }
-      const manifest = this.targets.get(key);
+      const manifest = this.targets.get(key)?.manifest;
       if (!manifest || sourceKey(manifest) !== sourceKey(binding) || manifest.manifestVersion !== binding.manifestVersion)
         throw notFound("Begin this asset transfer before writing it.");
       if (method === "finish") {
-        await this.install(store, manifest);
-        this.targets.delete(key);
+        try { await this.install(store, manifest); }
+        finally { this.targets.delete(key); }
         return true;
       }
       const path = parseWithSchema(filePath, raw.path);
@@ -212,17 +236,39 @@ export class RemoteAssetBridge {
   private async install(store: FileStore, manifest: AssetManifest) {
     const root = await realpath(store.root);
     const index = await ownedRemoteDirectory(root, join(root, ".hikoo", "asset-index"));
+    if (store.ephemeral) {
+      const indexPath = join(index, "job-output-hashes.json");
+      return this.writes.run(indexPath, async () => {
+        const saved = await readJsonFile<Record<string, string>>(indexPath);
+        const legacy = saved ? undefined : await readJsonFile<AssetManifest>(join(index, "outputs.received.json"));
+        const old = new Map(saved ? Object.entries(saved) : (legacy?.sourceScope.kind === "remote-job" ? legacy.files : [])
+          .map(file => [pathKey(file.path), file.sha256]));
+        await this.installFiles(store, manifest, root, old, async entry => {
+          old.set(pathKey(entry.path), entry.sha256);
+          await writeJsonAtomic(indexPath, Object.fromEntries(old), { mode: 0o600, compact: true });
+        });
+      });
+    }
     const indexPath = join(index, manifest.assetId + ".received.json");
     const previous = await readJsonFile<AssetManifest>(indexPath);
-    const old = new Map((previous?.files ?? []).map(file => [file.path, file.sha256]));
+    const old = new Map((previous?.files ?? []).map(file => [pathKey(file.path), file.sha256]));
+    await this.installFiles(store, manifest, root, old);
+    await writeJsonAtomic(indexPath, manifest, { mode: 0o600, compact: true });
+  }
+
+  private async installFiles(store: FileStore, manifest: AssetManifest, root: string, old: Map<string, string>,
+    installed?: (entry: AssetFile) => Promise<void>) {
     const currentHash = (local: ReturnType<typeof location>) => regularFile(local.root, local.path, hashHandle).catch(error => {
       if (error.code !== "NOT_FOUND") throw error;
     });
     for (const entry of manifest.files) {
       const local = location(root, entry.path, store.mount);
       const current = await currentHash(local);
-      if (current === entry.sha256) continue;
-      if (store.mount?.readOnly || (current !== undefined && current !== old.get(entry.path)))
+      if (current === entry.sha256) {
+        if (old.get(pathKey(entry.path)) !== entry.sha256) await installed?.(entry);
+        continue;
+      }
+      if (store.mount?.readOnly || (current !== undefined && current !== old.get(pathKey(entry.path))))
         throw failedPrecondition("The destination is read-only or has local changes: " + entry.path, { code: "ASSET_DESTINATION_CONFLICT" });
       const blob = await this.blobPath(store, entry);
       await this.writes.run(blob, async () => {
@@ -252,8 +298,8 @@ export class RemoteAssetBridge {
           await renameWithRetry(temp, destination);
         } finally { await rm(temp, { force: true }); }
       });
+      await installed?.(entry);
     }
-    await writeJsonAtomic(indexPath, manifest, { mode: 0o600, compact: true });
   }
 }
 
@@ -261,7 +307,7 @@ export function checkAssetManifest(raw: unknown): AssetManifest {
   const manifest = parseWithSchema(assetManifest, raw);
   const seen = new Set<string>();
   for (const entry of manifest.files) {
-    const name = entry.path.normalize("NFC").toLowerCase();
+    const name = pathKey(entry.path);
     if (seen.has(name)) throw invalidArgument("The transfer manifest has duplicate paths.");
     seen.add(name);
   }
@@ -269,6 +315,12 @@ export function checkAssetManifest(raw: unknown): AssetManifest {
   // Leave room for the encrypted envelope and its Base64 encoding.
   if (Buffer.byteLength(JSON.stringify(manifest)) > 2 * 1024 * 1024)
     throw invalidArgument("Split this directory into smaller transfer manifests.");
+  return manifest;
+}
+
+export function checkOutputManifest(raw: unknown): AssetManifest {
+  const manifest = checkAssetManifest(raw);
+  manifest.files.reduce((total, entry) => countOutputBytes(entry.size, total), 0);
   return manifest;
 }
 
