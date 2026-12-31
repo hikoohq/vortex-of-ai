@@ -382,7 +382,7 @@ export class HarnessAccountManager {
     });
   }
 
-  async remove(raw: Record<string, unknown>) {
+  async remove(raw: Record<string, unknown>, removeSupply: (record: HarnessAccountRecord) => Promise<void>) {
     const { accountId } = parseWithSchema(accountInput, raw, "harnessAccounts.remove");
     return this.withAccountLock(accountId, async () => {
       const record = await this.requireRecord(accountId);
@@ -413,6 +413,7 @@ export class HarnessAccountManager {
         }
         await rm(dir, { recursive: true, force: true });
       }
+      await removeSupply(record);
       this.emit(record, "removed");
       return { removed: true };
     });

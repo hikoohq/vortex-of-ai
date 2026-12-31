@@ -325,7 +325,11 @@ export class SessionPlanner {
     let stored = await supplyPools.persisted(targetId);
     const saved = input.record?.["x-vortex"];
     if (!stored && !identity?.supply && !input.pinnedSupplyId && !saved?.boundSupplyEntry &&
-        !saved?.pinnedSupplyId && saved?.pendingPinnedSupplyId === undefined && !turn) return;
+        !saved?.pinnedSupplyId && saved?.pendingPinnedSupplyId === undefined && !turn) {
+      // New base launches use the same implicit account order as supplyPools.resolve.
+      if (identity || input.record || input.nativeSessionId || !adapter.capabilities.identityLogin ||
+          !(await this.services.accounts.records()).some(account => account.targetId === targetId && !account.isNative)) return;
+    }
     const savedEntry = input.record && (supplyEntryFromSession(input.record) ??
       projectIdentitySupply(identity, targetId, resources.filter((row): row is Gateway => row.kind === "gateway")).projectedEntry?.id);
     const pending = turn ? turn.binding.pendingPinnedSupplyId : saved?.pendingPinnedSupplyId;

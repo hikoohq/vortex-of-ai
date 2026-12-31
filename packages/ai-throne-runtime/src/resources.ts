@@ -485,8 +485,9 @@ export class OpenResources {
           ? normalizeModelFamilyBucket(model) : undefined;
         const observed = bucket ? await this.cachedQuota("harness", harness.id, bucket) ?? snapshot
           : snapshot ?? (native ? await this.cachedQuota("harness", harness.id) : null);
-        const buckets = model && (await this.resolveModelQuota(harness.targetId, model)).quotaBuckets;
-        return observed && buckets ? projectQuotaForModel(observed, buckets) : observed;
+        const modelId = model?.trim();
+        const buckets = modelId ? (await this.resolveModelQuota(harness.targetId, modelId)).quotaBuckets : undefined;
+        return observed ? projectQuotaForModel(observed, buckets) : observed;
       },
     });
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
@@ -1861,7 +1862,8 @@ export class OpenResources {
         const { targetId, auto } = parseWithSchema(poolRefreshInput, p, "harnessAccounts.pool.refresh");
         return this.refreshPool(targetId, auto);
       },
-      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() => this.harnessAccounts.remove(p)),
+      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() =>
+        this.harnessAccounts.remove(p, account => this.supplyPools.removeAccount(account))),
       "harnessAccounts.auth.status": (p) => this.harnessAccounts.status(p),
       "harnessAccounts.auth.start": (p) => this.harnessAccounts.start(p),
       "harnessAccounts.auth.cancel": (p) => this.harnessAccounts.cancel(p),

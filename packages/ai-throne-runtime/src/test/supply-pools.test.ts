@@ -171,6 +171,24 @@ test("M02 a real turn 429 preserves the quota deadline and the same session reco
   await f.close(session.id);
 });
 
+test("Spark exhaustion does not block an unspecified model with shared Codex quota", async t => {
+  const f = await setupPool(t), account = managedEntry("codex");
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Codex" });
+  let usedPercent = 20;
+  Object.assign(f.adapter, { resolveModelQuotaBuckets: () => ["spark"],
+    readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({ state: "exhausted", source: "adapter-query",
+      checkedAt: new Date().toISOString(), windows: [{ key: "5h", usedPercent }, { key: "5h", bucket: "spark", usedPercent: 100 }] }) });
+  const refresh = () => f.core("quota.refresh", { scope: "account", scopeId: account.accountId });
+  await refresh();
+  await f.save([account, f.native]);
+  assert.equal((await f.resolve("human")).selectedEntry?.id, account.id);
+  await writeResource(f.home, "identity", "spark", { harness: "local", model: "gpt-5.3-codex-spark", supply: { mode: "follow-base" } });
+  assert.ok((await f.resolve("human", { ref: { identity: "spark" } })).poolBlocked);
+  usedPercent = 100;
+  await refresh();
+  assert.ok((await f.resolve("human")).poolBlocked);
+});
+
 test("M03 persisted mixed account windows unblock at the last enforced deadline", async t => {
   const f = await setupPool(t);
   const entry = managedEntry("mixed-windows");
@@ -256,6 +274,34 @@ test("M05 a same-ID legacy managed login cannot hide native or open its desktop 
   }
   assert.equal(openDesktop.mock.callCount(), 0);
   await f.call("harness.closeSession", { sessionId: managed.id }, host);
+});
+
+test("removing a disabled managed account leaves the saved base pool editable", async t => {
+  const f = await setupPool(t), account = managedEntry("retired");
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Retired" });
+  await f.save([{ ...account, enabled: false }, f.native]);
+  await f.core("harnessAccounts.remove", { accountId: account.accountId });
+  const saved = JSON.parse(await readFile(f.poolPath, "utf8"));
+  assert.deepEqual(saved.entries, [f.native]);
+  await writeFile(f.poolPath, JSON.stringify({ ...saved, entries: [...saved.entries, account] }));
+  const { pool } = await f.core<SupplyPoolsGetResult>("supplyPools.get", { targetId: f.targetId });
+  assert.deepEqual(pool.entries, [f.native]);
+  await f.save(pool.entries.map(row => ({ ...row, enabled: true })));
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.map((r: { id: string }) => r.id), [f.native.id]);
+  await assert.rejects(f.save([managedEntry("unknown")]),
+    { details: { code: "ACCOUNT_NOT_FOUND", entryId: "acct:unknown", targetId: f.targetId } });
+});
+
+test("a new base session uses the previewed primary account before the pool is saved", async t => {
+  const f = await setupPool(t), entry = managedEntry("preferred");
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Preferred" });
+  await f.core("harnessAccounts.auth.status", { accountId: entry.accountId, refresh: true });
+  await f.core("harnessAccounts.setPrimary", { accountId: entry.accountId });
+  assert.equal((await f.resolve("human")).selectedEntry?.id, entry.id);
+  const opened = await f.open();
+  assert.equal((await f.records.find(opened.recordId, owner))["x-vortex"]?.resolvedAccountId, entry.accountId);
+  await f.close(opened.id);
+  await assert.rejects(stat(f.poolPath), { code: "ENOENT" });
 });
 
 test("M06 migrated whitelist and force-on bindings protect a managed account from deletion", async t => {
