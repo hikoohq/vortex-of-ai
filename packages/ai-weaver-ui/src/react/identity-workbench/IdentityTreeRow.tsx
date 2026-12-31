@@ -46,6 +46,7 @@ export interface IdentityTreeRowProps {
     sourceKind: "harness" | "account" | "gateway" | "pool";
     snapshot: QuotaDisplaySnapshot | null;
     fullSnapshot?: QuotaDisplaySnapshot | null;
+    lockedModelId?: string | null;
   } | null;
   accountsLoaded: boolean;
   nowMs: number;
@@ -81,10 +82,10 @@ export const IdentityTreeRow = memo(function IdentityTreeRow({
         item,
         new Map(account ? [[account.id, account]] : []),
         new Map(gateway ? [[gateway.id, gateway]] : []),
-        { harness, capabilities },
+        { harness, capabilities, lockedModelId: resolvedSupply?.lockedModelId },
       ),
     );
-  }, [account, capabilities, gateway, harness, item, locale]);
+  }, [account, capabilities, gateway, harness, item, locale, resolvedSupply?.lockedModelId]);
   const pendingSetup = isIdentityPendingSetup(item);
   const launchDisabled = pendingSetup || launchBlocked;
 

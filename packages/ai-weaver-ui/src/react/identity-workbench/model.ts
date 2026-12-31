@@ -40,6 +40,7 @@ import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js"
 import type { NoticeTone } from "../controls.js";
 import {
   cleanIdentitySupplyConfig,
+  extractUniqueLockedWhitelistModel,
   isIdentitySupplyEqual,
 } from "./supply-pool-model.js";
 import {
@@ -266,6 +267,8 @@ export interface DescribeIdentityOverridesOptions {
   harness?: Pick<HarnessEntry, "id" | "targetId" | "defaultModel" | "capabilities"> | null;
   /** Effective capabilities of the parent harness (falls back to `harness?.capabilities`). */
   capabilities?: Pick<HarnessCapabilities, "contextWindowOverride" | "supportedModelProtocols"> | null;
+  /** Single locked gateway model resolved from the effective supply pool when applicable. */
+  lockedModelId?: string | null;
 }
 
 export const CORE_OVERRIDE_CHIP_KEYS: ReadonlySet<IdentityOverrideChip["key"]> = new Set([
@@ -487,7 +490,26 @@ export function getIdentitySupplyMode(item: IdentityWorkbenchItem): IdentitySupp
   const gw = typeof item.document.gateway === "string" ? item.document.gateway : item.gateway ?? "";
   const acc = readIdentityAccountId(item.document) || item.accountId || "";
   const pool = readIdentityAccountPool(item.document, item.accountPool);
-  return resolveIdentitySupplyMode(gw, acc, pool);
+  if (gw.trim() || pool || acc.trim()) return resolveIdentitySupplyMode(gw, acc, pool);
+  const supply =
+    item.supply ??
+    (item.document.supply && typeof item.document.supply === "object" && !Array.isArray(item.document.supply)
+      ? (item.document.supply as IdentitySupplyConfig)
+      : undefined);
+  if (supply?.mode === "locked-whitelist") {
+    const list = supply.whitelist ?? [];
+    if (list.some((id) => id.startsWith("gw:"))) return "gateway";
+    if (list.some((id) => id.startsWith("acct:") && !isNativeHarnessAccountId(id.slice(5)))) return "account";
+    return "native";
+  }
+  if (supply?.mode === "follow-base" && supply.overrides) {
+    const forcedOn = Object.entries(supply.overrides)
+      .filter(([, state]) => state === "on")
+      .map(([id]) => id);
+    if (forcedOn.some((id) => id.startsWith("gw:"))) return "gateway";
+    if (forcedOn.some((id) => id.startsWith("acct:") && !isNativeHarnessAccountId(id.slice(5)))) return "account";
+  }
+  return "native";
 }
 
 /**
@@ -1181,7 +1203,10 @@ export function describeIdentityOverrides(
       });
     }
   }
-  const model = typeof item.document.model === "string" ? item.document.model.trim() : item.model?.trim() ?? "";
+  const lockedSupplyModel = options?.lockedModelId?.trim() || extractUniqueLockedWhitelistModel(itemSupply) || "";
+  const model =
+    lockedSupplyModel ||
+    (typeof item.document.model === "string" ? item.document.model.trim() : item.model?.trim() ?? "");
   if (model) {
     chips.push({
       key: "model",
@@ -1374,6 +1399,7 @@ export function buildIdentityInheritanceTree(
   harnesses: readonly HarnessEntry[],
   identities: readonly IdentityWorkbenchItem[],
   filter: IdentityTreeFilter,
+  resolveSupplyMode: (item: IdentityWorkbenchItem) => IdentitySupplyMode = getIdentitySupplyMode,
 ): IdentityWorkbenchTreeGroup[] {
   const q = filter.query.trim().toLocaleLowerCase();
   const supplyFilter = filter.supply && filter.supply.length > 0 ? new Set(filter.supply) : null;
@@ -1408,7 +1434,7 @@ export function buildIdentityInheritanceTree(
   }
 
   const matchesIdentity = (item: IdentityWorkbenchItem): boolean => {
-    if (supplyFilter && !supplyFilter.has(getIdentitySupplyMode(item))) return false;
+    if (supplyFilter && !supplyFilter.has(resolveSupplyMode(item))) return false;
     if (originFilter && !originFilter.has(item.fromMarket ? "market" : "local")) return false;
     if (tagFilter) {
       const itemTags = new Set(readIdentityUserTags(item));
@@ -2043,6 +2069,7 @@ export function resolveDerivedCoreSpecs(input: {
   harnessDefaultModel?: string;
   harnessDefaultEffort?: string;
   supplyProviderOverride?: { value: string; sub?: string; muted?: boolean } | null;
+  lockedModelId?: string | null;
 }): readonly IdentityCoreSpecItem[] {
   const {
     draft,
@@ -2058,6 +2085,7 @@ export function resolveDerivedCoreSpecs(input: {
     harnessDefaultModel,
     harnessDefaultEffort,
     supplyProviderOverride,
+    lockedModelId,
   } = input;
 
   // 1. Provider
@@ -2140,6 +2168,7 @@ export function resolveDerivedCoreSpecs(input: {
   }
 
   // 2. Model
+  const lockedModel = lockedModelId?.trim() ?? "";
   const explicitModel = draft.model.trim();
   const gatewayDefaultModel =
     draft.supplyMode === "gateway"
@@ -2153,31 +2182,39 @@ export function resolveDerivedCoreSpecs(input: {
   const uniqueDiscoveredModel =
     draft.supplyMode !== "gateway" && candidates.length === 1 ? candidates[0]?.id.trim() : undefined;
   const effectiveModel =
-    explicitModel || gatewayDefaultModel || inheritedBaseModel || uniqueDiscoveredModel || undefined;
+    lockedModel || explicitModel || gatewayDefaultModel || inheritedBaseModel || uniqueDiscoveredModel || undefined;
   const inheritedTag = tr("shared.identity.specs.inheritedTag", "继承");
 
-  const modelSpec: IdentityCoreSpecItem = explicitModel
+  const modelSpec: IdentityCoreSpecItem = lockedModel
     ? {
         key: "model",
         label: tr("shared.identity.specs.model", "模型"),
-        value: explicitModel,
+        value: lockedModel,
+        badge: tr("shared.supplyPool.lockedTag", "锁模"),
         mono: true,
       }
-    : effectiveModel
+    : explicitModel
       ? {
           key: "model",
           label: tr("shared.identity.specs.model", "模型"),
-          value: effectiveModel,
-          badge: inheritedTag,
+          value: explicitModel,
           mono: true,
         }
-      : {
-          key: "model",
-          label: tr("shared.identity.specs.model", "模型"),
-          value: tr("shared.identity.specs.engineDefault", "引擎默认"),
-          badge: inheritedTag,
-          muted: true,
-        };
+      : effectiveModel
+        ? {
+            key: "model",
+            label: tr("shared.identity.specs.model", "模型"),
+            value: effectiveModel,
+            badge: inheritedTag,
+            mono: true,
+          }
+        : {
+            key: "model",
+            label: tr("shared.identity.specs.model", "模型"),
+            value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+            badge: inheritedTag,
+            muted: true,
+          };
 
   // 3. Reasoning effort
   const explicitEffort = draft.reasoningEffort.trim();

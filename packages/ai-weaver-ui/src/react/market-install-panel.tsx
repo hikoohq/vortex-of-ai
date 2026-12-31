@@ -381,7 +381,7 @@ interface UnifiedSeatRow {
 
 function routeDisplayName(route: Pick<MarketLocalReadyRouteOption, "harnessName" | "supply" | "gatewayName">, en: boolean): string {
   if (route.supply.mode === "gateway") return `${route.harnessName} · ${route.gatewayName ?? route.supply.gatewayId}`;
-  if (route.supply.mode === "account") return `${route.harnessName} · ${isNativeHarnessAccountId(route.supply.accountId) ? nativeHarnessAccountSlotLabel() : route.supply.accountId}`;
+  if (route.supply.mode === "account") return `${route.harnessName} · ${isNativeHarnessAccountId(route.supply.accountId) ? nativeHarnessAccountSlotLabel() : (en ? "Bound account" : "已绑定订阅号")}`;
   return en ? `${route.harnessName} (Native)` : `${route.harnessName}（原生）`;
 }
 
@@ -403,7 +403,7 @@ function formatIdentityChoiceSummary(choice: MarketTemplateIdentityBindingChoice
   if (choice.mode === "use-existing") {
     const local = localById.get(choice.localId);
     const rank = ident.rankedLocalIdentities.find((r) => r.localId === choice.localId);
-    const localLabel = local?.name || choice.localId;
+    const localLabel = local?.name || (ident.lockedHistorical?.localId === choice.localId ? ident.name : undefined) || (en ? "Bound local identity" : "已绑定本机身份");
     let note: string | undefined;
     if (rank?.tier === "same-model-diff") {
       const rec = rank.recommendedEffort ?? ident.hint?.reasoningEffort ?? "-";
@@ -492,9 +492,9 @@ function SeatIdentitySection({ title, plan, gateways, staticSeats, seatExtras, o
             ? (en ? `Same model${rank.sameEngine ? "" : " · diff engine"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · ${local.reasoningEffort} (rec ${rec})` : ""}`
               : `同模型${rank.sameEngine ? "" : " · 异引擎"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · 思考 ${local.reasoningEffort}（推荐 ${rec}）` : ""}`)
             : (en ? "Other ready" : "其他本机可用");
-      return { value: local.localId, label: local.name || local.localId, description: [tierLabel, local.harnessId, local.gatewayName || local.gatewayId, local.model, local.reasoningEffort].filter(Boolean).join(" · ") };
+      return { value: local.localId, label: local.name || local.localId, description: [tierLabel, local.harnessId, local.gatewayName, local.model, local.reasoningEffort].filter(Boolean).join(" · ") };
     });
-    if (activeChoice.mode === "use-existing" && !localById.has(activeChoice.localId)) localSelectOptions.unshift({ value: activeChoice.localId, label: activeChoice.localId });
+    if (activeChoice.mode === "use-existing" && !localById.has(activeChoice.localId)) localSelectOptions.unshift({ value: activeChoice.localId, label: ident.lockedHistorical?.localId === activeChoice.localId && ident.name ? `${ident.name}${en ? " (not ready)" : "（暂未就绪）"}` : (en ? "Current bound identity (not ready)" : "当前已绑定身份（暂未就绪）") });
 
     const selectedRoute = mode === "new-bind"
       ? findRouteForChoice(routes, activeChoice as Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>)

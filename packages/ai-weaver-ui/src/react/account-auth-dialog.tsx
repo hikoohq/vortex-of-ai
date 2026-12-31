@@ -359,18 +359,6 @@ export {
   type DisplayableHarnessAccount,
 } from "./account-display.js";
 
-export function buildHarnessAccountCreateParams(
-  targetId: string,
-  label: string,
-  initialEnabled?: boolean,
-): { targetId: string; label: string; enabled?: boolean } {
-  return {
-    targetId,
-    label,
-    ...(initialEnabled !== undefined ? { enabled: initialEnabled } : {}),
-  };
-}
-
 export interface AccountAuthDialogProps {
   open: boolean;
   targetId: string;
@@ -813,10 +801,11 @@ export function AccountAuthDialog({
     setPhase("starting");
     dismissAuthToasts();
     try {
-      const created = await bridge.invoke<HarnessAccountRecord>(
-        "harnessAccounts.create",
-        buildHarnessAccountCreateParams(targetId, trimmed, initialEnabled),
-      );
+      const created = await bridge.invoke<HarnessAccountRecord>("harnessAccounts.create", {
+        targetId,
+        label: trimmed,
+        ...(initialEnabled !== undefined ? { enabled: initialEnabled } : {}),
+      });
       if (!mountedRef.current) return;
       onCreated?.(created);
       if (!openRef.current || openSeq !== openSeqRef.current) return;
