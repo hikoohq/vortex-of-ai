@@ -2673,21 +2673,21 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
 
       // BULL-10: Overlapping slow refreshAll must not resurrect a removed authorizedAssetMount
       await withFakeDom(async ({ container }) => {
-        const baseStatus = {
+        const baseStatus: RemoteGatewayStatus = {
           enabled: true,
           hostAlias: "Studio Mac",
-          listenHost: "0.0.0.0" as const,
+          listenHost: "0.0.0.0",
           privateNet: [],
           allowSecretReveal: false,
           allowEnvBorrow: true,
           hostId: "hk_host_00000000000000000000000000000001",
           hostSigningPublicKey: "ed25519-pub",
           endpoints: { lan: [], privateNet: [] },
-          relayState: "unconfigured" as const,
+          relayState: "unconfigured",
           mdnsActive: false,
           osSandboxSupported: true,
           authorizedAssetMounts: { shots: { hostPath: "/Volumes/Shots", mode: "ro" } },
-        } as unknown as RemoteGatewayStatus;
+        };
         let getCount = 0;
         let releaseSlowReconnectGet: (() => void) | null = null;
         const { bridge, emit } = makeRemoteBridge({
@@ -2700,7 +2700,7 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
               releaseSlowReconnectGet = () => resolve(baseStatus);
             });
           },
-          onConfigUpdate: () => ({ ...baseStatus, authorizedAssetMounts: {} } as unknown as RemoteGatewayStatus),
+          onConfigUpdate: () => ({ ...baseStatus, authorizedAssetMounts: {} }),
         });
         const root = createRoot(container as unknown as Element);
         try {
@@ -2739,6 +2739,61 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
             0,
             "stale config.get from earlier refreshAll must not overwrite newer mount deletion",
           );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // Track 1 real RemoteJobRecord contract normalization from hikoo.as-ai-has-written remote.jobs.list
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call") {
+            if (params.method === "remote.env.job.list") return [] as T;
+            if (params.pluginId === "hikoo.as-ai-has-written" && params.method === "remote.jobs.list") {
+              return [
+                {
+                  workspaceId: "ws-film",
+                  memberId: "render-worker",
+                  hostId: "hk_host_00000000000000000000000000000002",
+                  jobId: "job-real-ledger-1",
+                  callerScope: "ws-film:render-worker",
+                  state: "collect_failed",
+                  outputPaths: ["renders/shot01.mp4"],
+                  collectChanges: false,
+                  submittedAt: "2026-12-31T09:00:00.000Z",
+                  deadlineAt: "2026-12-31T13:00:00.000Z",
+                  error: "output checksum mismatch",
+                },
+              ] as T;
+            }
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          const card = container.findAll((el) => el.getAttribute("data-async-job-id") === "job-real-ledger-1")[0];
+          assert.ok(card, "real Track 1 RemoteJobRecord without nested summary must render");
+          assert.equal(card.getAttribute("data-async-job-source"), "hub");
+          assert.match(card.textContent, /job-real-ledger-1/);
+          assert.equal(card.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel").length, 0);
+          assert.equal(card.findAll((el) => el.getAttribute("data-action") === "remote-async-job-discard").length, 0);
         } finally {
           await act(async () => {
             root.unmount();

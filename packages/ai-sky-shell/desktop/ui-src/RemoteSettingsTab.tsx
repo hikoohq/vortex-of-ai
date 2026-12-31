@@ -5,9 +5,13 @@ import {
   REMOTE_TARGETS_CHANGED_EVENT,
   RUNTIME_ACTIVITY_CHANGED_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
+  type AuthorizedAssetMountSpec,
   type BoundHostProfile,
   type ConnectionTier,
   type MountedTargetEnvironment,
+  type RemoteAsyncJobDeliveryState,
+  type RemoteAsyncJobExecState,
+  type RemoteAsyncJobSummary,
   type RemoteDeviceStatus,
   type RemoteEnvTaskSummary,
   type RemoteGatewayConfigPatch,
@@ -37,44 +41,11 @@ import {
 import { inspectPairingCodeMutualFlag } from "./RuntimeSwitcherControl.js";
 import { coreCall } from "./types.js";
 
-// Temporary Wave 1 shadow contracts (docs/001 §二 & docs/006).
-// TODO(merge-track1): replace with direct imports from @hikoo-core/ai-law-contracts upon Track 1 merge (BEAR-09).
-type RemoteAsyncJobExecState =
-  | "running"
-  | "succeeded"
-  | "failed"
-  | "cancelled"
-  | "timed_out"
-  | "interrupted_by_reboot";
-type RemoteAsyncJobDeliveryState =
-  | "waiting_exec"
-  | "pending_collect"
-  | "collect_failed"
-  | "acknowledged"
-  | "discarded"
-  | "expired";
-
-interface RemoteAsyncJobSummary {
-  jobId: string;
-  hubHostId: string;
-  hubAlias?: string;
-  workspaceId: string;
-  workspaceName?: string;
-  memberId: string;
-  memberName?: string;
-  callerScope: string;
-  command: string;
-  deviceIds?: string[];
-  execState: RemoteAsyncJobExecState;
-  deliveryState: RemoteAsyncJobDeliveryState;
-  exitCode?: number | null;
-  startedAt: string;
-  finishedAt?: string;
-  deadlineAt: string;
-  retainUntil?: string;
+interface DisplayAsyncJobSummary extends RemoteAsyncJobSummary {
   /** Optional compute node metadata when returned from Hub ledger `remote.jobs.list`. */
   nodeId?: string;
   nodeAlias?: string;
+  hubError?: string;
 }
 
 type AsyncJobSource = "node" | "hub" | "node+hub";
@@ -82,23 +53,10 @@ type AsyncJobSource = "node" | "hub" | "node+hub";
 interface MergedAsyncJobItem {
   key: string;
   source: AsyncJobSource;
-  job: RemoteAsyncJobSummary;
-}
-
-interface AuthorizedAssetMountSpec {
-  hostPath: string;
-  mode: "ro" | "rw";
+  job: DisplayAsyncJobSummary;
 }
 
 const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
-
-type RemoteGatewayStatusWithMounts = RemoteGatewayStatus & {
-  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec>;
-};
-
-type RemoteGatewayConfigPatchWithMounts = RemoteGatewayConfigPatch & {
-  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec | null>;
-};
 
 function isAbsoluteHostMountPath(raw: string): boolean {
   const trimmed = raw.trim();
@@ -137,7 +95,7 @@ function isValidAsyncJobSummary(raw: unknown): raw is RemoteAsyncJobSummary {
   );
 }
 
-function extractAsyncJobsArray(raw: unknown): RemoteAsyncJobSummary[] | null {
+function extractAsyncJobsArray(raw: unknown): DisplayAsyncJobSummary[] | null {
   if (Array.isArray(raw)) return raw.filter(isValidAsyncJobSummary);
   if (raw && typeof raw === "object" && Array.isArray((raw as { jobs?: unknown }).jobs)) {
     return (raw as { jobs: unknown[] }).jobs.filter(isValidAsyncJobSummary);
@@ -145,9 +103,105 @@ function extractAsyncJobsArray(raw: unknown): RemoteAsyncJobSummary[] | null {
   return null;
 }
 
+function mapHubLedgerState(
+  state: string,
+  summary?: RemoteAsyncJobSummary,
+): { execState: RemoteAsyncJobExecState; deliveryState: RemoteAsyncJobDeliveryState } | null {
+  switch (state) {
+    case "submitting":
+    case "running":
+      return {
+        execState: summary?.execState ?? "running",
+        deliveryState: summary?.deliveryState ?? "waiting_exec",
+      };
+    case "pending_collect":
+      return {
+        execState: summary?.execState ?? "succeeded",
+        deliveryState: "pending_collect",
+      };
+    case "collect_failed":
+      return {
+        execState: summary?.execState ?? "succeeded",
+        deliveryState: "collect_failed",
+      };
+    case "acknowledged":
+      return {
+        execState: summary?.execState ?? "succeeded",
+        deliveryState: "acknowledged",
+      };
+    case "discarded":
+      return {
+        execState: summary?.execState ?? "succeeded",
+        deliveryState: "discarded",
+      };
+    case "expired":
+      return {
+        execState: summary?.execState ?? "succeeded",
+        deliveryState: "expired",
+      };
+    case "failed":
+      return {
+        execState: summary?.execState ?? "failed",
+        deliveryState: summary?.deliveryState ?? "acknowledged",
+      };
+    default:
+      return null;
+  }
+}
+
+function normalizeHubLedgerJob(raw: unknown): DisplayAsyncJobSummary | null {
+  if (isValidAsyncJobSummary(raw)) return raw as DisplayAsyncJobSummary;
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.jobId !== "string" || !r.jobId.trim()) return null;
+  const nested = isValidAsyncJobSummary(r.summary) ? r.summary : undefined;
+  const mapped = typeof r.state === "string" ? mapHubLedgerState(r.state, nested) : null;
+  if (!mapped && !nested) return null;
+  const nodeId = typeof r.hostId === "string" ? r.hostId : typeof r.nodeId === "string" ? r.nodeId : undefined;
+  const nodeAlias = typeof r.nodeAlias === "string" ? r.nodeAlias : undefined;
+  const hubError = typeof r.error === "string" && r.error.trim() ? r.error.trim() : undefined;
+  return {
+    jobId: r.jobId,
+    hubHostId: nested?.hubHostId ?? "local",
+    hubAlias: nested?.hubAlias,
+    workspaceId: nested?.workspaceId ?? (typeof r.workspaceId === "string" ? r.workspaceId : ""),
+    workspaceName: nested?.workspaceName,
+    memberId: nested?.memberId ?? (typeof r.memberId === "string" ? r.memberId : ""),
+    memberName: nested?.memberName,
+    callerScope: nested?.callerScope ?? (typeof r.callerScope === "string" ? r.callerScope : ""),
+    command: nested?.command ?? "",
+    deviceIds: nested?.deviceIds,
+    execState: mapped?.execState ?? nested!.execState,
+    deliveryState: mapped?.deliveryState ?? nested!.deliveryState,
+    exitCode: nested?.exitCode,
+    startedAt: nested?.startedAt ?? (typeof r.submittedAt === "string" ? r.submittedAt : ""),
+    finishedAt: nested?.finishedAt,
+    deadlineAt: nested?.deadlineAt ?? (typeof r.deadlineAt === "string" ? r.deadlineAt : ""),
+    retainUntil: nested?.retainUntil,
+    ...(nodeId ? { nodeId } : {}),
+    ...(nodeAlias ? { nodeAlias } : {}),
+    ...(hubError ? { hubError } : {}),
+  };
+}
+
+function extractHubLedgerJobs(raw: unknown): DisplayAsyncJobSummary[] | null {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { jobs?: unknown }).jobs)
+      ? (raw as { jobs: unknown[] }).jobs
+      : null;
+  if (!list) return null;
+  const out: DisplayAsyncJobSummary[] = [];
+  for (const item of list) {
+    const normalized = normalizeHubLedgerJob(item);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
 function mergeAsyncJobLists(
-  nodeJobs: readonly RemoteAsyncJobSummary[],
-  hubJobs: readonly RemoteAsyncJobSummary[],
+  nodeJobs: readonly DisplayAsyncJobSummary[],
+  hubJobs: readonly DisplayAsyncJobSummary[],
 ): MergedAsyncJobItem[] {
   const byId = new Map<string, MergedAsyncJobItem>();
   for (const job of nodeJobs) {
@@ -168,6 +222,7 @@ function mergeAsyncJobLists(
           deliveryState: mergedDelivery,
           nodeId: existing.job.nodeId ?? hubJob.nodeId,
           nodeAlias: existing.job.nodeAlias ?? hubJob.nodeAlias,
+          hubError: existing.job.hubError ?? hubJob.hubError,
         },
       });
     } else {
@@ -556,7 +611,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
           (err) => ({ ok: false as const, err }),
         ),
         isViewingRemote
-          ? Promise.resolve<{ ok: true; list: RemoteAsyncJobSummary[] | null }>({ ok: true, list: [] })
+          ? Promise.resolve<{ ok: true; list: DisplayAsyncJobSummary[] | null }>({ ok: true, list: [] })
           : bridge
               .invoke<unknown>("throne.call", {
                 pluginId: WRITTEN_PLUGIN_ID,
@@ -564,7 +619,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                 params: {},
               })
               .then(
-                (res) => ({ ok: true as const, list: extractAsyncJobsArray(res) }),
+                (res) => ({ ok: true as const, list: extractHubLedgerJobs(res) }),
                 (err) => ({ ok: false as const, err }),
               ),
       ]);
@@ -1074,7 +1129,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setMountFormError("");
     setSavingMountKey(key);
     try {
-      const patch: RemoteGatewayConfigPatchWithMounts = {
+      const patch: RemoteGatewayConfigPatch = {
         authorizedAssetMounts: { [key]: spec },
       };
       const next = await coreCall<RemoteGatewayStatus>(
@@ -1333,7 +1388,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const osSandboxSupported = status?.osSandboxSupported !== false;
   const targets = targetsResult?.targets ?? [];
   const assetMounts = Object.entries(
-    (status as RemoteGatewayStatusWithMounts | null)?.authorizedAssetMounts ?? {},
+    status?.authorizedAssetMounts ?? {},
   );
   const visibleAsyncJobs = asyncJobs.filter(
     ({ job }) =>
