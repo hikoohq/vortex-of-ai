@@ -243,6 +243,46 @@ test("TUI uses the new account profile and records a successor when the pool win
     assert.equal(metadata.predecessorRecordId, original.recordId);
   });
 
+for (const thread of ["thread-b", undefined]) test("pinned TUI successor on immediate exit " + (thread ? "binds history" : "rolls back"),
+  { skip: !supportsEmbeddedTerminal(process.platform) }, async t => {
+    const f = await setupSessions(t, undefined, undefined, "fixture-cli"), targetId = f.adapter.targetId;
+    await f.confirm();
+    const entries = ["first", "next"].map(accountId => ({ kind: "account", id: "acct:" + accountId, accountId, enabled: true }));
+    for (const { accountId } of entries) {
+      await f.core("harnessAccounts.create", { id: accountId, targetId, label: accountId });
+      await f.core("harnessAccounts.auth.status", { accountId, refresh: true });
+    }
+    await f.core("supplyPools.save", { targetId, entries });
+    const first = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.workspace,
+      pinnedSupplyId: entries[0].id, extra: { systemPrompt: "Identity" } });
+    await f.call("sessions.rebindSupply", { sessionId: first.id, pinnedSupplyId: entries[1].id });
+    await f.call("harness.closeSession", { sessionId: first.id });
+    f.adapter.historyRows = [{ id: "old", role: "user", parts: [{ type: "text", text: "旧".repeat(4000) + "recent" }] }];
+    const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (input: HarnessTuiPrepareOptions) => ({
+      ...basicLaunch, ...(input.discoverNativeSession && { discoverNativeSession: async () => thread }),
+    }));
+    let exit!: () => void;
+    t.mock.method(PtyManager.prototype, "open", async (options: TerminalOpenOptions, onExit: Parameters<PtyManager["open"]>[1]) => {
+      const terminalId = "short-tui";
+      exit = () => onExit!({ terminalId, exitCode: 0, signal: null, exitedAt: new Date().toISOString() });
+      return { terminalId, meta: options.meta, status: "running" };
+    });
+    t.mock.method(PtyManager.prototype, "kill", async () => exit());
+    const { session } = await f.core<OpenTuiResult>("sessions.openTui", { recordId: first.recordId }, owner);
+    const result = await f.core<{ meta?: TerminalOpenOptions["meta"] }>("terminal.kill", { terminalId: session.terminalId }, owner);
+    const recordId = session.meta!.recordId!;
+    assert.notEqual(recordId, first.recordId);
+    if (thread) {
+      const prompt = prepare.mock.calls[0].arguments[0].options.systemPrompt!;
+      assert.match(prompt, /^Identity[\s\S]*历史参考资料[\s\S]*recent/);
+      assert.ok(Buffer.byteLength(prompt.slice("Identity".length)) <= 8192);
+      assert.deepEqual([result.meta?.recordId, (await f.records.find(recordId, owner)).nativeSessionId], [recordId, thread]);
+    } else {
+      await assert.rejects(f.records.find(recordId, owner), { code: "NOT_FOUND" });
+      assert.equal((await f.records.find(first.recordId, owner))["x-vortex"]?.pendingPinnedSupplyId, entries[1].id);
+    }
+  });
+
 test("live TUI plan retains the endpoint-specific launcher across the Chase plugin", async t => {
   const f = await setupSessions(t, undefined, undefined, "fixture-cli");
   await f.confirm();

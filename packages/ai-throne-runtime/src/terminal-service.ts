@@ -4,7 +4,7 @@ import {
   busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
   supportsOsWorkspaceWriteBoundary, TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
-  type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
+  type TerminalAppsResult, type TerminalExitEvent, type TerminalKillResult, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { probeWorkspaceSandbox, readCatalog } from "@hikoo-core/ai-scroll-spec";
@@ -71,7 +71,8 @@ export interface TerminalServices extends EmbeddedTerminals {
   publish(topic: "opendata.changed", payload: { kind: "session"; recordId?: string }, owner?: undefined): void;
   shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
-type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
+type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void>;
+  boundMeta?: TerminalTuiExitedEvent["meta"] };
 
 export class TerminalService {
   private readonly leases = new Map<string, TerminalLease>();
@@ -145,7 +146,7 @@ export class TerminalService {
         await pty.kill(terminalId, signal);
         try { await lease?.done; }
         finally { this.leases.delete(terminalId); }
-        return { killed: true };
+        return { killed: true, ...(lease?.boundMeta && { meta: lease.boundMeta }) } satisfies TerminalKillResult;
       },
       "terminal.list": (p, c) => {
         const { scope } = parseWithSchema(z.strictObject({ scope: z.literal("workbench").optional() }), p, "terminal.list");
@@ -346,7 +347,9 @@ export class TerminalService {
     };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
-    const prepared = await this.prepare(plan, live ? connection : null, workbench && !live && plan.options.action === "new");
+    const newThread = !live && plan.options.action === "new";
+    const successor = newThread && !workbench && !!recordId && !!plan.recordId && plan.recordId !== recordId;
+    const prepared = await this.prepare(plan, live ? connection : null, (workbench && newThread) || successor);
     const nativeSessionId = prepared.launch.meta?.nativeSessionId;
     const pane = { ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }) };
     const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, ...pane, workbench: true as const } : { inline: true }), ...member,
@@ -356,14 +359,22 @@ export class TerminalService {
     let released: Promise<void> | undefined;
     const lease: TerminalLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
       .then(() => offInvalidated?.()).finally(() => stopDiscovery?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
-    const complete = ({ terminalId, exitCode, signal }: TerminalExitEvent) => {
-      this.releaseLease(terminalId, lease, () => {
+    let earlyExit: TerminalExitEvent | undefined, committed = false;
+    const complete = (event: TerminalExitEvent) => {
+      // A very short CLI can exit before commitOpen finishes writing the successor.
+      if (successor && !committed) { earlyExit = event; return; }
+      const { terminalId, exitCode, signal } = event;
+      this.releaseLease(terminalId, lease, async () => {
         if (workbench) return this.finishResume(plan);
+        if (successor && !lease.boundMeta) await plan.rollbackOpen?.().catch(error =>
+          defaultLogger("terminal").warn("Could not discard the unbound successor", { terminalId, message: String(error) }));
         if (caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
-          { terminalId, exitCode, signal, meta }, owner);
+          { terminalId, exitCode, signal, meta: successor ? lease.boundMeta ?? { ...meta, recordId: undefined } : meta }, owner);
       });
     };
     try {
+      if (successor && !nativeSessionId && !prepared.discoverNativeSession)
+        throw failedPrecondition("The adapter cannot identify the new terminal session after a supply switch.");
       if (!live && nativeSessionId) releaseNative = chase.reserveTui(plan.targetId, nativeSessionId);
       let invalidated: string | undefined;
       offInvalidated = plan.onInvalidated?.(reason => {
@@ -380,8 +391,13 @@ export class TerminalService {
       if (!live) await plan.commitOpen?.(() => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       });
+      if (successor && nativeSessionId) lease.boundMeta = meta;
       if (!lease.done && prepared.discoverNativeSession && plan.bindNative)
-        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession);
+        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession, successor ? id => {
+          lease.boundMeta = { ...meta, nativeSessionId: id };
+        } : undefined);
+      committed = true;
+      if (earlyExit) complete(earlyExit);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);
       return { session, mode: prepared.mode, nativeSessionId: nativeSessionId ?? null,
         ...(plan.warnings?.length && { warnings: plan.warnings }) };
@@ -396,30 +412,30 @@ export class TerminalService {
     }
   }
 
-  private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>) {
+  private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>, bound?: (id: string) => void) {
     const { pty, chase } = this.services;
     let timer: ReturnType<typeof setTimeout> | undefined, pending: Promise<void> | undefined;
     let release: (() => void) | undefined, stopped = false, dirty = false;
     const stop = () => { stopped = true; clearTimeout(timer); off(); };
-    const probe = async () => {
+    const probe = async (final = false) => {
       const id = await discover();
-      if (!id || stopped || pty.info(terminalId)?.status !== "running") return;
+      if (!id || (!final && (stopped || pty.info(terminalId)?.status !== "running"))) return;
       const reserved = chase.reserveTui(plan.targetId, id);
       try { await plan.bindNative!(id); }
       catch (error) { reserved(); throw error; }
       release = reserved;
       stop();
-      pty.bindNativeSession(terminalId, id);
+      bound?.(id);
+      if (!final) pty.bindNativeSession(terminalId, id);
     };
+    const warn = (error: unknown) => defaultLogger("terminal").warn("Could not bind terminal session", { terminalId, message: String(error) });
     // Coalesce activity transitions. A quiet terminal with no thread holds no outstanding RPC.
     const schedule = (retry = false) => {
       if (stopped || timer) return;
       if (pending) { dirty = true; return; }
       timer = setTimeout(() => {
         timer = undefined;
-        pending = probe().catch(error => {
-          defaultLogger("terminal").warn("Could not bind workbench session", { terminalId, message: String(error) });
-        }).finally(() => {
+        pending = probe().catch(warn).finally(() => {
           pending = undefined;
           if (dirty) { dirty = false; schedule(); }
           else if (!retry) schedule(true); // The rollout can be flushed after the output.
@@ -431,7 +447,12 @@ export class TerminalService {
       if (event.terminalId === terminalId && event.activity !== "exited") schedule();
     });
     schedule();
-    return async () => { stop(); await pending; release?.(); };
+    return async () => {
+      stop();
+      await pending;
+      if (bound && !release) await probe(true).catch(warn);
+      release?.();
+    };
   }
 
   private async finishResume(plan: SessionPlan) {
