@@ -2047,9 +2047,17 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                                   : job.hubAlias || shortFingerprint(job.hubHostId)}
                               </strong>
                               {" · "}
-                              {job.workspaceName || job.workspaceId}
+                              {job.workspaceName ? (
+                                job.workspaceName
+                              ) : (
+                                <code className="sky-mobile-code" data-tech-id="">{job.workspaceId}</code>
+                              )}
                               {" · "}
-                              {job.memberName || job.memberId}
+                              {job.memberName ? (
+                                job.memberName
+                              ) : (
+                                <code className="sky-mobile-code" data-tech-id="">{job.memberId}</code>
+                              )}
                             </span>
                             <div className="sky-mobile-badge-group">
                               <StatusBadge tone="idle">
