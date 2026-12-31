@@ -1327,14 +1327,14 @@ test("file actions in Electron recheck the daemon's identity before invoking the
   assert.equal(reveal.mock.callCount(), 1);
 });
 
-test("the static desktop protocol permits media from IPv4 loopback", async t => {
+test("the static desktop protocol permits media from self, blob URLs and IPv4 loopback", async t => {
   const f = await fixture(t);
   let serve: ((request: Request) => Promise<Response>) | undefined;
   const protocol = { handle: (_scheme: string, handler: typeof serve) => { serve = handler; } };
   registerStaticProtocol(protocol as unknown as Electron.Protocol, { rootDir: join(f.root, "ui") });
   const response = await serve!(new Request("vortex://app/"));
   assert.equal(response.status, 200);
-  assert.match(response.headers.get("content-security-policy") ?? "", /(?:^|; )media-src 'self' http:\/\/127\.0\.0\.1:\*;/);
+  assert.match(response.headers.get("content-security-policy") ?? "", /(?:^|; )media-src 'self' blob: http:\/\/127\.0\.0\.1:\*;/);
 });
 
 test("secretary openExternal only opens validated HTTP URLs in the background desktop", async t => {
