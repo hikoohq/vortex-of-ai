@@ -9,7 +9,7 @@ import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
 import { filterMarketItems } from "./market-model.js";
-import { formatMarketFieldLabel, MarketInstallPanel, prunePackageChoices } from "./market-install-panel.js";
+import { formatMarketChoiceRouteLabel, formatMarketFieldLabel, MarketInstallPanel, prunePackageChoices } from "./market-install-panel.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
   buildNewBindChoiceForRoute,
@@ -117,6 +117,20 @@ describe("4-choice placement & readable label pure helpers", () => {
     assert.equal(formatMarketFieldLabel("skill", "files.SKILL\\.md.contentBase64", false), "SKILL.md 正文");
     assert.equal(formatMarketFieldLabel("skill", "files.SKILL\\.md.contentBase64", true), "SKILL.md content");
     assert.equal(formatMarketFieldLabel("skill", "files.scripts/run\\.sh.mode", false), "文件权限 · scripts/run.sh");
+  });
+
+  it("F-11: formatMarketChoiceRouteLabel preserves gateway and account route labels even when absent from ready routes", () => {
+    const routes: MarketLocalReadyRouteOption[] = [
+      { routeKey: "native:codex-main", harnessId: "codex-main", harnessName: "Codex", supply: { mode: "native" }, canOverrideModel: true, models: [] },
+      { routeKey: "gateway:codex-main:gw-paid", harnessId: "codex-main", harnessName: "Codex", supply: { mode: "gateway", gatewayId: "gw-paid" }, gatewayName: "Paid GW", canOverrideModel: true, models: [] },
+    ];
+    const gatewaysById = new Map([["gw-offline", { id: "gw-offline", name: "Offline Paid GW" }]]);
+
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "gateway", gatewayId: "gw-paid" } }, routes, gatewaysById, false), "Codex · Paid GW");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "gateway", gatewayId: "gw-offline" } }, routes, gatewaysById, false), "Codex · Offline Paid GW");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "account", accountId: "acct-pro" } }, routes, gatewaysById, false), "Codex · acct-pro");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "native" } }, routes, gatewaysById, false), "Codex（原生）");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "native" } }, routes, gatewaysById, true), "Codex (Native)");
   });
 
   it("partitionMarketConfirmations isolates dangling-combination reviews from generic security reviews", () => {

@@ -10,8 +10,8 @@ export const SUPPLY_POOL_MESSAGES: MessageBundle = {
   "shared.supplyPool.addDialogTitle": { "zh-CN": "添加供给源到基类池", en: "Add Supply Source to Base Pool" },
   "shared.supplyPool.addFromIdentityTitle": { "zh-CN": "为当前身份新增供给源", en: "Add Supply Source for This Identity" },
   "shared.supplyPool.addFromIdentityHint": {
-    "zh-CN": "新增条目会归入基类池（默认关），仅在当前身份开启，不会影响其他身份。",
-    en: "The new entry is added to the base pool as disabled by default and enabled only for this identity.",
+    "zh-CN": "新增条目会归入基类池（默认关）并在当前身份开启，保存后生效，不影响其他身份。",
+    en: "The new entry is added to the base pool as disabled by default and enabled in this identity draft (save to apply).",
   },
   "shared.supplyPool.sourceKindLabel": { "zh-CN": "供给源类型", en: "Source Type" },
   "shared.supplyPool.sourceKindGateway": { "zh-CN": "托管网关 / 模型组", en: "Managed Gateway / Group" },
@@ -57,8 +57,8 @@ export const SUPPLY_POOL_MESSAGES: MessageBundle = {
   "shared.supplyPool.saved": { "zh-CN": "基类供给池已保存。", en: "Base supply pool saved." },
   "shared.supplyPool.entryAdded": { "zh-CN": "已添加供给源「{name}」。", en: "Added supply source \"{name}\"." },
   "shared.supplyPool.entryAddedIdentity": {
-    "zh-CN": "已新增「{name}」（基类默认关，仅当前身份开启）。",
-    en: "Added \"{name}\" (disabled in base pool, enabled for this identity only).",
+    "zh-CN": "已将「{name}」加入基类池（默认关）并在当前身份开启，请点击底部「保存」生效。",
+    en: "Added \"{name}\" to the base pool (disabled by default) and enabled it in this draft. Click Save to apply.",
   },
   "shared.supplyPool.entryRemoved": { "zh-CN": "已从基类供给池移除「{name}」。", en: "Removed \"{name}\" from base supply pool." },
   "shared.supplyPool.overriddenBadge": { "zh-CN": "被 {count} 个身份覆写", en: "Overridden by {count}" },
