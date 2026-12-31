@@ -192,6 +192,7 @@ export interface InlineToolSkillDetail {
   digest: string;
   entryFile: string;
   content: string;
+  contentRevision?: string;
   userTags: string[];
   warnings: string[];
   harnessSource?: CoreIdentityToolSource;
