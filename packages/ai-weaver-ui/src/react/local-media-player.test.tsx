@@ -2,10 +2,12 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { getReactProps, withFakeDom, type FakeElement } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
+import { ChatImageLightbox } from "./chat-attachments.js";
 import { formatVortexError } from "./errors.js";
 import {
   applyMediaRestoreSnapshot,
@@ -561,5 +563,19 @@ describe("LocalMediaPlayer & LocalFileFallbackActions components", () => {
       await act(async () => { root.unmount(); });
       i18n.set(prevLocale);
     });
+  });
+
+  it("ChatImageLightbox renders closed with empty images without crashing on null loadedDims", () => {
+    const html = renderToStaticMarkup(
+      <ChatImageLightbox
+        open={false}
+        images={[]}
+        index={0}
+        resolveSrc={() => ({ status: "missing" })}
+        onIndexChange={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    assert.equal(typeof html, "string");
   });
 });

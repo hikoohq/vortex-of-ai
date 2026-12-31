@@ -258,8 +258,9 @@ export function ChatImageLightbox({
         total: images.length,
       })
     : tr("shared.chatAttach.previewEyebrow", "图片附件");
-  const displayWidth = current?.width || (loadedDims?.id === current?.id ? loadedDims.width : undefined);
-  const displayHeight = current?.height || (loadedDims?.id === current?.id ? loadedDims.height : undefined);
+  const matchedLoadedDims = current && loadedDims && loadedDims.id === current.id ? loadedDims : null;
+  const displayWidth = current?.width || matchedLoadedDims?.width;
+  const displayHeight = current?.height || matchedLoadedDims?.height;
   const metaParts = [
     displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : "",
     current ? formatAttachmentBytes(current.bytes) : "",
