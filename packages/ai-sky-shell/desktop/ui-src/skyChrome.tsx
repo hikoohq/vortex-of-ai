@@ -50,6 +50,10 @@ export type SkyUpdateChromeSummary =
       count: number;
     }
   | {
+      kind: "host-mcp-subtle";
+      count: number;
+    }
+  | {
       kind: "unofficial-build";
       marketCount: number;
     };
@@ -175,6 +179,7 @@ export function useSkyChrome({
           "is-error",
           "is-hot-update",
           "is-market-subtle",
+          "is-host-mcp-subtle",
           "is-unofficial",
         );
       } else if (updateSummary.kind === "unofficial-build") {
@@ -215,7 +220,50 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
         updateBtn.classList.toggle("is-unofficial", true);
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
+      } else if (updateSummary.kind === "host-mcp-subtle") {
+        const count = Math.max(1, updateSummary.count);
+        const fullText = count > 1
+          ? tr("sky.updateCenter.pillHostMcpMulti", "宿主 MCP 待刷新 · {count}", { count })
+          : tr("sky.updateCenter.pillHostMcpSingle", "宿主 MCP 待刷新");
+        const shortText = count > 1
+          ? tr("sky.updateCenter.pillHostMcpMultiShort", "MCP · {count}", { count })
+          : tr("sky.updateCenter.pillHostMcpSingleShort", "宿主 MCP");
+        const titleText = count > 1
+          ? tr(
+              "sky.updateCenter.pillHostMcpTitleMulti",
+              "有 {count} 个运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+              { count },
+            )
+          : tr(
+              "sky.updateCenter.pillHostMcpTitleSingle",
+              "运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+            );
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-kind", "host-mcp-subtle");
+        updateBtn.setAttribute("data-update-tier", "subtle");
+        updateBtn.setAttribute("data-update-phase", "host-mcp");
+        updateBtn.setAttribute("aria-haspopup", "dialog");
+        updateBtn.setAttribute("aria-expanded", String(updateCenterOpen));
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", false);
+        updateBtn.classList.toggle("is-required", false);
+        updateBtn.classList.toggle("is-downloading", false);
+        updateBtn.classList.toggle("is-ready", false);
+        updateBtn.classList.toggle("is-installing", false);
+        updateBtn.classList.toggle("is-error", false);
+        updateBtn.classList.toggle("is-hot-update", false);
+        updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", true);
+        updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
       } else if (updateSummary.kind === "market-subtle") {
@@ -247,6 +295,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", true);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
         updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
@@ -306,6 +355,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", false);
         updateBtn.classList.toggle("is-hot-update", true);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
         updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;
@@ -413,6 +463,7 @@ export function useSkyChrome({
         updateBtn.classList.toggle("is-error", phase === "error");
         updateBtn.classList.toggle("is-hot-update", false);
         updateBtn.classList.toggle("is-market-subtle", false);
+        updateBtn.classList.toggle("is-host-mcp-subtle", false);
         updateBtn.classList.toggle("is-unofficial", false);
         if (updateLabelFull) updateLabelFull.textContent = fullText;
         if (updateLabelShort) updateLabelShort.textContent = shortText;

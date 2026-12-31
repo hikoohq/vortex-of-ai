@@ -1,6 +1,14 @@
 import type { RefObject } from "react";
+import type { HostMcpStaleStatus } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
-import { Button, Notice, isSafeHttpsUrl, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import {
+  Button,
+  HostMcpReloadBanner,
+  Notice,
+  isSafeHttpsUrl,
+  useUiLocale,
+  type HostMcpReloadBannerProps,
+} from "@hikoo-core/ai-weaver-ui/react";
 import { computeUpdateDownloadPercent } from "./skyChrome.js";
 import {
   countSafeBatchMarketItems,
@@ -34,6 +42,7 @@ export interface UpdateCenterPopoverProps {
   buildTrust?: BuildTrust | null;
   desktopCheckError?: DesktopUpdateCheckError | null;
   pluginHotUpdate: PluginHotUpdateState | null;
+  hostMcpStaleItems: readonly HostMcpStaleStatus[];
   marketUpdates: UpdateCenterMarketSnapshot | null;
   marketBusyLocalId: string | null;
   marketBatchBusy: boolean;
@@ -46,6 +55,7 @@ export interface UpdateCenterPopoverProps {
   onDesktopInstallAndRestart: () => void;
   onApplyHotUpdate: (pluginId?: string) => void;
   onDismissRollbackNotice: (noticeId: string) => void;
+  onReloadHostMcp: NonNullable<HostMcpReloadBannerProps["onReload"]>;
   onMarketUpdateOne: (item: UpdateCenterMarketItem) => void;
   onMarketReviewItem: (item: UpdateCenterMarketItem) => void;
   onMarketUpdateAllSafe: () => void;
@@ -58,6 +68,7 @@ export function UpdateCenterPopover({
   buildTrust = null,
   desktopCheckError = null,
   pluginHotUpdate,
+  hostMcpStaleItems,
   marketUpdates,
   marketBusyLocalId,
   marketBatchBusy,
@@ -70,6 +81,7 @@ export function UpdateCenterPopover({
   onDesktopInstallAndRestart,
   onApplyHotUpdate,
   onDismissRollbackNotice,
+  onReloadHostMcp,
   onMarketUpdateOne,
   onMarketReviewItem,
   onMarketUpdateAllSafe,
@@ -78,6 +90,7 @@ export function UpdateCenterPopover({
 
   const safeBatchCount = countSafeBatchMarketItems(marketUpdates);
   const marketItems = marketUpdates?.items ?? [];
+  const staleHostMcpItems = hostMcpStaleItems.filter((item) => item.stale);
   const hotItems = pluginHotUpdate?.items ?? [];
   const hotRollbacks = pluginHotUpdate?.recentRollbacks ?? [];
   const readyHotCount = hotItems.filter((item) => item.phase === "ready").length;
@@ -498,6 +511,28 @@ export function UpdateCenterPopover({
         </header>
 
         <div className="sky-uc-columns">
+          {staleHostMcpItems.length > 0 && (
+            <section
+              className="sky-uc-host-mcp-section"
+              data-update-center-section="host-mcp"
+              aria-label={tr("sky.updateCenter.hostMcpSectionTitle", "桌面宿主 MCP 对齐")}
+            >
+              <div className="sky-uc-column-head">
+                <h3 className="sky-uc-column-title">
+                  {tr("sky.updateCenter.hostMcpSectionTitle", "桌面宿主 MCP 对齐")}
+                </h3>
+                <span className="sky-uc-host-mcp-badge">
+                  {tr("sky.updateCenter.hostMcpCount", "{count} 项待刷新", { count: staleHostMcpItems.length })}
+                </span>
+              </div>
+              <HostMcpReloadBanner
+                items={staleHostMcpItems}
+                onReload={onReloadHostMcp}
+                className="sky-uc-host-mcp-banner"
+              />
+            </section>
+          )}
+
           <section className="sky-uc-column" data-update-center-section="core">
             <div className="sky-uc-column-head">
               <h3 className="sky-uc-column-title">{tr("sky.updateCenter.coreSectionTitle", "软件本体与官方插件")}</h3>

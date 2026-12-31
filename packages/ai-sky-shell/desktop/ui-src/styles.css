@@ -111,6 +111,7 @@ body {
 }
 .sky-update-pill.is-hot-update > .sky-update-pill-dot,
 .sky-update-pill.is-unofficial > .sky-update-pill-dot,
+.sky-update-pill.is-host-mcp-subtle > .sky-update-pill-dot,
 .sky-update-pill.is-market-subtle > .sky-update-pill-dot {
   animation: none;
 }
@@ -172,6 +173,16 @@ body {
 }
 .sky-update-pill.is-market-subtle > .sky-update-pill-dot {
   opacity: 0.72;
+}
+.sky-update-pill.is-host-mcp-subtle {
+  border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 14%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+  font-weight: 500;
+  box-shadow: none;
+}
+.sky-update-pill.is-host-mcp-subtle > .sky-update-pill-dot {
+  background: var(--sp-tone-waiting);
 }
 .sky-update-pill.is-unofficial {
   border-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
@@ -1910,6 +1921,35 @@ body {
   gap: 10px;
   min-width: 0;
 }
+.sky-uc-host-mcp-section {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.sky-uc-host-mcp-banner .sp-notice {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  padding: 10px 12px;
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.5;
+}
+.sky-uc-host-mcp-banner .sp-notice-body {
+  flex: 1 1 calc(100% - 28px);
+}
+.sky-uc-host-mcp-banner .sp-notice-title {
+  font-size: var(--sp-text-control, 0.875rem);
+  color: var(--sp-ink);
+}
+.sky-uc-host-mcp-banner .sp-notice-title + .sp-notice-text {
+  font-size: var(--sp-text-data-small, 0.75rem);
+}
+.sky-uc-host-mcp-banner .sp-notice-actions {
+  flex: 1 1 100%;
+  padding-inline-start: 26px;
+  align-self: flex-start;
+  gap: 8px;
+}
 .sky-uc-column-head {
   display: flex;
   align-items: center;
@@ -2025,7 +2065,8 @@ body {
 }
 .sky-uc-type-badge,
 .sky-uc-modified-badge,
-.sky-uc-unofficial-badge {
+.sky-uc-unofficial-badge,
+.sky-uc-host-mcp-badge {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
@@ -2040,7 +2081,8 @@ body {
   color: var(--sp-ink-2);
 }
 .sky-uc-modified-badge,
-.sky-uc-unofficial-badge {
+.sky-uc-unofficial-badge,
+.sky-uc-host-mcp-badge {
   border: 1px solid var(--sp-tone-waiting-border, var(--sp-line-gold));
   background: color-mix(in srgb, var(--sp-tone-waiting) 16%, var(--sp-paper-raised));
   color: var(--sp-ink);

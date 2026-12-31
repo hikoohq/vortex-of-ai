@@ -1167,6 +1167,38 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "有 {count} 项市场已装扩展可更新，点击打开更新中心",
     en: "{count} installed Market extensions have updates available. Click to open Update Center.",
   },
+  "sky.updateCenter.hostMcpSectionTitle": {
+    "zh-CN": "桌面宿主 MCP 对齐",
+    en: "Desktop Host MCP Alignment",
+  },
+  "sky.updateCenter.hostMcpCount": {
+    "zh-CN": "{count} 项待刷新",
+    en: "{count} pending",
+  },
+  "sky.updateCenter.pillHostMcpSingle": {
+    "zh-CN": "宿主 MCP 待刷新",
+    en: "Host MCP Refresh",
+  },
+  "sky.updateCenter.pillHostMcpMulti": {
+    "zh-CN": "宿主 MCP 待刷新 · {count}",
+    en: "Host MCP · {count}",
+  },
+  "sky.updateCenter.pillHostMcpSingleShort": {
+    "zh-CN": "宿主 MCP",
+    en: "Host MCP",
+  },
+  "sky.updateCenter.pillHostMcpMultiShort": {
+    "zh-CN": "MCP · {count}",
+    en: "MCP · {count}",
+  },
+  "sky.updateCenter.pillHostMcpTitleSingle": {
+    "zh-CN": "运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+    en: "A running desktop host needs MCP refresh. Click to open Update Center.",
+  },
+  "sky.updateCenter.pillHostMcpTitleMulti": {
+    "zh-CN": "有 {count} 个运行中的桌面宿主 MCP 需要刷新对齐，点击打开更新中心",
+    en: "{count} running desktop hosts need MCP refresh. Click to open Update Center.",
+  },
   "sky.updateCenter.pillRollback": {
     "zh-CN": "插件已自动回退 · 查看",
     en: "Plugin rolled back · View",
