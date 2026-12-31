@@ -220,6 +220,20 @@ async function fixture(t: TestContext, {
   return { root, electron, throne, bridge, asWindow, mount, accessibilityPrompts, openedUrls, popupMenus, copiedLinks, createdViews };
 }
 
+test("reloading the host document hides the previous bookmark without discarding it", async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const host = f.asWindow(shell.window);
+  await f.mount(shell, official);
+  const view = f.createdViews.at(-1)!;
+  host.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+  assert.equal(view.visible, true);
+  host.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  assert.equal(view.visible, false);
+  assert.ok(host.contentView.children.includes(view));
+});
+
 test("the main process forwards quick switch from other bookmarks and leaves focused Written input alone", async t => {
   const f = await fixture(t);
   const launch = (target: Parameters<typeof launchSkyShell>[0]["entry"]) =>

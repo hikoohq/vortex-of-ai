@@ -723,7 +723,10 @@ export async function launchSkyShell(
     const replaceDocument = () => {
       const bound = pages.get(context.webContentsId);
       if (bound) pages.set(context.webContentsId, { ...bound, documentId: randomUUID(), secretaryNotifyReady: false });
-      else if (contents === mainWindow.webContents) hostDocument = randomUUID();
+      else if (contents === mainWindow.webContents) {
+        hostDocument = randomUUID();
+        views.hideAll();
+      }
       release();
     };
     contents.once("destroyed", release);
