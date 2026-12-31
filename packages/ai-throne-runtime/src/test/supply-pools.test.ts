@@ -89,6 +89,49 @@ async function setupPool(t: TestContext, { evaluate = true } = {}) {
 
 const managedEntry = (accountId: string) => ({ kind: "account", accountId, id: `acct:${accountId}`, enabled: true });
 
+test("a new subscription for a derived identity stays out of the unsaved base pool selection", async t => {
+  const f = await setupPool(t), entry = managedEntry("private");
+  await f.core("harnessAccounts.update", { accountId: f.native.accountId, enabled: false });
+  await writeResource(f.home, "identity", "owner", { harness: "local", supply: { mode: "follow-base" } });
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Private", enabled: false });
+  await f.core("harnessAccounts.auth.status", { accountId: entry.accountId, refresh: true });
+  await f.core("supplyPools.addEntryFromIdentity", { identityId: "owner", entry });
+  assert.equal((await f.resolve("human")).selectedEntry, undefined);
+  const session = await f.call<Opened>("sessions.open", { identity: "owner", cwd: f.workspace });
+  assert.equal(session.activeBinding.entryId, entry.id);
+  await f.close(session.id);
+});
+
+test("deleting a forced-off account no longer prevents a rename", async t => {
+  const f = await setupPool(t), entry = managedEntry("retired");
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Retired" });
+  const supply = { mode: "follow-base", overrides: { [entry.id]: "off", [f.native.id]: "on" },
+    orderOverride: [entry.id, f.native.id], entryThresholdsOverride: { [entry.id]: enabled } };
+  const document = { specVersion: "1", harness: "local", supply };
+  await f.core("identities.save", { id: "owner", create: true, document });
+  await f.core("harnessAccounts.remove", { accountId: entry.accountId });
+  await f.core("identities.save", { id: "owner", document: { ...document, name: "Renamed" } });
+  const saved = (await readResource(f.home, "identity", "owner")).document;
+  assert.equal(saved.name, "Renamed");
+  assert.deepEqual(saved.supply, { mode: "follow-base", overrides: { [f.native.id]: "on" }, orderOverride: [f.native.id] });
+  await assert.rejects(f.core("identities.save", { id: "owner", document: { ...document,
+    supply: { mode: "follow-base", overrides: { [entry.id]: "on" } } } }), { code: "INVALID_ARGUMENT" });
+});
+
+test("locking one model repairs a legacy multi-model gateway without a base entry", async t => {
+  const f = await setupPool(t);
+  await f.provider("multi", ["model-a", "model-b"]);
+  await writeResource(f.home, "identity", "old", { harness: "local", gateway: "multi" });
+  const save = (model: string) => f.core("identities.save", { id: "old", document: { specVersion: "1", harness: "local",
+    supply: { mode: "locked-whitelist", whitelist: [gw("multi", model).id] } } });
+  await assert.rejects(save("wrong"), { code: "FAILED_PRECONDITION",
+    details: { code: "GATEWAY_LOCKED_MODEL_REQUIRED", entryId: "gw:multi:wrong", targetId: f.targetId } });
+  await save("model-b");
+  const entry = gw("multi", "model-b");
+  assert.equal((await f.resolve("human", { ref: { identity: "old" } })).selectedEntry?.id, entry.id);
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.at(-1), { ...entry, enabled: false });
+});
+
 test("M01 pure supply save materializes a legacy gateway absent from the base pool", async t => {
   const f = await setupPool(t);
   for (const keepGateway of [false, true]) {
@@ -575,6 +618,23 @@ test("read-time migration retains old native and single-model gateway bindings a
     entry.id === gw("single").id && entry.enabled === false));
   await f.close(resumed.id);
   await f.close(nativeOpen.id);
+});
+
+test("adding a draft source writes only that disabled entry and leaves the identity editable", async t => {
+  const f = await setupPool(t), entry = gw("chosen");
+  await f.provider("chosen");
+  await f.provider("legacy");
+  await writeResource(f.home, "identity", "old", { harness: "local", gateway: "legacy" });
+  await writeResource(f.home, "identity", "edited", { harness: "local", supply: { mode: "follow-base" } });
+  const expectedDocument = (await readResource(f.home, "identity", "edited")).document;
+  await f.save([f.native]);
+  await assert.rejects(f.core("supplyPools.addEntryFromIdentity", { identityId: "edited", targetId: f.targetId, entry }), { code: "INVALID_ARGUMENT" });
+  const result = await f.core<SupplyPoolsGetResult>("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry });
+  assert.ok(result.pool.entries.some(row => row.id === entry.id));
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries, [f.native, { ...entry, enabled: false }]);
+  const supply = { mode: "follow-base", overrides: { [f.native.id]: "off", [entry.id]: "on" } };
+  await f.core("identities.save", { id: "edited", expectedDocument, document: { ...expectedDocument, supply } });
+  assert.deepEqual((await readResource(f.home, "identity", "edited")).document.supply, supply);
 });
 
 test("second document conflict restores the prior pool and an idempotent retry commits a disabled entry once", async t => {

@@ -151,11 +151,10 @@ export interface SupplyPoolsSaveInput extends SupplyPoolsGetInput {
   policy?: SupplyPoolPolicy;
 }
 
-export interface SupplyPoolsAddEntryFromIdentityInput {
-  identityId: string;
+/** A draft supplies only targetId to add a disabled pool entry without changing a saved identity. */
+export type SupplyPoolsAddEntryFromIdentityInput = {
   entry: { kind: "account"; accountId: string } | { kind: "gateway"; gatewayId: string; lockedModelId: string };
-  expectedDocument?: Record<string, unknown>;
-}
+} & (SupplyPoolsGetInput | { identityId: string; expectedDocument?: Record<string, unknown> });
 
 export interface SupplyPoolsResetIdentityOverridesInput { identityId: string; entryId?: string }
 export interface SessionsRebindSupplyInput { sessionId: string; pinnedSupplyId: string | null }

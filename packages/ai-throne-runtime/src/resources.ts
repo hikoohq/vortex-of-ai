@@ -1774,10 +1774,14 @@ export class OpenResources {
         return this.supplyPools.save(targetId, entries, policy);
       },
       "supplyPools.addEntryFromIdentity": async p => {
-        const { identityId, entry, expectedDocument } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entry: z.unknown(),
-          expectedDocument: z.record(z.string(), z.unknown()).optional() }), p, "supplyPools.addEntryFromIdentity");
+        const input = parseWithSchema(z.union([
+          poolInput.extend({ entry: z.unknown() }),
+          z.strictObject({ identityId: hikooIdSchema, entry: z.unknown(), expectedDocument: z.record(z.string(), z.unknown()).optional() }),
+        ]), p, "supplyPools.addEntryFromIdentity");
         await this.adaptersReady?.();
-        return this.supplyPools.addFromIdentity(identityId, parseSupplyEntry(entry, { enabled: false }), expectedDocument);
+        const entry = parseSupplyEntry(input.entry, { enabled: false });
+        if ("targetId" in input) return this.supplyPools.withEntries(input.targetId, [entry], () => this.supplyPools.get(input.targetId));
+        return this.supplyPools.addFromIdentity(input.identityId, entry, input.expectedDocument);
       },
       "supplyPools.resetIdentityOverrides": p => {
         const { identityId, entryId } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entryId: z.string().refine(isSupplyEntryId).optional() }),
