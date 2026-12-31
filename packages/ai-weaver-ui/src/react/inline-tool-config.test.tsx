@@ -436,6 +436,49 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     assert.equal(isValidHttpUrl("ftp://example.com"), false);
   });
 
+  it("M-17: sends metadataOnly payload when only MCP name/description changes and keeps full payload when connection or cwd changes", () => {
+    const mcpDetail: InlineToolMcpDetail = {
+      kind: "mcp",
+      id: "fs-mcp",
+      name: "Files MCP",
+      description: "Read workspace",
+      targetId: "fs-mcp",
+      digest: "d-fs",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "fs-server"],
+      cwd: "/dir-a",
+      env: [{ key: "API_TOKEN", secret: true, configured: true }],
+      headers: [],
+      userTags: [],
+      readOnly: false,
+    };
+    const draft = createMcpDrawerDraft(mcpDetail);
+
+    // Primary fault capture: rename-only must not write back stale cwd/command/args/transport
+    const renamePayload = buildMcpSavePayload({ ...draft, name: "Files MCP v2" }, mcpDetail);
+    assert.deepEqual(renamePayload, {
+      kind: "mcp",
+      id: "fs-mcp",
+      name: "Files MCP v2",
+      description: "Read workspace",
+      metadataOnly: true,
+    });
+    assert.equal("cwd" in renamePayload, false);
+    assert.equal("transport" in renamePayload, false);
+
+    // Boundary 1: explicitly clearing cwd keeps full connection contract with cwd undefined
+    const clearCwdPayload = buildMcpSavePayload({ ...draft, cwd: "" }, mcpDetail);
+    assert.equal("metadataOnly" in clearCwdPayload, false);
+    assert.equal(clearCwdPayload.transport, "stdio");
+    assert.equal(clearCwdPayload.cwd, undefined);
+
+    // Boundary 2: mutating a secret without touching cwd keeps full connection contract
+    const secretPayload = buildMcpSavePayload({ ...draft, clearSecretKeys: ["API_TOKEN"] }, mcpDetail);
+    assert.equal("metadataOnly" in secretPayload, false);
+    assert.deepEqual(secretPayload.clearSecretKeys, ["API_TOKEN"]);
+  });
+
   it("UX-05: classifies all 5 inline MCP HTTP URL error states with bilingual messages and preserves valid URLs", (t) => {
     const prev = i18n.get();
     t.after(() => i18n.set(prev));

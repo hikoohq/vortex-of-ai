@@ -457,17 +457,10 @@ export function countMcpSecretMutations(
   return clearSet.size + setCount;
 }
 
-export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
-  const hasSecretChange = countMcpSecretMutations(draft, detail) > 0;
-  if (
-    draft.name !== (detail.name ?? "") ||
-    draft.description !== (detail.description ?? "") ||
-    draft.transport !== detail.transport ||
-    hasSecretChange
-  ) {
+export function isMcpConnectionChanged(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
+  if (draft.transport !== detail.transport || countMcpSecretMutations(draft, detail) > 0) {
     return true;
   }
-
   if (draft.transport === "stdio") {
     return (
       draft.command !== (detail.command ?? "") ||
@@ -478,10 +471,48 @@ export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDet
   return draft.url !== (detail.url ?? "");
 }
 
+export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
+  return (
+    draft.name !== (detail.name ?? "") ||
+    draft.description !== (detail.description ?? "") ||
+    isMcpConnectionChanged(draft, detail)
+  );
+}
+
+export type McpMetadataOnlySavePayload = {
+  kind: "mcp";
+  id: string;
+  name: string;
+  description?: string;
+  userTags?: string[];
+  metadataOnly: true;
+  transport?: never;
+  command?: never;
+  args?: never;
+  cwd?: never;
+  url?: never;
+  secretValues?: never;
+  clearSecretKeys?: never;
+};
+
+export type McpSavePayload =
+  | McpMetadataOnlySavePayload
+  | Extract<InlineToolSaveInput, { kind: "mcp"; transport: "stdio" | "http" | "sse" }>;
+
 export function buildMcpSavePayload(
   draft: McpDrawerDraft,
   detail: InlineToolMcpDetail,
-): Extract<InlineToolSaveInput, { kind: "mcp" }> {
+): McpSavePayload {
+  if (!isMcpConnectionChanged(draft, detail)) {
+    return {
+      kind: "mcp",
+      id: detail.id,
+      name: draft.name.trim(),
+      description: draft.description.trim(),
+      metadataOnly: true,
+    };
+  }
+
   const activeKeySet = new Set(declaredMcpSecretKeys(detail, draft.transport));
   const clearSet = new Set(draft.clearSecretKeys.filter((k) => activeKeySet.has(k)));
   const secretValues = emptyOwnMap<string>();
