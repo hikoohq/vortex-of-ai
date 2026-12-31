@@ -1393,6 +1393,9 @@ export async function launchSkyShell(
     const action = method.slice("throne.plugins.".length);
     const changesPages = PLUGIN_CHANGE_ACTIONS.has(action);
     const id = action === "install" ? (params.signature as { pluginId?: unknown } | undefined)?.pluginId : params.id;
+    if (action === "setEnabled" && params.enabled === false && isValidPluginId(id) && checkShellUiIdle(id).reasons.includes("dirty-view")) {
+      throw failedPrecondition("Save or discard unsaved edits before disabling the plugin.", { pluginId: id, reason: "dirty-view" });
+    }
     if (action === "rollback" && isValidPluginId(id)) {
       const { idle, reasons } = checkShellUiIdle(id);
       params = { ...params, uiIdle: idle, uiBlockReasons: reasons };

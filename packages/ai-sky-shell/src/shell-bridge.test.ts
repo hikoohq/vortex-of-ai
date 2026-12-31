@@ -1239,6 +1239,24 @@ test("both inventory routes use the in-memory locale before preferences have bee
   assert.deepEqual(inventory.mock.calls.map(call => call.arguments), [["en"], ["en"]]);
 });
 
+test("Market cannot disable a tool with unsaved standalone edits until the draft is clean", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  let dirty = true;
+  const setPluginEnabled = t.mock.fn(async () => true), closeTool = t.mock.fn(() => {});
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: Object.assign(f.throne, { setPluginEnabled }),
+    userDataDir: f.root, staticRootDir: join(f.root, "ui"), closeTool,
+    getExtraPluginUiActivity: id => dirty && id === official ? { idle: false, reasons: ["dirty-view"] } : { idle: true, reasons: [] } });
+  t.after(() => shell.close());
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  const disable = () => market.invoke("throne.plugins.setEnabled", { id: official, enabled: false });
+  await assert.rejects(disable(), { code: "FAILED_PRECONDITION", details: { pluginId: official, reason: "dirty-view" } });
+  assert.deepEqual([setPluginEnabled.mock.callCount(), closeTool.mock.callCount()], [0, 0]);
+  assert.ok(!f.asWindow(shell.window).webContents.sent.some(([, topic]) => topic === "shell.plugins.changed"));
+  dirty = false;
+  await disable();
+  assert.deepEqual([setPluginEnabled.mock.callCount(), closeTool.mock.callCount()], [1, 1]);
+});
+
 test("the Market center manages plugins in its visible view and scoped uninstall validates inventory", async t => {
   const f = await fixture(t, { withEvaluationOverlays: true });
   const adapter = "vortex.adapter.fixture", channel = "community.fixture.channel";
