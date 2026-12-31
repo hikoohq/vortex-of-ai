@@ -1117,10 +1117,10 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           return buildMockPoolResult(targetId) as TResult;
         }
         case "supplyPools.addEntryFromIdentity": {
-          const identityId = String(params?.identityId ?? "");
+          const identityId = typeof params?.identityId === "string" ? params.identityId : "";
           const rawEntry = params?.entry as { kind: "account"; accountId: string } | { kind: "gateway"; gatewayId: string; lockedModelId: string };
-          const item = identities.find((i) => !i.default && i.id === identityId);
-          const targetId = item?.targetId ?? "codex-cli";
+          const item = identityId ? identities.find((i) => !i.default && i.id === identityId) : undefined;
+          const targetId = typeof params?.targetId === "string" ? params.targetId : (item?.targetId ?? "codex-cli");
           const current = buildMockPoolResult(targetId).pool;
           const entry: SupplyPoolEntry =
             rawEntry.kind === "account"
@@ -1129,6 +1129,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           if (!current.entries.some((e) => e.id === entry.id)) {
             supplyPoolsByTarget.set(targetId, { ...current, entries: [...current.entries, entry] });
           }
+          if (!identityId) return buildMockPoolResult(targetId) as TResult;
           const prevSupply: IdentitySupplyConfig = item?.supply ?? { mode: "follow-base" };
           const nextSupply: IdentitySupplyConfig =
             prevSupply.mode === "follow-base"

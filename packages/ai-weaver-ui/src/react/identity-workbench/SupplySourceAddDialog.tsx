@@ -222,7 +222,7 @@ export function SupplySourceAddDialog({
             quiet
             text={tr(
               "shared.supplyPool.addFromIdentityHint",
-              "新增条目会归入基类池（默认关），仅在当前身份开启，不会影响其他身份。",
+              "新增条目会归入基类池（默认关）并在当前身份开启，保存后生效，不影响其他身份。",
             )}
           />
         )}

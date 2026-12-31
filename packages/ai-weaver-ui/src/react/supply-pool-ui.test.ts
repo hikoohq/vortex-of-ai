@@ -9,6 +9,7 @@ import type {
   UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { buildHarnessAccountCreateParams } from "./account-auth-dialog.js";
 import {
   buildIdentityFullDocument,
   buildQuickLaunchRequest,
@@ -20,13 +21,16 @@ import {
 import { IdentityTreeRow } from "./identity-workbench/IdentityTreeRow.js";
 import {
   buildReverseOverridesSummary,
+  enableSupplyEntryInDraft,
   formatCompactSupplyQuotaLabel,
   formatThresholdDraftValue,
   listCompatibleManagedGateways,
   listGatewayLockableModels,
+  pruneStaleFollowBaseOffOverrides,
   resolveUniqueLockedModel,
   thresholdsToDraft,
   validateThresholdDraft,
+  withPendingGatewayWhitelistEntries,
 } from "./identity-workbench/supply-pool-model.js";
 import { quotaToDisplaySnapshot } from "./identity-workbench/account-pool-view.js";
 
@@ -281,5 +285,94 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("F-04: prunes deleted managed-account force-off overrides while preserving force-on and locked-whitelist references", () => {
+    const known = new Set(["acct:native-codex-cli", "acct:live"]);
+    const cleaned = pruneStaleFollowBaseOffOverrides(
+      {
+        mode: "follow-base",
+        overrides: { "acct:deleted": "off", "acct:gone-on": "on", "acct:live": "off" },
+        orderOverride: ["acct:native-codex-cli", "acct:deleted", "acct:gone-on"],
+        entryThresholdsOverride: {
+          "acct:deleted": { softThresholdPercent: 20, hardThresholdPercent: 5 },
+          "acct:live": { softThresholdPercent: 30, hardThresholdPercent: 10 },
+        },
+      },
+      known,
+    );
+    assert.deepEqual(cleaned, {
+      mode: "follow-base",
+      overrides: { "acct:gone-on": "on", "acct:live": "off" },
+      orderOverride: ["acct:native-codex-cli", "acct:gone-on"],
+      entryThresholdsOverride: { "acct:live": { softThresholdPercent: 30, hardThresholdPercent: 10 } },
+    });
+    const locked = { mode: "locked-whitelist" as const, whitelist: ["acct:deleted"] };
+    assert.deepEqual(pruneStaleFollowBaseOffOverrides(locked, known), locked);
+
+    const pool: HarnessSupplyPoolDocument = {
+      specVersion: "1",
+      targetId: "codex-cli",
+      entries: [{ id: "acct:native-codex-cli", kind: "account", accountId: "native-codex-cli", enabled: true }],
+      policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
+    };
+    const rev = buildReverseOverridesSummary(
+      pool,
+      [{ identityId: "id-a", name: "A", supply: { mode: "follow-base", overrides: { "acct:deleted": "off" } } }],
+      { accountsById: new Map(), gatewaysById: new Map() },
+    );
+    assert.equal(rev.totalIdentities, 0);
+  });
+
+  it("F-06: projects pending locked-whitelist gateway model into displayed pool before save and ignores wildcard/unknown gateways", () => {
+    const pool: HarnessSupplyPoolDocument = {
+      specVersion: "1",
+      targetId: "codex-cli",
+      entries: [{ id: "acct:native-codex-cli", kind: "account", accountId: "native-codex-cli", enabled: true }],
+      policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
+    };
+    const gatewaysById = new Map<string, IdentityGatewaySummary>([
+      ["gw-multi", { id: "gw-multi", name: "Multi GW", entryKind: "provider", protocols: ["openai-responses"] }],
+    ]);
+    const supply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["gw:gw-multi:gpt-5"] };
+    const displayPool = withPendingGatewayWhitelistEntries(pool, supply, gatewaysById);
+    assert.equal(displayPool.entries.some((e) => e.id === "gw:gw-multi:gpt-5" && !e.enabled), true);
+    assert.equal(resolveUniqueLockedModel(displayPool, supply).lockedModelId, "gpt-5");
+
+    assert.equal(
+      withPendingGatewayWhitelistEntries(pool, { mode: "locked-whitelist", whitelist: ["gw:gw-multi:*", "gw:unknown:gpt-5"] }, gatewaysById),
+      pool,
+    );
+  });
+
+  it("F-05: enableSupplyEntryInDraft preserves unsaved force-off and overrides when adding a new source", () => {
+    const unsavedFollow: IdentitySupplyConfig = {
+      mode: "follow-base",
+      overrides: { "acct:native-codex-cli": "off" },
+      strategyOverride: "free-first",
+    };
+    assert.deepEqual(enableSupplyEntryInDraft(unsavedFollow, "gw:gw-go:kimi-k2.5"), {
+      mode: "follow-base",
+      overrides: { "acct:native-codex-cli": "off", "gw:gw-go:kimi-k2.5": "on" },
+      strategyOverride: "free-first",
+    });
+
+    const locked: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["acct:native-codex-cli"] };
+    assert.deepEqual(enableSupplyEntryInDraft(locked, "gw:gw-go:kimi-k2.5"), {
+      mode: "locked-whitelist",
+      whitelist: ["acct:native-codex-cli", "gw:gw-go:kimi-k2.5"],
+    });
+  });
+
+  it("F-03: buildHarnessAccountCreateParams sets enabled: false for identity-scoped accounts and omits enabled by default", () => {
+    assert.deepEqual(buildHarnessAccountCreateParams("codex-cli", "派生专用号", false), {
+      targetId: "codex-cli",
+      label: "派生专用号",
+      enabled: false,
+    });
+    assert.deepEqual(buildHarnessAccountCreateParams("codex-cli", "基类默认号"), {
+      targetId: "codex-cli",
+      label: "基类默认号",
+    });
   });
 });
