@@ -26,8 +26,8 @@ const gw = (gatewayId: string, lockedModelId = "model-a") => ({ kind: "gateway",
 
 type Opened = { id: string; recordId: string; nativeSessionId: string; activeBinding: SupplyActiveBinding };
 
-async function setupPool(t: TestContext, { evaluate = true } = {}) {
-  const f = await setupSessions(t, { pluginId });
+async function setupPool(t: TestContext, { evaluate = true, target }: { evaluate?: boolean; target?: string } = {}) {
+  const f = await setupSessions(t, { pluginId }, undefined, target);
   // Reuse real files and workspace layout with a desktop adapter boundary to avoid nested Seatbelt.
   Object.assign(f.adapter, { kind: "desktop" });
   f.adapter.capabilities.supportedModelProtocols = ["openai-responses"];
@@ -88,6 +88,23 @@ async function setupPool(t: TestContext, { evaluate = true } = {}) {
 }
 
 const managedEntry = (accountId: string) => ({ kind: "account", accountId, id: `acct:${accountId}`, enabled: true });
+
+test("an Amp record without a first turn resumes only for its owner and binds on send", async t => {
+  const f = await setupPool(t, { target: "amp-cli" });
+  await f.save([{ ...f.native, enabled: true }]);
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => ({ ...await open(options), nativeSessionId: null,
+    status: async () => ({ state: "idle", nativeSessionId: null }) });
+  const first = await f.open(), recordId = first.recordId;
+  await f.close(first.id);
+  assert.equal((await f.records.find(recordId, owner)).nativeSessionId, "");
+  await assert.rejects(f.call("sessions.resume", { recordId }, { ...owner, callerId: "other.plugin" }), { code: "NOT_FOUND" });
+  const resumed = await f.call<Opened>("sessions.resume", { recordId });
+  assert.deepEqual([resumed.recordId, f.adapter.opened.at(-1)?.action], [recordId, "new"]);
+  await f.send(resumed.id);
+  assert.ok((await f.records.find(recordId, owner)).nativeSessionId);
+  await f.close(resumed.id);
+});
 
 test("a new subscription for a derived identity stays out of the unsaved base pool selection", async t => {
   const f = await setupPool(t), entry = managedEntry("private"), base = { specVersion: "1", harness: "local" };

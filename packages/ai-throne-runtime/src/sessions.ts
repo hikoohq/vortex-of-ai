@@ -1062,7 +1062,7 @@ export class SessionPlanner {
     if (mode === "openMember" && !member) throw invalidArgument("A workspace and member are required.");
     const record = mode === "resume" ? await this.records.find(string(params.recordId, "recordId"), caller,
       member?.registration.id, member?.member.id) : undefined;
-    if (record) {
+    if (record?.nativeSessionId) {
       const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
       if (caller.callerKind !== "host" && owner !== callerKey(caller)) throw forbidden("Session record belongs to another caller.");
     }
