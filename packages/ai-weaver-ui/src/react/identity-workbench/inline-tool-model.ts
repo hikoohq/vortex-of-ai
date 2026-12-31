@@ -357,20 +357,54 @@ export function isValidHttpUrl(raw: string): boolean {
   return validateInlineMcpHttpUrl(raw) === null;
 }
 
+export type InlineToolSkillDetailWithRevision = InlineToolSkillDetail & {
+  contentRevision?: string;
+};
+
+export interface SkillContentConflictDetails {
+  readonly id: string;
+  readonly content: string;
+  readonly contentRevision: string;
+}
+
 export interface SkillDrawerDraft {
   name: string;
   description: string;
   content: string;
   userTags: string[];
+  /** Content revision captured when this draft's content was loaded or explicitly adopted; null if absent. */
+  baseContentRevision?: string | null;
 }
 
-export function createSkillDrawerDraft(detail: InlineToolSkillDetail): SkillDrawerDraft {
+function readSkillContentRevision(
+  detail: Pick<InlineToolSkillDetailWithRevision, "contentRevision">,
+): string | undefined {
+  return typeof detail.contentRevision === "string" && detail.contentRevision.trim()
+    ? detail.contentRevision.trim()
+    : undefined;
+}
+
+export function createSkillDrawerDraft(detail: InlineToolSkillDetailWithRevision): SkillDrawerDraft {
   return {
     name: detail.name ?? "",
     description: detail.description ?? "",
     content: detail.content ?? "",
     userTags: [...(detail.userTags ?? [])],
+    baseContentRevision: readSkillContentRevision(detail) ?? null,
   };
+}
+
+export function resolveSkillExpectedContentRevision(
+  draft: Pick<SkillDrawerDraft, "baseContentRevision">,
+  overrideContentRevision?: string,
+): string | undefined {
+  if (typeof overrideContentRevision === "string" && overrideContentRevision.trim()) {
+    return overrideContentRevision.trim();
+  }
+  if (typeof draft.baseContentRevision === "string" && draft.baseContentRevision.trim()) {
+    return draft.baseContentRevision.trim();
+  }
+  return undefined;
 }
 
 export function areSkillTagsChanged(draft: Pick<SkillDrawerDraft, "userTags">, detail: Pick<InlineToolSkillDetail, "userTags">): boolean {
@@ -395,15 +429,94 @@ export function isSkillDrawerDirty(draft: SkillDrawerDraft, detail: InlineToolSk
 
 export function buildSkillSavePayload(
   draft: SkillDrawerDraft,
-  detail: InlineToolSkillDetail,
+  detail: InlineToolSkillDetailWithRevision,
+  overrideContentRevision?: string,
 ): Extract<InlineToolSaveInput, { kind: "skill" }> {
+  const contentChanged = isSkillContentChanged(draft, detail);
+  const expectedContentRevision = contentChanged
+    ? resolveSkillExpectedContentRevision(draft, overrideContentRevision)
+    : undefined;
   return {
     kind: "skill",
     id: detail.id,
     name: draft.name.trim(),
     description: draft.description.trim(),
-    ...(isSkillContentChanged(draft, detail) ? { content: draft.content } : {}),
+    ...(contentChanged ? { content: draft.content } : {}),
+    ...(expectedContentRevision ? { expectedContentRevision } : {}),
     ...(areSkillTagsChanged(draft, detail) ? { userTags: [...draft.userTags] } : {}),
+  };
+}
+
+export type SkillSavePreparation =
+  | { ok: true; payload: Extract<InlineToolSaveInput, { kind: "skill" }> }
+  | { ok: false; reason: "missing_content_revision" };
+
+/**
+ * Prepares a Skill save payload while refusing to unconditionally overwrite SKILL.md
+ * when content was edited without a known base or conflict-confirmed revision.
+ */
+export function prepareSkillSave(
+  draft: SkillDrawerDraft,
+  detail: InlineToolSkillDetailWithRevision,
+  overrideContentRevision?: string,
+): SkillSavePreparation {
+  const contentChanged = isSkillContentChanged(draft, detail);
+  const expectedContentRevision = contentChanged
+    ? resolveSkillExpectedContentRevision(draft, overrideContentRevision)
+    : undefined;
+  if (contentChanged && !expectedContentRevision) {
+    return { ok: false, reason: "missing_content_revision" };
+  }
+  return {
+    ok: true,
+    payload: buildSkillSavePayload(draft, detail, expectedContentRevision),
+  };
+}
+
+export function parseSkillContentConflict(error: unknown): SkillContentConflictDetails | null {
+  let cur: unknown = error;
+  for (let depth = 0; depth <= 2 && cur && typeof cur === "object"; depth += 1) {
+    const rec = cur as {
+      details?: Record<string, unknown>;
+      data?: { details?: Record<string, unknown> };
+      cause?: unknown;
+    };
+    const details = rec.details ?? rec.data?.details;
+    if (
+      details &&
+      details.code === "SKILL_CONTENT_CONFLICT" &&
+      typeof details.id === "string" &&
+      typeof details.content === "string" &&
+      typeof details.contentRevision === "string" &&
+      details.contentRevision.trim().length > 0
+    ) {
+      return {
+        id: details.id,
+        content: details.content,
+        contentRevision: details.contentRevision.trim(),
+      };
+    }
+    cur = rec.cause;
+  }
+  return null;
+}
+
+export function adoptSkillConflictContent(
+  draft: SkillDrawerDraft,
+  detail: InlineToolSkillDetailWithRevision,
+  conflict: SkillContentConflictDetails,
+): { draft: SkillDrawerDraft; detail: InlineToolSkillDetailWithRevision } {
+  return {
+    draft: {
+      ...draft,
+      content: conflict.content,
+      baseContentRevision: conflict.contentRevision,
+    },
+    detail: {
+      ...detail,
+      content: conflict.content,
+      contentRevision: conflict.contentRevision,
+    },
   };
 }
 

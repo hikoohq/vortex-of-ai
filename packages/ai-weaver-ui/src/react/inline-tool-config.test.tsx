@@ -19,6 +19,7 @@ import { IdentityToolConfigDrawer } from "./identity-workbench/IdentityToolConfi
 import { IdentityToolPicker } from "./identity-workbench/IdentityToolPicker.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
+  adoptSkillConflictContent,
   buildCombinationSavePayload,
   buildMcpSavePayload,
   buildMountedToolRows,
@@ -38,11 +39,14 @@ import {
   isValidHttpUrl,
   ownString,
   parseArgsLines,
+  parseSkillContentConflict,
+  prepareSkillSave,
   replaceMountedToolVariant,
   resolveToolDisplayName,
   setOwnEntry,
   summarizeCombinationMissingSecrets,
   validateInlineMcpHttpUrl,
+  type InlineToolSkillDetailWithRevision,
 } from "./identity-workbench/inline-tool-model.js";
 import {
   describeIdentityIssue,
@@ -860,5 +864,91 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
       formatVortexError({ code: "CONFLICT", details: { code: "COMBINATION_CONFLICT" } }),
       /Reload the latest version/,
     );
+    assert.match(
+      formatVortexError({ code: "CONFLICT", details: { code: "SKILL_CONTENT_CONFLICT" } }),
+      /updated elsewhere/i,
+    );
+  });
+
+  it("W25-D5-01: guards Skill content saves with initial contentRevision, refuses missing-revision overwrites, and resolves SKILL_CONTENT_CONFLICT", () => {
+    const initialDetail: InlineToolSkillDetailWithRevision = {
+      kind: "skill",
+      id: "shared-skill",
+      name: "共享技能",
+      description: "原始说明",
+      targetId: "shared-skill",
+      digest: "d1",
+      entryFile: "SKILL.md",
+      content: "---\nname: Shared\n---\nV1",
+      contentRevision: "rev-v1",
+      userTags: ["协作"],
+      warnings: [],
+      readOnly: false,
+    };
+    const draft = createSkillDrawerDraft(initialDetail);
+    const refreshedDetail: InlineToolSkillDetailWithRevision = {
+      ...initialDetail,
+      content: "---\nname: Shared\n---\nV2",
+      contentRevision: "rev-v2",
+    };
+
+    // Primary fault capture: content edit carries initial read revision, never a later refreshed revision
+    const editedPrepared = prepareSkillSave(
+      { ...draft, content: "---\nname: Shared\n---\nV1-local" },
+      refreshedDetail,
+    );
+    assert.equal(editedPrepared.ok, true);
+    if (editedPrepared.ok) {
+      assert.equal(editedPrepared.payload.content, "---\nname: Shared\n---\nV1-local");
+      assert.equal(editedPrepared.payload.expectedContentRevision, "rev-v1");
+    }
+
+    // Metadata-only save omits both content and expectedContentRevision
+    const metaOnly = prepareSkillSave({ ...draft, name: "共享技能 v2" }, initialDetail);
+    assert.equal(metaOnly.ok, true);
+    if (metaOnly.ok) {
+      assert.equal("content" in metaOnly.payload, false);
+      assert.equal("expectedContentRevision" in metaOnly.payload, false);
+    }
+
+    // Boundary 1: missing contentRevision blocks content overwrite, while metadata-only still succeeds
+    const legacyDetail: InlineToolSkillDetailWithRevision = { ...initialDetail, contentRevision: undefined };
+    const legacyDraft = createSkillDrawerDraft(legacyDetail);
+    assert.deepEqual(
+      prepareSkillSave({ ...legacyDraft, content: "---\nname: Shared\n---\nForce?" }, legacyDetail),
+      { ok: false, reason: "missing_content_revision" },
+    );
+    const legacyMetaOnly = prepareSkillSave({ ...legacyDraft, name: "仅改名称" }, legacyDetail);
+    assert.equal(legacyMetaOnly.ok, true);
+
+    // Boundary 2: SKILL_CONTENT_CONFLICT parses latest content, preserves metadata on adopt, and supports conflict merge save
+    const conflict = parseSkillContentConflict({
+      code: "CONFLICT",
+      details: {
+        code: "SKILL_CONTENT_CONFLICT",
+        id: "shared-skill",
+        content: "---\nname: Shared\n---\nV2-from-hand",
+        contentRevision: "rev-v2",
+      },
+    });
+    assert.deepEqual(conflict, {
+      id: "shared-skill",
+      content: "---\nname: Shared\n---\nV2-from-hand",
+      contentRevision: "rev-v2",
+    });
+    const mergedPrepared = prepareSkillSave(
+      { ...draft, name: "已改名称", content: "---\nname: Shared\n---\nV1+V2" },
+      initialDetail,
+      conflict!.contentRevision,
+    );
+    assert.equal(mergedPrepared.ok, true);
+    if (mergedPrepared.ok) {
+      assert.equal(mergedPrepared.payload.expectedContentRevision, "rev-v2");
+    }
+    const adopted = adoptSkillConflictContent({ ...draft, name: "已改名称", content: "V1-local" }, initialDetail, conflict!);
+    assert.equal(adopted.draft.name, "已改名称");
+    assert.equal(adopted.draft.content, "---\nname: Shared\n---\nV2-from-hand");
+    assert.equal(adopted.draft.baseContentRevision, "rev-v2");
+    assert.equal(adopted.detail.contentRevision, "rev-v2");
   });
 });
