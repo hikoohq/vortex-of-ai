@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { homedir, release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -135,6 +135,42 @@ async function toolTargets(): Promise<MountedTargetEnvironment[]> {
   return targets;
 }
 
+async function gpuTargets(): Promise<MountedTargetEnvironment[]> {
+  const gpu = (index: number, name: string): MountedTargetEnvironment =>
+    ({ id: "gpu:" + index, name, kind: "gpu", exclusive: true, state: "available" });
+  if (process.platform === "darwin") return process.arch === "arm64" ? [gpu(0, "Apple Metal")] : [];
+  const [nvidia] = await findPathExecutables(["nvidia-smi"]);
+  const rows = nvidia ? await runProbe(nvidia, ["--query-gpu=index,minor_number,name", "--format=csv,noheader,nounits"]) : "";
+  const cards = rows.split(/\r?\n/).flatMap(row => {
+    const match = /^(\d+),\s*(\d+|N\/A),\s*(.+)$/.exec(row.trim());
+    return match ? [{ index: Number(match[1]), minor: match[2], name: match[3] }] : [];
+  });
+  if (process.platform === "win32") {
+    if (cards.length) return cards.map(({ index, name }) => gpu(index, name));
+    const raw = await runProbe("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"]);
+    return raw.split(/\r?\n/).map(name => name.trim()).filter(Boolean).map((name, index) => gpu(index, name));
+  }
+  if (process.platform !== "linux") return [];
+  const probe = await probeWorkspaceSandbox();
+  const bwrap = probe.supported && "bwrap" in probe ? probe.bwrap : undefined;
+  const formats = cards.length ? cards.map(({ index, minor, name }) => ({ index, name, paths: [
+    "/dev/nvidia" + minor, "/dev/nvidiactl", "/dev/nvidia-uvm",
+  ] })) : (await readdir("/dev/dri").catch(() => [])).filter(name => /^renderD\d+$/.test(name)).sort()
+    .map((name, index) => ({ index, name: "DRI " + name, paths: ["/dev/dri/" + name] }));
+  return Promise.all(formats.map(async ({ index, name, paths }) => {
+    const details = { devicePaths: paths.join(",") };
+    const unavailable = { ...gpu(index, name), state: "offline", details } as const;
+    if (!bwrap || !(await Promise.all(paths.map(path => stat(path).then(info => info.isCharacterDevice(), () => false)))).every(Boolean))
+      return unavailable;
+    const result = await runProcess(bwrap, ["--ro-bind", "/", "/", "--dev", "/dev",
+      ...(paths[0].startsWith("/dev/dri/") ? ["--dir", "/dev/dri"] : []),
+      ...paths.flatMap(path => ["--dev-bind", path, path]), "--", "/bin/sh", "-c",
+      'for dev do test -r "$dev" && test -w "$dev" || exit 1; done', "hikoo-gpu", ...paths], { timeoutMs: 3000 });
+    return result.code === 0 ? { ...gpu(index, name), details } : unavailable;
+  }));
+}
+
 export class RemoteNodeCapabilities {
   private probe?: { expires: number; result: Promise<Pick<NodeCapabilitiesProfile, "harnesses" | "identities" | "toolTags">> };
   private mounted?: { expires: number; result: Promise<Omit<RemoteTargetsListResult, "sandbox">> };
@@ -152,7 +188,7 @@ export class RemoteNodeCapabilities {
   async targets(force = false): Promise<RemoteTargetsListResult> {
     if (force || !this.mounted || this.mounted.expires <= Date.now()) {
       const result = ensureMacLoginShellPath().then(async () => ({
-        targets: (await Promise.all([androidTargets(), appleTargets(), toolTargets()])).flat(),
+        targets: (await Promise.all([androidTargets(), appleTargets(), toolTargets(), gpuTargets()])).flat(),
         probedAt: new Date().toISOString(),
       }));
       this.mounted = { expires: Date.now() + 15_000, result };

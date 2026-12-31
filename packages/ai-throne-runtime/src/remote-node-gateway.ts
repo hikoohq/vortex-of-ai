@@ -4,12 +4,12 @@ import { lstat, realpath } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, hostname } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   busy, failedPrecondition, forbidden, invalidArgument, isLocalRemotePairingMethod, isLocalRemotePoolMethod, isPlaintextSecretReadMethod, isValidPluginId,
   MOBILE_DEVICE_ID, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_DIRECT_PATH, MOBILE_HOST_ID, MOBILE_MUTUAL_OFFER_TTL_MS, MOBILE_PAIRING_TTL_MS,
   MAX_PEER_INFLIGHT_RPCS, MOBILE_SESSION_ID, PUSH_EVENT_KINDS, REMOTE_MAX_FRAME_BYTES, REMOTE_PROTOCOL_VERSION, REMOTE_SUPPORTED_FEATURES,
-  toJsonRpcError, unavailable, mobileClientTranscript, type ConnectionTier, type MobileClientHello,
+  isValidHikooId, toJsonRpcError, unavailable, mobileClientTranscript, type ConnectionTier, type MobileClientHello,
   type RemoteDeviceStatus, type MobileEncryptedFrame, type RemoteEvent, type RemoteGatewayConfig, type RemoteGatewayStatus,
   type BoundHostProfile, type MobilePairingPayloadV1, type MutualPairingAccept, type MutualPairingOffer,
   type RemotePairingResult, type RemoteSessionInfo, type RedactedPushWakePayload,
@@ -33,6 +33,8 @@ const maxReplayEvents = 512;
 const mutualEligibleMs = 30_000;
 const hostIdSchema = z.string().regex(MOBILE_HOST_ID);
 const deviceId = z.string().regex(MOBILE_DEVICE_ID);
+const mountKey = z.string().refine(isValidHikooId);
+const mountSpec = z.strictObject({ hostPath: z.string().min(1), mode: z.enum(["ro", "rw"]) });
 const safeName = z.string().trim().min(1).max(32).refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
 const safeDeviceName = z.string().trim().min(1).max(64).refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
 const urlInput = (relay: boolean) => z.string().trim().min(1).max(512).refine(value => {
@@ -61,12 +63,14 @@ const configSchema = z.strictObject({
   allowEnvBorrow: z.boolean().optional(),
   storageRoot: z.string().min(1).optional(),
   deviceNotes: z.record(z.string().min(1).max(256), z.string().max(280)).optional(),
+  authorizedAssetMounts: z.record(mountKey, mountSpec).optional(),
 });
 const configPatch = configSchema.partial().extend({
   port: configSchema.shape.port.nullable(),
   relayUrl: configSchema.shape.relayUrl.nullable(),
   storageRoot: configSchema.shape.storageRoot.nullable(),
   deviceNotes: z.record(z.string().min(1).max(256), z.string().max(280).nullable()).optional(),
+  authorizedAssetMounts: z.record(mountKey, mountSpec.nullable()).optional(),
 });
 const pushRegistration = z.strictObject({
   platform: z.enum(["ios", "android", "web"]),
@@ -170,9 +174,10 @@ export interface RemoteNodeGatewayOptions {
   invoke(method: string, params: Record<string, unknown>, connectionId: string, deviceId: string): Promise<unknown>;
   detachPeer?(peer: TerminalPeer): void;
   detachRemote?(connectionId: string, deviceId: string, stillDuplex: boolean): void;
+  revokeRemoteDevice?(deviceId: string): Promise<void>;
   hasActiveRemoteWork?(): boolean;
   storageChanged?(): void | Promise<void>;
-  borrowDisabled?(): void;
+  borrowDisabled?(): void | Promise<void>;
   now?: () => number;
   warn?(message: string, error: unknown): void;
 }
@@ -199,12 +204,14 @@ export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: st
     throw forbidden("Plaintext secret reveal is disabled for remote clients.", { code: "REMOTE_SECRET_REVEAL_DISABLED" });
   }
   if (method === "remote.config.update" && (params.allowSecretReveal === true || params.enabled === false ||
-      Object.hasOwn(params, "allowEnvBorrow") || Object.hasOwn(params, "storageRoot") || Object.hasOwn(params, "deviceNotes"))) {
+      Object.hasOwn(params, "allowEnvBorrow") || Object.hasOwn(params, "storageRoot") || Object.hasOwn(params, "deviceNotes") ||
+      Object.hasOwn(params, "authorizedAssetMounts"))) {
     throw forbidden("Change these remote access settings on the runtime node.");
   }
   if (method === "remote.leases.forceRelease" || method === "remote.env.interrupt" || method === "remote.env.listActive")
     throw forbidden("Manage active environment tasks on their runtime node.");
-  if (delegated && (method === "remote.env.run" || method === "remote.leases.manage" || method === "remote.workspace.prepareLocal"))
+  if (delegated && (method === "remote.env.run" || method === "remote.leases.manage" || method === "remote.workspace.prepareLocal" ||
+      method.startsWith("remote.env.job.") || method.startsWith("remote.asset.")))
     throw forbidden("Use an authenticated group member to invoke this operation.");
   if (method === "preferences.update" && Object.hasOwn(params, "externalMcpEnabled")) {
     throw forbidden("Change external MCP access on the runtime node.");
@@ -341,16 +348,48 @@ export class RemoteNodeGateway {
     return actual;
   }
 
+  private async assetMountDirectory(path: string) {
+    if (!isAbsolute(path) || /[\p{Cc}]/u.test(path)) throw invalidArgument("An asset mount requires an absolute directory.");
+    const home = resolve(homedir()), canonicalHome = await canonicalSandboxPath(home);
+    const protectedPaths = [this.options.hikooHome, this.options.privateRoot, this.storageRoot,
+      ...[home, canonicalHome].flatMap(base => [".hikoo", ".ssh", ".aws", ".gnupg"].map(dir => join(base, dir))),
+      ...(process.platform === "win32" ? [process.env.SystemRoot].filter((value): value is string => Boolean(value))
+        : process.platform === "darwin" ? ["/System", "/private/etc"] : ["/etc"])];
+    const check = (candidate: string) => {
+      if (isWorkspaceVolumeRoot(candidate) || protectedPaths.some(root => isPathWithin(root, candidate) || isPathWithin(candidate, root)))
+        throw forbidden("An asset mount cannot overlap a protected directory or use the volume root.");
+    };
+    check(resolve(path));
+    const entry = await lstat(path).catch(() => undefined);
+    if (!entry?.isDirectory()) throw invalidArgument("An asset mount must be an existing directory.");
+    const actual = await realpath(path);
+    check(actual);
+    return actual;
+  }
+
+  async authorizedAssetMount(key: string) {
+    const mount = Object.hasOwn(this.state.config.authorizedAssetMounts ?? {}, key) && this.state.config.authorizedAssetMounts![key];
+    if (!mount || await this.assetMountDirectory(mount.hostPath) !== mount.hostPath)
+      throw forbidden("The asset mount must be authorized on this node.");
+    return mount;
+  }
+
   private async applyConfigPatch(old: RemoteGatewayConfig, patch: z.infer<typeof configPatch>, changingStorage: boolean) {
       const notes = patch.deviceNotes && new Map(Object.entries(old.deviceNotes ?? {}));
       if (notes) for (const [id, note] of Object.entries(patch.deviceNotes!)) {
         if (note === null) notes.delete(id);
         else notes.set(id, note);
       }
+      const mounts = new Map(Object.entries(old.authorizedAssetMounts ?? {}));
+      for (const [id, mount] of Object.entries(patch.authorizedAssetMounts ?? {})) {
+        if (mount === null) mounts.delete(id);
+        else mounts.set(id, { ...mount, hostPath: await this.assetMountDirectory(mount.hostPath) });
+      }
       const next: RemoteGatewayConfig = { ...old, ...patch, port: patch.port === null ? undefined : patch.port ?? old.port,
         relayUrl: patch.relayUrl === null ? undefined : patch.relayUrl ?? old.relayUrl,
         storageRoot: patch.storageRoot === null ? undefined : patch.storageRoot ? await this.storageDirectory(patch.storageRoot) : old.storageRoot,
-        deviceNotes: notes ? Object.fromEntries(notes) : old.deviceNotes };
+        deviceNotes: notes ? Object.fromEntries(notes) : old.deviceNotes,
+        authorizedAssetMounts: patch.authorizedAssetMounts ? Object.fromEntries(mounts) : old.authorizedAssetMounts };
       const { hostId } = await this.identity();
       const previous = this.listener;
       const replace = next.enabled && (!previous || next.listenHost !== old.listenHost || next.port !== previous.port);
@@ -372,7 +411,7 @@ export class RemoteNodeGateway {
         }
         throw error;
       }
-      if (old.allowEnvBorrow && !next.allowEnvBorrow) this.options.borrowDisabled?.();
+      if (old.allowEnvBorrow && !next.allowEnvBorrow) await this.options.borrowDisabled?.();
       if (staged || !next.enabled) {
         this.discovery?.stop();
         this.listener = staged;
@@ -543,6 +582,10 @@ export class RemoteNodeGateway {
   isDuplex(connectionId: string): boolean {
     return [...this.peers].some(peer => peer.connectionId === connectionId && peer.cipher && peer.reverseReady);
   }
+  isDeviceConnected(connectionId: string, deviceId: string): boolean {
+    return this.state.devices.some(device => device.deviceId === deviceId) &&
+      [...this.peers].some(peer => peer.connectionId === connectionId && peer.deviceId === deviceId && peer.cipher);
+  }
 
   async callPeer<T>(id: string, method: string, params: Record<string, unknown>): Promise<T> {
     const request = { ...params, requestId: randomUUID() };
@@ -574,7 +617,10 @@ export class RemoteNodeGateway {
   revokeDevice(params: Record<string, unknown>): Promise<boolean> {
     const { deviceId: id } = parseWithSchema(z.strictObject({ deviceId }), params);
     return this.queue.run(async () => {
-      if (!this.state.devices.some(device => device.deviceId === id)) return false;
+      if (!this.state.devices.some(device => device.deviceId === id)) {
+        await this.options.revokeRemoteDevice?.(id);
+        return false;
+      }
       const identity = this.link?.ready ? await this.identity() : undefined;
       const push = { ...this.state.push };
       delete push[id];
@@ -586,6 +632,7 @@ export class RemoteNodeGateway {
       }
       for (const peer of this.peers) if (peer.deviceId === id) this.disconnect(peer, MOBILE_DEVICE_REVOKED_CLOSE);
       this.reverseLinks.emit(id);
+      await this.options.revokeRemoteDevice?.(id);
       return true;
     });
   }

@@ -17,6 +17,7 @@ export * from "./gateway.js";
 export * from "./channel.js";
 export * from "./shell.js";
 export * from "./remote-node.js";
+export * from "./sensitive-files.js";
 export * from "./update-center.js";
 export * from "./feedback.js";
 export * from "./knowledge.js";

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, lstat, readFile, rename, rm, stat } from "node:fs/promises";
+import { chmod, lstat, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +47,7 @@ import {
   unavailable,
   type ChannelStatusResponse,
   type DispatchBaselineManifest,
-  type RemoteEnvCommandResult, type RemoteLeaseForceReleaseResult,
+  type RemoteAsyncJobSummary, type RemoteEnvCommandResult, type RemoteLeaseForceReleaseResult,
   type RemoteExecutionPhase,
   type RemoteLaneMount,
   type RpcCallContext,
@@ -56,11 +56,11 @@ import {
   type TerminalOpenedEvent,
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { checkId, directories, groupLaneBranch, legacyPermissionIdentity, object, readCatalog, readExternalMcpEnabled,
+import { checkId, directories, groupLaneBranch, inspectWorkspacePath, legacyPermissionIdentity, object, readCatalog, readExternalMcpEnabled, readSessionIndex,
   resolveEffectivePermissionMode, resolveMemberExecutionScope, string as nonEmptyString,
-  type Group, type GroupMember, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+  workspaceTransferPath, type Group, type GroupMember, type WorkspaceAssetDirSpec, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
-  JsonRpcPeer, KeyedSerialQueue, LineTransport, mobileIdentityId, mobilePublicKey, readJsonFile,
+  JsonRpcPeer, KeyedSerialQueue, LineTransport, mobileIdentityId, mobilePublicKey, parseWithSchema, readJsonFile, z,
   unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
@@ -87,11 +87,14 @@ import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./
 import { RemoteNodeGateway } from "./remote-node-gateway.js";
 import { RemoteNodePool } from "./remote-node-pool.js";
 import { RemoteMemberHost, remoteMemberCallerPrefix, remoteMemberEvent, remoteMemberOwner } from "./remote-member-host.js";
-import { RemoteWorkspaceSync, remoteRepoRelativePath } from "./remote-workspace-sync.js";
+import { assertWorkspaceTransferPaths, ownedRemoteDirectory, RemoteWorkspaceSync, remoteRepoRelativePath } from "./remote-workspace-sync.js";
 import { RemoteAssetStore } from "./remote-assets.js";
 import { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { deviceLeaseInput, RemoteDeviceLeaseTable } from "./remote-device-leases.js";
 import { collectRemoteArtifact, RemoteEnvHost } from "./remote-env-host.js";
+import { assetBinding, assetSource, assetSubscribers, checkAssetManifest, relayAsset, RemoteAssetBridge,
+  type AssetManifest, type AssetSource } from "./remote-asset-bridge.js";
+import { holdRemotePreparation } from "./turn-rpc.js";
 import { WakeInhibitor } from "./wake-inhibitor.js";
 
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
@@ -744,9 +747,23 @@ export async function startThroneDaemon(
     };
     async function remoteInvoke(method: string, p: Record<string, unknown>, connectionId: string, deviceId: string) {
       const caller = (params: Record<string, unknown>) => shellCaller(params, connectionId);
+      if (method.startsWith("remote.asset.")) {
+        if (!remoteMembers || !remoteEnv || !remote?.isDuplex(connectionId)) throw forbidden("Asset transfer requires a paired duplex node.");
+        await remote.assertStorageReady();
+        const hostId = await localHostId();
+        if (!remote.isDuplex(connectionId)) throw forbidden("The node connection has ended.");
+        const op = method.slice("remote.asset.".length);
+        if (op === "manifest" || op === "readChunk" || op.startsWith("output.")) {
+          const { sourceScope } = parseWithSchema(assetSource, p);
+          if (sourceScope.kind === "remote-job" && sourceScope.hostId === hostId)
+            return remoteEnv.jobAssets(deviceId, op.replace(/^output\./, ""), p, op.startsWith("output."));
+        }
+        return remoteMembers.assetOperation(deviceId, op, p, hostId);
+      }
       if (method.startsWith("remote.env.") && method !== "remote.env.listActive" && method !== "remote.env.interrupt") {
         if (!remoteEnv || !remote?.isDuplex(connectionId)) throw forbidden("Environment borrowing requires a paired duplex node.");
         await remote.assertStorageReady();
+        if (!remote.isDuplex(connectionId)) throw forbidden("The node connection has ended.");
         return remoteEnv.invoke(deviceId, connectionId, method.slice("remote.env.".length), p);
       }
       if (method.startsWith("remote.workspace.") || method.startsWith("remote.member.") || method === "remote.leases.manage") {
@@ -754,7 +771,12 @@ export async function startThroneDaemon(
         if ((method === "remote.leases.manage" || method === "remote.workspace.snapshot" || (method === "remote.workspace.prepareContext" && p.lane)) &&
             !remote?.isDuplex(connectionId)) throw forbidden("This remote operation requires a paired duplex node.");
         await remote?.assertStorageReady();
-        if (method === "remote.workspace.cleanup") await remoteEnv?.closeWorkspace(deviceId, checkId(p.workspaceId));
+        if (!remote?.isDeviceConnected(connectionId, deviceId)) throw forbidden("The node connection has ended.");
+        if (method === "remote.workspace.cleanup") {
+          if (p.force === true && !remote?.isDuplex(connectionId)) throw forbidden("Forced cleanup requires a paired duplex node.");
+          return remoteEnv!.cleanupWorkspace(deviceId, checkId(p.workspaceId), p.force === true,
+            () => remoteMembers!.invoke(deviceId, method, p));
+        }
         return remoteMembers.invoke(deviceId, method, p);
       }
       switch (method) {
@@ -818,34 +840,43 @@ export async function startThroneDaemon(
       invoke: withRemoteLogging,
       detachPeer: peer => pty.detachPeer(peer),
       detachRemote: (connectionId, deviceId, stillDuplex) => {
-        void remoteEnv?.disconnect(connectionId);
+        void remoteEnv?.disconnect(connectionId).catch(error => rpcLogger.warn("Could not finish the disconnected command.", { error }));
         if (!stillDuplex) remoteMembers?.disconnect(deviceId);
       },
-      hasActiveRemoteWork: () => Boolean(remoteMembers?.active || remoteEnv?.count),
+      revokeRemoteDevice: async deviceId => {
+        await Promise.all([remoteEnv?.revokeDevice(deviceId), remoteMembers?.revokeDevice(deviceId)]);
+      },
+      hasActiveRemoteWork: () => Boolean(remoteMembers?.active || remoteEnv?.count || remoteEnv?.listJobs().length),
       storageChanged: () => remoteMembers?.storageChanged(),
-      borrowDisabled: () => { void remoteEnv?.close(); },
+      borrowDisabled: async () => { await remoteEnv?.close(); },
     }).catch(error => {
       rpcLogger.warn("Private remote settings could not be loaded.", { error });
       return undefined;
     });
     const remoteCapabilities = openResources.remoteCapabilities(() => remote?.customTags ?? []);
-    const remoteSync = new RemoteWorkspaceSync(), remoteSyncQueue = new KeyedSerialQueue();
+    const remoteSync = new RemoteWorkspaceSync(), remoteSyncQueue = new KeyedSerialQueue(), assetBridge = new RemoteAssetBridge();
     const envRequests = new Map<string, { hostId: string; workspaceId: string; memberId: string }>();
     remoteCapabilities.attach({ config: () => remote?.config, leases: deviceLeases, version,
       activeCount: () => remoteEnv?.list().length ?? 0 });
     remoteEnv = new RemoteEnvHost({
       storageRoot: () => remote?.storageRoot ?? paths.home, enabled: () => remote?.config.allowEnvBorrow === true,
       wake: remoteWake, capabilities: remoteCapabilities, leases: deviceLeases,
-      changed: () => {
+      changed: job => {
         activity?.status();
-        emit(REMOTE_ENV_TASKS_CHANGED_EVENT, { tasks: remoteEnv?.list() ?? [] });
+        const payload = { tasks: remoteEnv?.list() ?? [], ...(job && { workspaceId: job.workspaceId, jobId: job.jobId }) };
+        emit(REMOTE_ENV_TASKS_CHANGED_EVENT, payload);
+        if (job) remote?.observePeer(job.hubHostId.replace("hk_host_", "hk_dev_"), REMOTE_ENV_TASKS_CHANGED_EVENT,
+          { workspaceId: job.workspaceId, jobId: job.jobId });
       },
       phase: (deviceId, payload) => remote?.observePeer(deviceId, REMOTE_EXECUTION_PHASE_EVENT, payload),
+      mount: key => remote!.authorizedAssetMount(key),
+      error: error => rpcLogger.warn("Remote environment cleanup or bookkeeping failed.", { error }),
     });
     remoteMembers = new RemoteMemberHost({
       home: paths.home,
       storageRoot: () => remote?.storageRoot ?? paths.home,
       wake: remoteWake, leases: deviceLeases, targets: () => remoteCapabilities.targets(),
+      mount: key => remote!.authorizedAssetMount(key),
       call: (plugin, method, params, caller) => runtime.call(plugin, method, params, caller),
       reverse: (deviceId, method, params) => {
         if (!remote) throw unavailable("Remote gateway is unavailable.");
@@ -856,6 +887,7 @@ export async function startThroneDaemon(
     });
     offRemoteMembers = chase.onSessionEvent((sessionId, event, owner) => remoteMembers?.observe(owner, sessionId, event));
     const localHostId = async () => mobileIdentityId("host", mobilePublicKey(await vault.getMobileSigningKey()));
+    await remoteEnv.recover(remote && new Set(remote.listDevices().map(device => device.deviceId)));
     remotePool = await RemoteNodePool.open({
       privateRoot: paths.privateRoot,
       version,
@@ -865,6 +897,7 @@ export async function startThroneDaemon(
       changed: (hostId, removed) => runtime.emitEvent(REMOTE_NODES_CHANGED_EVENT, { hostId, ...(removed && { removed }) }),
       event: (hostId, topic, payload) => {
         if (topic === remoteMemberEvent) runtime.emitEvent(topic, { ...object(payload, "remote member event"), hostId });
+        if (topic === REMOTE_ENV_TASKS_CHANGED_EVENT) runtime.emitEvent(topic, { ...object(payload, "remote job event"), hostId });
         if (topic === REMOTE_EXECUTION_PHASE_EVENT) {
           const { runId, phase } = object(payload, "remote environment phase");
           const request = typeof runId === "string" ? envRequests.get(runId) : undefined;
@@ -883,35 +916,38 @@ export async function startThroneDaemon(
     });
 
     const remoteRequest = (hostId: string) => <T>(method: string, params: Record<string, unknown>) => remotePool!.request<T>(hostId, method, params);
-    async function resolveAuthoritativeSnapshot(root: string, workspace: WorkspaceFile, group: Group, member: GroupMember) {
+    async function resolveAuthoritativeSnapshot(root: string, workspace: WorkspaceFile, group: Group, member: GroupMember, outputPaths: string[] = []) {
       const scope = resolveMemberExecutionScope(group, member);
       if (scope.kind === "root-local")
-        return remoteSync.snapshot(root, workspace, root, member.cwd && join(root, member.cwd), member.id);
+        return remoteSync.snapshot(root, workspace, root, member.cwd && join(root, member.cwd), member.id, outputPaths);
       const lane = scope.kind !== "legacy-seat" ? scope.lane : undefined;
       const source = scope.kind === "legacy-seat" ? scope.nodeId : scope.lane.executionNodeId;
       if (!source) {
         const mount = { id: scope.laneId, branch: scope.branch, mode: "lane-writer" } as const;
         const localRoot = join(root, "lanes", scope.laneId);
         await remoteSyncQueue.run(workspace.id + ":local:" + scope.laneId, () => remoteSync.prepareLocalLane(root, workspace, mount));
-        return remoteSync.snapshot(root, workspace, localRoot, member.nodeId ? undefined : member.cwd && join(localRoot, member.cwd), member.id);
+        return remoteSync.snapshot(root, workspace, localRoot, member.nodeId ? undefined : member.cwd && join(localRoot, member.cwd), member.id, outputPaths);
       }
       const writer = scope.kind === "lane-mirror" ? group.members
         .find(row => row.laneId === scope.laneId && row.nodeId === source && row.disabled !== true) : member;
       if (!writer) throw failedPrecondition("No enabled member is assigned to the authoritative lane.");
       remotePool!.requireFeature(source, "lanes-v1");
+      if (workspace.assetDirs?.length) remotePool!.requireFeature(source, "asset-sync-v1");
+      if (outputPaths.length) remotePool!.requireFeature(source, "generic-artifact-v1");
       const call = remoteRequest(source);
       const mount = { id: scope.laneId, branch: lane ? groupLaneBranch(lane) : scope.branch,
         mode: scope.kind === "legacy-seat" ? "legacy-seat" : "lane-writer" } as const;
       const snapshot = await remoteSyncQueue.run(workspace.id + ":" + source + ":" + mount.id, async () => {
         const coords = { workspaceId: workspace.id, memberId: writer.id, dispatchId: randomUUID(), mount };
-        const request = () => call<DispatchBaselineManifest | { needsBaseline: true }>("remote.workspace.snapshot", coords);
+        const request = () => call<DispatchBaselineManifest | { needsBaseline: true }>("remote.workspace.snapshot",
+          { ...coords, outputPaths, assetDirs: workspace.assetDirs });
         let result = await request();
         if ("needsBaseline" in result) {
           const { extraWritePaths: _paths, allowedLocalPorts: _ports, ...sandbox } = workspace.sandbox ?? {};
           await call("remote.workspace.prepareContext", { workspaceId: workspace.id, workspaceName: workspace.name, leaseId: randomUUID(),
             adoptLease: true, member: writer, lane: mount, rules: group.rules, sharedTools: group.sharedTools,
             repos: workspace.repos.map(({ id, path, defaultBranch }) => ({ id, relativePath: remoteRepoRelativePath(root, path), defaultBranch })),
-            sandbox, services: workspace.services, portRange: workspace.portRange });
+            sandbox, services: workspace.services, portRange: workspace.portRange, assetDirs: workspace.assetDirs });
           await remoteSync.sync(root, workspace, writer.id, coords.dispatchId, call);
           result = await request();
         }
@@ -923,23 +959,128 @@ export async function startThroneDaemon(
         (method, params) => call(method, { ...params, mount }));
     }
 
+    type RemoteCall = ReturnType<typeof remoteRequest>;
+    type RemoteOutputCall = (op: string, input: Record<string, unknown>) => Promise<unknown>;
+    const transferPaths = z.array(z.string().transform(workspaceTransferPath)).default([]);
+    const jobIdInput = z.string().uuid();
+
+    function memberAssetSource(group: Group, member: GroupMember): AssetSource["sourceScope"] {
+      const scope = resolveMemberExecutionScope(group, member);
+      if (scope.kind === "root-local") return { kind: "hub-local" };
+      if (scope.kind === "legacy-seat") return { kind: "remote-seat", hostId: scope.nodeId, memberId: member.id,
+        lane: { id: scope.laneId, branch: scope.branch, mode: "legacy-seat" } };
+      const hostId = scope.lane.executionNodeId;
+      if (!hostId) return { kind: "hub-local", laneId: scope.laneId };
+      const writer = scope.kind === "lane-writer" ? member :
+        group.members.find(row => row.laneId === scope.laneId && row.nodeId === hostId && row.disabled !== true);
+      if (!writer) throw failedPrecondition("No enabled member is assigned to the authoritative asset lane.");
+      return { kind: "remote-seat", hostId, memberId: writer.id, lane: { id: scope.laneId, branch: scope.branch, mode: "lane-writer" } };
+    }
+
+    async function openAssetSource(root: string, workspace: WorkspaceFile, group: Group, asset: WorkspaceAssetDirSpec, source: AssetSource) {
+      const scope = source.sourceScope;
+      if (scope.kind === "hub-local") {
+        if (scope.laneId && !group.lanes?.some(lane => lane.id === scope.laneId && !lane.executionNodeId))
+          throw forbidden("The requested asset lane is not local to this workspace.");
+        const canonical = await realpath(root);
+        const directory = scope.laneId ? (await inspectWorkspacePath(canonical, "lanes/" + scope.laneId)).path : canonical;
+        await assertWorkspaceTransferPaths(root, workspace, directory);
+        return { manifest: () => assetBridge.manifest(directory, source, [asset.path]),
+          read: (path: string, offset: number, manifestVersion: string) => assetBridge.read(directory, { ...source, path, offset, manifestVersion }) };
+      }
+      if (scope.kind === "remote-seat") {
+        const owner = group.members.find(row => row.id === scope.memberId && row.nodeId === scope.hostId);
+        if (!owner || JSON.stringify(memberAssetSource(group, owner)) !== JSON.stringify(scope))
+          throw forbidden("The requested seat is not the authoritative asset source.");
+      }
+      remotePool!.requireFeature(scope.hostId, "asset-sync-v1");
+      if (scope.kind === "remote-job") remotePool!.requireFeature(scope.hostId, "async-job-v1");
+      const call = remoteRequest(scope.hostId);
+      return { manifest: () => call<AssetManifest>("remote.asset.manifest", { ...source, asset }),
+        read: (path: string, offset: number, manifestVersion: string) =>
+          call("remote.asset.readChunk", { ...source, path, offset, manifestVersion, asset }) };
+    }
+
+    async function transferAsset(root: string, workspace: WorkspaceFile, group: Group, asset: WorkspaceAssetDirSpec, source: AssetSource,
+      target: RemoteCall, expectedVersion?: string) {
+      const reader = await openAssetSource(root, workspace, group, asset, source);
+      const manifest = checkAssetManifest(await reader.manifest());
+      if (JSON.stringify(parseWithSchema(assetSource, manifest)) !== JSON.stringify(source) ||
+          (expectedVersion && manifest.manifestVersion !== expectedVersion))
+        throw failedPrecondition("The requested asset source or manifest version changed.", { code: "ASSET_SOURCE_CHANGED" });
+      await relayAsset(manifest, (path, offset) => reader.read(path, offset, manifest.manifestVersion), target);
+      return manifest.manifestVersion;
+    }
+
+    async function collectEnvironmentOutputs(root: string, workspaceId: string, hostId: string, jobId: string, outputPaths: string[],
+      read: RemoteOutputCall) {
+      const base = await ownedRemoteDirectory(root, join(root, ".hikoo", "remote-output-parts", jobId));
+      const source = { workspaceId, assetId: "outputs", sourceScope: { kind: "remote-job", hostId, jobId } } as const;
+      const manifest = checkAssetManifest(await read("manifest", source));
+      if (JSON.stringify(parseWithSchema(assetSource, manifest)) !== JSON.stringify(source))
+        throw failedPrecondition("The output manifest belongs to another job.");
+      await relayAsset(manifest, (path, offset) => read("readChunk", { ...source, path, offset, manifestVersion: manifest.manifestVersion }),
+        <T>(method: string, params: Record<string, unknown>) =>
+          assetBridge.receive({ root, cache: base, scope: base, ephemeral: true }, method, params, outputPaths) as Promise<T>);
+      await rm(base, { recursive: true, force: true });
+      return manifest.files.map(({ path, size, sha256 }) => ({ path, size, sha256 }));
+    }
+
     async function invokeRemoteTeam(method: string, p: Record<string, unknown>) {
       if (method === "remote.targets.list") return remoteCapabilities.targets(p.force === true);
       if (method === "remote.env.listActive") return remoteEnv!.list();
       if (method === "remote.env.interrupt") return remoteEnv!.interrupt(nonEmptyString(p.runId, "runId"));
       if (method === "remote.leases.forceRelease") {
-        const result = deviceLeases.forceRelease({ deviceId: nonEmptyString(p.deviceId, "deviceId"),
+        const result = await deviceLeases.forceRelease({ deviceId: nonEmptyString(p.deviceId, "deviceId"),
           expectedHolderKey: p.expectedHolderKey === undefined ? undefined : nonEmptyString(p.expectedHolderKey, "expectedHolderKey"),
-          expectedAcquiredAt: p.expectedAcquiredAt === undefined ? undefined : nonEmptyString(p.expectedAcquiredAt, "expectedAcquiredAt") });
+          expectedAcquiredAt: p.expectedAcquiredAt === undefined ? undefined : nonEmptyString(p.expectedAcquiredAt, "expectedAcquiredAt"),
+        }, async lease => {
+          if (lease.mode === "task")
+            return (await remoteEnv!.interrupt(lease.holderKey.split(":").at(-1)!, lease.hubHostId)).interrupted;
+          if (await remoteMembers!.stopLease(lease.holderKey)) return true;
+          if (lease.hubHostId !== await localHostId()) return false;
+          const { root } = await workspaceMember(paths.home, lease.workspaceId, lease.memberId);
+          const records = await readSessionIndex(root, lease.memberId);
+          const owner = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
+          const sessions = (await chase.listSessions(owner)).filter(({ id }) => records?.records.some(
+            record => record.id === chase.sessionRecordId(id, owner)));
+          if (!sessions.length) return false;
+          await Promise.all(sessions.map(({ id }) => chase.closeSession(id, owner)));
+          return true;
+        });
         if (result.stale) return { released: false, stale: true } satisfies RemoteLeaseForceReleaseResult;
-        const { lease } = result;
-        if (lease?.mode === "task") await remoteEnv!.interrupt(lease.holderKey.split(":").at(-1)!, lease.hubHostId);
-        return { released: Boolean(lease) } satisfies RemoteLeaseForceReleaseResult;
+        return { released: Boolean(result.lease) } satisfies RemoteLeaseForceReleaseResult;
+      }
+      if (method.startsWith("remote.env.job.") && method !== "remote.env.job.submit" && method !== "remote.env.job.collect") {
+        const op = method.slice("remote.env.job.".length);
+        if (p.hostId === undefined) return remoteEnv!.jobOperation(op, p);
+        const hostId = nonEmptyString(p.hostId, "hostId");
+        if (!remotePool) throw unavailable("Remote node pool is unavailable.");
+        remotePool.requireFeature(hostId, "async-job-v1");
+        return remoteRequest(hostId)(method, { jobId: p.jobId, ...(op === "logs" && { offset: p.offset, maxBytes: p.maxBytes }) });
       }
       if (!remotePool) throw unavailable("Remote node pool is unavailable.");
       const workspaceId = checkId(p.workspaceId), memberId = checkId(p.memberId);
       const { root, workspace, member, group } = await workspaceMember(paths.home, workspaceId, memberId);
       const scope = resolveMemberExecutionScope(group, member);
+      if (method.startsWith("remote.asset.")) {
+        const source = parseWithSchema(assetSource, p);
+        const asset = workspace.assetDirs?.find(asset => asset.id === source.assetId);
+        if (!asset) throw invalidArgument("Unknown workspace asset.");
+        const reading = method === "remote.asset.manifest";
+        if (reading) return (await openAssetSource(root, workspace, group, asset, source)).manifest();
+        if (workspace.archived || group.lifecycle === "completed" || member.disabled === true || scope.kind === "lane-mirror" ||
+            member.permissionMode === "read-only") throw forbidden("This seat cannot synchronize assets.");
+        const { manifestVersion } = parseWithSchema(assetBinding, p);
+        const hostId = nonEmptyString(p.hostId, "hostId");
+        if (member.nodeId !== hostId || (asset.nodeIds && !asset.nodeIds.includes(hostId)))
+          throw forbidden("The node is not subscribed to this asset or assigned to this seat.");
+        remotePool.requireFeature(hostId, "asset-sync-v1");
+        const call = remoteRequest(hostId);
+        return remoteSyncQueue.run(workspaceId + ":" + hostId + ":" + (scope.kind === "root-local" ? memberId : scope.laneId), () =>
+          transferAsset(root, workspace, group, asset, source, (op, raw) =>
+            call("remote.asset." + op, { ...raw, memberId, asset }), manifestVersion));
+      }
       if (method === "remote.workspace.laneTargets") {
         if (scope.kind === "root-local" || scope.kind === "legacy-seat" || !scope.lane.targetEnvIds?.length) return [];
         const hostId = scope.lane.executionNodeId;
@@ -958,12 +1099,30 @@ export async function startThroneDaemon(
       const hostId = p.hostId === undefined && method === "remote.leases.manage" ? member.nodeId : nonEmptyString(p.hostId, "hostId");
       if (hostId !== undefined && !MOBILE_HOST_ID.test(hostId)) throw invalidArgument("Invalid remote node ID.");
       const retiring = method === "remote.member.call" && (p.method === "harness.closeSession" || p.method === "harness.listSessions");
-      if (method === "remote.env.run" || method === "remote.leases.manage") {
+      if (method === "remote.env.job.collect") {
+        remotePool.requireFeature(hostId!, "async-job-v1");
+        const call = remoteRequest(hostId!);
+        const jobId = parseWithSchema(jobIdInput, p.jobId);
+        const job = await call<RemoteAsyncJobSummary>("remote.env.job.status", { jobId });
+        if (job.workspaceId !== workspaceId || job.memberId !== memberId) throw forbidden("The remote job belongs to another seat.");
+        if (job.deliveryState !== "pending_collect") return { job };
+        const outputs = parseWithSchema(transferPaths, p.outputPaths);
+        if (outputs.length) remotePool.requireFeature(hostId!, "generic-artifact-v1");
+        if (outputs.length) await assertWorkspaceTransferPaths(root, workspace, root, outputs);
+        const outputFiles = outputs.length ? await collectEnvironmentOutputs(root, workspaceId, hostId!, jobId, outputs,
+          (op, input) => call("remote.asset.output." + op, input)) : undefined;
+        const returnedRefs = p.collectChanges === true ? await remoteSync.collect(root, workspace, memberId,
+          (name, input) => call(name.replace("remote.workspace.", "remote.env.job."), { ...input, jobId }),
+          { id: job.callerScope, branch: "env/" + job.callerScope, mode: "lane-writer" }, "env") : undefined;
+        return { job, outputFiles, returnedRefs };
+      }
+      if (method === "remote.env.run" || method === "remote.env.job.submit" || method === "remote.leases.manage") {
+        const asyncJob = method === "remote.env.job.submit";
         const { resources } = await readCatalog(paths.home, ["identity"]);
         const readOnly = scope.kind === "lane-mirror" ||
           resolveEffectivePermissionMode(member.permissionMode, legacyPermissionIdentity(member, resources)?.permissionMode) === "read-only";
         if (member.disabled === true || workspace.archived || (group.lifecycle !== undefined && group.lifecycle !== "active") ||
-            (readOnly && (method === "remote.env.run" || p.action !== "list")))
+            (readOnly && (method !== "remote.leases.manage" || p.action !== "list")))
           throw forbidden("This seat cannot run remote commands or change device leases.");
         if (method === "remote.leases.manage") {
           if (!member.nodeId) {
@@ -985,8 +1144,15 @@ export async function startThroneDaemon(
           return remoteRequest(hostId)(method, { workspaceId, memberId, action: p.action, deviceIds: p.deviceIds });
         }
         remotePool.requireFeature(hostId!, "env-borrow-v1");
+        if (asyncJob) remotePool.requireFeature(hostId!, "async-job-v1");
+        const outputPaths = parseWithSchema(transferPaths, p.outputPaths);
+        if (outputPaths.length) remotePool.requireFeature(hostId!, "generic-artifact-v1");
+        if (outputPaths.length) await assertWorkspaceTransferPaths(root, workspace, root, outputPaths);
+        const assets = assetSubscribers(workspace.assetDirs, hostId!).filter(asset => p.syncWorkspace !== false || asset.hostMountKey);
+        if (assets.length) remotePool.requireFeature(hostId!, "asset-sync-v1");
         const call = remoteRequest(hostId!);
-        const runId = typeof p.runId === "string" && /^[0-9a-f-]{36}$/.test(p.runId) ? p.runId : randomUUID();
+        const runId = asyncJob ? parseWithSchema(jobIdInput, p.jobId)
+          : typeof p.runId === "string" && /^[0-9a-f-]{36}$/.test(p.runId) ? p.runId : randomUUID();
         if (envRequests.has(runId)) throw invalidArgument("An environment command with that ID is already active.");
         const coords = { runId, workspaceId, memberId };
         const phase = (phase: RemoteExecutionPhase) => runtime.emitEvent(REMOTE_EXECUTION_PHASE_EVENT, { ...coords, hostId, phase });
@@ -995,16 +1161,25 @@ export async function startThroneDaemon(
           branch: scope.kind === "root-local" ? "seat/" + memberId : scope.branch, mode: "lane-writer" } as const;
         const envCall = <T>(name: string, params: Record<string, unknown>) =>
           call<T>(name.replace("remote.workspace.", "remote.env."), { ...params, runId });
+        let submitting = false;
+        const stopHeartbeat = remotePool.supports(hostId!, "async-job-v1")
+          ? holdRemotePreparation(() => call("remote.env.heartbeat", coords)) : undefined;
         envRequests.set(runId, { hostId: hostId!, workspaceId, memberId });
         try {
           phase("preparing-env");
           const gateway = await remote?.configGet();
-          await call("remote.env.prepare", { ...p, ...coords, callerScope: mount.id, repoIds: sync ? workspace.repos.map(repo => repo.id) : [],
+          await call("remote.env.prepare", { ...p, ...coords, callerScope: mount.id, async: asyncJob, outputPaths,
+            assetDirs: assets, excludedPaths: workspace.assetDirs?.map(asset => asset.path),
+            collectChanges: sync && p.collectChanges === true, repoIds: sync ? workspace.repos.map(repo => repo.id) : [],
             hubAlias: gateway?.hostAlias, workspaceName: workspace.name, memberName: member.name });
           if (sync) {
             phase("syncing-code");
-            const pins = await resolveAuthoritativeSnapshot(root, workspace, group, member);
-            await remoteSync.sync(root, workspace, memberId, randomUUID(), envCall, pins);
+            const pins = await resolveAuthoritativeSnapshot(root, workspace, group, member, outputPaths);
+            await remoteSync.sync(root, workspace, memberId, randomUUID(), envCall, pins, outputPaths);
+          }
+          for (const asset of sync ? assets : []) {
+            const source = { workspaceId, assetId: asset.id, sourceScope: memberAssetSource(group, member) };
+            await transferAsset(root, workspace, group, asset, source, (op, input) => call("remote.env.asset." + op, { ...input, ...coords }));
           }
           const current = await workspaceMember(paths.home, workspaceId, memberId);
           const { resources } = await readCatalog(paths.home, ["identity"]);
@@ -1012,6 +1187,12 @@ export async function startThroneDaemon(
               (current.group.lifecycle !== undefined && current.group.lifecycle !== "active") ||
               resolveEffectivePermissionMode(current.member.permissionMode, legacyPermissionIdentity(current.member, resources)?.permissionMode) === "read-only")
             throw forbidden("The seat can no longer run remote commands.");
+          stopHeartbeat?.();
+          if (asyncJob) {
+            submitting = true;
+            return await call("remote.env.job.submit", { ...coords, jobId: runId, callerScope: mount.id, command: p.command,
+              hardTimeoutMs: p.hardTimeoutMs, outputPaths, collectChanges: sync && p.collectChanges === true });
+          }
           const result = await call<RemoteEnvCommandResult>("remote.env.run", { ...coords, timeoutMs: p.timeoutMs });
           phase("collecting-output");
           const artifacts: unknown[] = [];
@@ -1026,12 +1207,15 @@ export async function startThroneDaemon(
               }
             }
           }
+          const outputFiles = outputPaths.length && !result.interrupted ? await collectEnvironmentOutputs(root, workspaceId, hostId!, runId, outputPaths,
+            (op, input) => call("remote.env.output." + op, { ...input, ...coords })) : undefined;
           const returnedRefs = sync && p.collectChanges === true && !result.interrupted
             ? await remoteSync.collect(root, workspace, memberId, envCall, mount, "env") : undefined;
-          return { ...result, artifacts, returnedRefs, ...(artifactErrors.length && { artifactErrors }) };
+          return { ...result, artifacts, returnedRefs, ...(outputFiles && { outputFiles }), ...(artifactErrors.length && { artifactErrors }) };
         } finally {
+          stopHeartbeat?.();
           envRequests.delete(runId);
-          await call("remote.env.finish", coords).catch(() => {});
+          if (!submitting) await call("remote.env.finish", coords).catch(() => {});
         }
       }
       if (hostId === undefined || (member.nodeId !== hostId && !retiring)) throw forbidden("The remote node is not assigned to this seat.");
@@ -1048,12 +1232,22 @@ export async function startThroneDaemon(
         ? await resolveAuthoritativeSnapshot(root, workspace, group, member) : undefined;
       return remoteSyncQueue.run(workspaceId + ":" + hostId + ":" + (mount?.id ?? memberId), async () => {
         if (method === "remote.workspace.prepareContext") {
+          if (workspace.assetDirs?.length) remotePool!.requireFeature(hostId, "asset-sync-v1");
           const context = object(p.context, "context");
-          return call(method, { ...context, workspaceId, lane: mount, member: { ...object(context.member, "member"), id: memberId,
+          return call(method, { ...context, workspaceId, lane: mount, ...(workspace.assetDirs?.length && { assetDirs: workspace.assetDirs }),
+            member: { ...object(context.member, "member"), id: memberId,
             ...(scope.kind === "lane-mirror" && { permissionMode: "read-only" }) } });
         }
         if (method === "remote.workspace.sync") {
           const manifest = await remoteSync.sync(root, workspace, memberId, checkId(p.dispatchId), call, mirrorSources);
+          const sourceScope = memberAssetSource(group, member);
+          if (sourceScope.kind === "hub-local" || sourceScope.hostId !== hostId) {
+            for (const asset of assetSubscribers(workspace.assetDirs, hostId)) {
+              remotePool!.requireFeature(hostId, "asset-sync-v1");
+              await transferAsset(root, workspace, group, asset, { workspaceId, assetId: asset.id, sourceScope }, (op, input) =>
+                call("remote.asset." + op, { ...input, memberId, asset }));
+            }
+          }
           if (scope.kind !== "lane-writer" || p.laneReturns === undefined) return manifest;
           const integratedReturns = await remoteSync.integratedReturns(root, workspace, manifest, p.laneReturns);
           return { ...manifest, integratedReturns };

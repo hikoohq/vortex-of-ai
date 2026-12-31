@@ -2023,10 +2023,24 @@ export class OpenResources {
         return this.requestRestart(c!);
       },
     } satisfies Record<keyof typeof CORE_BASE_POLICY, RpcHandler>;
-    const handlers = { ...baseHandlers, ...this.terminals?.methods() };
+    const remoteTransfers = {
+      "remote.env.job.submit": p => remoteCall("remote.env.job.submit", p),
+      "remote.env.job.list": p => remoteCall("remote.env.job.list", p),
+      "remote.env.job.status": p => remoteCall("remote.env.job.status", p),
+      "remote.env.job.logs": p => remoteCall("remote.env.job.logs", p),
+      "remote.env.job.cancel": p => remoteCall("remote.env.job.cancel", p),
+      "remote.env.job.discard": p => remoteCall("remote.env.job.discard", p),
+      "remote.env.job.ack": p => remoteCall("remote.env.job.ack", p),
+      "remote.env.job.collect": p => remoteCall("remote.env.job.collect", p),
+      "remote.asset.manifest": p => remoteCall("remote.asset.manifest", p),
+      "remote.asset.sync": p => remoteCall("remote.asset.sync", p),
+    } satisfies Record<string, RpcHandler>;
+    const handlers = { ...baseHandlers, ...remoteTransfers, ...this.terminals?.methods() };
     const guarded = Object.fromEntries(Object.entries(handlers).map(([method, handler]) => {
       const invoke: RpcHandler = async (p, caller) => {
-        assertCorePolicy(method as CoreMethod, caller, this.authority);
+        const policy = !Object.hasOwn(remoteTransfers, method) ? method as CoreMethod
+          : method.startsWith("remote.env.job.") && p.hostId === undefined ? "remote.env.listActive" : "remote.env.run";
+        assertCorePolicy(policy, caller, this.authority);
         try {
           return await handler(p, caller);
         } catch (error) {

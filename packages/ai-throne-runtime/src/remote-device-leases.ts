@@ -8,7 +8,7 @@ export function deviceLeaseInput(input: Record<string, unknown>) {
 }
 
 type LeaseHolder = Omit<MountedTargetLeaseInfo, "acquiredAt" | "expiresAt">;
-type Lease = { holder: LeaseHolder; acquired: number; expires: number; nested?: Lease; turn?: AbortSignal };
+type Lease = { holder: LeaseHolder; acquired: number; expires: number; nested?: Lease; turn?: AbortSignal; stopping?: Promise<boolean> };
 const ttl = 60_000;
 
 export class RemoteDeviceLeaseTable {
@@ -20,11 +20,11 @@ export class RemoteDeviceLeaseTable {
   private active(id: string, now = Date.now()) {
     const lease = this.leases.get(id);
     if (lease?.turn && !lease.turn.aborted) lease.expires = now + ttl;
-    if (lease && lease.expires <= now) {
-      if (lease.nested && lease.nested.expires > now) this.leases.set(id, lease.nested);
+    if (lease && !lease.stopping && lease.expires <= now) {
+      if (lease.nested && (lease.nested.expires > now || lease.nested.stopping)) this.leases.set(id, lease.nested);
       else this.leases.delete(id);
       this.changed();
-    } else if (lease?.nested && lease.nested.expires <= now) {
+    } else if (lease?.nested && !lease.nested.stopping && lease.nested.expires <= now) {
       delete lease.nested;
       this.changed();
     }
@@ -54,9 +54,9 @@ export class RemoteDeviceLeaseTable {
       const sameSeat = active?.holder.mode === "seat" && active.holder.hubHostId === holder.hubHostId &&
         active.holder.workspaceId === holder.workspaceId && active.holder.memberId === holder.memberId;
       const existing = visible?.holder.holderKey === holder.holderKey ? visible : undefined;
-      if (active && !existing && (!sameSeat || active.nested || holder.mode === "seat")) {
+      if (visible?.stopping || (active && !existing && (!sameSeat || active.nested || holder.mode === "seat"))) {
         throw busy("The mounted device is in use: " + target.name, {
-          code: "DEVICE_BUSY", deviceId: id, lease: this.info(active.nested ?? active),
+          code: "DEVICE_BUSY", deviceId: id, lease: this.info(visible!),
         });
       }
       return { target, active, existing };
@@ -93,11 +93,11 @@ export class RemoteDeviceLeaseTable {
     let released = false;
     for (const id of ids ?? this.leases.keys()) {
       const lease = this.active(id);
-      if (lease?.holder.holderKey === holderKey) {
+      if (lease?.holder.holderKey === holderKey && !lease.stopping) {
         if (lease.nested) this.leases.set(id, lease.nested);
         else this.leases.delete(id);
         released = true;
-      } else if (lease?.nested?.holder.holderKey === holderKey) {
+      } else if (lease?.nested?.holder.holderKey === holderKey && !lease.nested.stopping) {
         delete lease.nested;
         released = true;
       }
@@ -106,18 +106,35 @@ export class RemoteDeviceLeaseTable {
     return released;
   }
 
-  forceRelease({ deviceId, expectedHolderKey, expectedAcquiredAt }: RemoteLeaseForceReleaseInput) {
+  forceRelease(input: RemoteLeaseForceReleaseInput): { lease?: MountedTargetLeaseInfo; stale?: boolean };
+  forceRelease(input: RemoteLeaseForceReleaseInput, stop: (lease: MountedTargetLeaseInfo) => Promise<boolean>):
+    Promise<{ lease?: MountedTargetLeaseInfo; stale?: boolean }>;
+  forceRelease({ deviceId, expectedHolderKey, expectedAcquiredAt }: RemoteLeaseForceReleaseInput,
+    stop?: (lease: MountedTargetLeaseInfo) => Promise<boolean>):
+    { lease?: MountedTargetLeaseInfo; stale?: boolean } | Promise<{ lease?: MountedTargetLeaseInfo; stale?: boolean }> {
     const current = this.active(deviceId);
-    const lease = current && this.info(current.nested ?? current);
+    const held = current?.nested ?? current;
+    const lease = held && this.info(held);
     if ((expectedHolderKey !== undefined && lease?.holderKey !== expectedHolderKey) ||
-        (expectedAcquiredAt !== undefined && lease?.acquiredAt !== expectedAcquiredAt)) return { stale: true };
-    if (current && lease?.mode === "task") {
-      // The interrupted command drops its reservation after the process stops.
-      this.leases.set(deviceId, current.nested ?? current);
-    } else if (lease) {
-      this.leases.delete(deviceId);
-      this.changed();
+        (expectedAcquiredAt !== undefined && lease?.acquiredAt !== expectedAcquiredAt))
+      return stop ? Promise.resolve({ stale: true }) : { stale: true };
+    if (stop && lease && held) {
+      held.stopping ??= Promise.resolve().then(() => stop(lease)).then(confirmed => {
+        held.stopping = undefined;
+        held.expires = Math.max(held.expires, Date.now() + ttl);
+        if (confirmed) {
+          const active = this.active(deviceId);
+          if ((active?.nested ?? active) === held) this.release(lease.holderKey, [deviceId]);
+        }
+        return confirmed;
+      }, error => {
+        held.stopping = undefined;
+        held.expires = Math.max(held.expires, Date.now() + ttl);
+        throw error;
+      });
+      return held.stopping.then(confirmed => ({ lease: confirmed ? lease : undefined }));
     }
-    return { lease };
+    if (lease?.mode === "seat") this.release(lease.holderKey, [deviceId]);
+    return stop ? Promise.resolve({ lease }) : { lease };
   }
 }

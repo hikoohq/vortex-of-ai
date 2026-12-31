@@ -23,10 +23,12 @@ export const REMOTE_NODES_CHANGED_EVENT = "core.remoteNodes.changed";
 export const REMOTE_ENV_TASKS_CHANGED_EVENT = "core.remoteEnv.changed";
 export const REMOTE_TARGETS_CHANGED_EVENT = "core.remoteTargets.changed";
 export const REMOTE_EXECUTION_PHASE_EVENT = "core.remoteExecution.phase";
-export const REMOTE_SUPPORTED_FEATURES = ["lanes-v1", "env-borrow-v1", "target-probes-v1", "device-lease-v1"] as const;
+export const SHARED_NEW_REMOTE_FEATURES = ["async-job-v1", "asset-sync-v1", "generic-artifact-v1"] as const;
+export const REMOTE_SUPPORTED_FEATURES = ["lanes-v1", "env-borrow-v1", "target-probes-v1", "device-lease-v1",
+  ...SHARED_NEW_REMOTE_FEATURES] as const;
 export type RemoteFeature = (typeof REMOTE_SUPPORTED_FEATURES)[number];
 
-export type MountedTargetKind = "android-device" | "android-avd" | "ios-simulator" | "ios-device" | "docker" | "wsl";
+export type MountedTargetKind = "android-device" | "android-avd" | "ios-simulator" | "ios-device" | "docker" | "wsl" | "gpu";
 export interface MountedTargetLeaseInfo {
   holderKey: string;
   hubHostId: string;
@@ -69,6 +71,33 @@ export interface RemoteEnvTaskSummary {
   command: string;
   startedAt: string;
   deviceIds?: string[];
+}
+
+export const REMOTE_ASYNC_JOB_DEFAULT_TIMEOUT_MS = 14_400_000;
+export const REMOTE_ASYNC_JOB_MAX_TIMEOUT_MS = 86_400_000;
+export const REMOTE_ASYNC_JOB_MAX_LOG_READ_BYTES = 256 * 1024;
+
+export type RemoteAsyncJobExecState = "running" | "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted_by_reboot";
+export type RemoteAsyncJobDeliveryState = "waiting_exec" | "pending_collect" | "collect_failed" | "acknowledged" | "discarded" | "expired";
+
+export interface RemoteAsyncJobSummary {
+  jobId: string;
+  hubHostId: string;
+  hubAlias?: string;
+  workspaceId: string;
+  workspaceName?: string;
+  memberId: string;
+  memberName?: string;
+  callerScope: string;
+  command: string;
+  deviceIds?: string[];
+  execState: RemoteAsyncJobExecState;
+  deliveryState: RemoteAsyncJobDeliveryState;
+  exitCode?: number | null;
+  startedAt: string;
+  finishedAt?: string;
+  deadlineAt: string;
+  retainUntil?: string;
 }
 
 export interface RemoteEnvCommandResult {
@@ -261,6 +290,11 @@ export interface RemotePairingResult {
   expiresAt: number;
 }
 
+export interface AuthorizedAssetMountSpec {
+  hostPath: string;
+  mode: "ro" | "rw";
+}
+
 export interface RemoteGatewayConfig {
   enabled: boolean;
   hostAlias: string;
@@ -273,13 +307,15 @@ export interface RemoteGatewayConfig {
   allowEnvBorrow?: boolean;
   storageRoot?: string;
   deviceNotes?: Record<string, string>;
+  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec>;
 }
 
-export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl" | "storageRoot" | "deviceNotes">> & {
+export type RemoteGatewayConfigPatch = Partial<Omit<RemoteGatewayConfig, "port" | "relayUrl" | "storageRoot" | "deviceNotes" | "authorizedAssetMounts">> & {
   port?: number | null;
   relayUrl?: string | null;
   storageRoot?: string | null;
   deviceNotes?: Record<string, string | null>;
+  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec | null>;
 };
 
 export interface RemoteGatewayStatus extends RemoteGatewayConfig {

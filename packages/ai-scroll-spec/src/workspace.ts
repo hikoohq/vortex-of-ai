@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isExecutionPermissionMode, isReservedGroupLaneId, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
+  failedPrecondition, invalidArgument, isExecutionPermissionMode, isReservedGroupLaneId, isSensitiveTransferFilename, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS, MOBILE_HOST_ID,
   SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
   validateWorkspaceRelativeMemberCwd,
   type ExecutionPermissionMode, type SandboxPolicy, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
@@ -39,6 +39,12 @@ export type WorkspaceRepoProvenance =
 const isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 export type WorkspaceCowPolicy = "auto" | "copy";
 export interface WorkspaceSandboxPolicy extends Document, SandboxPolicy {}
+export interface WorkspaceAssetDirSpec {
+  id: string;
+  path: string;
+  nodeIds?: string[];
+  hostMountKey?: string;
+}
 export interface WorkspaceFile extends Document {
   specVersion: string;
   id: string;
@@ -56,6 +62,38 @@ export interface WorkspaceFile extends Document {
   sandbox?: WorkspaceSandboxPolicy;
   portRange?: WorkspacePortRange;
   services?: WorkspaceServiceSpec[];
+  assetDirs?: WorkspaceAssetDirSpec[];
+}
+
+const transferControlDirs = new Set([".hikoo", "docs", "worktrees", "lanes", ".git", "node_modules"]);
+
+export function workspaceTransferPath(value: unknown): string {
+  const path = workspaceRelativePath(value);
+  if (path.split("/").some(part => transferControlDirs.has(part.toLowerCase()) || isSensitiveTransferFilename(part) ||
+      /[<>:"|?*\p{Cc}]/u.test(part) || /[ .]$/.test(part) ||
+      /^(?:aux|con|nul|prn|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part)))
+    throw invalidArgument("Expected a portable non-sensitive transfer path.");
+  return path;
+}
+
+export function validateWorkspaceAssetDirs(value: unknown): WorkspaceAssetDirSpec[] {
+  const entries = value === undefined ? [] : array(value, "assetDirs");
+  const ids = new Set<string>(), paths: string[] = [];
+  return entries.map(entry => {
+    const row = object(entry, "assetDirs entry");
+    const id = checkId(row.id), path = workspaceTransferPath(row.path);
+    const key = path.normalize("NFC").toLowerCase();
+    if (ids.has(id.toLowerCase()) || paths.some(other => key === other || key.startsWith(other + "/") || other.startsWith(key + "/")))
+      throw invalidArgument("Asset IDs must be unique and asset paths must not overlap.");
+    ids.add(id.toLowerCase());
+    paths.push(key);
+    const nodeIds = row.nodeIds === undefined ? undefined : array(row.nodeIds, "assetDirs.nodeIds").map(value => {
+      if (typeof value !== "string" || !MOBILE_HOST_ID.test(value)) throw invalidArgument("Invalid asset subscriber node ID.");
+      return value;
+    });
+    const hostMountKey = row.hostMountKey === undefined ? undefined : checkId(row.hostMountKey);
+    return { id, path, ...(nodeIds && { nodeIds }), ...(hostMountKey && { hostMountKey }) };
+  });
 }
 
 /**
@@ -387,6 +425,7 @@ export function validateWorkspaceFile(value: unknown): WorkspaceFile {
     return row;
   });
   uniqueIds(repos, "repos");
+  validateWorkspaceAssetDirs(doc.assetDirs);
   if (doc.ownership !== undefined && doc.ownership !== "managed" && doc.ownership !== "in-place")
     throw invalidArgument('ownership must be "managed" or "in-place"');
   if (doc.clonedPaths !== undefined) {

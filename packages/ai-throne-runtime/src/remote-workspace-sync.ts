@@ -7,7 +7,7 @@ import { dirname, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { promisify } from "node:util";
 import { failedPrecondition, forbidden, invalidArgument, isValidHikooId, REMOTE_ASSET_CHUNK_BYTES,
   type DispatchBaselineManifest, type RemoteLaneMount, type RepoBaselinePin } from "@hikoo-core/ai-law-contracts";
-import { workspaceRelativePath, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+import { inspectWorkspacePath, workspaceRelativePath, workspaceTransferPath, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, KeyedSerialQueue, parseWithSchema, z } from "@hikoo-core/ai-tide-core";
 
 const run = promisify(execFile);
@@ -16,8 +16,9 @@ const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const transferId = z.string().uuid();
 const workspaceId = z.string().refine(isValidHikooId);
+const cacheWrites = new KeyedSerialQueue();
 const ignoredPaths = [":(glob)**/.hikoo/**", ":(glob)**/node_modules/**"];
-const exclusions = [".", ...ignoredPaths.map(spec => spec.replace(":(glob)", ":(exclude,glob)"))];
+const excluded = (paths: string[]) => [".", ...[...ignoredPaths, ...paths].map(spec => spec.replace(/^:\(/, ":(exclude,"))];
 const gitIdentity = { GIT_AUTHOR_NAME: "Hikoo", GIT_AUTHOR_EMAIL: "runtime@hikoo.invalid",
   GIT_COMMITTER_NAME: "Hikoo", GIT_COMMITTER_EMAIL: "runtime@hikoo.invalid" };
 
@@ -51,13 +52,59 @@ export function remoteRepoRelativePath(root: string, path: string, platform = pr
 
 export async function ownedRemoteDirectory(root: string, child: string) {
   if (!isPathWithin(root, child) || child === root) throw forbidden("Remote repository path is outside its workspace.");
-  let path = root;
-  for (const part of relative(root, child).split(sep)) {
+  const parts = workspaceRelativePath(relative(root, child).split(sep).join("/")).split("/");
+  let path = await realpath(root);
+  if (!(await lstat(path)).isDirectory()) throw forbidden("Remote workspace root must be a directory.");
+  for (const part of parts) {
     path = join(path, part);
     await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
     if (!(await lstat(path)).isDirectory()) throw forbidden("Remote repository paths cannot contain links.");
   }
   return path;
+}
+
+export async function existingRemoteDirectory(root: string, child: string) {
+  const path = relative(root, child).split(sep).join("/");
+  const checked = await inspectWorkspacePath(await realpath(root), path);
+  if (!checked.info.isDirectory()) throw forbidden("The remote directory has been replaced.");
+  return checked.path;
+}
+
+function transferSpecs(repoPath: string, paths: readonly string[]) {
+  const relative = paths.map(workspaceTransferPath);
+  const repo = repoPath.toLowerCase();
+  if (relative.some(path => repo === path.toLowerCase() || repo.startsWith(path.toLowerCase() + "/")))
+    throw invalidArgument("A transfer path cannot contain a Git checkout.");
+  return relative.filter(path => path.toLowerCase().startsWith(repo + "/"))
+    .map(path => ":(top,literal,icase)" + path.slice(repoPath.length + 1));
+}
+
+async function checkGitTransferPaths(repo: string, specs: string[], tree?: string) {
+  if (!specs.length) return;
+  const args = ["ls-files", "-z", "--", ...specs];
+  const tracked = tree ? await scratch(async folder => {
+    const env = { GIT_INDEX_FILE: join(folder, "index") };
+    await git(repo, ["read-tree", tree], env);
+    return git(repo, args, env);
+  }) : await git(repo, args);
+  if (tracked) throw failedPrecondition("A transfer path contains files tracked by Git.", { code: "ASSET_PATH_TRACKED_BY_GIT" });
+}
+
+export async function assertWorkspaceTransferPaths(root: string, workspace: WorkspaceFile, sourceRoot = root, outputs: string[] = []) {
+  const assets = new Set((workspace.assetDirs ?? []).map(asset => asset.path));
+  const paths = [...assets, ...outputs];
+  if (!paths.length) return;
+  const canonical = await realpath(sourceRoot);
+  for (const path of paths) {
+    const entry = await inspectWorkspacePath(canonical, workspaceTransferPath(path)).catch(error => {
+      if (error.code !== "NOT_FOUND") throw error;
+    });
+    if (entry && assets.has(path) && !entry.info.isDirectory()) throw invalidArgument("An asset path must be a directory.");
+  }
+  for (const repo of workspace.repos) {
+    const relative = remoteRepoRelativePath(root, repo.path);
+    await checkGitTransferPaths(join(sourceRoot, relative), transferSpecs(relative, paths));
+  }
 }
 
 async function ancestor(repo: string, parent: string, child: string) {
@@ -67,7 +114,7 @@ async function ancestor(repo: string, parent: string, child: string) {
   });
 }
 
-async function currentTree(repo: string, head: string) {
+async function currentTree(repo: string, head: string, paths: string[] = []) {
   return scratch(async dir => {
     const env = { GIT_INDEX_FILE: join(dir, "index") };
     const index = await gitIndex(repo);
@@ -75,8 +122,8 @@ async function currentTree(repo: string, head: string) {
       if (error.code !== "ENOENT") throw error;
       await git(repo, ["read-tree", head], env);
     });
-    await git(repo, ["reset", head, "--", ...ignoredPaths], env);
-    await git(repo, ["add", "-A", "--", ...exclusions], env);
+    await git(repo, ["reset", head, "--", ...ignoredPaths, ...paths], env);
+    await git(repo, ["add", "-A", "--", ...excluded(paths)], env);
     return git(repo, ["write-tree"], env);
   });
 }
@@ -236,7 +283,10 @@ export class RemoteWorkspaceSync {
   private readonly writes = new KeyedSerialQueue();
   private readonly configured = new Set<string>();
 
-  async snapshot(root: string, workspace: WorkspaceFile, sourceRoot = root, memberCwd?: string, memberId?: string): Promise<SnapshotSource[]> {
+  async snapshot(root: string, workspace: WorkspaceFile, sourceRoot = root, memberCwd?: string, memberId?: string,
+    outputs: string[] = []): Promise<SnapshotSource[]> {
+    await assertWorkspaceTransferPaths(root, workspace, sourceRoot, outputs);
+    const transferPaths = [...(workspace.assetDirs ?? []).map(asset => asset.path), ...outputs];
     return Promise.all(workspace.repos.map(async repo => {
       const relativePath = remoteRepoRelativePath(root, repo.path);
       const mounted = memberId && memberCwd && isPathWithin(mountedPath(sourceRoot, memberId, repo.id), memberCwd) &&
@@ -246,7 +296,10 @@ export class RemoteWorkspaceSync {
         throw forbidden("Remote sync requires a Git repository inside the workspace.");
       const hubHeadOid = await git(dir, ["rev-parse", "--verify", "HEAD"]);
       const headTree = await git(dir, ["rev-parse", hubHeadOid + "^{tree}"]);
-      const tree = await currentTree(dir, hubHeadOid);
+      const paths = transferSpecs(relativePath, transferPaths);
+      await checkGitTransferPaths(dir, paths);
+      await checkGitTransferPaths(dir, paths, hubHeadOid);
+      const tree = await currentTree(dir, hubHeadOid, paths);
       const isDirtySnapshot = headTree !== tree;
       const dispatchBaseOid = isDirtySnapshot
         ? await commitTree(dir, tree, hubHeadOid, await git(dir, ["show", "-s", "--format=%cI", hubHeadOid])) : hubHeadOid;
@@ -257,8 +310,8 @@ export class RemoteWorkspaceSync {
   }
 
   async sync(root: string, workspace: WorkspaceFile, memberId: string, dispatchId: string, call: Call,
-    sources?: SnapshotSource[]): Promise<DispatchBaselineManifest> {
-    const repos = sources ?? await this.snapshot(root, workspace);
+    sources?: SnapshotSource[], outputs: string[] = []): Promise<DispatchBaselineManifest> {
+    const repos = sources ?? await this.snapshot(root, workspace, root, undefined, undefined, outputs);
     const manifest = parseWithSchema(manifestSchema, { workspaceId: workspace.id, memberId, dispatchId, repos: repos.map(repo => repo.pin) });
     for (const { dir, pin } of repos) {
       const coords = { workspaceId: workspace.id, memberId, repoId: pin.repoId };
@@ -410,13 +463,16 @@ export class RemoteWorkspaceSync {
   }
 
   async checkoutLane(cache: string, root: string, manifest: DispatchBaselineManifest, mount: RemoteLaneMount,
-    previous?: DispatchBaselineManifest, cleanEnvironment = false, rollback: Undo[] = []): Promise<DispatchBaselineManifest> {
-    const privateCache = mount.mode !== "lane-mirror" && await ownedRemoteDirectory(root, join(root, ".hikoo"));
+    previous?: DispatchBaselineManifest, cleanEnvironment = false, rollback: Undo[] = [],
+    transferPaths: string[] = []): Promise<DispatchBaselineManifest> {
+    const privateCache = (mount.mode !== "lane-mirror" || cleanEnvironment) && await ownedRemoteDirectory(root, join(root, ".hikoo"));
     const plans = await Promise.all(manifest.repos.map(async pin => {
       const shared = await this.cacheRepo(cache, pin.repoId);
       const repo = privateCache ? await this.cacheRepo(privateCache, pin.repoId, shared) : shared;
       const path = join(root, remoteRepoRelativePath(root, pin.relativePath));
       if (!await exists(repo, pin.dispatchBaseOid)) throw failedPrecondition("The lane baseline has not been transferred.");
+      const paths = transferSpecs(pin.relativePath, transferPaths);
+      await checkGitTransferPaths(repo, paths, pin.dispatchBaseOid);
       if (dirname(path) !== root) await ownedRemoteDirectory(root, dirname(path));
       const directory = await lstat(path).catch(error => { if (error.code !== "ENOENT") throw error; });
       if (directory && !directory.isDirectory()) throw forbidden("Lane checkout is not a directory.");
@@ -429,17 +485,18 @@ export class RemoteWorkspaceSync {
       }
       await git(repo, ["check-ref-format", "refs/heads/" + mount.branch]);
       await git(repo, ["check-ref-format", "refs/remotes/hub/" + pin.branch]);
-      return { repo, path, pin, ready: Boolean(gitEntry) };
+      if (gitEntry) await checkGitTransferPaths(path, paths);
+      return { repo, path, pin, paths, ready: Boolean(gitEntry) };
     }));
     const repos: RepoBaselinePin[] = [];
     try {
-      for (const { repo, path, pin, ready } of plans) {
+      for (const { repo, path, pin, paths, ready } of plans) {
         const deliveredHubOid = pin.dispatchBaseOid;
         if (mount.mode === "lane-mirror") {
           if (ready) {
             if (cleanEnvironment) {
               await git(path, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."]);
-              await git(path, ["clean", "-fd", "--", ...exclusions]);
+              await git(path, ["clean", "-fd", "--", ...excluded(paths)]);
             }
             const old = await git(path, ["rev-parse", "HEAD"]);
             await git(path, ["checkout", "--detach", "--no-overwrite-ignore", deliveredHubOid]);
@@ -474,7 +531,7 @@ export class RemoteWorkspaceSync {
         const old = previous?.repos.find(row => row.repoId === pin.repoId);
         const priorSnapshot = old?.isDirtySnapshot && old.dispatchBaseOid === head && old.integratedHubOid === head && head !== deliveredHubOid;
         if (hubDiverged || priorSnapshot) {
-          const tree = await currentTree(path, head);
+          const tree = await currentTree(path, head, paths);
           const clean = tree === await git(path, ["rev-parse", head + "^{tree}"]);
           const previousReturn = previous && (await git(repo, ["rev-parse", "--verify",
             returnRef(previous.memberId, previous.dispatchId)]).catch(() => undefined));
@@ -532,12 +589,14 @@ export class RemoteWorkspaceSync {
   }
 
   async checkout(cache: string, root: string, manifest: DispatchBaselineManifest, previous: DispatchBaselineManifest | undefined,
-    persist: () => Promise<void>) {
+    persist: () => Promise<void>, transferPaths: string[] = []) {
     const dispatchRef = "refs/hikoo/dispatch/" + manifest.memberId + "/" + manifest.dispatchId;
     const plans = await Promise.all(manifest.repos.map(async pin => {
       const repo = await this.cacheRepo(cache, pin.repoId);
       if (!await exists(repo, pin.dispatchBaseOid)) throw failedPrecondition("The remote dispatch baseline has not been transferred.");
       const path = join(root, remoteRepoRelativePath(root, pin.relativePath));
+      const paths = transferSpecs(pin.relativePath, transferPaths);
+      await checkGitTransferPaths(repo, paths, pin.dispatchBaseOid);
       if (dirname(path) !== root) await ownedRemoteDirectory(root, dirname(path));
       const folder = await lstat(path).catch(error => { if (error.code !== "ENOENT") throw error; });
       if (folder && !folder.isDirectory()) throw forbidden("Remote checkout is not a directory.");
@@ -546,22 +605,23 @@ export class RemoteWorkspaceSync {
       if (saved && saved !== pin.dispatchBaseOid) throw failedPrecondition("The dispatch ID already has a different baseline.");
       if (!await lstat(join(path, ".git")).then(() => true, () => false)) {
         if (folder && (await readdir(path)).length) throw failedPrecondition("The remote checkout directory is not empty.");
-        return { pin, repo, path, saved, original: undefined };
+        return { pin, repo, path, paths, saved, original: undefined };
       }
       const head = await git(path, ["rev-parse", "HEAD"]);
       const headTree = await git(path, ["rev-parse", "HEAD^{tree}"]);
-      const tree = await currentTree(path, head);
+      await checkGitTransferPaths(path, paths);
+      const tree = await currentTree(path, head, paths);
       const dirty = head !== old?.dispatchBaseOid || tree !== headTree;
       if (dirty && (!previous || old?.relativePath !== pin.relativePath ||
         tree !== await git(repo, ["rev-parse", "--verify", returnRef(manifest.memberId, previous.dispatchId) + "^{tree}"]).catch(() => undefined)))
         throw failedPrecondition("The remote checkout has changes based on an earlier dispatch.");
       const branch = await git(path, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => undefined);
       const index = await gitIndex(path);
-      return { pin, repo, path, saved, original: { head, headTree, tree, branch, index, bytes: await readFile(index), dirty } };
+      return { pin, repo, path, paths, saved, original: { head, headTree, tree, branch, index, bytes: await readFile(index), dirty } };
     }));
     const rollback: Array<() => Promise<unknown>> = [];
     try {
-      for (const { pin, repo, path, original } of plans) {
+      for (const { pin, repo, path, paths, original } of plans) {
         if (!original) {
           await git(repo, ["worktree", "add", "--detach", path, pin.dispatchBaseOid]);
           rollback.push(() => git(repo, ["worktree", "remove", "--force", "--", path]));
@@ -574,7 +634,7 @@ export class RemoteWorkspaceSync {
           });
           if (original.dirty) {
             await git(path, ["reset", "--hard", original.head]);
-            await git(path, ["clean", "-fd", "--", ...exclusions]);
+            await git(path, ["clean", "-fd", "--", ...excluded(paths)]);
           }
           await git(path, ["checkout", "--detach", "--no-overwrite-ignore", pin.dispatchBaseOid]);
         }
@@ -592,7 +652,7 @@ export class RemoteWorkspaceSync {
 
   private cacheRepo(cache: string, repoId: string, shared?: string) {
     const folder = join(cache, "repos", repoId);
-    return this.writes.run(folder, async () => {
+    return cacheWrites.run(folder, async () => {
       await ownedRemoteDirectory(cache, folder);
       if (!await lstat(join(folder, "HEAD")).then(() => true, () => false)) {
         await git(folder, ["init", "--bare"]);
@@ -610,10 +670,11 @@ export class RemoteWorkspaceSync {
   }
 
   async bundle(cache: string, root: string, method: string, raw: Record<string, unknown>, manifest?: DispatchBaselineManifest,
-    mount?: RemoteLaneMount) {
+    mount?: RemoteLaneMount, transferPaths: string[] = [], transferRoot?: string) {
     const { memberId, repoId } = parseWithSchema(z.object(coordinates), raw);
     const repo = await this.cacheRepo(cache, repoId);
-    const transfers = await ownedRemoteDirectory(cache, join(cache, "bundles", memberId, repoId));
+    const transfers = transferRoot ? await ownedRemoteDirectory(transferRoot, join(transferRoot, "bundles", repoId))
+      : await ownedRemoteDirectory(cache, join(cache, "bundles", memberId, repoId));
     const { id, pin, info } = parseWithSchema(z.object({ id: transferId.optional(), pin: pinSchema.optional(), info: bundleSchema.optional() }), raw);
     const path = id && join(transfers, id + ".bundle");
     const metadata = id && join(transfers, id + ".json");
@@ -643,7 +704,9 @@ export class RemoteWorkspaceSync {
       try {
         for (const { dir, pin: baseline, canonical } of plan) {
           const head = snapshotPin?.hubHeadOid ?? await git(dir, ["rev-parse", "HEAD"]);
-          const tree = snapshotPin ? await git(dir, ["rev-parse", snapshotPin.dispatchBaseOid + "^{tree}"]) : await currentTree(dir, head);
+          const paths = transferSpecs(baseline.relativePath, transferPaths);
+          await checkGitTransferPaths(dir, paths, head);
+          const tree = snapshotPin ? await git(dir, ["rev-parse", snapshotPin.dispatchBaseOid + "^{tree}"]) : await currentTree(dir, head, paths);
           const clean = tree === await git(dir, ["rev-parse", head + "^{tree}"]);
           const preserveHistory = mount !== undefined || method === "snapshot";
           const base = preserveHistory ? await git(dir, ["merge-base", baseline.dispatchBaseOid, head]) : baseline.dispatchBaseOid;

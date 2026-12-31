@@ -41,7 +41,7 @@ const capabilitiesSchema = z.object({
 const storeSchema = z.object({
   nodes: z.array(z.object({ binding: bindingSchema, capabilities: capabilitiesSchema.optional(), revoked: z.boolean().optional(),
     registrationDeadline: z.number().optional() })),
-  pendingCleanups: z.array(z.object({ hostId, workspaceId })),
+  pendingCleanups: z.array(z.object({ hostId, workspaceId, force: z.boolean().optional() })),
   legacyImported: z.boolean().optional(),
   removedBeforeLegacyImport: z.array(hostId).optional(),
 });
@@ -385,11 +385,12 @@ export class RemoteNodePool {
   }
 
   async cleanup(input: Record<string, unknown>) {
-    const entry = parseWithSchema(z.strictObject({ hostId, workspaceId }), input);
+    const entry = parseWithSchema(z.strictObject({ hostId, workspaceId, force: z.boolean().optional() }), input);
     return this.workspaces.run(workspaceKey(entry), async () => {
       await this.queue.run(async () => {
-        if (!this.state.pendingCleanups.some(item => workspaceKey(item) === workspaceKey(entry)))
-          await this.save({ ...this.state, pendingCleanups: [...this.state.pendingCleanups, entry] });
+        const pending = this.state.pendingCleanups.find(item => workspaceKey(item) === workspaceKey(entry));
+        if (!pending || (!pending.force && entry.force)) await this.save({ ...this.state,
+          pendingCleanups: [...this.state.pendingCleanups.filter(item => item !== pending), entry] });
       });
       return this.finishCleanup(entry);
     });
@@ -397,13 +398,16 @@ export class RemoteNodePool {
 
   private async finishCleanup(entry: Cleanup) {
     const matches = (item: Cleanup) => workspaceKey(item) === workspaceKey(entry);
-    if (!this.state.pendingCleanups.some(matches)) return { pending: false };
-    try { await this.requestConnected(entry.hostId, "remote.workspace.cleanup", { workspaceId: entry.workspaceId }); }
+    const pending = this.state.pendingCleanups.find(matches);
+    if (!pending) return { pending: false };
+    const clear = () => this.queue.run(() => this.save({ ...this.state, pendingCleanups: this.state.pendingCleanups.filter(item => !matches(item)) }));
+    try { await this.requestConnected(entry.hostId, "remote.workspace.cleanup", { workspaceId: entry.workspaceId, ...(pending.force && { force: true }) }); }
     catch (error) {
       if ((error as { details?: { code?: string } }).details?.code === "NODE_OFFLINE") return { pending: true };
+      if (!pending.force && (error as { code?: string }).code === "BUSY") await clear();
       throw error;
     }
-    await this.queue.run(() => this.save({ ...this.state, pendingCleanups: this.state.pendingCleanups.filter(item => !matches(item)) }));
+    await clear();
     return { pending: false };
   }
 

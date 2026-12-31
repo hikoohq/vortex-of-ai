@@ -16,6 +16,16 @@ export const QODER_WIZARD_PROBE_TIMEOUT_MS = 720_000;
 /** Bounded RPC timeout for full Qoder runWizard (Phase 1 login+probe + Phase 2 commit+readback). */
 export const QODER_WIZARD_CLIENT_TIMEOUT_MS = 780_000;
 
+export function holdRemotePreparation(heartbeat: () => Promise<unknown>) {
+  let pending = false;
+  const timer = setInterval(() => {
+    if (pending) return;
+    pending = true;
+    void heartbeat().catch(() => {}).finally(() => { pending = false; });
+  }, 30_000).unref();
+  return () => clearInterval(timer);
+}
+
 export function isTurnRpc(method: unknown, params?: unknown): boolean {
   if (method === "secretary.session.rotate" || method === "harness.send" || method === "harness.command" ||
       method === "adapter.session.send" || method === "adapter.session.command") return true;
@@ -52,7 +62,11 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
   if (method === "remote.env.run") return 915_000;
-  if (method === "remote.env.prepare") return 130_000;
+  if (method === "remote.env.prepare" || method === "remote.env.applyBaseline" || method === "remote.env.bundle.finish" ||
+      method === "remote.workspace.applyBaseline" || method === "remote.workspace.bundle.finish" ||
+      method === "remote.env.job.bundle.collect" || method === "remote.asset.manifest" ||
+      method === "remote.asset.finish" || method === "remote.env.asset.finish" || method === "remote.env.output.manifest" ||
+      method === "remote.asset.output.manifest") return 3_615_000;
   if (method === "remote.member.call" && typeof params === "object" && params !== null) {
     const inner = params as Record<string, unknown>;
     method = inner.method;
