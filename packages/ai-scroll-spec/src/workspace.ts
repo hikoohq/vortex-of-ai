@@ -182,6 +182,8 @@ export interface SessionRecord extends Document {
   harnessDir: string; nativeSessionId: string; createdAt: string; nodeId?: string;
   "x-vortex"?: Document & {
     boundSupplyEntry?: SupplyEntryId;
+    /** A remote mirror can await its native ID without storing the worker's supply entry. */
+    remoteNativePending?: true;
     bindingEpoch?: number;
     activeProviderId?: string;
     pendingPinnedSupplyId?: string | null;
@@ -554,8 +556,11 @@ export function validateSessionIndex(value: unknown): SessionIndex {
       if (!posix.isAbsolute(path) && (!win32.isAbsolute(path) || win32.parse(path).root.length <= 1))
         throw invalidArgument("harnessDir must be absolute on the record's node");
     } else absolute(row.harnessDir, "harnessDir");
-    if (row.nativeSessionId !== "" || typeof (row["x-vortex"] as SessionRecord["x-vortex"])?.boundSupplyEntry !== "string")
-      string(row.nativeSessionId, "nativeSessionId");
+    const extension = row["x-vortex"] as SessionRecord["x-vortex"];
+    const pending = row.nodeId === undefined
+      ? typeof extension?.boundSupplyEntry === "string"
+      : extension?.remoteNativePending === true;
+    if (row.nativeSessionId !== "" || !pending) string(row.nativeSessionId, "nativeSessionId");
     timestamp(row.createdAt, "createdAt");
     return row;
   });

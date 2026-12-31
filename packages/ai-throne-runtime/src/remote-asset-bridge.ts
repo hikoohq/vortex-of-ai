@@ -86,7 +86,8 @@ export function decodeAssetChunk(raw: unknown, offset: number, size: number) {
 }
 
 export function assetSubscribers(assets: WorkspaceAssetDirSpec[] | undefined, hostId: string) {
-  return (assets ?? []).filter(asset => !asset.nodeIds || asset.nodeIds.includes(hostId));
+  // Only legacy entries with no subscription field target every node. An explicit [] targets none.
+  return (assets ?? []).filter(asset => asset.nodeIds === undefined || asset.nodeIds.includes(hostId));
 }
 
 export class RemoteAssetBridge {

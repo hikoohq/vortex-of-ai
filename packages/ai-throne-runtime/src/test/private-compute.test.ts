@@ -10,9 +10,9 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { isRemoteCallerScopeId, isVortexError, REMOTE_MAX_FRAME_BYTES, SHARED_NEW_REMOTE_FEATURES, type RemoteAsyncJobSummary } from "@hikoo-core/ai-law-contracts";
-import { validateWorkspaceFile, workspaceTransferPath } from "@hikoo-core/ai-scroll-spec";
+import { validateWorkspaceAssetDirs, validateWorkspaceFile, workspaceTransferPath } from "@hikoo-core/ai-scroll-spec";
 import { generateMobileSigningKey, MobileFrameCipher, mobileIdentityId, mobilePublicKey, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
-import { assetChunkBytes, checkOutputManifest, relayAsset, RemoteAssetBridge, type AssetManifest, type AssetSource } from "../remote-asset-bridge.js";
+import { assetChunkBytes, assetSubscribers, checkOutputManifest, relayAsset, RemoteAssetBridge, type AssetManifest, type AssetSource } from "../remote-asset-bridge.js";
 import { RemoteDeviceLeaseTable } from "../remote-device-leases.js";
 import { collectRemoteArtifact, linuxBorrowArgs, RemoteEnvHost } from "../remote-env-host.js";
 import { RemoteMemberHost } from "../remote-member-host.js";
@@ -372,6 +372,13 @@ test("30s preparation heartbeats keep a silent prepare alive and writeChunk rene
   assert.equal(hostCallTimeoutMs("remote.env.run", { command: "true" }), 4_515_000);
   t.diagnostic("150s silent preparation kept alive by five 30s heartbeats; writeChunk crossed the original 120s deadline; RPC limit=3615000ms");
   t.diagnostic(JSON.stringify({ timeouts, reverseRemoteMcp: 4_515_000, ordinaryEnvRun: 4_515_000 }));
+});
+
+test("clearing the last asset subscriber selects no target while legacy entries still match", () => {
+  const asset = { id: "film", path: "assets/film" };
+  const cleared = validateWorkspaceAssetDirs([{ ...asset, nodeIds: [] }]);
+  assert.deepEqual(assetSubscribers(cleared, targetHost), []);
+  assert.deepEqual(assetSubscribers([asset], targetHost), [asset]);
 });
 
 test("stopped source seat bridges encrypted chunks across a diskless Hub and resumes at target .part", async t => {

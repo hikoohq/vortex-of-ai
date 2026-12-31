@@ -3,8 +3,8 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { busy, callerKey, forbidden, invalidArgument, isRemoteCallerScopeId, isValidHikooId, MAX_CHAT_IMAGE_LIMIT, MOBILE_DEVICE_ID,
-  CHAT_IMAGE_MIME_TYPES, notFound, notSupported, type DispatchBaselineManifest, type HarnessTurnResult,
+import { busy, callerKey, forbidden, invalidArgument, isRemoteCallerScopeId, isSupplyEntryId, isValidHikooId, MAX_CHAT_IMAGE_LIMIT, MOBILE_DEVICE_ID,
+  CHAT_IMAGE_MIME_TYPES, notFound, notSupported, type DispatchBaselineManifest, type HarnessSessionStatus, type HarnessTurnResult,
   type AuthorizedAssetMountSpec, type RemoteExecutionContext, type RemoteLaneMount, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { legacyPermissionIdentity, readCatalog, readGroup, readResource, removeResource, readSessionIndex, resolveEffectivePermissionMode,
   readWorkspaceFile, resolveWorkspaceExtraWritePaths, validateGroup, validateWorkspaceAssetDirs, validateWorkspaceFile,
@@ -36,6 +36,19 @@ const rpcMethods = new Set([
   "harness.sessionFileSize", "harness.history", "harness.closeSession",
 ]);
 const deliveryMethods = new Set(["harness.send", "harness.steer", "harness.command"]);
+
+// The Hub needs session state and lineage. Account, provider and model bindings stay on the Worker.
+function portableStatus(value: unknown) {
+  const { state, nativeSessionId, reason, availableCommands, metrics } = value as HarnessSessionStatus;
+  const { model: _model, ...usage } = metrics ?? {};
+  return { state, nativeSessionId, reason, availableCommands, ...(metrics && { metrics: usage }) };
+}
+
+function portableSession(value: unknown) {
+  const { id, recordId, targetId, nativeSessionId, status, warnings } = value as Record<string, unknown>;
+  return { id, recordId, targetId, nativeSessionId, status: status && portableStatus(status), warnings };
+}
+
 const serviceMethods = {
   start: "workspace.services.start", stop: "workspace.services.stop", restart: "workspace.services.restart", logs: "workspace.services.logs",
 } as const;
@@ -331,9 +344,13 @@ export class RemoteMemberHost {
     const index = await readSessionIndex(seat.root, seat.memberId);
     if (!index) return;
     const records = index.records.map(({ id, identity, harness, harnessId, targetId, harnessDir, nativeSessionId, createdAt, 'x-vortex': extension }) => {
-      const predecessor = (extension as { predecessorRecordId?: unknown } | undefined)?.predecessorRecordId;
+      const predecessor = extension?.predecessorRecordId;
+      const pending = nativeSessionId === "" && isSupplyEntryId(extension?.boundSupplyEntry);
       return { id, identity, harness, harnessId, targetId, harnessDir, nativeSessionId, createdAt,
-        ...(typeof predecessor === "string" && { 'x-vortex': { predecessorRecordId: predecessor } }) };
+        ...((pending || typeof predecessor === "string") && { "x-vortex": {
+          ...(typeof predecessor === "string" && { predecessorRecordId: predecessor }),
+          ...(pending && { remoteNativePending: true }),
+        } }) };
     });
     return { specVersion: index.specVersion, current: index.current, records };
   }
@@ -375,6 +392,8 @@ export class RemoteMemberHost {
     }
     if (!rpcMethods.has(method)) throw forbidden("The RPC is outside the remote seat scope.");
     const call = (name: string, input: Record<string, unknown>) => this.options.call("vortex.chase", name, input, seat.caller);
+    if (method === "harness.listSessions") return (await call(method, params) as unknown[]).map(portableSession);
+    if (method === "harness.status") return portableStatus(await call(method, params));
     if (method.startsWith("sessions.")) {
       return this.writes.run(this.base(seat.deviceId, seat.workspaceId), async () => {
         if (this.seats.get(seat.seatKey) !== seat) throw notFound("Remote seat context has been removed.");
@@ -395,7 +414,7 @@ export class RemoteMemberHost {
             ...(params.predecessorRecordId !== undefined && { predecessorRecordId: params.predecessorRecordId }),
           };
           const result = await call(method, input);
-          try { return { ...(result as object), records: await this.recordIndex(seat) }; }
+          try { return { ...portableSession(result), records: await this.recordIndex(seat) }; }
           catch (error) {
             const sessionId = (result as { id?: string }).id;
             if (sessionId) await call("harness.closeSession", { sessionId });
