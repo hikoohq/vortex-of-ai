@@ -196,16 +196,30 @@ export function applyMediaRestoreSnapshot(
   }
 }
 
+export interface LocalMediaRemoteLoadState {
+  readonly status: "idle" | "loading" | "error" | "too-large";
+  readonly maxBytes?: number;
+  readonly loadedBytes?: number;
+  readonly totalBytes?: number;
+  readonly errorMessage?: string;
+  readonly onLoad?: () => void;
+  readonly onCancel?: () => void;
+}
+
 export interface LocalMediaPlayerProps {
   kind: "video" | "audio";
-  /** 受权本地媒体流 URL；远端或不支持时为空 */
+  /** 受权本地媒体流 URL 或远端按需拼装的 blob: URL；远端未加载或不支持时为空 */
   src?: string | null;
   mimeType?: string;
   fileName: string;
+  /** Optional file size in bytes (used for remote on-demand CTA label and >64 MiB notice). */
+  fileSize?: number;
   /** Logical file identifier across stream URL refreshes (defaults to fileName). */
   fileKey?: string;
   /** Re-requests a fresh local media stream URL when an expired/broken stream fails. */
   onRefreshStream?: () => Promise<string | null | undefined>;
+  /** 远端/手机端显式按需分块加载控制（点击前 0 媒体分块请求） */
+  remoteLoad?: LocalMediaRemoteLoadState;
   /** 远端节点或当前壳不支持流预览时的诚实降级原因 */
   unavailableReason?: "remote" | "unsupported";
   /** 仅桌面本机环境可用时传入；未传入时不渲染对应按钮（零死按钮） */
@@ -214,6 +228,14 @@ export interface LocalMediaPlayerProps {
   /** Whether the hosting pane/tab is currently visible; becoming false pauses playback while keeping currentTime. Default true. */
   active?: boolean;
   className?: string;
+}
+
+function formatMediaBytes(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 102.4) return `${Math.max(1, Math.round(kb))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const MIME_TAG_LABELS: Readonly<Record<string, string>> = {
@@ -278,8 +300,10 @@ export function LocalMediaPlayer({
   src,
   mimeType,
   fileName,
+  fileSize,
   fileKey,
   onRefreshStream,
+  remoteLoad,
   unavailableReason,
   onOpenDefaultApp,
   onRevealInFolder,
@@ -484,9 +508,134 @@ export function LocalMediaPlayer({
       ? tr("shared.localMedia.videoLabel", "视频")
       : tr("shared.localMedia.audioLabel", "音频");
   const formatTag = formatLocalMediaTag(mimeType, fileName);
+  const sizeTag = formatMediaBytes(fileSize ?? remoteLoad?.totalBytes);
   const resolutionText = activeDimensions ? `${activeDimensions.width}×${activeDimensions.height}` : "";
 
   const rootClass = `sp-local-media${className ? ` ${className}` : ""}`;
+
+  // 0) Remote/mobile on-demand chunked media load state (zero chunk traffic until user explicitly clicks)
+  if (!normalizedSrc && remoteLoad) {
+    const loadStatus = remoteLoad.status;
+    const isLoadError = loadStatus === "error";
+    const isTooLarge = loadStatus === "too-large";
+    const isLoading = loadStatus === "loading";
+    const totalBytes = remoteLoad.totalBytes ?? fileSize ?? 0;
+    const loadedBytes = Math.min(remoteLoad.loadedBytes ?? 0, totalBytes || Number.MAX_SAFE_INTEGER);
+    const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+    const maxMb = Math.max(1, Math.round((remoteLoad.maxBytes ?? 64 * 1024 * 1024) / (1024 * 1024)));
+    const sizeText = formatMediaBytes(totalBytes) || sizeTag;
+
+    const loadBtnLabel =
+      kind === "video"
+        ? sizeText
+          ? tr("shared.localMedia.remoteLoadVideoBtn", "加载视频预览（{size}）", { size: sizeText })
+          : tr("shared.localMedia.remoteLoadVideoBtnNoSize", "加载视频预览")
+        : sizeText
+          ? tr("shared.localMedia.remoteLoadAudioBtn", "加载音频预览（{size}）", { size: sizeText })
+          : tr("shared.localMedia.remoteLoadAudioBtnNoSize", "加载音频预览");
+
+    const title = isTooLarge
+      ? tr("shared.localMedia.remoteTooLargeTitle", "媒体文件超出远端预览上限")
+      : isLoading
+        ? tr("shared.localMedia.remoteLoadingTitle", "正在加载媒体预览…")
+        : isLoadError
+          ? tr("shared.localMedia.remoteLoadErrorTitle", "媒体预览加载失败")
+          : kind === "video"
+            ? tr("shared.localMedia.remoteIdleVideoTitle", "点击按需加载视频预览")
+            : tr("shared.localMedia.remoteIdleAudioTitle", "点击按需加载音频预览");
+
+    const text = isTooLarge
+      ? tr(
+          "shared.localMedia.remoteTooLargeText",
+          "「{name}」（{size}）超过 {maxMb} MB 远端按需预览上限，请在桌面端审阅。",
+          { name: fileName, size: sizeText || `${maxMb}+ MB`, maxMb },
+        )
+      : isLoading
+        ? totalBytes > 0
+          ? tr("shared.localMedia.remoteLoadingProgress", "已接收 {loaded} / {total}（{pct}%）", {
+              loaded: formatMediaBytes(loadedBytes) || "0 KB",
+              total: sizeText,
+              pct,
+            })
+          : tr("shared.localMedia.remoteLoadingWait", "正在分块读取媒体数据…")
+        : isLoadError
+          ? remoteLoad.errorMessage ||
+            tr("shared.localMedia.remoteLoadErrorText", "未能完整读取「{name}」的媒体分块，请重试。", {
+              name: fileName,
+            })
+          : tr(
+              "shared.localMedia.remoteIdleText",
+              "「{name}」当前未预加载媒体数据，点击下方按钮后将按块拉取并在内置播放器中播放。",
+              { name: fileName },
+            );
+
+    return (
+      <div
+        className={rootClass}
+        data-local-media-player=""
+        data-media-kind={kind}
+        data-media-state={`remote-${loadStatus}`}
+      >
+        <div className={`sp-local-media-fallback${isLoadError ? " is-error" : ""}`} role="status">
+          <div className={`sp-local-media-icon-badge${isLoadError ? " is-error" : ""}`} aria-hidden="true">
+            <MediaGlyph kind={kind} warning={isLoadError} />
+          </div>
+          <div className="sp-local-media-fallback-copy">
+            <h3 className="sp-local-media-fallback-title">{title}</h3>
+            <p className="sp-local-media-fallback-text">{text}</p>
+          </div>
+          {isLoading && (
+            <div
+              className="sp-local-media-progress"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={pct}
+            >
+              <div className="sp-local-media-progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+          <div className="sp-local-media-pills">
+            <span className="sp-local-media-pill">{kindLabel}</span>
+            {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
+            {sizeText && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeText}</span>}
+          </div>
+          <div className="sp-local-media-actions">
+            {loadStatus === "idle" && remoteLoad.onLoad && (
+              <Button
+                size="small"
+                variant="primary"
+                data-local-media-action="load-remote-media"
+                onClick={() => remoteLoad.onLoad?.()}
+              >
+                {loadBtnLabel}
+              </Button>
+            )}
+            {isLoading && remoteLoad.onCancel && (
+              <Button
+                size="small"
+                variant="default"
+                data-local-media-action="cancel-remote-media"
+                onClick={() => remoteLoad.onCancel?.()}
+              >
+                {tr("shared.localMedia.remoteCancelLoad", "取消加载")}
+              </Button>
+            )}
+            {isLoadError && remoteLoad.onLoad && (
+              <Button
+                size="small"
+                variant="primary"
+                data-local-media-action="retry-remote-media"
+                onClick={() => remoteLoad.onLoad?.()}
+              >
+                {tr("shared.localMedia.retryStream", "重新加载")}
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // 1) Unified fallback state: remote (always wins), active stream/decode failure (retained per file even on empty refresh), or unsupported
   const isRemoteUnavailable = unavailableReason === "remote";
@@ -573,13 +722,19 @@ export function LocalMediaPlayer({
           <LocalFileFallbackActions
             fileName={fileName}
             leadingAction={
-              isStreamError && onRefreshStream ? (
+              isStreamError && (onRefreshStream || remoteLoad?.onLoad) ? (
                 <Button
                   size="small"
                   variant="primary"
                   busy={recovering}
                   data-local-media-action="retry-stream"
-                  onClick={() => void handleManualRetry()}
+                  onClick={() => {
+                    if (onRefreshStream) void handleManualRetry();
+                    else {
+                      setErrorState(null);
+                      remoteLoad?.onLoad?.();
+                    }
+                  }}
                 >
                   {tr("shared.localMedia.retryStream", "重新加载")}
                 </Button>
@@ -598,6 +753,7 @@ export function LocalMediaPlayer({
       <div className="sp-local-media-pills">
         <span className="sp-local-media-pill">{kindLabel}</span>
         {formatTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{formatTag}</span>}
+        {sizeTag && <span className="sp-local-media-pill sp-local-media-pill--mono">{sizeTag}</span>}
         {resolutionText && <span className="sp-local-media-pill sp-local-media-pill--mono">{resolutionText}</span>}
         {recovering && (
           <span className="sp-local-media-pill" role="status">

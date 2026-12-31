@@ -1614,6 +1614,12 @@
   background: var(--sp-pane-tint);
 }
 
+.spt-lightbox-stage.is-actual {
+  place-items: start;
+  overflow: auto;
+  padding: 8px;
+}
+
 .spt-lightbox-img {
   display: block;
   max-width: 100%;
@@ -1621,6 +1627,25 @@
   width: auto;
   height: auto;
   object-fit: contain;
+  cursor: zoom-in;
+}
+
+.spt-lightbox-img.is-actual {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.spt-lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.spt-lightbox-zoom-btn.is-active {
+  color: var(--sp-gold-ink, var(--sp-ink));
 }
 
 .spt-lightbox-status {

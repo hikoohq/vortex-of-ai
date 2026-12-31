@@ -2240,4 +2240,173 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
       i18n.set(prevLocale);
     }
   });
+
+  it("track2: renders async long jobs (cancel/discard) and local-only authorizedAssetMounts add/remove", async () => {
+    const { RemoteSettingsTab } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const asyncJobs = [
+          {
+            jobId: "job-running-1",
+            hubHostId: "hk_host_0000000000000000000000000000000a",
+            hubAlias: "Win Hub",
+            workspaceId: "ws-film",
+            workspaceName: "Film Studio",
+            memberId: "render-worker",
+            memberName: "Render Worker",
+            callerScope: "ws-film:render-worker",
+            command: "blender -b scene.blend -a",
+            execState: "running",
+            deliveryState: "waiting_exec",
+            startedAt: "2026-12-31T09:00:00.000Z",
+            deadlineAt: "2026-12-31T13:00:00.000Z",
+          },
+          {
+            jobId: "job-pending-2",
+            hubHostId: "hk_host_0000000000000000000000000000000a",
+            hubAlias: "Win Hub",
+            workspaceId: "ws-film",
+            workspaceName: "Film Studio",
+            memberId: "render-worker",
+            memberName: "Render Worker",
+            callerScope: "ws-film:render-worker",
+            command: "ffmpeg -i out.mp4",
+            execState: "succeeded",
+            deliveryState: "pending_collect",
+            startedAt: "2026-12-31T08:00:00.000Z",
+            finishedAt: "2026-12-31T08:20:00.000Z",
+            deadlineAt: "2026-12-31T12:00:00.000Z",
+            retainUntil: "2027-01-03T08:20:00.000Z",
+          },
+        ];
+        const jobActions: Array<{ method: string; jobId: string }> = [];
+        const mountPatches: Array<Record<string, unknown>> = [];
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: true },
+          onConfigUpdate: (patch) => {
+            if (patch.authorizedAssetMounts) mountPatches.push(patch.authorizedAssetMounts as Record<string, unknown>);
+            return {
+              enabled: true,
+              hostAlias: "Studio Mac",
+              listenHost: "0.0.0.0",
+              privateNet: [],
+              allowSecretReveal: false,
+              allowEnvBorrow: true,
+              hostId: "hk_host_00000000000000000000000000000001",
+              hostSigningPublicKey: "ed25519-pub",
+              endpoints: { lan: [], privateNet: [] },
+              relayState: "unconfigured",
+              mdnsActive: false,
+              osSandboxSupported: true,
+              authorizedAssetMounts:
+                (patch.authorizedAssetMounts as Record<string, unknown>)?.["render-assets"] === null
+                  ? {}
+                  : { "render-assets": { hostPath: "/Volumes/RenderAssets", mode: "ro" } },
+            } as unknown as RemoteGatewayStatus;
+          },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call") {
+            const inner = String(params.method ?? "");
+            const innerParams = (params.params ?? {}) as Record<string, unknown>;
+            if (inner === "remote.env.job.list") return asyncJobs as T;
+            if (inner === "remote.env.job.cancel" || inner === "remote.env.job.discard") {
+              jobActions.push({ method: inner, jobId: String(innerParams.jobId ?? "") });
+              return { ok: true } as T;
+            }
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          assert.match(container.textContent, /后台异步长作业（在途 \/ 待收：2）/);
+          assert.match(container.textContent, /待主控回收产物/);
+
+          const cancelBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel")[0]!;
+          await act(async () => {
+            (getReactProps(cancelBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          const discardBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-discard")[0]!;
+          await act(async () => {
+            (getReactProps(discardBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.deepEqual(jobActions, [
+            { method: "remote.env.job.cancel", jobId: "job-running-1" },
+            { method: "remote.env.job.discard", jobId: "job-pending-2" },
+          ]);
+
+          // Add & remove local authorizedAssetMounts
+          const keyInput = container.findAll((el) => el.getAttribute("data-field") === "remote-asset-mount-key")[0]!;
+          const pathInput = container.findAll((el) => el.getAttribute("data-field") === "remote-asset-mount-path")[0]!;
+          const addBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-asset-mount-add")[0]!;
+          await act(async () => {
+            (getReactProps(keyInput)?.onChange as (ev: { target: { value: string } }) => void)({ target: { value: "render-assets" } });
+            (getReactProps(pathInput)?.onChange as (ev: { target: { value: string } }) => void)({ target: { value: "/Volumes/RenderAssets" } });
+          });
+          await act(async () => {
+            (getReactProps(addBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.deepEqual(mountPatches[0], { "render-assets": { hostPath: "/Volumes/RenderAssets", mode: "ro" } });
+          const removeBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-asset-mount-remove")[0]!;
+          assert.ok(removeBtn);
+          await act(async () => {
+            (getReactProps(removeBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.deepEqual(mountPatches[1], { "render-assets": null });
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // Remote view locks authorizedAssetMounts as local-only (0 add/remove buttons)
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "web", runtimeLocation: "remote" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-remote-local-only") === "authorizedAssetMounts").length, 1);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-asset-mount-add").length, 0);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

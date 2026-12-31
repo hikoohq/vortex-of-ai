@@ -93,4 +93,64 @@ export const LOCAL_MEDIA_MESSAGES: MessageBundle = {
     "zh-CN": "未能获取该文件的本地媒体流地址，当前环境暂不支持直接播放。",
     en: "No local media stream URL is available for this file in this environment.",
   },
+  "shared.localMedia.remoteLoadVideoBtn": {
+    "zh-CN": "加载视频预览（{size}）",
+    en: "Load Video Preview ({size})",
+  },
+  "shared.localMedia.remoteLoadVideoBtnNoSize": {
+    "zh-CN": "加载视频预览",
+    en: "Load Video Preview",
+  },
+  "shared.localMedia.remoteLoadAudioBtn": {
+    "zh-CN": "加载音频预览（{size}）",
+    en: "Load Audio Preview ({size})",
+  },
+  "shared.localMedia.remoteLoadAudioBtnNoSize": {
+    "zh-CN": "加载音频预览",
+    en: "Load Audio Preview",
+  },
+  "shared.localMedia.remoteIdleVideoTitle": {
+    "zh-CN": "点击按需加载视频预览",
+    en: "Load video preview on demand",
+  },
+  "shared.localMedia.remoteIdleAudioTitle": {
+    "zh-CN": "点击按需加载音频预览",
+    en: "Load audio preview on demand",
+  },
+  "shared.localMedia.remoteIdleText": {
+    "zh-CN": "「{name}」当前未预加载媒体数据，点击下方按钮后将按块拉取并在内置播放器中播放。",
+    en: "“{name}” has not transferred any media data yet. Click below to load chunks on demand into the built-in player.",
+  },
+  "shared.localMedia.remoteLoadingTitle": {
+    "zh-CN": "正在加载媒体预览…",
+    en: "Loading media preview…",
+  },
+  "shared.localMedia.remoteLoadingProgress": {
+    "zh-CN": "已接收 {loaded} / {total}（{pct}%）",
+    en: "Received {loaded} / {total} ({pct}%)",
+  },
+  "shared.localMedia.remoteLoadingWait": {
+    "zh-CN": "正在分块读取媒体数据…",
+    en: "Loading media chunks…",
+  },
+  "shared.localMedia.remoteCancelLoad": {
+    "zh-CN": "取消加载",
+    en: "Cancel",
+  },
+  "shared.localMedia.remoteLoadErrorTitle": {
+    "zh-CN": "媒体预览加载失败",
+    en: "Failed to load media preview",
+  },
+  "shared.localMedia.remoteLoadErrorText": {
+    "zh-CN": "未能完整读取「{name}」的媒体分块，请重试。",
+    en: "Could not finish loading media chunks for “{name}”. Please try again.",
+  },
+  "shared.localMedia.remoteTooLargeTitle": {
+    "zh-CN": "媒体文件超出远端预览上限",
+    en: "Media file exceeds remote preview limit",
+  },
+  "shared.localMedia.remoteTooLargeText": {
+    "zh-CN": "「{name}」（{size}）超过 {maxMb} MB 远端按需预览上限，请在桌面端审阅。",
+    en: "“{name}” ({size}) exceeds the {maxMb} MB remote preview limit. Please review it on desktop.",
+  },
 };

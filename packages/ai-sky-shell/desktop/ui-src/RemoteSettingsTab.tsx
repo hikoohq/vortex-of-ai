@@ -31,10 +31,100 @@ import {
   useUiEvent,
   useUiLocale,
   useUiPreferences,
+  validateHikooIdInput,
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { inspectPairingCodeMutualFlag } from "./RuntimeSwitcherControl.js";
 import { coreCall } from "./types.js";
+
+// Frozen Wave 1 contracts from docs/001 §二 & docs/006; structurally aligned with @hikoo-core/ai-law-contracts.
+export type RemoteAsyncJobExecState =
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "timed_out"
+  | "interrupted_by_reboot";
+export type RemoteAsyncJobDeliveryState =
+  | "waiting_exec"
+  | "pending_collect"
+  | "collect_failed"
+  | "acknowledged"
+  | "discarded"
+  | "expired";
+
+export interface RemoteAsyncJobSummary {
+  jobId: string;
+  hubHostId: string;
+  hubAlias?: string;
+  workspaceId: string;
+  workspaceName?: string;
+  memberId: string;
+  memberName?: string;
+  callerScope: string;
+  command: string;
+  deviceIds?: string[];
+  execState: RemoteAsyncJobExecState;
+  deliveryState: RemoteAsyncJobDeliveryState;
+  exitCode?: number | null;
+  startedAt: string;
+  finishedAt?: string;
+  deadlineAt: string;
+  retainUntil?: string;
+}
+
+export interface AuthorizedAssetMountSpec {
+  hostPath: string;
+  mode: "ro" | "rw";
+}
+
+type RemoteGatewayStatusWithMounts = RemoteGatewayStatus & {
+  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec>;
+};
+
+type RemoteGatewayConfigPatchWithMounts = RemoteGatewayConfigPatch & {
+  authorizedAssetMounts?: Record<string, AuthorizedAssetMountSpec | null>;
+};
+
+function isAbsoluteHostMountPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
+function asyncJobExecBadge(state: RemoteAsyncJobExecState): { tone: StatusTone; label: string } {
+  switch (state) {
+    case "running":
+      return { tone: "working", label: tr("sky.settings.remoteJobExecRunning", "运行中") };
+    case "succeeded":
+      return { tone: "ok", label: tr("sky.settings.remoteJobExecSucceeded", "已完成") };
+    case "failed":
+      return { tone: "error", label: tr("sky.settings.remoteJobExecFailed", "执行失败") };
+    case "cancelled":
+      return { tone: "idle", label: tr("sky.settings.remoteJobExecCancelled", "已取消") };
+    case "timed_out":
+      return { tone: "error", label: tr("sky.settings.remoteJobExecTimedOut", "已超时") };
+    case "interrupted_by_reboot":
+      return { tone: "waiting", label: tr("sky.settings.remoteJobExecReboot", "重启中断") };
+  }
+}
+
+function asyncJobDeliveryBadge(state: RemoteAsyncJobDeliveryState): { tone: StatusTone; label: string } {
+  switch (state) {
+    case "waiting_exec":
+      return { tone: "idle", label: tr("sky.settings.remoteJobDeliveryWaiting", "等待完成") };
+    case "pending_collect":
+      return { tone: "waiting", label: tr("sky.settings.remoteJobDeliveryPending", "待主控回收产物") };
+    case "collect_failed":
+      return { tone: "error", label: tr("sky.settings.remoteJobDeliveryFailed", "回收失败待重试") };
+    case "acknowledged":
+      return { tone: "ok", label: tr("sky.settings.remoteJobDeliveryAck", "已回传确认") };
+    case "discarded":
+      return { tone: "idle", label: tr("sky.settings.remoteJobDeliveryDiscarded", "已放弃") };
+    case "expired":
+      return { tone: "idle", label: tr("sky.settings.remoteJobDeliveryExpired", "已过期清理") };
+  }
+}
 
 export interface RemoteSettingsTabProps {
   active: boolean;
@@ -228,7 +318,14 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const [relayUrlInput, setRelayUrlInput] = useState("");
   const [storageRootInput, setStorageRootInput] = useState("");
   const [envTasks, setEnvTasks] = useState<RemoteEnvTaskSummary[]>([]);
+  const [asyncJobs, setAsyncJobs] = useState<RemoteAsyncJobSummary[]>([]);
   const [interruptingRunId, setInterruptingRunId] = useState<string | null>(null);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [mountKeyInput, setMountKeyInput] = useState("");
+  const [mountPathInput, setMountPathInput] = useState("");
+  const [mountModeInput, setMountModeInput] = useState<"ro" | "rw">("ro");
+  const [mountFormError, setMountFormError] = useState("");
+  const [savingMountKey, setSavingMountKey] = useState<string | null>(null);
   const [targetsResult, setTargetsResult] = useState<RemoteTargetsListResult | null>(null);
   const [targetsLoading, setTargetsLoading] = useState(false);
   const [deviceNoteDrafts, setDeviceNoteDrafts] = useState<Record<string, string>>({});
@@ -291,7 +388,14 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setRelayUrlInput("");
     setStorageRootInput("");
     setEnvTasks([]);
+    setAsyncJobs([]);
     setInterruptingRunId(null);
+    setBusyJobId(null);
+    setMountKeyInput("");
+    setMountPathInput("");
+    setMountModeInput("ro");
+    setMountFormError("");
+    setSavingMountKey(null);
     setTargetsResult(null);
     setTargetsLoading(false);
     setDeviceNoteDrafts({});
@@ -340,18 +444,40 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     [bridge],
   );
 
-  const refreshEnvTasks = useCallback(async () => {
-    if (!bridge || isViewingRemote) {
-      setEnvTasks([]);
+  const refreshAsyncJobs = useCallback(async () => {
+    if (!bridge) {
+      setAsyncJobs([]);
       return;
     }
     const expectedNodeId = bridge.nodeId ?? "local";
     try {
-      const list = await coreCall<RemoteEnvTaskSummary[]>(bridge, "remote.env.listActive", {});
+      const jobs = await coreCall<RemoteAsyncJobSummary[]>(bridge, "remote.env.job.list", {}).catch(() => null);
       if (!mountedRef.current || lastNodeIdRef.current !== expectedNodeId) return;
-      setEnvTasks(Array.isArray(list) ? list : []);
+      if (Array.isArray(jobs)) setAsyncJobs(jobs);
     } catch {
-      // Ignore if older daemon lacks remote.env.listActive.
+      // Ignore if older daemon lacks remote.env.job.list.
+    }
+  }, [bridge]);
+
+  const refreshEnvTasks = useCallback(async () => {
+    if (!bridge) {
+      setEnvTasks([]);
+      setAsyncJobs([]);
+      return;
+    }
+    const expectedNodeId = bridge.nodeId ?? "local";
+    try {
+      const [list, jobs] = await Promise.all([
+        isViewingRemote
+          ? Promise.resolve<RemoteEnvTaskSummary[]>([])
+          : coreCall<RemoteEnvTaskSummary[]>(bridge, "remote.env.listActive", {}).catch(() => null),
+        coreCall<RemoteAsyncJobSummary[]>(bridge, "remote.env.job.list", {}).catch(() => null),
+      ]);
+      if (!mountedRef.current || lastNodeIdRef.current !== expectedNodeId) return;
+      if (Array.isArray(list)) setEnvTasks(list);
+      if (Array.isArray(jobs)) setAsyncJobs(jobs);
+    } catch {
+      // Ignore if older daemon lacks remote.env.listActive / remote.env.job.list.
     }
   }, [bridge, isViewingRemote]);
 
@@ -361,7 +487,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
       const seq = ++reqSeqRef.current;
       const expectedNodeId = bridge.nodeId ?? "local";
       try {
-        const [cfg, devList, act, rtState, activeEnvList, probedTargets] = await Promise.all([
+        const [cfg, devList, act, rtState, activeEnvList, asyncJobList, probedTargets] = await Promise.all([
           coreCall<RemoteGatewayStatus>(bridge, "remote.config.get", {}),
           coreCall<RemoteDeviceStatus[]>(bridge, "remote.devices.list", {}),
           coreCall<RuntimeActivityStatus>(bridge, "activity.status", {}).catch(() => null),
@@ -369,6 +495,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
           isViewingRemote
             ? Promise.resolve<RemoteEnvTaskSummary[]>([])
             : coreCall<RemoteEnvTaskSummary[]>(bridge, "remote.env.listActive", {}).catch(() => null),
+          coreCall<RemoteAsyncJobSummary[]>(bridge, "remote.env.job.list", {}).catch(() => null),
           coreCall<RemoteTargetsListResult>(bridge, "remote.targets.list", { force: false }).catch(() => null),
         ]);
         if (!mountedRef.current || seq !== reqSeqRef.current || lastNodeIdRef.current !== expectedNodeId) {
@@ -380,6 +507,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
         if (act) setActivity(act);
         if (rtState) setRuntimeState(rtState);
         if (Array.isArray(activeEnvList)) setEnvTasks(activeEnvList);
+        if (Array.isArray(asyncJobList)) setAsyncJobs(asyncJobList);
         if (probedTargets && Array.isArray(probedTargets.targets)) setTargetsResult(probedTargets);
         if (syncInputs || !hydratedRef.current) {
           hydratedRef.current = true;
@@ -461,11 +589,15 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     if (!isViewingRemote) {
       if (Array.isArray(payload)) {
         setEnvTasks(payload as RemoteEnvTaskSummary[]);
+        void refreshAsyncJobs();
       } else if (payload && typeof payload === "object" && Array.isArray((payload as { tasks?: unknown }).tasks)) {
         setEnvTasks((payload as { tasks: RemoteEnvTaskSummary[] }).tasks);
+        void refreshAsyncJobs();
       } else {
         void refreshEnvTasks();
       }
+    } else {
+      void refreshAsyncJobs();
     }
     void refreshTargets(false);
   });
@@ -485,17 +617,19 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     void refreshAll(false);
   });
 
+  const hasRunningAsyncJobs = asyncJobs.some((job) => job.execState === "running");
+
   useEffect(() => {
-    if (!pairing && envTasks.length === 0) return;
+    if (!pairing && envTasks.length === 0 && !hasRunningAsyncJobs) return;
     setNowMs(Date.now());
     const timer = setInterval(() => {
       const now = Date.now();
       setNowMs(now);
-      if (!pairing && envTasks.length === 0) clearInterval(timer);
-      if (pairing && now >= pairing.expiresAt && envTasks.length === 0) clearInterval(timer);
+      if (!pairing && envTasks.length === 0 && !hasRunningAsyncJobs) clearInterval(timer);
+      if (pairing && now >= pairing.expiresAt && envTasks.length === 0 && !hasRunningAsyncJobs) clearInterval(timer);
     }, 1000);
     return () => clearInterval(timer);
-  }, [pairing, envTasks.length]);
+  }, [pairing, envTasks.length, hasRunningAsyncJobs]);
 
   const needsLivePoll = Boolean(
     active &&
@@ -671,6 +805,99 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
       toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       if (mountedRef.current) setInterruptingRunId(null);
+    }
+  };
+
+  const handleAsyncJobAction = async (jobId: string, action: "cancel" | "discard") => {
+    if (!bridge || isViewingRemote || busyJobId) return;
+    setBusyJobId(jobId);
+    try {
+      await coreCall(bridge, action === "cancel" ? "remote.env.job.cancel" : "remote.env.job.discard", { jobId });
+      if (!mountedRef.current) return;
+      toast.push({
+        tone: "ok",
+        text:
+          action === "cancel"
+            ? tr("sky.settings.remoteJobCancelledToast", "已取消该后台长作业并停止其进程树。")
+            : tr("sky.settings.remoteJobDiscardedToast", "已放弃该作业待收产物并释放工作目录锁。"),
+      });
+      await refreshEnvTasks();
+      await refreshTargets(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.push({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      if (mountedRef.current) setBusyJobId(null);
+    }
+  };
+
+  const handleAddAssetMount = async () => {
+    if (!bridge || isViewingRemote || savingMountKey || nodeHydrating || !status) return;
+    const key = mountKeyInput.trim();
+    const hostPath = mountPathInput.trim();
+    const idCheck = validateHikooIdInput(key, { required: true });
+    if (!idCheck.valid) {
+      setMountFormError(tr("sky.settings.remoteAssetMountKeyInvalid", "挂载键名须为有效 Hikoo ID：{reason}", { reason: idCheck.message }));
+      return;
+    }
+    if (!isAbsoluteHostMountPath(hostPath)) {
+      setMountFormError(tr("sky.settings.remoteAssetMountPathInvalid", "请填写本机有效绝对目录路径（不能含控制字符）。"));
+      return;
+    }
+    setMountFormError("");
+    setSavingMountKey(key);
+    try {
+      const patch: RemoteGatewayConfigPatchWithMounts = {
+        authorizedAssetMounts: { [key]: { hostPath, mode: mountModeInput } },
+      };
+      const next = await coreCall<RemoteGatewayStatus>(
+        bridge,
+        "remote.config.update",
+        patch as Record<string, unknown>,
+      );
+      if (!mountedRef.current) return;
+      setStatus(next);
+      setMountKeyInput("");
+      setMountPathInput("");
+      setMountModeInput("ro");
+      toast.push({
+        tone: "ok",
+        text: tr("sky.settings.remoteAssetMountSavedToast", "已添加本机授权资产挂载「{key}」。", { key }),
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = formatVortexError(err);
+      setMountFormError(msg);
+      toast.push({ tone: "error", text: msg });
+    } finally {
+      if (mountedRef.current) setSavingMountKey(null);
+    }
+  };
+
+  const handleRemoveAssetMount = async (key: string) => {
+    if (!bridge || isViewingRemote || savingMountKey || nodeHydrating || !status) return;
+    setMountFormError("");
+    setSavingMountKey(key);
+    try {
+      const patch: RemoteGatewayConfigPatchWithMounts = {
+        authorizedAssetMounts: { [key]: null },
+      };
+      const next = await coreCall<RemoteGatewayStatus>(
+        bridge,
+        "remote.config.update",
+        patch as Record<string, unknown>,
+      );
+      if (!mountedRef.current) return;
+      setStatus(next);
+      toast.push({
+        tone: "ok",
+        text: tr("sky.settings.remoteAssetMountRemovedToast", "已移除授权资产挂载「{key}」。", { key }),
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.push({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      if (mountedRef.current) setSavingMountKey(null);
     }
   };
 
@@ -875,6 +1102,15 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   if (runtimeState?.activeTarget) runtimeTargetById.set(runtimeState.activeTarget.hostId, runtimeState.activeTarget);
   const osSandboxSupported = status?.osSandboxSupported !== false;
   const targets = targetsResult?.targets ?? [];
+  const assetMounts = Object.entries(
+    (status as RemoteGatewayStatusWithMounts | null)?.authorizedAssetMounts ?? {},
+  );
+  const visibleAsyncJobs = asyncJobs.filter(
+    (job) =>
+      job.execState === "running" ||
+      job.deliveryState === "pending_collect" ||
+      job.deliveryState === "collect_failed",
+  );
 
   return (
     <div className="paper-scroll-body sky-settings-scroll-body">
@@ -1457,6 +1693,236 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                 </div>
               </div>
             ) : null}
+
+            {visibleAsyncJobs.length > 0 ? (
+              <div className="sky-mobile-tier-card" role="region" data-remote-async-jobs-section="">
+                <div className="sky-mobile-tier-head">
+                  <strong>
+                    {tr("sky.settings.remoteAsyncJobsTitle", "后台异步长作业（在途 / 待收：{count}）", {
+                      count: visibleAsyncJobs.length,
+                    })}
+                  </strong>
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() => void refreshEnvTasks()}
+                  >
+                    {tr("sky.settings.remoteAsyncJobsRefresh", "刷新作业")}
+                  </Button>
+                </div>
+                <div className="sky-mobile-device-list">
+                  {visibleAsyncJobs.map((job) => {
+                    const execBadge = asyncJobExecBadge(job.execState);
+                    const deliveryBadge = asyncJobDeliveryBadge(job.deliveryState);
+                    const isRunning = job.execState === "running";
+                    const canDiscard =
+                      job.deliveryState === "pending_collect" || job.deliveryState === "collect_failed";
+                    return (
+                      <div key={job.jobId} className="sky-mobile-device-card" data-async-job-id={job.jobId}>
+                        <div className="sky-mobile-tier-head">
+                          <span>
+                            <strong>{job.hubAlias || shortFingerprint(job.hubHostId)}</strong>
+                            {" · "}
+                            {job.workspaceName || job.workspaceId}
+                            {" · "}
+                            {job.memberName || job.memberId}
+                          </span>
+                          <div className="sky-mobile-badge-group">
+                            <StatusBadge tone={execBadge.tone}>
+                              {isRunning ? `${execBadge.label} · ${formatElapsedDuration(job.startedAt, nowMs)}` : execBadge.label}
+                            </StatusBadge>
+                            {job.deliveryState !== "waiting_exec" ? (
+                              <StatusBadge tone={deliveryBadge.tone}>{deliveryBadge.label}</StatusBadge>
+                            ) : null}
+                          </div>
+                        </div>
+                        <code className="sky-mobile-code">{job.command}</code>
+                        <div className="sky-mobile-device-meta">
+                          <span>
+                            {tr("sky.settings.remoteJobStartedAt", "开始：{time}", {
+                              time: formatTimestamp(job.startedAt),
+                            })}
+                          </span>
+                          <span>
+                            {tr("sky.settings.remoteJobDeadlineAt", "截止：{time}", {
+                              time: formatTimestamp(job.deadlineAt),
+                            })}
+                          </span>
+                          {job.retainUntil ? (
+                            <span>
+                              {tr("sky.settings.remoteJobRetainUntil", "产物保留至：{time}", {
+                                time: formatTimestamp(job.retainUntil),
+                              })}
+                            </span>
+                          ) : null}
+                          {job.deviceIds && job.deviceIds.length > 0 ? (
+                            <span>
+                              {tr("sky.settings.remoteEnvTaskDevices", "占用设备：{devices}", {
+                                devices: job.deviceIds
+                                  .map((id) => formatDeviceDisplayName(id, targets))
+                                  .join(i18n.get() === "en" ? ", " : "、"),
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
+                        {!isViewingRemote && (isRunning || canDiscard) ? (
+                          <div className="sky-mobile-toolbar">
+                            {isRunning ? (
+                              <Button
+                                size="small"
+                                variant="danger"
+                                busy={busyJobId === job.jobId}
+                                disabled={busyJobId !== null}
+                                data-action="remote-async-job-cancel"
+                                onClick={() => void handleAsyncJobAction(job.jobId, "cancel")}
+                              >
+                                {tr("sky.settings.remoteJobCancelBtn", "取消长作业")}
+                              </Button>
+                            ) : null}
+                            {canDiscard ? (
+                              <Button
+                                size="small"
+                                variant="default"
+                                busy={busyJobId === job.jobId}
+                                disabled={busyJobId !== null}
+                                data-action="remote-async-job-discard"
+                                onClick={() => void handleAsyncJobAction(job.jobId, "discard")}
+                              >
+                                {tr("sky.settings.remoteJobDiscardBtn", "放弃待收产物并释锁")}
+                              </Button>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="sky-mobile-tier-card" data-authorized-asset-mounts-section="">
+              <div className="sky-mobile-tier-head">
+                <strong>
+                  {tr("sky.settings.remoteAssetMountsTitle", "本机授权资产挂载目录（{count}）", {
+                    count: assetMounts.length,
+                  })}
+                </strong>
+                {isViewingRemote ? (
+                  <span className="sky-lock-pill" data-remote-local-only="authorizedAssetMounts">
+                    {LOCK_ICON}
+                    <span>{tr("sky.settings.remoteLockedLocal", "仅本机可改")}</span>
+                  </span>
+                ) : null}
+              </div>
+              <p className="sky-ext-mcp-desc">
+                {tr(
+                  "sky.settings.remoteAssetMountsDesc",
+                  "声明本机允许工作区通过 hostMountKey 挂载的重资产目录（仅本机可增删，远端不可越权修改；自动拒绝系统根目录与凭据目录）。",
+                )}
+              </p>
+              {assetMounts.length === 0 ? (
+                <p className="sky-ext-mcp-desc" data-asset-mounts-empty="">
+                  {tr("sky.settings.remoteAssetMountsEmpty", "尚未配置本机授权资产挂载目录。")}
+                </p>
+              ) : (
+                <div className="sky-mobile-device-list" data-asset-mounts-list="">
+                  {assetMounts.map(([key, spec]) => (
+                    <div key={key} className="sky-mobile-device-card" data-asset-mount-key={key}>
+                      <div className="sky-mobile-tier-head">
+                        <div className="sky-mobile-badge-group">
+                          <code className="sky-mobile-code">{key}</code>
+                          <StatusBadge tone={spec.mode === "rw" ? "waiting" : "info"}>
+                            {spec.mode === "rw"
+                              ? tr("sky.settings.remoteAssetMountRw", "读写 (rw)")
+                              : tr("sky.settings.remoteAssetMountRo", "只读 (ro)")}
+                          </StatusBadge>
+                        </div>
+                        {!isViewingRemote ? (
+                          <Button
+                            size="small"
+                            variant="default"
+                            busy={savingMountKey === key}
+                            disabled={savingMountKey !== null || saving}
+                            data-action="remote-asset-mount-remove"
+                            onClick={() => void handleRemoveAssetMount(key)}
+                          >
+                            {tr("sky.settings.remoteAssetMountRemoveBtn", "移除")}
+                          </Button>
+                        ) : null}
+                      </div>
+                      <code className="sky-mobile-code">{spec.hostPath}</code>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!isViewingRemote ? (
+                <div className="sky-mobile-form-stack">
+                  {mountFormError ? <Notice tone="error" text={mountFormError} /> : null}
+                  <div className="sky-mobile-field-grid">
+                    <label className="sky-mobile-field">
+                      <span>{tr("sky.settings.remoteAssetMountKeyLabel", "挂载键名（hostMountKey）")}</span>
+                      <input
+                        type="text"
+                        className="sky-mobile-input sky-mobile-code"
+                        data-field="remote-asset-mount-key"
+                        disabled={loading || nodeHydrating || saving || savingMountKey !== null || !status}
+                        value={mountKeyInput}
+                        onChange={(e) => setMountKeyInput(e.target.value)}
+                        placeholder="render-assets"
+                      />
+                    </label>
+                    <label className="sky-mobile-field">
+                      <span>{tr("sky.settings.remoteAssetMountPathLabel", "本机绝对目录路径")}</span>
+                      <input
+                        type="text"
+                        className="sky-mobile-input sky-mobile-code"
+                        data-field="remote-asset-mount-path"
+                        disabled={loading || nodeHydrating || saving || savingMountKey !== null || !status}
+                        value={mountPathInput}
+                        onChange={(e) => setMountPathInput(e.target.value)}
+                        placeholder="/Volumes/RenderAssets"
+                      />
+                    </label>
+                  </div>
+                  <div className="sky-mobile-radio-row">
+                    <label className="sky-mobile-radio">
+                      <input
+                        type="radio"
+                        name="hikoo-remote-asset-mount-mode"
+                        data-field="remote-asset-mount-mode-ro"
+                        checked={mountModeInput === "ro"}
+                        disabled={savingMountKey !== null || !status}
+                        onChange={() => setMountModeInput("ro")}
+                      />
+                      <span>{tr("sky.settings.remoteAssetMountRo", "只读 (ro)")}</span>
+                    </label>
+                    <label className="sky-mobile-radio">
+                      <input
+                        type="radio"
+                        name="hikoo-remote-asset-mount-mode"
+                        data-field="remote-asset-mount-mode-rw"
+                        checked={mountModeInput === "rw"}
+                        disabled={savingMountKey !== null || !status}
+                        onChange={() => setMountModeInput("rw")}
+                      />
+                      <span>{tr("sky.settings.remoteAssetMountRw", "读写 (rw)")}</span>
+                    </label>
+                  </div>
+                  <div className="sky-mobile-toolbar">
+                    <Button
+                      size="small"
+                      variant="default"
+                      busy={Boolean(savingMountKey && savingMountKey === mountKeyInput.trim())}
+                      disabled={loading || nodeHydrating || saving || savingMountKey !== null || !status}
+                      data-action="remote-asset-mount-add"
+                      onClick={() => void handleAddAssetMount()}
+                    >
+                      {tr("sky.settings.remoteAssetMountAddBtn", "添加授权挂载")}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             <div className="sky-mobile-tier-card" data-storage-root-section="">
               <div className="sky-mobile-tier-head">
