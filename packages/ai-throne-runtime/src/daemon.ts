@@ -44,7 +44,7 @@ import {
   type TerminalOpenedEvent,
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
+import { directories, object, readCatalog, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
   JsonRpcPeer, LineTransport, readBundledReleaseKey, readJsonFile, smokeUpdateOrigin, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
@@ -56,7 +56,7 @@ import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
 import { isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
 import { OpenResources } from "./resources.js";
-import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
+import { externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
 import { MemberKeys, type MemberBinding } from "./member-keys.js";
 import { PluginInstaller, type PluginSwitchRequest, type ReleaseSignature } from "./installer.js";
@@ -608,15 +608,13 @@ export async function startThroneDaemon(
       (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
       (harness) => openResources.confirmHistoryHarness(harness), openResources.harnessAccounts);
     runtime.registerModule(openResources.plugin(sessionHistory, async (): Promise<ExternalMcpStatusResult> => {
-      const [enabled, launcherReady] = await Promise.all([readExternalMcpEnabled(paths.home), refreshExternalMcp()]);
-      const launcherPath = externalMcpLauncherPath(paths.home);
+      const launcherReady = await refreshExternalMcp();
       return {
-        enabled,
         daemonReady: true,
         writtenPluginReady: authority.isOfficial(WRITTEN_PLUGIN_ID) && runtime.getPluginStatus(WRITTEN_PLUGIN_ID)?.state === "running",
         launcherReady,
-        launcherPath,
-        ...buildExternalMcpSnippets(launcherPath),
+        launcherPath: externalMcpLauncherPath(paths.home),
+        platform: process.platform,
       };
     }));
     runtime.registerModule(

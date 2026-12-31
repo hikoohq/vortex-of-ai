@@ -12,16 +12,6 @@ export function externalMcpLauncherPath(home: string, platform = process.platfor
   return join(home, "bin", platform === "win32" ? "hikoo-external-mcp.cmd" : "hikoo-external-mcp");
 }
 
-export function buildExternalMcpSnippets(launcherPath: string, platform = process.platform) {
-  const windows = platform === "win32";
-  const server = windows ? { command: "cmd.exe", args: ["/c", launcherPath] } : { command: launcherPath };
-  const command = windows ? 'cmd /c "' + launcherPath + '"' : shellQuote(launcherPath);
-  return {
-    claudeDesktopJson: JSON.stringify({ mcpServers: { hikoo: server } }, null, 2),
-    claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- " + command,
-  };
-}
-
 export async function refreshExternalMcpLauncher(home: string, {
   platform = process.platform,
   execPath = resolveElectronNodeExecPath(),

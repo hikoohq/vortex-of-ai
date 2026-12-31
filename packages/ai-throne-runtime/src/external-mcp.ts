@@ -1,15 +1,32 @@
 import { randomUUID } from "node:crypto";
+import { parseArgs } from "node:util";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError, type CallToolResult, type ListToolsResult,
 } from "@modelcontextprotocol/sdk/types.js";
-import { isVortexError } from "@hikoo-core/ai-law-contracts";
+import { isValidHikooId, isVortexError } from "@hikoo-core/ai-law-contracts";
 import { ThroneClient } from "./client.js";
 
 const plugin = "hikoo.as-ai-has-written";
-const server = new Server({ name: "hikoo-external-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+const { values: { secretary: secretaryId } } = parseArgs({ options: { secretary: { type: "string" } } });
+if (secretaryId !== undefined && !isValidHikooId(secretaryId)) {
+  throw new Error("--secretary 需要有效的 Hikoo 秘书 ID。");
+}
+const server = new Server({ name: "hikoo-external-mcp", version: "1.0.0" }, {
+  capabilities: { tools: {} },
+  instructions: [
+    "你是 Hikoo 中登记的外部秘书。使用 --secretary <id> 绑定指定秘书，通过通用入口接入时由用户在「秘书」页确认。",
+    "每轮处理 Hikoo 事务前先调用 read_inbox 领取消息。需要等回音时调用 wait_inbox 挂起等待，避免轮询。",
+    "完成秘书长交办后按交办的回执额度调用 reply_to_chief。",
+  ].join("\n"),
+});
 let connection: Promise<ThroneClient> | undefined;
+
+function binding() {
+  const clientInfo = server.getClientVersion();
+  return { ...(secretaryId && { secretaryId }), ...(clientInfo && { clientInfo }) };
+}
 
 function getClient(): Promise<ThroneClient> {
   return connection ??= ThroneClient.connect({
@@ -34,7 +51,7 @@ function rpcErrorCode(error: unknown) {
 function readableError(error: unknown, code: string | undefined, daemonUnavailable: boolean): McpError {
   let message = error instanceof Error ? error.message : "Hikoo 外部客户端 MCP 调用失败。";
   if (daemonUnavailable) {
-    message = "Hikoo 后台服务未运行。请先打开 Hikoo，并在「设置 → 常规与对话 → 外部客户端接入（MCP）」中开启后重试。";
+    message = "Hikoo 后台服务未运行。请先打开 Hikoo，确认「秘书」页中的外部秘书已启用后重试。";
   } else if (isVortexError(error) && error.details?.unavailablePluginId === plugin) {
     message = "Hikoo「如AI所书」工作台未就绪，请打开 Hikoo 主界面确认插件正常加载后重试。";
   }
@@ -69,11 +86,14 @@ async function forward<T>(method: string, params: Record<string, unknown> & { re
   }
 }
 
+server.oninitialized = () => {
+  void forward("externalMcp.connect", binding(), AbortSignal.timeout(5_000)).catch(() => {});
+};
 server.setRequestHandler(ListToolsRequestSchema, (_, { signal }) =>
-  forward<ListToolsResult>("externalMcp.tools", {}, signal));
+  forward<ListToolsResult>("externalMcp.tools", binding(), signal));
 server.setRequestHandler(CallToolRequestSchema, (request, { signal }) =>
   forward<CallToolResult>("externalMcp.call", {
-    tool: request.params.name, arguments: request.params.arguments ?? {}, requestId: randomUUID(),
+    ...binding(), tool: request.params.name, arguments: request.params.arguments ?? {}, requestId: randomUUID(),
   }, signal));
 
 const stop = () => { void server.close(); };

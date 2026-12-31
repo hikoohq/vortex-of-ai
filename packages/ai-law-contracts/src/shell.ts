@@ -191,7 +191,6 @@ export interface UiPreferences {
   chatImageLimit?: number;
   showEvalDistillActions?: boolean;
   showCommunityExecutablePlugins?: boolean;
-  externalMcpEnabled?: boolean;
   quotaAutoRefresh?: boolean;
   quotaForecastLookback?: QuotaForecastLookback;
   quotaForecastCapsuleVisible?: boolean;
@@ -235,7 +234,6 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
   showEvalDistillActions: false,
   showCommunityExecutablePlugins: false,
-  externalMcpEnabled: false,
   quotaAutoRefresh: true,
   quotaForecastLookback: DEFAULT_QUOTA_FORECAST_LOOKBACK,
   quotaForecastCapsuleVisible: true,
@@ -345,9 +343,6 @@ export function sanitizeUiPreferences(
   const showCommunityExecutablePlugins = typeof input?.showCommunityExecutablePlugins === "boolean"
     ? input.showCommunityExecutablePlugins
     : base.showCommunityExecutablePlugins === true;
-  const externalMcpEnabled = typeof input?.externalMcpEnabled === "boolean"
-    ? input.externalMcpEnabled
-    : base.externalMcpEnabled === true;
   const quotaAutoRefresh = typeof input?.quotaAutoRefresh === "boolean"
     ? input.quotaAutoRefresh
     : base.quotaAutoRefresh !== false;
@@ -396,7 +391,7 @@ export function sanitizeUiPreferences(
     locale, theme, density, uiZoom, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp, unofficialBuildReminder,
+    quotaAutoRefresh, feedbackOrb, defaultTerminalApp, unofficialBuildReminder,
     quotaForecastLookback, quotaForecastCapsuleVisible, quotaForecastWindowPolicy, quotaForecastDisabledItemIds,
     ...(quotaForecastPinnedItemId !== undefined && { quotaForecastPinnedItemId }),
     ...(lastPageId ? { lastPageId } : {}),
@@ -422,7 +417,6 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&
     a.showEvalDistillActions === b.showEvalDistillActions &&
     a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
-    a.externalMcpEnabled === b.externalMcpEnabled &&
     a.quotaAutoRefresh === b.quotaAutoRefresh &&
     a.quotaForecastLookback === b.quotaForecastLookback &&
     a.quotaForecastCapsuleVisible === b.quotaForecastCapsuleVisible &&
@@ -437,13 +431,31 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
 }
 
 export interface ExternalMcpStatusResult {
-  enabled: boolean;
   daemonReady: boolean;
   writtenPluginReady: boolean;
   launcherReady: boolean;
   launcherPath: string;
-  claudeDesktopJson: string;
-  claudeCodeCommand: string;
+  platform: string;
+}
+
+export function buildExternalMcpSnippets(launcherPath: string, {
+  platform = typeof process === "undefined" ? undefined : process.platform,
+  secretaryId,
+  serverName = "hikoo",
+}: { platform?: string; secretaryId?: string; serverName?: string } = {}) {
+  const windows = platform === "win32";
+  const secretaryArgs = secretaryId === undefined ? [] : ["--secretary", secretaryId];
+  const command = windows ? "cmd.exe" : launcherPath;
+  const args = windows ? ["/c", launcherPath, ...secretaryArgs] : secretaryArgs;
+  const quote = (value: string) => windows ? `"${value}"` : "'" + value.replace(/'/g, "'\\''") + "'";
+  const cliArg = (value: string) => /^[a-zA-Z0-9_-]+$/.test(value) ? value : quote(value);
+  const launcher = [windows ? "cmd /c " + quote(launcherPath) : quote(launcherPath), ...secretaryArgs.map(cliArg)].join(" ");
+  const tomlKey = /^[a-zA-Z0-9_-]+$/.test(serverName) ? serverName : JSON.stringify(serverName);
+  return {
+    claudeDesktopJson: JSON.stringify({ mcpServers: { [serverName]: { command, ...(args.length && { args }) } } }, null, 2),
+    claudeCodeCommand: `claude mcp add --transport stdio --scope user ${cliArg(serverName)} -- ${launcher}`,
+    codexToml: `[mcp_servers.${tomlKey}]\ncommand = ${JSON.stringify(command)}\nargs = ${JSON.stringify(args)}`,
+  };
 }
 
 export interface DirectoryDialogOptions {

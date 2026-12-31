@@ -37,10 +37,6 @@ export async function readDefaultWorkspacesDir(hikooHome: string, homeDir?: stri
   return resolveDefaultWorkspacesDir(configured, homeDir);
 }
 
-export async function readExternalMcpEnabled(hikooHome: string): Promise<boolean> {
-  return readUiPreferences(hikooHome).then(prefs => prefs.externalMcpEnabled === true, () => false);
-}
-
 const messages: Record<DefaultWorkspacesDirErrorReason, string> = {
   invalid_path: "Enter a valid default workspace directory.",
   relative_path: "The default workspace directory must be an absolute path.",

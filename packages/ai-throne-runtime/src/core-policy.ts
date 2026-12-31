@@ -169,7 +169,7 @@ export const CORE_BASE_POLICY = {
   "hostMcp.status": hostMcp,
   "hostMcp.reload": hostMcp,
   "hostMcp.builtin.list": hostOrOfficial,
-  "externalMcp.status": { host: true },
+  "externalMcp.status": { host: true, plugin: "groups", ui: "groups" },
   "sessions.archive": hostOrGroups,
   "sessions.rebindSupply": { ...hostOrGroups, ui: [...identityPrivileges, "groups"] },
   "secretary.delegate": hostOrGroups,
