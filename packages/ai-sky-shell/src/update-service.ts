@@ -1010,6 +1010,7 @@ export class DesktopUpdateService {
         }
       }
 
+      if (this.state.installFormat === "appimage") await chmod(partPath, 0o700);
       assertCurrent();
       // Publish the file and its state together, even when releases reuse an installer filename.
       stage = "download";
