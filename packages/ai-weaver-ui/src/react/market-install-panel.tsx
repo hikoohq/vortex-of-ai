@@ -1369,91 +1369,49 @@ export function MarketInstallPanel<P extends MarketPackage>({
       onSaveAsNewCopy={c.suggestedLocalId ? () => updateKept(c.packageId, false, c.suggestedLocalId!) : undefined} en={en} />
   );
 
-  return (
-    <section className="market-inspector" aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
-      <header className="market-hero">
-        <div className="market-hero-top">
-          <div className="market-hero-badges">
-            {target && <span className="market-chip">{marketTypeName(target.type, en)}</span>}
-            {!(choices.length > 0 && (versions.length > 1 || selectedIndex < 0)) && <span className="market-chip market-num">v{pin.version}</span>}
-            {target?.source && <span className="market-chip">{target.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区")}</span>}
-            {alreadyInstalledUpToDate && <span className="market-chip is-ok">{en ? "Up to date" : "本机已是最新"}</span>}
-            {hasPendingUpgrade && <span className="market-chip is-waiting">{en ? "Update ready" : "可更新"}</span>}
-            {readOnly && <span className="market-chip is-waiting">{en ? "Read-only" : "只读预览"}</span>}
-            {choices.length > 0 && (versions.length > 1 || selectedIndex < 0) && (
-              <PaperSelect size="small" hideLabel allowEmpty={false} disabled={saving} className="market-hero-version-select"
-                label={en ? "Select version" : "选择版本"} values={selectedIndex >= 0 ? [String(selectedIndex)] : []}
-                placeholder={selectedIndex < 0 ? `${en ? "Linked version" : "链接指定的快照"} · ${pin.version}` : undefined}
-                options={choices.map((_, index) => ({ value: String(index), label: versionOptionLabels[index] }))}
-                onChange={(next) => { const r = next[0] ? choices[Number(next[0])] : undefined; if (r) onSelect(marketPin(r)); }} />
-            )}
-          </div>
-          <Button size="small" variant="quiet" className="market-inspector-back" data-action="market-detail-back" disabled={saving} onClick={onCancel}>{en ? "← Back to list" : "← 返回列表"}</Button>
-        </div>
-
-        <div className="market-hero-main">
-          {targetAvatar && <AvatarBadge src={targetAvatar} name={heroTitle} size="xl" label={heroTitle} />}
-          <div className="market-hero-copy">
-            <h2 className="market-hero-title" title={pin.id}>{heroTitle}</h2>
-            {heroSummary && <p className="market-hero-summary">{heroSummary}</p>}
-            {heroMetrics.length > 0 && <div className="market-hero-metrics">{heroMetrics.map((m, i) => <span key={i} className="market-blueprint-pill">{m}</span>)}</div>}
-          </div>
-        </div>
-        {pinnedRelease?.revocation && !target?.communityPluginRelease && <p className="market-issue" role="status"><MarketReleaseNotice {...pinnedRelease.revocation} en={en} /></p>}
-      </header>
-
-      {error && (
-        <div role="alert" className="market-issue">
-          {error}
-          {stalePreviewOnError && <p className="market-field-note">{en ? "Preview below reflects your previous valid settings; adjust options or click Refresh preview." : "下方预览仍为修改参数前的旧结果；修正选项或点击「重新预览」后将刷新。"}</p>}
-        </div>
-      )}
-      {!current && !error && <p role="status" className="market-loading-note">{en ? "Loading resource details…" : "正在读取资源详情…"}</p>}
-
-      {preview && installedCopies.length > 0 && (
-        <section className="market-installed-box" aria-label={en ? "Installed on this machine" : "已安装在本机"}>
-          <div className="market-installed-head">
-            <h3>{en ? "Installed locally" : "已安装在本机"}</h3>
-            {renderManageInstalledBtn(installedCopies[0]?.target.id)}
-          </div>
-          <ul className="market-installed-list">
-            {installedCopies.map((copy) => {
-              const { target: copyTarget, version } = copy;
-              const pluginState = copyTarget.kind === "plugin" ? getPluginState?.(copyTarget.id) : undefined;
-              const installedPlugin = pluginState && pluginState.source !== "available" ? pluginState : undefined;
-              const pluginDisabled = installedPlugin?.enabled === false;
-              const actionBusy = saving || Boolean(uninstallingKey) || Boolean(togglingPluginId);
-              return (
-                <li key={`${copyTarget.kind}:${copyTarget.id}`} className="market-installed-row">
-                  <span className="market-installed-meta">
-                    {copyTarget.kind === "plugin" ? <strong title={copyTarget.id}>{heroTitle}</strong> : <code>{copyTarget.id}</code>} <small className="market-num">v{version}</small>
-                    {installedPlugin && (
-                      <span className={`market-chip${installedPlugin.loadError ? " is-waiting" : pluginDisabled ? "" : " is-ok"}`}>
-                        {installedPlugin.loadError ? (en ? "Load error" : "加载异常") : pluginDisabled ? (en ? "Disabled" : "已停用") : (en ? "Enabled" : "已启用")}
-                      </span>
-                    )}
+  const installedBox = preview && installedCopies.length > 0 ? (
+    <section className="market-installed-box" aria-label={en ? "Installed on this machine" : "已安装在本机"}>
+      <div className="market-installed-head">
+        <h3>{en ? "Installed locally" : "已安装在本机"}</h3>
+        {renderManageInstalledBtn(installedCopies[0]?.target.id)}
+      </div>
+      <ul className="market-installed-list">
+        {installedCopies.map((copy) => {
+          const { target: copyTarget, version } = copy;
+          const pluginState = copyTarget.kind === "plugin" ? getPluginState?.(copyTarget.id) : undefined;
+          const installedPlugin = pluginState && pluginState.source !== "available" ? pluginState : undefined;
+          const pluginDisabled = installedPlugin?.enabled === false;
+          const actionBusy = saving || Boolean(uninstallingKey) || Boolean(togglingPluginId);
+          return (
+            <li key={`${copyTarget.kind}:${copyTarget.id}`} className="market-installed-row">
+              <span className="market-installed-meta">
+                {copyTarget.kind === "plugin" ? <strong title={copyTarget.id}>{heroTitle}</strong> : <code>{copyTarget.id}</code>} <small className="market-num">v{version}</small>
+                {installedPlugin && (
+                  <span className={`market-chip${installedPlugin.loadError ? " is-waiting" : pluginDisabled ? "" : " is-ok"}`}>
+                    {installedPlugin.loadError ? (en ? "Load error" : "加载异常") : pluginDisabled ? (en ? "Disabled" : "已停用") : (en ? "Enabled" : "已启用")}
                   </span>
-                  <span className="market-installed-actions">
-                    {onViewLocal && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
-                    {onTogglePluginEnabled && copy.uninstallable && installedPlugin && (
-                      <Button size="small" variant="quiet" data-action="market-toggle-plugin" busy={togglingPluginId === copyTarget.id} disabled={actionBusy} onClick={() => void runTogglePluginEnabled(copyTarget.id, pluginDisabled)}>
-                        {pluginDisabled ? (en ? "Enable" : "启用") : (en ? "Disable" : "停用")}
-                      </Button>
-                    )}
-                    {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
-                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          {renderInstalledFooter?.({ pkg: preview.target, options, current, edit })}
-        </section>
-      )}
+                )}
+              </span>
+              <span className="market-installed-actions">
+                {onViewLocal && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
+                {onTogglePluginEnabled && copy.uninstallable && installedPlugin && (
+                  <Button size="small" variant="quiet" data-action="market-toggle-plugin" busy={togglingPluginId === copyTarget.id} disabled={actionBusy} onClick={() => void runTogglePluginEnabled(copyTarget.id, pluginDisabled)}>
+                    {pluginDisabled ? (en ? "Enable" : "启用") : (en ? "Disable" : "停用")}
+                  </Button>
+                )}
+                {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
+                {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={actionBusy} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      {renderInstalledFooter?.({ pkg: preview.target, options, current, edit })}
+    </section>
+  ) : null;
 
-      {renderCoreBody()}
-      {preview && renderTargetOverview?.(preview.target)}
-
+  const setupAndActions = (
+    <>
       {preview && showSetupForm && (
         <fieldset disabled={saving || readOnly} className="market-setup">
           <legend className="market-sr">{en ? "Install options" : "安装选项"}</legend>
@@ -1473,7 +1431,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
           {renderUpgradeDiff ? renderUpgradeDiff({ preview, options, onSelectChoice: setConflictChoice, secIdentityConflict, onlySecIdentityConflict, resolveIdentName, renderFieldValue: renderFieldDiffValue, en }) : conflictEntries.length > 0 && (
             <section className="market-conflict-section" aria-label={secIdentityConflict ? (en ? "Resolve identity binding conflicts" : "处理身份绑定与配置冲突") : (en ? "Resolve update conflicts" : "处理更新字段冲突")}>
               <h3>{onlySecIdentityConflict ? (en ? "Identity binding conflict" : "检测到身份绑定冲突") : secIdentityConflict ? (en ? "Identity & configuration conflicts" : "检测到身份绑定与配置冲突") : (en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突")}</h3>
-              <p className="market-field-note">{onlySecIdentityConflict ? (en ? "Your local secretary currently binds a different identity from the one selected above. Choose which identity to apply:" : "本机当前绑定的身份与本次选择不同，请选择保留本机或采纳本次选定的身份：") : secIdentityConflict ? (en ? "The bound identity or configuration differs from your local settings. Choose which value to apply for each item:" : "以下绑定身份或配置与本机当前值存在差异，请逐项选择保留本机或采纳所选方案：") : (en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版：")}</p>
+              <p className="market-field-note">{onlySecIdentityConflict ? (en ? "Your local secretary currently binds a different identity from the one selected for this update. Choose which identity to apply:" : "本机当前绑定的身份与本次选择不同，请选择保留本机或采纳本次选定的身份：") : secIdentityConflict ? (en ? "The bound identity or configuration differs from your local settings. Choose which value to apply for each item:" : "以下绑定身份或配置与本机当前值存在差异，请逐项选择保留本机或采纳所选方案：") : (en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版：")}</p>
               <div className="market-overwrite-list">
                 {conflictEntries.map(({ item, conflicts }) => (
                   <ConflictChoiceCard key={`${item.packageId}:${item.localId}`} item={item} conflicts={conflicts} selectedChoices={options.choices?.[item.packageId]} onSelectChoice={(fieldId, choice) => setConflictChoice(item.packageId, fieldId, choice)} resolveIdentName={resolveIdentName} en={en} />
@@ -1511,9 +1469,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
           )}
         </fieldset>
       )}
-
       {invalidRelease && !preview?.issues.length && <p className="market-issue" role="alert">{en ? "This plugin release cannot be installed. Refresh its verification details." : "当前插件发行未通过采用检查，请重新预览。"}</p>}
-
       <div className="market-actions">
         {isLocalPlugin ? (
           installedCopies.length === 0 ? primaryButton : null
@@ -1523,6 +1479,48 @@ export function MarketInstallPanel<P extends MarketPackage>({
         {(error || actionFailed || (!isLocalPlugin && (blockingIssues.length > 0 || invalidRelease))) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>
+    </>
+  );
+
+  return (
+    <section className="market-inspector" data-upgrade-mode={hasPendingUpgrade ? "true" : undefined} aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
+      <header className="market-hero">
+        <div className="market-hero-top">
+          <div className="market-hero-badges">
+            {target && <span className="market-chip">{marketTypeName(target.type, en)}</span>}
+            {!(choices.length > 0 && (versions.length > 1 || selectedIndex < 0)) && <span className="market-chip market-num">v{pin.version}</span>}
+            {target?.source && <span className="market-chip">{target.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区")}</span>}
+            {alreadyInstalledUpToDate && <span className="market-chip is-ok">{en ? "Up to date" : "本机已是最新"}</span>}
+            {hasPendingUpgrade && <span className="market-chip is-waiting">{en ? "Update ready" : "可更新"}</span>}
+            {readOnly && <span className="market-chip is-waiting">{en ? "Read-only" : "只读预览"}</span>}
+            {choices.length > 0 && (versions.length > 1 || selectedIndex < 0) && (
+              <PaperSelect size="small" hideLabel allowEmpty={false} disabled={saving} className="market-hero-version-select"
+                label={en ? "Select version" : "选择版本"} values={selectedIndex >= 0 ? [String(selectedIndex)] : []}
+                placeholder={selectedIndex < 0 ? `${en ? "Linked version" : "链接指定的快照"} · ${pin.version}` : undefined}
+                options={choices.map((_, index) => ({ value: String(index), label: versionOptionLabels[index] }))}
+                onChange={(next) => { const r = next[0] ? choices[Number(next[0])] : undefined; if (r) onSelect(marketPin(r)); }} />
+            )}
+          </div>
+          <Button size="small" variant="quiet" className="market-inspector-back" data-action="market-detail-back" disabled={saving} onClick={onCancel}>{en ? "← Back to list" : "← 返回列表"}</Button>
+        </div>
+        <div className="market-hero-main">
+          {targetAvatar && <AvatarBadge src={targetAvatar} name={heroTitle} size="xl" label={heroTitle} />}
+          <div className="market-hero-copy">
+            <h2 className="market-hero-title" title={pin.id}>{heroTitle}</h2>
+            {heroSummary && <p className="market-hero-summary">{heroSummary}</p>}
+            {heroMetrics.length > 0 && <div className="market-hero-metrics">{heroMetrics.map((m, i) => <span key={i} className="market-blueprint-pill">{m}</span>)}</div>}
+          </div>
+        </div>
+        {pinnedRelease?.revocation && !target?.communityPluginRelease && <p className="market-issue" role="status"><MarketReleaseNotice {...pinnedRelease.revocation} en={en} /></p>}
+      </header>
+      {error && (
+        <div role="alert" className="market-issue">
+          {error}
+          {stalePreviewOnError && <p className="market-field-note">{en ? "Preview below reflects your previous valid settings; adjust options or click Refresh preview." : "下方预览仍为修改参数前的旧结果；修正选项或点击「重新预览」后将刷新。"}</p>}
+        </div>
+      )}
+      {!current && !error && <p role="status" className="market-loading-note">{en ? "Loading resource details…" : "正在读取资源详情…"}</p>}
+      {hasPendingUpgrade ? <>{setupAndActions}{renderCoreBody()}{preview && renderTargetOverview?.(preview.target)}{installedBox}</> : <>{installedBox}{renderCoreBody()}{preview && renderTargetOverview?.(preview.target)}{setupAndActions}</>}
 
       <details className="market-advanced-drawer" open={hasBlockingAdvancedAlert || undefined}>
         <summary>

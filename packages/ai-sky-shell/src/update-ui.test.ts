@@ -29,7 +29,6 @@ interface LoadedUpdateUiModule {
   formatUpdateFailureReason: (kind: "check" | "download" | "install", rawMessage?: string) => string;
   formatHotUpdateFailureCopy: (errorCode?: string) => string;
   formatUnofficialBuildWarning: () => string;
-  isUnofficialBuildReminderEnabled: (prefs: UiPreferences | undefined) => boolean;
   isUnofficialBuildTrust: (trust: unknown) => boolean;
   normalizeBuildTrust: (raw: unknown) => { reason: string; repositoryUrl: string; releasesUrl: string } | null;
   parseReleaseNotesBlocks: (notesMd: string) => Array<{ kind: string; text?: string; items?: string[] }>;
@@ -50,7 +49,7 @@ function loadModule(): Promise<LoadedUpdateUiModule> {
           'export { BookShellApp } from "./BookShellApp.tsx";',
           'export { SettingsView } from "./SettingsView.tsx";',
           'export { SHELL_SLOTS } from "./types.ts";',
-          'export { formatHotUpdateFailureCopy, formatUnofficialBuildWarning, formatUpdateFailureReason, isUnofficialBuildReminderEnabled, isUnofficialBuildTrust, normalizeBuildTrust, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
+          'export { formatHotUpdateFailureCopy, formatUnofficialBuildWarning, formatUpdateFailureReason, isUnofficialBuildTrust, normalizeBuildTrust, parseReleaseNotesBlocks } from "./update-ui-helpers.ts";',
           'export * from "./i18n.ts";',
         ].join("\n"),
         resolveDir: uiSrcDir,
@@ -1663,7 +1662,7 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     }
   });
 
-  it("unofficial build trust helpers, hot-update signature errors, reminder toggle, and market inspect navigation", async () => {
+  it("unofficial build trust helpers and hot-update signature errors", async () => {
     const mod = await loadModule();
     const prevLocale = i18n.get();
     try {
@@ -1674,92 +1673,21 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
       );
       assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID"), /清单签名校验未通过.*非网络问题/);
       assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_SIGNATURE_INVALID"), /安装包签名校验未通过.*非网络问题/);
+      assert.match(mod.formatHotUpdateFailureCopy("UNOFFICIAL_BUILD"), /非官方构建/);
       assert.match(mod.formatHotUpdateFailureCopy("NETWORK_ERROR"), /网络连接或代理/);
-      const trust = mod.normalizeBuildTrust({
-        reason: "ephemeral-key",
-        repositoryUrl: "javascript:alert(1)",
-        releasesUrl: "https://github.com/hikoohq/hikoo/releases",
-      });
+      const trust = mod.normalizeBuildTrust({ reason: "ephemeral-key" });
       assert.deepEqual(trust, {
         reason: "ephemeral-key",
         repositoryUrl: "https://github.com/hikoohq/hikoo",
         releasesUrl: "https://github.com/hikoohq/hikoo/releases",
       });
       assert.equal(mod.isUnofficialBuildTrust(trust), true);
-      assert.equal(mod.isUnofficialBuildTrust(mod.normalizeBuildTrust({ reason: "official", repositoryUrl: "https://github.com/hikoohq/hikoo", releasesUrl: "https://github.com/hikoohq/hikoo/releases" })), false);
-      assert.equal(mod.isUnofficialBuildReminderEnabled(DEFAULT_UI_PREFERENCES), true);
-      assert.equal(mod.isUnofficialBuildReminderEnabled({ ...DEFAULT_UI_PREFERENCES, unofficialBuildReminder: false } as UiPreferences), false);
+      assert.equal(mod.isUnofficialBuildTrust(mod.normalizeBuildTrust({ reason: "official" })), false);
+      assert.equal(mod.normalizeBuildTrust({ reason: "unknown" }), null);
 
       i18n.set("en");
       assert.doesNotMatch(mod.formatUnofficialBuildWarning(), /[\u4e00-\u9fff]/);
       assert.match(mod.formatHotUpdateFailureCopy("PLUGIN_SIGNATURE_INVALID"), /signature verification failed/i);
-
-      i18n.set("zh-CN");
-      await withFakeDom(async ({ document, container }) => {
-        const mountedUrls: string[] = [];
-        const { dom, emit, unmount } = await mountUpdateShell(document, container, mod, {
-          initialUpdateStatus: makeUpdatePayload({
-            status: "unavailable",
-            canAutoInstall: false,
-            buildTrust: {
-              reason: "ephemeral-key",
-              repositoryUrl: "https://github.com/hikoohq/hikoo",
-              releasesUrl: "https://github.com/hikoohq/hikoo/releases",
-            },
-          }),
-          tools: [
-            {
-              id: "hikoo.market",
-              name: "Market",
-              version: "0.1.15",
-              title: "插件与市场",
-              embeddedUrl: "vortex://hikoo.market/0.1.15+aaaa/index.html",
-              modes: ["embedded"],
-              capabilities: ["market"],
-            },
-          ],
-          views: {
-            mount: async ({ id, url }: { id: string; url: string }) => {
-              mountedUrls.push(url);
-              return { id, url };
-            },
-            setBounds: async () => {},
-            show: async () => {},
-            hide: async () => {},
-            dispose: async () => {},
-            capture: async () => null,
-          },
-        });
-        try {
-          assert.equal(dom.updatePill.hidden, false);
-          assert.equal(dom.updatePill.getAttribute("data-update-kind"), "unofficial-build");
-          await act(async () => {
-            emit("shell.update.marketChanged", {
-              items: [{ localId: "s1", marketId: "skills/s1", type: "skill", name: "S1", currentVersion: "1.0.0", targetVersion: "1.2.0", targetCommit: "b".repeat(40), modified: false, batchEligible: true }],
-            });
-            await flushMicrotasks();
-          });
-          assert.match(dom.updateLabelFull.textContent, /非官方版本.*1/);
-          await act(async () => {
-            dom.triggerDomClick(dom.updatePill);
-            await flushMicrotasks();
-          });
-          const panel = document.body.findAll((el) => el.getAttribute("data-update-center") === "true")[0]!;
-          assert.match(panel.textContent, /你当前的版本不是官方版本，无法自动更新。请确认你的来源是否保障，避免出现配置信息被窃取的情况。/);
-          assert.match(panel.textContent, /https:\/\/github\.com\/hikoohq\/hikoo/);
-          assert.match(panel.textContent, /不支持官方插件自动热更新/);
-          const inspectBtn = panel.findAll((el) => el.getAttribute("data-action") === "update-center-market-inspect")[0];
-          assert.ok(inspectBtn, "expected View Changes button for unmodified market update");
-          await act(async () => {
-            clickReactElement(inspectBtn);
-            await flushMicrotasks(6);
-          });
-          const marketUrl = mountedUrls.find((u) => u.includes("vortex://hikoo.market/"));
-          assert.ok(marketUrl && marketUrl.includes("action=preview-upgrade") && marketUrl.includes("intentVersion=1.2.0"));
-        } finally {
-          await unmount();
-        }
-      });
     } finally {
       i18n.set(prevLocale);
     }

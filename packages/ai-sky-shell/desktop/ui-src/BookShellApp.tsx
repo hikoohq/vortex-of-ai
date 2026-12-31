@@ -100,7 +100,6 @@ import {
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
-  isUnofficialBuildReminderEnabled,
   isUnofficialBuildTrust,
   normalizeBuildTrust,
   normalizePluginHotUpdateState,
@@ -109,7 +108,7 @@ import {
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
   summarizeHotUpdateItems,
-  type DesktopBuildTrust,
+  type BuildTrust,
   type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
@@ -170,7 +169,7 @@ interface ShellUpdateEventPayload {
   installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
   error?: string;
-  buildTrust?: DesktopBuildTrust;
+  buildTrust?: BuildTrust;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -324,7 +323,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
   const [updateState, setUpdateState] = useState<ShellUpdateState | null>(null);
-  const [buildTrust, setBuildTrust] = useState<DesktopBuildTrust | null>(null);
+  const [buildTrust, setBuildTrust] = useState<BuildTrust | null>(null);
   const [desktopCheckError, setDesktopCheckError] = useState<DesktopUpdateCheckError | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
@@ -1191,7 +1190,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const marketUpdateCount = marketUpdates?.items.length ?? 0;
   const unofficialBuild = isUnofficialBuildTrust(buildTrust);
-  const unofficialReminderOn = isUnofficialBuildReminderEnabled(preferences);
+  const unofficialReminderOn = preferences?.unofficialBuildReminder !== false;
 
   const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
     if (unofficialBuild) {
@@ -1875,8 +1874,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             tab: "installed",
             itemId: `adopted:${item.type}/${item.localId}`,
             action: "preview-upgrade",
-            ...(item.targetVersion ? { intentVersion: item.targetVersion } : {}),
-            ...(item.targetCommit ? { intentCommit: item.targetCommit } : {}),
           });
           return;
         }
@@ -1908,8 +1905,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         tab: "installed",
         itemId: `adopted:${item.type}/${item.localId}`,
         action: "preview-upgrade",
-        ...(item.targetVersion ? { intentVersion: item.targetVersion } : {}),
-        ...(item.targetCommit ? { intentCommit: item.targetCommit } : {}),
       });
     },
     [handleGotoPage],

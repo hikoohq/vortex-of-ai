@@ -74,7 +74,7 @@ body {
   align-items: center;
   gap: 6px;
   min-height: 28px;
-  max-width: 244px;
+  max-width: 268px;
   padding: 0 11px;
   border: 1px solid var(--sp-primary-line);
   border-radius: 999px;
@@ -1842,7 +1842,7 @@ body {
   display: flex;
   align-items: flex-start;
   justify-content: flex-end;
-  padding: 46px 14px 16px;
+  padding: 56px 14px 16px;
 }
 .sky-uc-scrim {
   position: fixed;
@@ -2078,7 +2078,7 @@ body {
 }
 .sky-unofficial-reminder-toggle > span {
   display: grid;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
 }
 .sky-unofficial-reminder-toggle small {

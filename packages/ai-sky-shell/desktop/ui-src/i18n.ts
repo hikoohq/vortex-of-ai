@@ -813,10 +813,6 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "前往官方仓库更新",
     en: "Get Official Release",
   },
-  "sky.update.openOfficialRepoBtn": {
-    "zh-CN": "打开官方仓库",
-    en: "Open Official Repo",
-  },
   "sky.update.unofficialReminderLabel": {
     "zh-CN": "非官方版本提醒",
     en: "Unofficial build reminder",
@@ -839,7 +835,7 @@ export const SKY_MESSAGES: MessageBundle = {
   },
   "sky.update.pillUnofficialWithMarket": {
     "zh-CN": "非官方版本 · {count} 项扩展更新",
-    en: "Unofficial · {count} ext upd",
+    en: "Unofficial · {count} updates",
   },
   "sky.update.pillUnofficialWithMarketShort": {
     "zh-CN": "非官方 · {count}",
@@ -957,6 +953,10 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.hotUpdate.unofficialBlocked": {
     "zh-CN": "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
     en: "Unofficial builds do not support automatic official plugin hot updates. Download an official release from the official repository.",
+  },
+  "sky.hotUpdate.unofficialSettingsNote": {
+    "zh-CN": "当前为非官方构建，不支持官方插件自动更新。点击上方「检查更新」仅刷新市场已装扩展。",
+    en: "Unofficial builds do not support automatic updates for official plugins. Clicking Check for Updates above only refreshes installed Market extensions.",
   },
   "sky.hotUpdate.phaseDownloading": {
     "zh-CN": "正在静默下载并校验…",
@@ -1077,7 +1077,7 @@ export const SKY_MESSAGES: MessageBundle = {
   },
   "sky.updateCenter.openSettingsBtn": {
     "zh-CN": "前往设置详情",
-    en: "Open in Settings",
+    en: "Settings",
   },
   "sky.updateCenter.hotPluginsHeading": {
     "zh-CN": "官方插件热更新",

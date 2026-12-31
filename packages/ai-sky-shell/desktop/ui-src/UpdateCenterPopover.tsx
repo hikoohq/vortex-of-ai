@@ -16,7 +16,7 @@ import {
   parseReleaseNotesBlocks,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
-  type DesktopBuildTrust,
+  type BuildTrust,
   type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
@@ -31,7 +31,7 @@ export interface UpdateCenterPopoverProps {
   containerRef: RefObject<HTMLDivElement | null>;
   checking: boolean;
   desktopUpdate: UpdateCenterDesktopState | null;
-  buildTrust?: DesktopBuildTrust | null;
+  buildTrust?: BuildTrust | null;
   desktopCheckError?: DesktopUpdateCheckError | null;
   pluginHotUpdate: PluginHotUpdateState | null;
   marketUpdates: UpdateCenterMarketSnapshot | null;
@@ -88,8 +88,8 @@ export function UpdateCenterPopover({
 
   const renderDesktopBlock = () => {
     if (unofficialBuild) {
-      const releasesUrl = isSafeHttpsUrl(buildTrust.releasesUrl) ? buildTrust.releasesUrl : undefined;
-      const repoUrl = isSafeHttpsUrl(buildTrust.repositoryUrl) ? buildTrust.repositoryUrl : undefined;
+      const releasesUrl = buildTrust.releasesUrl;
+      const repoUrl = buildTrust.repositoryUrl;
       return (
         <div
           className="sky-uc-card sky-uc-card-desktop is-unofficial"
@@ -523,13 +523,12 @@ export function UpdateCenterPopover({
               </div>
 
               {unofficialBuild ? (
-                <Notice
-                  tone="warn"
-                  text={tr(
+                <p className="sky-uc-muted" data-hot-update-unofficial="true">
+                  {tr(
                     "sky.hotUpdate.unofficialBlocked",
                     "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
                   )}
-                />
+                </p>
               ) : hotItems.length === 0 && hotRollbacks.length === 0 ? (
                 hotError ? (
                   <Notice

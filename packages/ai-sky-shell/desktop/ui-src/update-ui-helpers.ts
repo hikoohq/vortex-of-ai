@@ -1,29 +1,24 @@
-import type {
-  PluginHotUpdateBlockReason,
-  PluginHotUpdateItemPhase,
-  PluginHotUpdateItemStatus,
-  PluginHotUpdateRollbackNotice,
-  PluginHotUpdateRollbackReason,
-  PluginHotUpdateState,
-  UiPreferences,
-  UpdateCenterMarketBatchResult,
-  UpdateCenterMarketItem,
-  UpdateCenterMarketManualReason,
-  UpdateCenterMarketSingleResult,
-  UpdateCenterMarketSnapshot,
+import {
+  buildTrustForApp,
+  type BuildTrust,
+  type PluginHotUpdateBlockReason,
+  type PluginHotUpdateItemPhase,
+  type PluginHotUpdateItemStatus,
+  type PluginHotUpdateRollbackNotice,
+  type PluginHotUpdateRollbackReason,
+  type PluginHotUpdateState,
+  type UpdateCenterMarketBatchResult,
+  type UpdateCenterMarketItem,
+  type UpdateCenterMarketManualReason,
+  type UpdateCenterMarketSingleResult,
+  type UpdateCenterMarketSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
-import {
-  SHELL_SLOTS,
-  slotTitle,
-  type DesktopBuildTrust,
-  type DesktopBuildTrustReason,
-} from "./types.js";
+import { SHELL_SLOTS, slotTitle } from "./types.js";
 
 export type {
-  DesktopBuildTrust,
-  DesktopBuildTrustReason,
+  BuildTrust,
   PluginHotUpdateBlockReason,
   PluginHotUpdateItemPhase,
   PluginHotUpdateItemStatus,
@@ -37,10 +32,7 @@ export type {
   UpdateCenterMarketSnapshot,
 };
 
-export const DEFAULT_OFFICIAL_REPO_URL = "https://github.com/hikoohq/hikoo";
-export const DEFAULT_OFFICIAL_RELEASES_URL = "https://github.com/hikoohq/hikoo/releases";
-
-const VALID_BUILD_TRUST_REASONS: ReadonlySet<DesktopBuildTrustReason> = new Set([
+const VALID_BUILD_TRUST_REASONS: ReadonlySet<BuildTrust["reason"]> = new Set([
   "official",
   "unpackaged",
   "ephemeral-key",
@@ -49,41 +41,30 @@ const VALID_BUILD_TRUST_REASONS: ReadonlySet<DesktopBuildTrustReason> = new Set(
   "macos-signature-untrusted",
 ]);
 
-export function normalizeBuildTrust(raw: unknown): DesktopBuildTrust | null {
+export function normalizeBuildTrust(raw: unknown): BuildTrust | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
-  if (typeof rec.reason !== "string" || !VALID_BUILD_TRUST_REASONS.has(rec.reason as DesktopBuildTrustReason)) {
+  if (typeof rec.reason !== "string" || !VALID_BUILD_TRUST_REASONS.has(rec.reason as BuildTrust["reason"])) {
     return null;
   }
-  const repositoryUrl =
-    typeof rec.repositoryUrl === "string" && isSafeHttpsUrl(rec.repositoryUrl)
-      ? rec.repositoryUrl.trim()
-      : DEFAULT_OFFICIAL_REPO_URL;
-  const releasesUrl =
-    typeof rec.releasesUrl === "string" && isSafeHttpsUrl(rec.releasesUrl)
-      ? rec.releasesUrl.trim()
-      : DEFAULT_OFFICIAL_RELEASES_URL;
+  const fallback = buildTrustForApp("hikoo", rec.reason as BuildTrust["reason"]);
   return {
-    reason: rec.reason as DesktopBuildTrustReason,
-    repositoryUrl,
-    releasesUrl,
+    reason: fallback.reason,
+    repositoryUrl:
+      typeof rec.repositoryUrl === "string" && isSafeHttpsUrl(rec.repositoryUrl)
+        ? rec.repositoryUrl.trim()
+        : fallback.repositoryUrl,
+    releasesUrl:
+      typeof rec.releasesUrl === "string" && isSafeHttpsUrl(rec.releasesUrl)
+        ? rec.releasesUrl.trim()
+        : fallback.releasesUrl,
   };
 }
 
 export function isUnofficialBuildTrust(
-  trust: DesktopBuildTrust | null | undefined,
-): trust is DesktopBuildTrust {
+  trust: BuildTrust | null | undefined,
+): trust is BuildTrust {
   return Boolean(trust && trust.reason !== "official");
-}
-
-export function isUnofficialBuildReminderEnabled(
-  prefs: (UiPreferences & { unofficialBuildReminder?: boolean }) | undefined,
-): boolean {
-  return prefs?.unofficialBuildReminder !== false;
-}
-
-export function buildUnofficialReminderPrefPatch(enabled: boolean): Partial<UiPreferences> {
-  return { unofficialBuildReminder: enabled } as Partial<UiPreferences>;
 }
 
 export function formatUnofficialBuildWarning(): string {

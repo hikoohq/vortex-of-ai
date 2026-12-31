@@ -29,7 +29,6 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
-  isSafeHttpsUrl,
   useDefaultWorkspacesDirDraft,
   usePageDraftState,
   usePaperToast,
@@ -58,14 +57,12 @@ import {
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import {
-  buildUnofficialReminderPrefPatch,
   formatHotUpdateFailureCopy,
   formatHotUpdatePhaseCopy,
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUnofficialBuildWarning,
   formatUpdateFailureReason,
-  isUnofficialBuildReminderEnabled,
   isUnofficialBuildTrust,
   normalizeBuildTrust,
   normalizePluginHotUpdateState,
@@ -1384,7 +1381,7 @@ function SystemUpdatesSettingsTab({
     : tr("sky.settings.updateCurrentLoading", "当前版本：—");
   const buildTrust = normalizeBuildTrust(updateInfo?.buildTrust);
   const isUnofficial = isUnofficialBuildTrust(buildTrust);
-  const unofficialReminderEnabled = isUnofficialBuildReminderEnabled(preferences);
+  const unofficialReminderEnabled = preferences?.unofficialBuildReminder !== false;
 
   return (
     <div className="paper-scroll-body" ref={scrollContainerRef}>
@@ -1584,40 +1581,26 @@ function SystemUpdatesSettingsTab({
             {isUnofficial && (
               <div className="sky-unofficial-guide" data-unofficial-build-guide="true" data-build-trust-reason={buildTrust.reason}>
                 <Notice tone="warn" text={formatUnofficialBuildWarning()} />
-                {isSafeHttpsUrl(buildTrust.repositoryUrl) && (
-                  <p className="sky-uc-repo-line">
-                    <span>{tr("sky.update.officialRepoLabel", "官方仓库：")}</span>
-                    <code data-unofficial-repo-url={buildTrust.repositoryUrl}>{buildTrust.repositoryUrl}</code>
-                  </p>
-                )}
+                <p className="sky-uc-repo-line">
+                  <span>{tr("sky.update.officialRepoLabel", "官方仓库：")}</span>
+                  <code data-unofficial-repo-url={buildTrust.repositoryUrl}>{buildTrust.repositoryUrl}</code>
+                </p>
                 <div className="sky-update-toolbar">
-                  {isSafeHttpsUrl(buildTrust.releasesUrl) && (
-                    <Button
-                      size="small"
-                      variant="primary"
-                      data-action="update-open-official-releases"
-                      onClick={() => void bridge?.openExternal?.(buildTrust.releasesUrl)}
-                    >
-                      {tr("sky.update.openOfficialReleasesBtn", "前往官方仓库更新")}
-                    </Button>
-                  )}
-                  {isSafeHttpsUrl(buildTrust.repositoryUrl) && (
-                    <Button
-                      size="small"
-                      variant="quiet"
-                      data-action="update-open-official-repo"
-                      onClick={() => void bridge?.openExternal?.(buildTrust.repositoryUrl)}
-                    >
-                      {tr("sky.update.openOfficialRepoBtn", "打开官方仓库")}
-                    </Button>
-                  )}
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="update-open-official-releases"
+                    onClick={() => void bridge?.openExternal?.(buildTrust.releasesUrl)}
+                  >
+                    {tr("sky.update.openOfficialReleasesBtn", "前往官方仓库更新")}
+                  </Button>
                 </div>
                 <label className="sky-unofficial-reminder-toggle">
                   <input
                     type="checkbox"
                     data-setting-toggle="unofficialBuildReminder"
                     checked={unofficialReminderEnabled}
-                    onChange={(e) => void setPreferences(buildUnofficialReminderPrefPatch(e.target.checked))}
+                    onChange={(e) => void setPreferences({ unofficialBuildReminder: e.target.checked })}
                   />
                   <span>
                     <strong>{tr("sky.update.unofficialReminderLabel", "非官方版本提醒")}</strong>
@@ -1907,16 +1890,25 @@ function SystemUpdatesSettingsTab({
 
             <div className="sky-hot-update-section" data-update-section="pluginHotUpdates">
               <h3 className="sky-hot-update-heading">{tr("sky.hotUpdate.settingsTitle", "官方插件热更新")}</h3>
-              <p className="paper-settings-note">
-                {tr(
-                  "sky.hotUpdate.settingsDesc",
-                  "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
-                )}{" "}
-                {tr(
-                  "sky.hotUpdate.unifiedCheckHint",
-                  "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
-                )}
-              </p>
+              {isUnofficial ? (
+                <p className="paper-settings-note" data-hot-update-unofficial="true">
+                  {tr(
+                    "sky.hotUpdate.unofficialSettingsNote",
+                    "当前为非官方构建，不支持官方插件自动更新。点击上方「检查更新」仅刷新市场已装扩展。",
+                  )}
+                </p>
+              ) : (
+                <p className="paper-settings-note">
+                  {tr(
+                    "sky.hotUpdate.settingsDesc",
+                    "官方插件支持后台静默下载、官方签名校验与免重启平滑切换；有活跃会话或未保存草稿时将自动延后，绝不打断当前工作。",
+                  )}{" "}
+                  {tr(
+                    "sky.hotUpdate.unifiedCheckHint",
+                    "点击上方「检查更新」将同步检查桌面端、官方插件热更新与市场已装扩展。",
+                  )}
+                </p>
+              )}
               {!isUnofficial && pluginHotUpdate && pluginHotUpdate.items.filter((item) => item.phase === "ready").length > 1 && (
                 <div className="sky-update-toolbar">
                   <Button
@@ -1930,16 +1922,6 @@ function SystemUpdatesSettingsTab({
                     {tr("sky.hotUpdate.applyAllBtn", "应用全部就绪更新")}
                   </Button>
                 </div>
-              )}
-
-              {isUnofficial && (
-                <Notice
-                  tone="warn"
-                  text={tr(
-                    "sky.hotUpdate.unofficialBlocked",
-                    "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
-                  )}
-                />
               )}
 
               {!isUnofficial && pluginHotUpdate?.status === "error" && (

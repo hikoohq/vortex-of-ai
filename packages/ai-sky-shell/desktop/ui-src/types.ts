@@ -8,6 +8,7 @@ import {
   normalizeLegacyBookmarkPageId,
   normalizeScenarioRef,
   SHELL_BOOKMARK_PAGE_IDS,
+  type BuildTrust,
   type QuickSwitchShortcut,
   type SendShortcut,
   type ShellBookmarkPageId,
@@ -18,24 +19,10 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 
-export type { QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
+export type { BuildTrust, QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
 export type MainAppSection = ShellMainSection;
 
 export type DesktopUpdateInstallFormat = "deb" | "tar.gz" | "appimage" | (string & {});
-
-export type DesktopBuildTrustReason =
-  | "official"
-  | "unpackaged"
-  | "ephemeral-key"
-  | "missing-key"
-  | "third-party-key"
-  | "macos-signature-untrusted";
-
-export interface DesktopBuildTrust {
-  reason: DesktopBuildTrustReason;
-  repositoryUrl: string;
-  releasesUrl: string;
-}
 
 export interface DesktopUpdateRelease {
   version: string;
@@ -69,7 +56,7 @@ export interface DesktopUpdateStatus {
   canAutoInstall?: boolean;
   installFormat?: DesktopUpdateInstallFormat;
   manualChannelUpgradeOnly?: boolean;
-  buildTrust?: DesktopBuildTrust;
+  buildTrust?: BuildTrust;
 }
 
 export interface ToolEntry {

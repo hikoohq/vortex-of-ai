@@ -199,6 +199,9 @@ export function createDialogStack(docArg?: Document): DialogStackController {
         layer.setAttribute("aria-hidden", "true");
       }
     }
+    if (typeof window !== "undefined" && typeof Event === "function") {
+      window.dispatchEvent(new Event("sp-dialog-stack-change"));
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent) => {
