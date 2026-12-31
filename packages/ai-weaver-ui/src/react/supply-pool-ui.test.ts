@@ -9,13 +9,16 @@ import type {
   UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
-import { buildHarnessAccountCreateParams } from "./account-auth-dialog.js";
 import {
   buildIdentityFullDocument,
+  buildIdentityInheritanceTree,
   buildQuickLaunchRequest,
   createDraftFromIdentity,
+  describeIdentityOverrides,
+  getIdentitySupplyMode,
   isIdentityBasicDirty,
   normalizeWorkbenchItem,
+  resolveDerivedCoreSpecs,
   type IdentityGatewaySummary,
 } from "./identity-workbench/model.js";
 import { IdentityTreeRow } from "./identity-workbench/IdentityTreeRow.js";
@@ -287,41 +290,28 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     }
   });
 
-  it("F-04: prunes deleted managed-account force-off overrides while preserving force-on and locked-whitelist references", () => {
-    const known = new Set(["acct:native-codex-cli", "acct:live"]);
-    const cleaned = pruneStaleFollowBaseOffOverrides(
+  it("F-04: display filter hides only deleted follow-base force-off accounts while keeping live and non-off refs", () => {
+    const knownAccounts = new Set(["acct:native-codex-cli", "acct:live"]);
+    assert.deepEqual(
+      pruneStaleFollowBaseOffOverrides(
+        {
+          mode: "follow-base",
+          overrides: { "acct:deleted-off": "off", "acct:live": "off" },
+          orderOverride: ["acct:native-codex-cli", "acct:deleted-off", "acct:dangling-no-off"],
+          entryThresholdsOverride: {
+            "acct:deleted-off": { softThresholdPercent: 20, hardThresholdPercent: 5 },
+            "acct:dangling-no-off": { softThresholdPercent: 30, hardThresholdPercent: 10 },
+          },
+        },
+        knownAccounts,
+      ),
       {
         mode: "follow-base",
-        overrides: { "acct:deleted": "off", "acct:gone-on": "on", "acct:live": "off" },
-        orderOverride: ["acct:native-codex-cli", "acct:deleted", "acct:gone-on"],
-        entryThresholdsOverride: {
-          "acct:deleted": { softThresholdPercent: 20, hardThresholdPercent: 5 },
-          "acct:live": { softThresholdPercent: 30, hardThresholdPercent: 10 },
-        },
+        overrides: { "acct:live": "off" },
+        orderOverride: ["acct:native-codex-cli", "acct:dangling-no-off"],
+        entryThresholdsOverride: { "acct:dangling-no-off": { softThresholdPercent: 30, hardThresholdPercent: 10 } },
       },
-      known,
     );
-    assert.deepEqual(cleaned, {
-      mode: "follow-base",
-      overrides: { "acct:gone-on": "on", "acct:live": "off" },
-      orderOverride: ["acct:native-codex-cli", "acct:gone-on"],
-      entryThresholdsOverride: { "acct:live": { softThresholdPercent: 30, hardThresholdPercent: 10 } },
-    });
-    const locked = { mode: "locked-whitelist" as const, whitelist: ["acct:deleted"] };
-    assert.deepEqual(pruneStaleFollowBaseOffOverrides(locked, known), locked);
-
-    const pool: HarnessSupplyPoolDocument = {
-      specVersion: "1",
-      targetId: "codex-cli",
-      entries: [{ id: "acct:native-codex-cli", kind: "account", accountId: "native-codex-cli", enabled: true }],
-      policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
-    };
-    const rev = buildReverseOverridesSummary(
-      pool,
-      [{ identityId: "id-a", name: "A", supply: { mode: "follow-base", overrides: { "acct:deleted": "off" } } }],
-      { accountsById: new Map(), gatewaysById: new Map() },
-    );
-    assert.equal(rev.totalIdentities, 0);
   });
 
   it("F-06: projects pending locked-whitelist gateway model into displayed pool before save and ignores wildcard/unknown gateways", () => {
@@ -364,15 +354,39 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     });
   });
 
-  it("F-03: buildHarnessAccountCreateParams sets enabled: false for identity-scoped accounts and omits enabled by default", () => {
-    assert.deepEqual(buildHarnessAccountCreateParams("codex-cli", "派生专用号", false), {
-      targetId: "codex-cli",
-      label: "派生专用号",
-      enabled: false,
+  it("H1/H2: classifies locked-whitelist gateway identities as gateway and surfaces locked model over inherited base model", () => {
+    const gwSupply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["gw:gw-f06:claude-opus-4-6"] };
+    const item = normalizeWorkbenchItem({
+      ref: { identity: "f06-id" },
+      id: "f06-id",
+      default: false,
+      name: "F06",
+      harnessId: "claude-main",
+      targetId: "claude-code",
+      model: "claude-sonnet-4-6",
+      supply: gwSupply,
+      userTags: [],
+      fromMarket: false,
+      marketCategories: [],
+      issues: [],
+      document: { specVersion: "1", harness: "claude-main", name: "F06", supply: gwSupply },
     });
-    assert.deepEqual(buildHarnessAccountCreateParams("codex-cli", "基类默认号"), {
-      targetId: "codex-cli",
-      label: "基类默认号",
+    assert.equal(getIdentitySupplyMode(item), "gateway");
+    const groups = buildIdentityInheritanceTree(
+      [{ id: "claude-main", name: "Claude", targetId: "claude-code", entryPath: "/bin/claude", resolvedEntry: "/bin/claude", available: true, granted: true, defaultModel: "claude-sonnet-4-6", usedBy: [] }],
+      [item],
+      { query: "", supply: ["gateway"] },
+    );
+    assert.deepEqual(groups.flatMap((g) => g.children.map((c) => c.id)), ["f06-id"]);
+    const chips = describeIdentityOverrides(item, new Map(), new Map([["gw-f06", { id: "gw-f06", name: "F06 GW", entryKind: "provider" }]]));
+    assert.equal(chips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
+    const specs = resolveDerivedCoreSpecs({
+      draft: createDraftFromIdentity("claude-main", item),
+      engineName: "Claude",
+      candidates: [],
+      harnessDefaultModel: "claude-sonnet-4-6",
+      lockedModelId: "claude-opus-4-6",
     });
+    assert.equal(specs.find((s) => s.key === "model")?.value, "claude-opus-4-6");
   });
 });

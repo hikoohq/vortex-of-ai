@@ -26,6 +26,7 @@ import {
   describeSupplyEntry,
   formatSupplyStrategyLabel,
   formatThresholdsSummaryChip,
+  nativeSupplyEntryId,
   orderSupplyPoolEntries,
   pruneStaleFollowBaseOffOverrides,
   resolveEffectiveIdentitySupplyEntries,
@@ -176,8 +177,13 @@ export function IdentitySupplySection({
     ];
   }, [basePool.policy.strategy, locale]);
 
+  const knownAccountEntryIds = useMemo(
+    () => new Set<string>([nativeSupplyEntryId(harness.targetId), ...accounts.map((acc) => `acct:${acc.id}`)]),
+    [accounts, harness.targetId],
+  );
+
   const commitSupply = (next: IdentitySupplyConfig) => {
-    const cleaned = pruneStaleFollowBaseOffOverrides(cleanIdentitySupplyConfig(next), existingEntryIds);
+    const cleaned = cleanIdentitySupplyConfig(next);
     setSyncedKey(
       JSON.stringify({
         t: cleaned.thresholdsOverride ?? null,
@@ -299,8 +305,8 @@ export function IdentitySupplySection({
   };
 
   const visibleSupply = useMemo(
-    () => pruneStaleFollowBaseOffOverrides(supply, existingEntryIds),
-    [existingEntryIds, supply],
+    () => pruneStaleFollowBaseOffOverrides(supply, knownAccountEntryIds),
+    [knownAccountEntryIds, supply],
   );
 
   const hasAnyOverride = Boolean(

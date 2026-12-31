@@ -128,7 +128,8 @@ describe("4-choice placement & readable label pure helpers", () => {
 
     assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "gateway", gatewayId: "gw-paid" } }, routes, gatewaysById, false), "Codex · Paid GW");
     assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "gateway", gatewayId: "gw-offline" } }, routes, gatewaysById, false), "Codex · Offline Paid GW");
-    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "account", accountId: "acct-pro" } }, routes, gatewaysById, false), "Codex · acct-pro");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "account", accountId: "acct-pro" } }, routes, gatewaysById, false), "Codex · 已绑定订阅号");
+    assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "account", accountId: "acct-pro" } }, routes, gatewaysById, true), "Codex · Bound account");
     assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "native" } }, routes, gatewaysById, false), "Codex（原生）");
     assert.equal(formatMarketChoiceRouteLabel({ mode: "new-bind", harnessId: "codex-main", supply: { mode: "native" } }, routes, gatewaysById, true), "Codex (Native)");
   });

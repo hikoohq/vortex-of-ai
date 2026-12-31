@@ -650,6 +650,34 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     () => (useSupplyPoolUi ? resolveSelectedCandidateFromDecision(supplyResolve) : null),
     [supplyResolve, useSupplyPoolUi],
   );
+  const isLegacyDirectSupply = Boolean(
+    !draft.supply &&
+      (draft.supplyMode === "gateway" || (draft.supplyMode === "account" && Boolean(draft.accountId.trim()))),
+  );
+  const activeSupplyEntry = useMemo(() => {
+    if (!useSupplyPoolUi || isLegacyDirectSupply || !matchedHarness) return null;
+    return (
+      resolvedSupplyCandidate?.entry ??
+      (displayBaseSupplyPool
+        ? resolveEffectiveIdentitySupplyEntries(displayBaseSupplyPool, effectiveSupplyConfig)[0]
+        : undefined) ??
+      null
+    );
+  }, [
+    displayBaseSupplyPool,
+    effectiveSupplyConfig,
+    isLegacyDirectSupply,
+    matchedHarness,
+    resolvedSupplyCandidate,
+    useSupplyPoolUi,
+  ]);
+  const effectiveSupplyMode: IdentitySupplyMode = activeSupplyEntry
+    ? activeSupplyEntry.kind === "gateway"
+      ? "gateway"
+      : matchedHarness && !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+        ? "account"
+        : "native"
+    : draft.supplyMode;
 
   const effectiveModel =
     lockedModelInfo.lockedModelId ||
@@ -782,7 +810,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const syncQuotaBuckets = useMemo(
     () =>
       resolveDraftQuotaBucketsSync({
-        supplyMode: draft.supplyMode,
+        supplyMode: effectiveSupplyMode,
         targetId: effectiveTargetId,
         effectiveModel,
         discoveredModels: modelEffort.discovered?.models,
@@ -790,8 +818,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         savedQuotaBuckets: selected?.quotaBuckets,
       }),
     [
-      draft.supplyMode,
       effectiveModel,
+      effectiveSupplyMode,
       effectiveTargetId,
       modelEffort.discovered?.models,
       savedModelMatches,
@@ -872,7 +900,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     ? resolvedRpcBuckets?.buckets
     : syncQuotaBuckets.buckets;
   const effectiveQuotaScopeBucket =
-    draft.supplyMode === "gateway"
+    effectiveSupplyMode === "gateway"
       ? undefined
       : (syncQuotaBuckets.needsRpc ? resolvedRpcBuckets?.scopeBucket : undefined) ??
         (savedModelMatches ? selected?.quotaScopeBucket : undefined);
@@ -1209,26 +1237,40 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     effectiveQuotaScopeBucket,
   );
   const effectiveQuotaScope: { scope: QuotaScopeKind; id: string } | null =
-    draft.supplyMode === "gateway"
-      ? draft.gateway.trim()
-        ? { scope: "gateway", id: draft.gateway.trim() }
-        : null
-      : draft.supplyMode === "account"
-        ? isAccountPoolMode
-          ? accountPoolView?.activeAccount
-            ? { scope: "account", id: accountPoolView.activeAccount.id }
+    activeSupplyEntry && matchedHarness
+      ? activeSupplyEntry.kind === "gateway"
+        ? { scope: "gateway", id: activeSupplyEntry.gatewayId }
+        : isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+          ? draft.harness
+            ? { scope: "harness", id: draft.harness }
             : null
-          : draft.accountId.trim()
-            ? { scope: "account", id: draft.accountId.trim() }
+          : { scope: "account", id: activeSupplyEntry.accountId }
+      : useSupplyPoolUi && !isLegacyDirectSupply && effectiveSupplyConfig.mode === "locked-whitelist"
+        ? null
+        : draft.supplyMode === "gateway"
+          ? draft.gateway.trim()
+            ? { scope: "gateway", id: draft.gateway.trim() }
             : null
-        : draft.harness
-          ? { scope: "harness", id: draft.harness }
-          : null;
+          : draft.supplyMode === "account"
+            ? isAccountPoolMode
+              ? accountPoolView?.activeAccount
+                ? { scope: "account", id: accountPoolView.activeAccount.id }
+                : null
+              : draft.accountId.trim()
+                ? { scope: "account", id: draft.accountId.trim() }
+                : null
+            : draft.harness
+              ? { scope: "harness", id: draft.harness }
+              : null;
+  const activeQuotaAccount =
+    effectiveQuotaScope?.scope === "account"
+      ? (accountsById.get(effectiveQuotaScope.id) ?? (isAccountPoolMode ? accountPoolView?.activeAccount : selectedAccount))
+      : undefined;
   const effectiveQuota: UnifiedQuotaSnapshot | null =
     effectiveQuotaScope?.scope === "gateway"
       ? (gatewayQuotasById?.get(effectiveQuotaScope.id) ?? null)
       : effectiveQuotaScope?.scope === "account"
-        ? ((isAccountPoolMode ? accountPoolView?.activeAccount?.quota : selectedAccount?.quota) ?? null)
+        ? (activeQuotaAccount?.quota ?? null)
         : effectiveQuotaScope?.scope === "harness"
           ? baseQuota
           : null;
@@ -1422,8 +1464,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const harnessTitle = matchedHarness
     ? matchedHarness.name
     : tr("shared.identity.pendingBase", "待选基类");
-  const detailRouteSummary =
-    draft.supplyMode === "gateway"
+  const detailRouteSummary = activeSupplyEntry && matchedHarness
+    ? activeSupplyEntry.kind === "gateway"
+      ? gatewaysById.get(activeSupplyEntry.gatewayId)?.name?.trim() || tr("shared.identity.supplyGatewayShort", "网关")
+      : !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+        ? describeSupplyEntry(activeSupplyEntry, { targetId: matchedHarness.targetId, accountsById, gatewaysById }).title
+        : ""
+    : draft.supplyMode === "gateway"
       ? selectedGateway?.name?.trim() || tr("shared.identity.supplyGatewayShort", "网关")
       : draft.supplyMode === "account"
         ? isAccountPoolMode
@@ -1434,29 +1481,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               ? nativeHarnessAccountSlotLabel()
               : tr("shared.identity.supplyAccountShort", "官方账号")
         : "";
-  const detailModelSummary = draft.model.trim() || inheritedBaseModel || "";
+  const detailModelSummary = lockedModelInfo.lockedModelId || draft.model.trim() || inheritedBaseModel || "";
   const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
     .filter(Boolean)
     .join(" · ");
-  const isLegacyDirectSupply = Boolean(
-    !draft.supply &&
-      (draft.supplyMode === "gateway" || (draft.supplyMode === "account" && Boolean(draft.accountId.trim()))),
-  );
   const supplyProviderOverride = useMemo(() => {
     void locale;
-    if (!useSupplyPoolUi || isLegacyDirectSupply || !matchedHarness) return null;
-    const activeEntry =
-      resolvedSupplyCandidate?.entry ??
-      (baseSupplyPool ? resolveEffectiveIdentitySupplyEntries(baseSupplyPool, effectiveSupplyConfig)[0] : undefined);
-    if (!activeEntry) return null;
-    if (activeEntry.kind === "gateway") {
-      const gwName = gatewaysById.get(activeEntry.gatewayId)?.name?.trim() || activeEntry.gatewayId;
+    if (!activeSupplyEntry || !matchedHarness) return null;
+    if (activeSupplyEntry.kind === "gateway") {
+      const gwName = gatewaysById.get(activeSupplyEntry.gatewayId)?.name?.trim() || activeSupplyEntry.gatewayId;
       return {
         value: tr("shared.identity.specs.providerGateway", "网关 · {name}", { name: gwName }),
       };
     }
-    if (activeEntry.kind === "account" && !isNativeSupplyEntry(activeEntry, matchedHarness.targetId)) {
-      const meta = describeSupplyEntry(activeEntry, {
+    if (activeSupplyEntry.kind === "account" && !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)) {
+      const meta = describeSupplyEntry(activeSupplyEntry, {
         targetId: matchedHarness.targetId,
         accountsById,
         gatewaysById,
@@ -1468,14 +1507,10 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     return null;
   }, [
     accountsById,
-    baseSupplyPool,
-    effectiveSupplyConfig,
+    activeSupplyEntry,
     gatewaysById,
-    isLegacyDirectSupply,
     locale,
     matchedHarness,
-    resolvedSupplyCandidate,
-    useSupplyPoolUi,
   ]);
   const coreSpecs = useMemo(() => {
     void locale;
@@ -1497,6 +1532,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       harnessDefaultModel: inheritedBaseModel,
       harnessDefaultEffort: inheritedBaseEffort,
       supplyProviderOverride,
+      lockedModelId: lockedModelInfo.lockedModelId,
     });
   }, [
     accountPoolView,
@@ -1505,6 +1541,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     harnessTitle,
     isAccountPoolMode,
     locale,
+    lockedModelInfo.lockedModelId,
     matchedAdapter?.displayName,
     modelEffort.candidates,
     modelEffort.discovered,
@@ -1743,7 +1780,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }}
           showSourceBadge
           sourceKind={
-            effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+            effectiveQuotaScope.scope === "account" && activeQuotaAccount?.isNative === true
               ? "harness"
               : effectiveQuotaScope.scope
           }
@@ -1757,13 +1794,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     }
     const refreshing = busyKey === `quota:${effectiveQuotaScope.scope}:${effectiveQuotaScope.id}`;
     const displaySnap =
-      effectiveQuotaScope.scope === "account" && selectedAccount
-        ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs, effectiveQuotaBuckets)
+      effectiveQuotaScope.scope === "account" && activeQuotaAccount
+        ? accountQuotaToDisplaySnapshot(activeQuotaAccount, undefined, poolNowMs, effectiveQuotaBuckets)
         : quotaToDisplaySnapshot(effectiveQuota, poolNowMs, effectiveQuotaBuckets);
     const fullDisplaySnap =
-      effectiveQuotaScope.scope === "account" && selectedAccount
-        ? selectedAccount.quota
-          ? quotaToDisplaySnapshot(selectedAccount.quota, poolNowMs)
+      effectiveQuotaScope.scope === "account" && activeQuotaAccount
+        ? activeQuotaAccount.quota
+          ? quotaToDisplaySnapshot(activeQuotaAccount.quota, poolNowMs)
           : null
         : effectiveQuota
           ? quotaToDisplaySnapshot(effectiveQuota, poolNowMs)
@@ -1778,7 +1815,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         unsupportedReason={effectiveQuotaVisible ? undefined : "not-queried"}
         showSourceBadge
         sourceKind={
-          effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+          effectiveQuotaScope.scope === "account" && activeQuotaAccount?.isNative === true
             ? "harness"
             : effectiveQuotaScope.scope
         }
@@ -1795,6 +1832,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   }, [
     accountPoolView,
     accountsLoaded,
+    activeQuotaAccount,
     busyKey,
     canQueryEffectiveQuota,
     effectiveQuota,

@@ -319,8 +319,11 @@ export function buildReverseOverridesSummary(
   const byEntryId = new Map<string, ReverseOverrideEntryRecord[]>();
   const identities: ReverseOverrideIdentityRecord[] = [];
   const entryById = new Map<string, SupplyPoolEntry>(pool.entries.map((entry) => [entry.id, entry]));
-  const entryIds = new Set<string>(entryById.keys());
   const nativeId = nativeSupplyEntryId(pool.targetId);
+  const knownAccountEntryIds = new Set<string>([
+    nativeId,
+    ...[...context.accountsById.keys()].map((id) => `acct:${id}`),
+  ]);
 
   const pushEntry = (entryId: string, record: ReverseOverrideEntryRecord) => {
     const list = byEntryId.get(entryId) ?? [];
@@ -334,7 +337,7 @@ export function buildReverseOverridesSummary(
   };
 
   for (const ov of overrides) {
-    const supply = pruneStaleFollowBaseOffOverrides(ov.supply, entryIds);
+    const supply = pruneStaleFollowBaseOffOverrides(ov.supply, knownAccountEntryIds);
     const tags: ReverseOverrideIdentityRecord["tags"] = [];
     const whitelist = supply.whitelist ?? [];
     const isLegacyNativeLock =
@@ -417,38 +420,48 @@ export function buildReverseOverridesSummary(
 }
 
 /**
- * Prunes deleted managed-account `"off"` overrides (and their orphaned order / entry-threshold
- * references) in `follow-base` mode, while keeping `"on"` overrides, gateway entries, and
- * `locked-whitelist` entries intact so invalid active references remain visible and rejected.
+ * Display-only filter aligned with backend `identities-service` save cleanup: hides deleted
+ * managed-account `"off"` overrides (absent from the accounts table) and their linked order /
+ * entry-threshold keys, while preserving `"on"`, non-`off` references, gateways, and whitelists.
  */
 export function pruneStaleFollowBaseOffOverrides(
   supply: IdentitySupplyConfig,
-  knownEntryIds: ReadonlySet<string>,
+  knownAccountEntryIds: ReadonlySet<string>,
 ): IdentitySupplyConfig {
-  if (supply.mode !== "follow-base") return cleanIdentitySupplyConfig(supply);
-  const isStaleDeletedAccount = (id: string) =>
-    id.startsWith("acct:") && !knownEntryIds.has(id) && supply.overrides?.[id] !== "on";
-
-  const nextOverrides = supply.overrides
-    ? Object.fromEntries(
-        Object.entries(supply.overrides).filter(
-          ([id, value]) => !(value === "off" && id.startsWith("acct:") && !knownEntryIds.has(id)),
-        ),
-      )
-    : undefined;
-  const nextOrder = supply.orderOverride?.filter((id) => !isStaleDeletedAccount(id));
-  const nextEntryThresholds = supply.entryThresholdsOverride
-    ? Object.fromEntries(
-        Object.entries(supply.entryThresholdsOverride).filter(([id]) => !isStaleDeletedAccount(id)),
-      )
-    : undefined;
+  if (supply.mode !== "follow-base" || !supply.overrides) return cleanIdentitySupplyConfig(supply);
+  const staleOffIds = new Set(
+    Object.entries(supply.overrides)
+      .filter(([id, value]) => value === "off" && id.startsWith("acct:") && !knownAccountEntryIds.has(id))
+      .map(([id]) => id),
+  );
+  if (staleOffIds.size === 0) return cleanIdentitySupplyConfig(supply);
 
   return cleanIdentitySupplyConfig({
     ...supply,
-    overrides: nextOverrides,
-    orderOverride: nextOrder,
-    entryThresholdsOverride: nextEntryThresholds,
+    overrides: Object.fromEntries(Object.entries(supply.overrides).filter(([id]) => !staleOffIds.has(id))),
+    orderOverride: supply.orderOverride?.filter((id) => !staleOffIds.has(id)),
+    entryThresholdsOverride: supply.entryThresholdsOverride
+      ? Object.fromEntries(Object.entries(supply.entryThresholdsOverride).filter(([id]) => !staleOffIds.has(id)))
+      : undefined,
   });
+}
+
+/**
+ * Synchronously extracts the single locked gateway model from a `locked-whitelist` supply config
+ * when every whitelisted entry locks the same concrete gateway model.
+ */
+export function extractUniqueLockedWhitelistModel(supply?: IdentitySupplyConfig | null): string | null {
+  if (supply?.mode !== "locked-whitelist" || !supply.whitelist?.length) return null;
+  const models = new Set<string>();
+  for (const id of supply.whitelist) {
+    if (!id.startsWith("gw:")) return null;
+    const rest = id.slice(3);
+    const sep = rest.indexOf(":");
+    const modelId = sep > 0 ? rest.slice(sep + 1) : "";
+    if (!isLockedSupplyModelId(modelId)) return null;
+    models.add(modelId);
+  }
+  return models.size === 1 ? [...models][0]! : null;
 }
 
 /**
