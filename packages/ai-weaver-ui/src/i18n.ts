@@ -1033,6 +1033,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.chatAttach.zoomFit": { "zh-CN": "适配窗口", en: "Fit" },
   "shared.chatAttach.clickZoomActual": { "zh-CN": "点击查看 1:1 原始分辨率", en: "Click to inspect at 1:1 native resolution" },
   "shared.chatAttach.clickZoomFit": { "zh-CN": "点击切回适配窗口", en: "Click to fit in window" },
+  "shared.chatAttach.actualSizeMeta": { "zh-CN": "100% 原寸 · 可滚动查看", en: "100% actual · scroll to pan" },
   "shared.transcript.toolGroupTools": { "zh-CN": "已调用 {count} 个工具", en: { one: "Used {count} tool", other: "Used {count} tools" } },
   "shared.transcript.toolGroupRunning": { "zh-CN": "正在调用工具（已完成 {done} / 共 {total} 个）", en: "Running tools ({done} / {total} completed)" },
   "shared.transcript.toolGroupExpandView": { "zh-CN": "展开查看", en: "Expand" },

@@ -202,6 +202,13 @@
   max-width: 100%;
 }
 
+.sp-local-media-actions [data-local-media-action="load-remote-media"],
+.sp-local-media-actions [data-local-media-action="retry-remote-media"],
+.sp-local-media-actions [data-local-media-action="cancel-remote-media"] {
+  min-height: 36px;
+  padding-inline: 14px;
+}
+
 .sp-local-media-progress {
   width: min(260px, 100%);
   height: 6px;

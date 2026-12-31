@@ -40,8 +40,8 @@ export interface ChatImageLightboxProps {
   onRetry?: (attachment: ChatAttachmentItem) => void;
 }
 
-function formatAttachmentBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+export function formatAttachmentBytes(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
   if (kb < 1024) return `${Math.round(kb)} KB`;
@@ -264,6 +264,7 @@ export function ChatImageLightbox({
   const metaParts = [
     displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : "",
     current ? formatAttachmentBytes(current.bytes) : "",
+    actualSize ? tr("shared.chatAttach.actualSizeMeta", "100% 原寸 · 可滚动查看") : "",
   ].filter(Boolean);
 
   return (

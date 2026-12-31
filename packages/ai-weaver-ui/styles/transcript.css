@@ -1644,8 +1644,22 @@
   flex-wrap: wrap;
 }
 
+.spt-lightbox-zoom-btn {
+  min-height: 34px;
+  padding-inline: 10px;
+}
+
 .spt-lightbox-zoom-btn.is-active {
   color: var(--sp-gold-ink, var(--sp-ink));
+  border-color: var(--sp-line-gold, var(--sp-gold));
+  background: var(--sp-tag-bg, transparent);
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .spt-lightbox-zoom-btn {
+    min-height: 38px;
+    padding-inline: 12px;
+  }
 }
 
 .spt-lightbox-status {

@@ -4155,6 +4155,10 @@ body {
   flex-wrap: wrap;
 }
 
+.sky-ext-mcp-toggle-row > .sky-mobile-badge-group {
+  margin-left: auto;
+}
+
 .sky-lock-pill {
   display: inline-flex;
   align-items: center;

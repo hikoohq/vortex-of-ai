@@ -20,6 +20,7 @@ const ALLOWED_CHAT_MIMES = new Set<string>(["image/png", "image/jpeg", "image/we
 
 export interface PreparedImageUpload {
   dataBase64: string;
+  rawBytes?: Uint8Array;
   mimeType: AllowedRasterMime;
   bytes: number;
   width?: number;
@@ -29,6 +30,7 @@ export interface PreparedImageUpload {
 
 export interface PreparedChatImageUpload {
   dataBase64: string;
+  rawBytes?: Uint8Array;
   mimeType: ChatImageUploadMime;
   bytes: number;
   width?: number;
@@ -252,6 +254,7 @@ async function encodeScaledWebp(
         if (!outMime) continue;
         return {
           dataBase64: bytesToBase64(outBytes),
+          rawBytes: outBytes,
           mimeType: outMime,
           bytes: outBytes.byteLength,
           width,
@@ -315,6 +318,7 @@ async function prepareRasterImageUpload(
     }
     return {
       dataBase64: bytesToBase64(rawBytes),
+      rawBytes,
       mimeType: detectedMime,
       bytes: rawBytes.byteLength,
       ...(dimensions ?? {}),
@@ -360,11 +364,39 @@ export function prepareAvatarUpload(
   });
 }
 
+function makeRawChatUploadResult(
+  rawBytes: Uint8Array,
+  mimeType: ChatImageUploadMime,
+  extra: { width?: number; height?: number; name?: string },
+): PreparedChatImageUpload {
+  let cachedBase64: string | undefined =
+    rawBytes.byteLength <= CHAT_IMAGE_STANDARD_MAX_UPLOAD_BYTES ? bytesToBase64(rawBytes) : undefined;
+  const result: PreparedChatImageUpload = {
+    dataBase64: "",
+    rawBytes,
+    mimeType,
+    bytes: rawBytes.byteLength,
+    ...(extra.width !== undefined ? { width: extra.width } : {}),
+    ...(extra.height !== undefined ? { height: extra.height } : {}),
+    ...(extra.name ? { name: extra.name } : {}),
+    compressed: false,
+  };
+  Object.defineProperty(result, "dataBase64", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedBase64 === undefined) cachedBase64 = bytesToBase64(rawBytes);
+      return cachedBase64;
+    },
+  });
+  return result;
+}
+
 /**
  * Validates and prepares a chat image attachment for `attachments.upload` / `attachments.uploadChunk`:
  * accepts PNG/JPEG/WebP/GIF up to 12 MiB; passes GIF straight through (<= 10 MiB, preserving animation);
  * when `preserveOriginal` is true, passes any valid image <= 10 MiB straight through without forced compression;
- * otherwise compresses static images > 1.5 MiB or > 2048px on a quality ladder toward <= 2 MiB (max 10 MiB).
+ * otherwise compresses static images > 1.5 MiB or > 2048px on a quality ladder toward <= 2 MiB.
  */
 export async function prepareChatImageUpload(
   file: Blob,
@@ -417,12 +449,16 @@ export async function prepareChatImageUpload(
   const name = sanitizeAttachmentName(rawName);
   const namePatch = name ? { name } : {};
 
-  if (detectedMime === "image/gif") {
+  if (detectedMime === "image/gif" || preserveOriginal) {
     if (rawBytes.byteLength > maxUploadBytes) {
       throw new Error(
-        tr("shared.imageUpload.gifTooLarge", "GIF 图片超过 {maxMb} MB 上限，请换用更小的 GIF 或静态图片。", {
-          maxMb: Math.max(1, Math.round(maxUploadBytes / (1024 * 1024))),
-        }),
+        detectedMime === "image/gif"
+          ? tr("shared.imageUpload.gifTooLarge", "GIF 图片超过 {maxMb} MB 上限，请换用更小的 GIF 或静态图片。", {
+              maxMb: Math.max(1, Math.round(maxUploadBytes / (1024 * 1024))),
+            })
+          : tr("shared.imageUpload.tooLarge", "图片超过 {maxMb} MB 上限，请选择更小的图片。", {
+              maxMb: Math.max(1, Math.round(maxUploadBytes / (1024 * 1024))),
+            }),
       );
     }
     let dims: { width: number; height: number } | undefined;
@@ -431,49 +467,12 @@ export async function prepareChatImageUpload(
       dims = { width: verified.width, height: verified.height };
       verified.dispose();
     }
-    return {
-      dataBase64: bytesToBase64(rawBytes),
-      mimeType: "image/gif",
-      bytes: rawBytes.byteLength,
-      ...(dims ?? {}),
-      ...namePatch,
-      compressed: false,
-    };
-  }
-
-  if (preserveOriginal) {
-    if (rawBytes.byteLength > maxUploadBytes) {
-      throw new Error(
-        tr("shared.imageUpload.tooLarge", "图片超过 {maxMb} MB 上限，请选择更小的图片。", {
-          maxMb: Math.max(1, Math.round(maxUploadBytes / (1024 * 1024))),
-        }),
-      );
-    }
-    let dims: { width: number; height: number } | undefined;
-    if (hasBrowserImageDecoder()) {
-      const verified = await decodeRasterImage(new Blob([rawBytes], { type: detectedMime }));
-      dims = { width: verified.width, height: verified.height };
-      verified.dispose();
-    }
-    return {
-      dataBase64: bytesToBase64(rawBytes),
-      mimeType: detectedMime,
-      bytes: rawBytes.byteLength,
-      ...(dims ?? {}),
-      ...namePatch,
-      compressed: false,
-    };
+    return makeRawChatUploadResult(rawBytes, detectedMime, { ...(dims ?? {}), ...namePatch });
   }
 
   if (!hasBrowserImageDecoder()) {
     if (rawBytes.byteLength <= maxUploadBytes) {
-      return {
-        dataBase64: bytesToBase64(rawBytes),
-        mimeType: detectedMime,
-        bytes: rawBytes.byteLength,
-        ...namePatch,
-        compressed: false,
-      };
+      return makeRawChatUploadResult(rawBytes, detectedMime, namePatch);
     }
     throw new Error(
       tr("shared.imageUpload.canvasUnavailable", "当前环境不支持图片压缩，请先将图片压缩至 {maxKb} KB 以内再上传。", {
@@ -487,15 +486,11 @@ export async function prepareChatImageUpload(
   try {
     const oversizedDim = decoded.width > maxDimension || decoded.height > maxDimension;
     if (rawBytes.byteLength <= compressThresholdBytes && rawBytes.byteLength <= standardCompressTarget && !oversizedDim) {
-      return {
-        dataBase64: bytesToBase64(rawBytes),
-        mimeType: detectedMime,
-        bytes: rawBytes.byteLength,
+      return makeRawChatUploadResult(rawBytes, detectedMime, {
         width: decoded.width,
         height: decoded.height,
         ...namePatch,
-        compressed: false,
-      };
+      });
     }
 
     const primary = await encodeScaledWebp(decoded, maxDimension, webpQualities, standardCompressTarget, allowJpegFallback);
@@ -505,11 +500,6 @@ export async function prepareChatImageUpload(
     const lowestQuality = webpQualities[webpQualities.length - 1] ?? 0.56;
     const secondary = await encodeScaledWebp(decoded, fallbackDim, [lowestQuality], standardCompressTarget, allowJpegFallback);
     if (secondary) return { ...secondary, ...namePatch };
-
-    if (maxUploadBytes > standardCompressTarget) {
-      const relaxed = await encodeScaledWebp(decoded, maxDimension, webpQualities, maxUploadBytes, allowJpegFallback);
-      if (relaxed) return { ...relaxed, ...namePatch };
-    }
   } finally {
     decoded.dispose();
   }

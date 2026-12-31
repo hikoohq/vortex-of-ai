@@ -3,6 +3,7 @@ import { isUnsafeSystemOpenTarget } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { isMacShortcutPlatform } from "../quick-switch-shortcut.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
+import { formatAttachmentBytes } from "./chat-attachments.js";
 import { Button } from "./controls.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
 
@@ -197,7 +198,7 @@ export function applyMediaRestoreSnapshot(
 }
 
 export interface LocalMediaRemoteLoadState {
-  readonly status: "idle" | "loading" | "error" | "too-large";
+  readonly status: "idle" | "loading" | "ready" | "error" | "too-large";
   readonly maxBytes?: number;
   readonly loadedBytes?: number;
   readonly totalBytes?: number;
@@ -228,14 +229,6 @@ export interface LocalMediaPlayerProps {
   /** Whether the hosting pane/tab is currently visible; becoming false pauses playback while keeping currentTime. Default true. */
   active?: boolean;
   className?: string;
-}
-
-function formatMediaBytes(bytes?: number): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 102.4) return `${Math.max(1, Math.round(kb))} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const MIME_TAG_LABELS: Readonly<Record<string, string>> = {
@@ -508,13 +501,13 @@ export function LocalMediaPlayer({
       ? tr("shared.localMedia.videoLabel", "视频")
       : tr("shared.localMedia.audioLabel", "音频");
   const formatTag = formatLocalMediaTag(mimeType, fileName);
-  const sizeTag = formatMediaBytes(fileSize ?? remoteLoad?.totalBytes);
+  const sizeTag = formatAttachmentBytes(fileSize ?? remoteLoad?.totalBytes);
   const resolutionText = activeDimensions ? `${activeDimensions.width}×${activeDimensions.height}` : "";
 
   const rootClass = `sp-local-media${className ? ` ${className}` : ""}`;
 
   // 0) Remote/mobile on-demand chunked media load state (zero chunk traffic until user explicitly clicks)
-  if (!normalizedSrc && remoteLoad) {
+  if (!normalizedSrc && remoteLoad && remoteLoad.status !== "ready") {
     const loadStatus = remoteLoad.status;
     const isLoadError = loadStatus === "error";
     const isTooLarge = loadStatus === "too-large";
@@ -523,7 +516,7 @@ export function LocalMediaPlayer({
     const loadedBytes = Math.min(remoteLoad.loadedBytes ?? 0, totalBytes || Number.MAX_SAFE_INTEGER);
     const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
     const maxMb = Math.max(1, Math.round((remoteLoad.maxBytes ?? 64 * 1024 * 1024) / (1024 * 1024)));
-    const sizeText = formatMediaBytes(totalBytes) || sizeTag;
+    const sizeText = formatAttachmentBytes(totalBytes) || sizeTag;
 
     const loadBtnLabel =
       kind === "video"
@@ -553,7 +546,7 @@ export function LocalMediaPlayer({
       : isLoading
         ? totalBytes > 0
           ? tr("shared.localMedia.remoteLoadingProgress", "已接收 {loaded} / {total}（{pct}%）", {
-              loaded: formatMediaBytes(loadedBytes) || "0 KB",
+              loaded: formatAttachmentBytes(loadedBytes) || "0 KB",
               total: sizeText,
               pct,
             })

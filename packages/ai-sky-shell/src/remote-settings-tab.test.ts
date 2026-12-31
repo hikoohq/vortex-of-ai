@@ -2405,6 +2405,346 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
           });
         }
       });
+
+      // BULL-02: Hub-only ledger job (collect_failed) displays when node list is empty, with copyable jobId and ZERO node cancel/discard buttons
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        const invokedMethods: Array<{ pluginId: unknown; method: unknown }> = [];
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call") {
+            invokedMethods.push({ pluginId: params.pluginId, method: params.method });
+            if (params.method === "remote.env.job.list") return [] as T;
+            if (params.pluginId === "hikoo.as-ai-has-written" && params.method === "remote.jobs.list") {
+              return [
+                {
+                  jobId: "job-hub-collect-err-1",
+                  hubHostId: "local",
+                  nodeId: "hk_host_gpu_b",
+                  nodeAlias: "Win GPU B",
+                  workspaceId: "ws-film",
+                  workspaceName: "Film Studio",
+                  memberId: "render-worker",
+                  memberName: "Render Worker",
+                  callerScope: "ws-film:render-worker",
+                  command: "blender -b shot.blend -a",
+                  execState: "succeeded",
+                  deliveryState: "collect_failed",
+                  startedAt: "2026-12-31T08:30:00.000Z",
+                  deadlineAt: "2026-12-31T12:30:00.000Z",
+                },
+              ] as T;
+            }
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          assert.equal(
+            invokedMethods.some((m) => m.pluginId === "hikoo.as-ai-has-written" && m.method === "remote.jobs.list"),
+            true,
+            "local hub must query as-ai-has-written remote.jobs.list",
+          );
+          assert.equal(container.findAll((el) => el.getAttribute("data-async-job-id") === "job-hub-collect-err-1").length, 1);
+          assert.equal(container.findAll((el) => el.getAttribute("data-async-job-source") === "hub").length, 1);
+          assert.match(container.textContent, /job-hub-collect-err-1/);
+          assert.match(container.textContent, /回收失败待重试/);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-copy-id").length, 1);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel").length, 0);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-discard").length, 0);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // BULL-03: Out-of-order job refreshes do not resurrect stale jobs; cancel racing with completion updates state & toast accurately even if follow-up refresh fails; legacy remote node displays upgrade hint
+      await withFakeDom(async ({ container }) => {
+        const runningJob = {
+          jobId: "job-race-1",
+          hubHostId: "hk_host_0000000000000000000000000000000a",
+          hubAlias: "Win Hub",
+          workspaceId: "ws-film",
+          workspaceName: "Film Studio",
+          memberId: "render-worker",
+          memberName: "Render Worker",
+          callerScope: "ws-film:render-worker",
+          command: "blender -b race.blend -a",
+          execState: "running" as const,
+          deliveryState: "waiting_exec" as const,
+          startedAt: "2026-12-31T09:00:00.000Z",
+          deadlineAt: "2026-12-31T13:00:00.000Z",
+        };
+        let listCallNum = 0;
+        let releaseSlowFirstEventList: (() => void) | null = null;
+        let failFollowupList = false;
+        const { bridge, emit } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call") {
+            if (params.method === "remote.jobs.list") return [] as T;
+            if (params.method === "remote.env.job.list") {
+              listCallNum += 1;
+              if (failFollowupList) throw new Error("refresh timeout");
+              if (listCallNum === 1) return [runningJob] as T;
+              if (listCallNum === 2) {
+                return new Promise<T>((resolve) => {
+                  releaseSlowFirstEventList = () => resolve([runningJob] as T);
+                });
+              }
+              return [] as T;
+            }
+            if (params.method === "remote.env.job.cancel") {
+              failFollowupList = true;
+              return {
+                ...runningJob,
+                execState: "succeeded",
+                deliveryState: "pending_collect",
+                finishedAt: "2026-12-31T09:10:00.000Z",
+              } as T;
+            }
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-async-job-id") === "job-race-1").length, 1);
+
+          // Two rapid REMOTE_ENV_TASKS_CHANGED events: #2 hangs returning [runningJob], #3 resolves immediately with []
+          await act(async () => {
+            emit(REMOTE_ENV_TASKS_CHANGED_EVENT, []);
+            await flushMicrotasks(2);
+            emit(REMOTE_ENV_TASKS_CHANGED_EVENT, []);
+            await flushMicrotasks(8);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-async-job-id") === "job-race-1").length, 0);
+          await act(async () => {
+            releaseSlowFirstEventList?.();
+            await flushMicrotasks(8);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-async-job-id") === "job-race-1").length,
+            0,
+            "stale out-of-order job list must not resurrect completed job",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // BULL-03(b): cancel racing with completion updates card from returned summary even when refresh fails, and does not misreport cancelled
+      await withFakeDom(async ({ container }) => {
+        const runningJob = {
+          jobId: "job-race-2",
+          hubHostId: "hk_host_0000000000000000000000000000000a",
+          hubAlias: "Win Hub",
+          workspaceId: "ws-film",
+          workspaceName: "Film Studio",
+          memberId: "render-worker",
+          memberName: "Render Worker",
+          callerScope: "ws-film:render-worker",
+          command: "blender -b race2.blend -a",
+          execState: "running" as const,
+          deliveryState: "waiting_exec" as const,
+          startedAt: "2026-12-31T09:00:00.000Z",
+          deadlineAt: "2026-12-31T13:00:00.000Z",
+        };
+        let listCalls = 0;
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call") {
+            if (params.method === "remote.jobs.list") return [] as T;
+            if (params.method === "remote.env.job.list") {
+              listCalls += 1;
+              if (listCalls === 1) return [runningJob] as T;
+              throw new Error("timeout after cancel");
+            }
+            if (params.method === "remote.env.job.cancel") {
+              return {
+                ...runningJob,
+                execState: "succeeded",
+                deliveryState: "pending_collect",
+              } as T;
+            }
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          const cancelBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel")[0]!;
+          await act(async () => {
+            (getReactProps(cancelBtn)?.onClick as () => void)();
+            await flushMicrotasks(10);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-cancel").length, 0);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "remote-async-job-discard").length, 1);
+          assert.match(container.textContent, /待主控回收产物/);
+          assert.doesNotMatch(container.textContent, /已取消该后台长作业/);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // BULL-03(c) + BULL-10: Legacy remote node shows async-job-v1 upgrade notice; mount removal is not overwritten by slower refreshAll
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "web", runtimeLocation: "remote" },
+          status: { enabled: true, allowEnvBorrow: true },
+        });
+        const origInvoke = bridge.invoke.bind(bridge);
+        bridge.invoke = (async <T,>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "throne.call" && params.method === "remote.env.job.list") {
+            throw { code: "REMOTE_FEATURE_UNSUPPORTED", message: "missing async-job-v1" };
+          }
+          return origInvoke<T>(method, params);
+        }) as UiBridge["invoke"];
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-remote-async-jobs-unsupported") === "true").length,
+            1,
+            "legacy remote node missing async-job-v1 must show upgrade notice",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // BULL-10: Overlapping slow refreshAll must not resurrect a removed authorizedAssetMount
+      await withFakeDom(async ({ container }) => {
+        const baseStatus = {
+          enabled: true,
+          hostAlias: "Studio Mac",
+          listenHost: "0.0.0.0" as const,
+          privateNet: [],
+          allowSecretReveal: false,
+          allowEnvBorrow: true,
+          hostId: "hk_host_00000000000000000000000000000001",
+          hostSigningPublicKey: "ed25519-pub",
+          endpoints: { lan: [], privateNet: [] },
+          relayState: "unconfigured" as const,
+          mdnsActive: false,
+          osSandboxSupported: true,
+          authorizedAssetMounts: { shots: { hostPath: "/Volumes/Shots", mode: "ro" } },
+        } as unknown as RemoteGatewayStatus;
+        let getCount = 0;
+        let releaseSlowReconnectGet: (() => void) | null = null;
+        const { bridge, emit } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: baseStatus,
+          onConfigGet: () => {
+            getCount += 1;
+            if (getCount === 1) return baseStatus;
+            return new Promise<RemoteGatewayStatus>((resolve) => {
+              releaseSlowReconnectGet = () => resolve(baseStatus);
+            });
+          },
+          onConfigUpdate: () => ({ ...baseStatus, authorizedAssetMounts: {} } as unknown as RemoteGatewayStatus),
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-asset-mount-key") === "shots").length, 1);
+
+          // Trigger reconnect refreshAll whose config.get hangs with stale `shots`
+          await act(async () => {
+            emit("throne.reconnected", {});
+            await flushMicrotasks(4);
+          });
+          // Remove `shots` while reconnect refreshAll is still in flight
+          const removeBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-asset-mount-remove")[0]!;
+          await act(async () => {
+            (getReactProps(removeBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-asset-mount-key") === "shots").length, 0);
+
+          // Slow reconnect refreshAll finishes with stale `shots` -> MUST NOT resurrect it!
+          await act(async () => {
+            releaseSlowReconnectGet?.();
+            await flushMicrotasks(10);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-asset-mount-key") === "shots").length,
+            0,
+            "stale config.get from earlier refreshAll must not overwrite newer mount deletion",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
     } finally {
       i18n.set(prevLocale);
     }

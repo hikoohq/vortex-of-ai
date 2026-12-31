@@ -137,6 +137,10 @@ describe("#6 image-upload helpers and prepareAvatarUpload", () => {
       assert.equal(res.height, 3072);
       assert.equal(res.name, "storyboard.png");
       assert.equal(closed, 1);
+      // BEAR-03: rawBytes exposed directly so chunked upload skips full-image Base64 encode+decode roundtrip
+      assert.ok(res.rawBytes instanceof Uint8Array);
+      assert.equal(res.rawBytes.byteLength, raw.byteLength);
+      assert.equal(Buffer.from(res.rawBytes.subarray(0, 8)).equals(Buffer.from(PNG_HEADER)), true);
     } finally {
       if (prev === undefined) delete (globalThis as Record<string, unknown>).createImageBitmap;
       else (globalThis as Record<string, unknown>).createImageBitmap = prev;
