@@ -90,16 +90,16 @@ async function setupPool(t: TestContext, { evaluate = true } = {}) {
 const managedEntry = (accountId: string) => ({ kind: "account", accountId, id: `acct:${accountId}`, enabled: true });
 
 test("a new subscription for a derived identity stays out of the unsaved base pool selection", async t => {
-  const f = await setupPool(t), entry = managedEntry("private");
+  const f = await setupPool(t), entry = managedEntry("private"), base = { specVersion: "1", harness: "local" };
   await f.core("harnessAccounts.update", { accountId: f.native.accountId, enabled: false });
-  await writeResource(f.home, "identity", "owner", { harness: "local", supply: { mode: "follow-base" } });
+  await writeResource(f.home, "identity", "owner", { ...base, supply: { mode: "follow-base" } });
   await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Private", enabled: false });
   await f.core("harnessAccounts.auth.status", { accountId: entry.accountId, refresh: true });
-  await f.core("supplyPools.addEntryFromIdentity", { identityId: "owner", entry });
-  assert.equal((await f.resolve("human")).selectedEntry, undefined);
-  const session = await f.call<Opened>("sessions.open", { identity: "owner", cwd: f.workspace });
-  assert.equal(session.activeBinding.entryId, entry.id);
-  await f.close(session.id);
+  await f.core("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry });
+  for (const ref of [{ harness: "local" }, { identity: "owner" }])
+    assert.equal((await f.resolve("human", { ref })).selectedEntry, undefined);
+  await f.core("identities.save", { id: "owner", document: { ...base, supply: { mode: "follow-base", overrides: { [entry.id]: "on" } } } });
+  assert.equal((await f.call<Opened>("sessions.open", { identity: "owner", cwd: f.workspace })).activeBinding.entryId, entry.id);
 });
 
 test("deleting a forced-off account no longer prevents a rename", async t => {
@@ -130,6 +130,15 @@ test("locking one model repairs a legacy multi-model gateway without a base entr
   const entry = gw("multi", "model-b");
   assert.equal((await f.resolve("human", { ref: { identity: "old" } })).selectedEntry?.id, entry.id);
   assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.at(-1), { ...entry, enabled: false });
+
+  const account = managedEntry("private"), locked = gw("multi", "model-a");
+  await writeResource(f.home, "identity", "mixed", { harness: "local", gateway: "multi" });
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Private", enabled: false });
+  await f.core("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry: account });
+  const supply = { mode: "locked-whitelist", whitelist: [locked.id, account.id] };
+  await f.core("identities.save", { id: "mixed", document: { specVersion: "1", harness: "local", supply } });
+  assert.deepEqual((await readResource(f.home, "identity", "mixed")).document.supply, supply);
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.at(-1), { ...locked, enabled: false });
 });
 
 test("M01 pure supply save materializes a legacy gateway absent from the base pool", async t => {

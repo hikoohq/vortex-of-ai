@@ -418,9 +418,17 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
       }
     }
     let additional = projection.projectedEntry;
-    if (current?.gateway && !current.supply && selected.mode === "locked-whitelist" && selected.whitelist?.length === 1) {
-      const prefix = `gw:${current.gateway}:`, [id] = selected.whitelist;
-      if (id.startsWith(prefix)) additional = projectIdentitySupply({ ...current, model: id.slice(prefix.length) }, harness.targetId, gateways).projectedEntry;
+    if (current?.gateway && !current.supply && selected.mode === "locked-whitelist") {
+      const prefix = `gw:${current.gateway}:`;
+      let pending = selected.whitelist?.filter(id => id.startsWith(prefix)) ?? [];
+      if (pending.length > 1) {
+        const { pool } = await supplyPools.get(harness.targetId);
+        pending = pending.filter(id => !pool.entries.some(entry => entry.id === id));
+      }
+      if (pending.length === 1) {
+        const model = pending[0].slice(prefix.length);
+        additional = projectIdentitySupply({ ...current, model }, harness.targetId, gateways).projectedEntry;
+      }
     }
     const entries = await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, additional, current?.accountId);
     document.supply = selected;
