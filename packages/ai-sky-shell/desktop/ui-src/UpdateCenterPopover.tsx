@@ -4,14 +4,19 @@ import { Button, Notice, isSafeHttpsUrl, useUiLocale } from "@hikoo-core/ai-weav
 import { computeUpdateDownloadPercent } from "./skyChrome.js";
 import {
   countSafeBatchMarketItems,
+  formatHotUpdateFailureCopy,
   formatHotUpdatePhaseCopy,
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatMarketAdoptedTypeLabel,
+  formatUnofficialBuildWarning,
   formatUpdateFailureReason,
+  isHotUpdateSignatureError,
+  isUnofficialBuildTrust,
   parseReleaseNotesBlocks,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
+  type DesktopBuildTrust,
   type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
@@ -26,6 +31,7 @@ export interface UpdateCenterPopoverProps {
   containerRef: RefObject<HTMLDivElement | null>;
   checking: boolean;
   desktopUpdate: UpdateCenterDesktopState | null;
+  buildTrust?: DesktopBuildTrust | null;
   desktopCheckError?: DesktopUpdateCheckError | null;
   pluginHotUpdate: PluginHotUpdateState | null;
   marketUpdates: UpdateCenterMarketSnapshot | null;
@@ -49,6 +55,7 @@ export function UpdateCenterPopover({
   containerRef,
   checking,
   desktopUpdate,
+  buildTrust = null,
   desktopCheckError = null,
   pluginHotUpdate,
   marketUpdates,
@@ -77,8 +84,60 @@ export function UpdateCenterPopover({
   const hotApplying = pluginHotUpdate?.status === "applying";
   const hotChecking = checking || pluginHotUpdate?.status === "checking";
   const hotError = Boolean(pluginHotUpdate && (pluginHotUpdate.status === "error" || pluginHotUpdate.errorCode));
+  const unofficialBuild = isUnofficialBuildTrust(buildTrust);
 
   const renderDesktopBlock = () => {
+    if (unofficialBuild) {
+      const releasesUrl = isSafeHttpsUrl(buildTrust.releasesUrl) ? buildTrust.releasesUrl : undefined;
+      const repoUrl = isSafeHttpsUrl(buildTrust.repositoryUrl) ? buildTrust.repositoryUrl : undefined;
+      return (
+        <div
+          className="sky-uc-card sky-uc-card-desktop is-unofficial"
+          data-update-center-desktop="unofficial"
+          data-build-trust-reason={buildTrust.reason}
+        >
+          <div className="sky-uc-card-head">
+            <div className="sky-uc-card-title-row">
+              <span className="sky-uc-card-title">{tr("sky.updateCenter.desktopHeading", "Hikoo 桌面端")}</span>
+              <span className="sky-uc-unofficial-badge">
+                {tr("sky.update.unofficialBadge", "非官方版本")}
+              </span>
+            </div>
+            <Button
+              size="small"
+              variant="quiet"
+              data-action="update-open-settings"
+              onClick={() => {
+                onClose();
+                onOpenSettingsUpdates();
+              }}
+            >
+              {tr("sky.updateCenter.openSettingsBtn", "前往设置详情")}
+            </Button>
+          </div>
+          <Notice tone="warn" text={formatUnofficialBuildWarning()} />
+          {repoUrl && (
+            <p className="sky-uc-repo-line">
+              <span>{tr("sky.update.officialRepoLabel", "官方仓库：")}</span>
+              <code data-unofficial-repo-url={repoUrl}>{repoUrl}</code>
+            </p>
+          )}
+          <div className="sky-uc-actions">
+            {releasesUrl && (
+              <Button
+                size="small"
+                variant="primary"
+                data-action="update-open-official-releases"
+                onClick={() => onOpenExternal(releasesUrl)}
+              >
+                {tr("sky.update.openOfficialReleasesBtn", "前往官方仓库更新")}
+              </Button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     if (!desktopUpdate) {
       if (desktopCheckError) {
         return (
@@ -449,7 +508,7 @@ export function UpdateCenterPopover({
             <div className="sky-uc-card" data-update-center-hot-plugins="true">
               <div className="sky-uc-card-head">
                 <span className="sky-uc-card-title">{tr("sky.updateCenter.hotPluginsHeading", "官方插件热更新")}</span>
-                {readyHotCount > 1 && (
+                {!unofficialBuild && readyHotCount > 1 && (
                   <Button
                     size="small"
                     variant="primary"
@@ -463,11 +522,23 @@ export function UpdateCenterPopover({
                 )}
               </div>
 
-              {hotItems.length === 0 && hotRollbacks.length === 0 ? (
+              {unofficialBuild ? (
+                <Notice
+                  tone="warn"
+                  text={tr(
+                    "sky.hotUpdate.unofficialBlocked",
+                    "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
+                  )}
+                />
+              ) : hotItems.length === 0 && hotRollbacks.length === 0 ? (
                 hotError ? (
                   <Notice
-                    tone="warn"
-                    text={tr("sky.updateCenter.hotPluginsUnavailable", "暂无法确认官方插件更新，请稍后点击「检查更新」重试。")}
+                    tone={isHotUpdateSignatureError(pluginHotUpdate?.errorCode) ? "error" : "warn"}
+                    text={
+                      pluginHotUpdate?.errorCode
+                        ? formatHotUpdateFailureCopy(pluginHotUpdate.errorCode)
+                        : tr("sky.updateCenter.hotPluginsUnavailable", "暂无法确认官方插件更新，请稍后点击「检查更新」重试。")
+                    }
                   />
                 ) : (
                   <p className="sky-uc-muted">
@@ -480,7 +551,7 @@ export function UpdateCenterPopover({
                 )
               ) : null}
 
-              {hotItems.length > 0 && (
+              {!unofficialBuild && hotItems.length > 0 && (
                 <ul className="sky-hot-update-list">
                   {hotItems.map((item) => {
                     const title = resolveHotUpdatePluginTitle(item.pluginId, item.title);
@@ -623,16 +694,27 @@ export function UpdateCenterPopover({
                       </div>
                       <div className="sky-uc-market-item-action">
                         {canDirect ? (
-                          <Button
-                            size="small"
-                            variant="default"
-                            data-action="update-center-market-one"
-                            busy={marketBusyLocalId === item.localId}
-                            disabled={busy}
-                            onClick={() => onMarketUpdateOne(item)}
-                          >
-                            {tr("sky.updateCenter.marketUpdateOneBtn", "更新")}
-                          </Button>
+                          <>
+                            <Button
+                              size="small"
+                              variant="quiet"
+                              data-action="update-center-market-inspect"
+                              disabled={marketBatchBusy}
+                              onClick={() => onMarketReviewItem(item)}
+                            >
+                              {tr("sky.updateCenter.marketInspectBtn", "查看更新")}
+                            </Button>
+                            <Button
+                              size="small"
+                              variant="default"
+                              data-action="update-center-market-one"
+                              busy={marketBusyLocalId === item.localId}
+                              disabled={busy}
+                              onClick={() => onMarketUpdateOne(item)}
+                            >
+                              {tr("sky.updateCenter.marketUpdateOneBtn", "更新")}
+                            </Button>
+                          </>
                         ) : (
                           <Button
                             size="small"
@@ -641,7 +723,9 @@ export function UpdateCenterPopover({
                             disabled={marketBatchBusy}
                             onClick={() => onMarketReviewItem(item)}
                           >
-                            {tr("sky.updateCenter.marketReviewBtn", "查看合并")}
+                            {item.modified
+                              ? tr("sky.updateCenter.marketReviewBtn", "查看合并")
+                              : tr("sky.updateCenter.marketInspectBtn", "查看更新")}
                           </Button>
                         )}
                       </div>

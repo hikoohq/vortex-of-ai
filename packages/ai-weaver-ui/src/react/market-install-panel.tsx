@@ -82,6 +82,11 @@ const ENUM_VALUE_LABELS: Record<string, [string, string]> = {
 const targetKindName = (kind: string, en = false) => targetKindLabels[kind]?.[en ? 1 : 0] ?? kind;
 
 export function formatMarketFieldLabel(_targetKind: string, rawPath: string, en = false): string {
+  const fileMatch = /^files\.(.+?)(?:\.(contentBase64|mode))?$/.exec(rawPath.replace(/^\/+/, ""));
+  if (fileMatch) {
+    const file = fileMatch[1]!.replace(/\\(.)/g, "$1");
+    return fileMatch[2] === "mode" ? (en ? `File mode · ${file}` : `文件权限 · ${file}`) : file === "SKILL.md" ? (en ? "SKILL.md content" : "SKILL.md 正文") : (en ? `File · ${file}` : `文件 · ${file}`);
+  }
   const clean = rawPath.replace(/^\/+/, "").replace(/\//g, ".").replace(/\[([^\]]+)\]/g, ".$1");
   const direct = FIELD_LABELS[clean];
   if (direct) return direct[en ? 1 : 0];
@@ -166,10 +171,12 @@ function ReadableTextBlock({ text }: { text: string }) {
 
 function renderFieldDiffValue(value: unknown, fieldPath: string, displayName: string | undefined, en: boolean, depth = 0): ReactNode {
   if (shouldRenderAvatarPreview(value, fieldPath)) return <AvatarValuePreview value={value} name={displayName} en={en} />;
-  if (value === undefined || value === null || value === "") return <span className="market-diff-muted">{en ? "Not set" : "未设置"}</span>;
+  if (value === undefined) return <span className="market-diff-muted">{en ? "Not set (absent)" : "未设置（无此项）"}</span>;
+  if (value === null || value === "") return <span className="market-diff-muted">{value === null ? (en ? "Empty (null)" : "空值（null）") : (en ? 'Empty string ("")' : '空字符串（""）')}</span>;
   if (typeof value === "boolean") return <span className="market-diff-text">{value ? (en ? "Enabled" : "已开启") : (en ? "Disabled" : "已关闭")}</span>;
   if (typeof value === "number") return <span className="market-diff-text market-num">{/maxWaitHours/i.test(fieldPath) ? (en ? `${value}h` : `${value} 小时`) : String(value)}</span>;
   if (typeof value === "string") {
+    if (fieldPath.endsWith(".mode") && (value === "100644" || value === "100755")) return <span className="market-diff-text">{value === "100755" ? (en ? "Executable (0755)" : "可执行文件 (0755)") : (en ? "Regular file (0644)" : "普通文件 (0644)")}</span>;
     if (/(^|\.)accountId$/.test(fieldPath) && isNativeHarnessAccountId(value)) return <span className="market-diff-text">{nativeHarnessAccountSlotLabel()}</span>;
     const enumHit = ENUM_VALUE_LABELS[value];
     if (enumHit && /(mode|authMode|transport|permission|approval)/i.test(fieldPath)) return <span className="market-diff-text">{enumHit[en ? 1 : 0]}</span>;
@@ -223,13 +230,14 @@ function PluginReleaseDetails({ release, en }: { release: MarketPluginRelease; e
 function ChangeRow({ change, pkgName, en }: { change: MarketChange; pkgName?: string; en: boolean }) {
   const title = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
   const avatarLabel = pkgName || change.target.id;
+  const dual = change.action === "replace" || change.fields.some((f) => f.before !== undefined);
   return (
     <li className="market-change-item">
       <div className="market-change-head"><span className="market-change-action">{ACTION_LABELS[change.action][en ? 1 : 0]}</span><span>{targetKindName(change.target.kind, en)}</span> <code>{title}</code></div>
       {change.fields.length > 0 && (
         <table className="market-diff">
-          <thead><tr><th>{en ? "Field" : "配置项"}</th><th>{en ? "Value" : "将写入的值"}</th></tr></thead>
-          <tbody>{change.fields.map((field) => <tr key={field.path}><th>{formatMarketFieldLabel(change.target.kind, field.path, en)}</th><td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td></tr>)}</tbody>
+          <thead><tr><th>{en ? "Field" : "配置项"}</th>{dual && <th>{en ? "Current local" : "本机当前"}</th>}<th>{dual ? (en ? "After update" : "更新后") : (en ? "Value" : "将写入的值")}</th></tr></thead>
+          <tbody>{change.fields.map((field) => <tr key={field.path}><th>{formatMarketFieldLabel(change.target.kind, field.path, en)}</th>{dual && <td>{renderFieldDiffValue(field.before, field.path, avatarLabel, en)}</td>}<td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td></tr>)}</tbody>
         </table>
       )}
     </li>
@@ -799,6 +807,7 @@ interface Props<P extends MarketPackage> {
   renderInstalledFooter?: (ctx: MarketPackageControls<P>) => ReactNode;
   renderPackageControls?: (props: MarketPackageControls<P>) => ReactNode;
   renderResultActions?: (pkg: P) => ReactNode;
+  renderUpgradeDiff?: (ctx: { preview: MarketPreview<P>; options: MarketOptions; onSelectChoice: (pkgId: string, fieldId: string, choice: MarketMergeChoice) => void; secIdentityConflict: MarketSecretaryIdentityConflictState | null; onlySecIdentityConflict: boolean; resolveIdentName: (id: string | undefined) => string | undefined; renderFieldValue: (value: unknown, fieldPath: string, displayName: string | undefined, en: boolean) => ReactNode; en: boolean }) => ReactNode;
   onViewLocal?: (target: MarketTarget, pkg?: P) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
   getPluginState?: (pluginId: string) => { enabled?: boolean; source?: "installed" | "bundled" | "available"; loadError?: string } | undefined;
@@ -809,7 +818,7 @@ interface Props<P extends MarketPackage> {
 
 export function MarketInstallPanel<P extends MarketPackage>({
   pin, versions, expectedDigest, fallbackName, installer, onSelect, active, onCancel, onInstalled, onBusy, onDirtyChange,
-  renderTargetOverview, renderInstalledActions, renderInstalledFooter, renderPackageControls, renderResultActions,
+  renderTargetOverview, renderInstalledActions, renderInstalledFooter, renderPackageControls, renderResultActions, renderUpgradeDiff,
   onViewLocal, onUninstallLocal, getPluginState, onTogglePluginEnabled, onManageInstalled, formatError = formatVortexError, refreshKey = 0,
 }: Props<P>) {
   const en = useUiLocale().startsWith("en");
@@ -935,6 +944,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const secIdentityConflict = useMemo(() => resolveSecretaryIdentityConflictState(preview, options), [preview, options]);
   const onlySecIdentityConflict = Boolean(secIdentityConflict && conflictEntries.length === 1 && conflictEntries[0].conflicts.length === 1);
   const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
+  const hasMergeUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "three-way" || u.status === "conflicts" || u.fields.some((f) => f.kind !== "upstream")));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
   const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(() => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []), [preview?.reviews, preview?.changes]);
   const unconfirmedOverwrites = useMemo(() => (preview?.changes ?? []).filter((c) => c.collision === true || (c.action === "replace" && !c.confirmed)), [preview?.changes]);
@@ -1171,7 +1181,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const extraSecurityReviews = unconfirmedSecurityReviews.filter((r) => !securityPackages.some((p) => p.id === r.packageId));
   const isLocalPlugin = pin.commit === "local";
   const primaryButtonLabel = alreadyInstalledUpToDate && !hasWriteChanges ? (en ? "No changes to apply" : "当前配置无改动")
-    : hasPendingUpgrade ? (en ? `Update to v${pin.version}` : `更新到 v${pin.version}`)
+    : hasPendingUpgrade ? (hasMergeUpgrade ? (en ? `Confirm merge & update to v${pin.version}` : `确认合并并更新到 v${pin.version}`) : (en ? `Confirm update to v${pin.version}` : `确认更新到 v${pin.version}`))
       : installedCopies.length > 0 && hasWriteChanges ? (en ? "Apply changes" : "应用配置并安装")
         : isLocalPlugin ? (en ? "Install bundled" : "一键安装")
           : (en ? "Download & install" : "下载并安装");
@@ -1460,7 +1470,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
             </section>
           ))}
           {authNoticePkgs.map((p) => <p key={`auth-${p.id}`} className="market-field-note">{en ? `${p.name}: enter the full Authorization header value in the local credentials panel after install.` : `${p.name}：安装后请在本机凭据面板填写完整的 Authorization 值。`}</p>)}
-          {conflictEntries.length > 0 && (
+          {renderUpgradeDiff ? renderUpgradeDiff({ preview, options, onSelectChoice: setConflictChoice, secIdentityConflict, onlySecIdentityConflict, resolveIdentName, renderFieldValue: renderFieldDiffValue, en }) : conflictEntries.length > 0 && (
             <section className="market-conflict-section" aria-label={secIdentityConflict ? (en ? "Resolve identity binding conflicts" : "处理身份绑定与配置冲突") : (en ? "Resolve update conflicts" : "处理更新字段冲突")}>
               <h3>{onlySecIdentityConflict ? (en ? "Identity binding conflict" : "检测到身份绑定冲突") : secIdentityConflict ? (en ? "Identity & configuration conflicts" : "检测到身份绑定与配置冲突") : (en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突")}</h3>
               <p className="market-field-note">{onlySecIdentityConflict ? (en ? "Your local secretary currently binds a different identity from the one selected above. Choose which identity to apply:" : "本机当前绑定的身份与本次选择不同，请选择保留本机或采纳本次选定的身份：") : secIdentityConflict ? (en ? "The bound identity or configuration differs from your local settings. Choose which value to apply for each item:" : "以下绑定身份或配置与本机当前值存在差异，请逐项选择保留本机或采纳所选方案：") : (en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版：")}</p>

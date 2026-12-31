@@ -100,12 +100,16 @@ import {
   formatHotUpdateRollbackCopy,
   formatManualChannelCopy,
   formatUpdateFailureReason,
+  isUnofficialBuildReminderEnabled,
+  isUnofficialBuildTrust,
+  normalizeBuildTrust,
   normalizePluginHotUpdateState,
   normalizeUpdateCenterMarketSnapshot,
   pluginHotUpdateSignature,
   resolveHotUpdatePluginTitle,
   resolveManualUpgradeUrl,
   summarizeHotUpdateItems,
+  type DesktopBuildTrust,
   type DesktopUpdateCheckError,
   type PluginHotUpdateState,
   type ShellUpdateState,
@@ -166,6 +170,7 @@ interface ShellUpdateEventPayload {
   installFormat?: string;
   manualChannelUpgradeOnly?: boolean;
   error?: string;
+  buildTrust?: DesktopBuildTrust;
 }
 
 function normalizeUpdateVersion(raw: string | undefined): string | undefined {
@@ -319,6 +324,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
   const [updateState, setUpdateState] = useState<ShellUpdateState | null>(null);
+  const [buildTrust, setBuildTrust] = useState<DesktopBuildTrust | null>(null);
   const [desktopCheckError, setDesktopCheckError] = useState<DesktopUpdateCheckError | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
@@ -885,6 +891,17 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         }
       };
 
+      const normalizedTrust = normalizeBuildTrust(next.buildTrust);
+      if (normalizedTrust !== null) {
+        setBuildTrust(normalizedTrust);
+      }
+      if (isUnofficialBuildTrust(normalizedTrust)) {
+        clearUpdateUi();
+        setDesktopCheckError(null);
+        void bridge.invoke("notifications.resolve", { dedupKey }).catch(() => undefined);
+        return;
+      }
+
       if (next.status === "update-required" || next.status === "update-available") {
         setDesktopCheckError(null);
         const version = normalizeUpdateVersion(next.latest?.version);
@@ -1173,8 +1190,31 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   );
 
   const marketUpdateCount = marketUpdates?.items.length ?? 0;
+  const unofficialBuild = isUnofficialBuildTrust(buildTrust);
+  const unofficialReminderOn = isUnofficialBuildReminderEnabled(preferences);
 
   const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
+    if (unofficialBuild) {
+      if (pluginHotUpdateChrome?.phase === "rollback") {
+        return {
+          kind: "plugin-hot-update",
+          ...pluginHotUpdateChrome,
+        };
+      }
+      if (unofficialReminderOn) {
+        return {
+          kind: "unofficial-build",
+          marketCount: marketUpdateCount,
+        };
+      }
+      if (marketUpdateCount > 0) {
+        return {
+          kind: "market-subtle",
+          count: marketUpdateCount,
+        };
+      }
+      return null;
+    }
     if (updateState) {
       const version = updateState.version ?? updateState.minSupportedVersion ?? "";
       if (version) {
@@ -1205,7 +1245,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       };
     }
     return null;
-  }, [updateState, pluginHotUpdateChrome, marketUpdateCount]);
+  }, [unofficialBuild, unofficialReminderOn, updateState, pluginHotUpdateChrome, marketUpdateCount]);
 
   const updateBannerVisible = Boolean(
     updateState &&
@@ -1831,7 +1871,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         });
         if (res?.requiresManual) {
           setUpdateCenterOpen(false);
-          handleGotoPage("market", { tab: "installed", itemId: `adopted:${item.type}/${item.localId}` });
+          handleGotoPage("market", {
+            tab: "installed",
+            itemId: `adopted:${item.type}/${item.localId}`,
+            action: "preview-upgrade",
+            ...(item.targetVersion ? { intentVersion: item.targetVersion } : {}),
+            ...(item.targetCommit ? { intentCommit: item.targetCommit } : {}),
+          });
           return;
         }
         if (res?.ok) {
@@ -1858,7 +1904,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const handleMarketReviewItem = useCallback(
     (item: UpdateCenterMarketItem) => {
       setUpdateCenterOpen(false);
-      handleGotoPage("market", { tab: "installed", itemId: `adopted:${item.type}/${item.localId}` });
+      handleGotoPage("market", {
+        tab: "installed",
+        itemId: `adopted:${item.type}/${item.localId}`,
+        action: "preview-upgrade",
+        ...(item.targetVersion ? { intentVersion: item.targetVersion } : {}),
+        ...(item.targetCommit ? { intentCommit: item.targetCommit } : {}),
+      });
     },
     [handleGotoPage],
   );
@@ -3091,6 +3143,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             containerRef={updateCenterRef}
             checking={checkingAllUpdates}
             desktopUpdate={updateState}
+            buildTrust={buildTrust}
             desktopCheckError={desktopCheckError}
             pluginHotUpdate={pluginHotUpdateState}
             marketUpdates={marketUpdates}

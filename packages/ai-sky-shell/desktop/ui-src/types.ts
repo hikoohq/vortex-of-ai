@@ -23,6 +23,20 @@ export type MainAppSection = ShellMainSection;
 
 export type DesktopUpdateInstallFormat = "deb" | "tar.gz" | "appimage" | (string & {});
 
+export type DesktopBuildTrustReason =
+  | "official"
+  | "unpackaged"
+  | "ephemeral-key"
+  | "missing-key"
+  | "third-party-key"
+  | "macos-signature-untrusted";
+
+export interface DesktopBuildTrust {
+  reason: DesktopBuildTrustReason;
+  repositoryUrl: string;
+  releasesUrl: string;
+}
+
 export interface DesktopUpdateRelease {
   version: string;
   downloadUrl: string;
@@ -55,6 +69,7 @@ export interface DesktopUpdateStatus {
   canAutoInstall?: boolean;
   installFormat?: DesktopUpdateInstallFormat;
   manualChannelUpgradeOnly?: boolean;
+  buildTrust?: DesktopBuildTrust;
 }
 
 export interface ToolEntry {
@@ -145,6 +160,7 @@ export interface TrustedPublisherRecord {
 
 export interface PluginInventory {
   officialKeyConfigured: boolean;
+  officialKeyTrusted?: boolean;
   officialKeyFingerprint?: string;
   platformTarget: string;
   plugins: PluginInventoryItem[];

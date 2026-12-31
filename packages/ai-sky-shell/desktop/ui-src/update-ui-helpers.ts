@@ -5,6 +5,7 @@ import type {
   PluginHotUpdateRollbackNotice,
   PluginHotUpdateRollbackReason,
   PluginHotUpdateState,
+  UiPreferences,
   UpdateCenterMarketBatchResult,
   UpdateCenterMarketItem,
   UpdateCenterMarketManualReason,
@@ -13,9 +14,16 @@ import type {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import { isSafeHttpsUrl } from "@hikoo-core/ai-weaver-ui/react";
-import { SHELL_SLOTS, slotTitle } from "./types.js";
+import {
+  SHELL_SLOTS,
+  slotTitle,
+  type DesktopBuildTrust,
+  type DesktopBuildTrustReason,
+} from "./types.js";
 
 export type {
+  DesktopBuildTrust,
+  DesktopBuildTrustReason,
   PluginHotUpdateBlockReason,
   PluginHotUpdateItemPhase,
   PluginHotUpdateItemStatus,
@@ -28,6 +36,94 @@ export type {
   UpdateCenterMarketSingleResult,
   UpdateCenterMarketSnapshot,
 };
+
+export const DEFAULT_OFFICIAL_REPO_URL = "https://github.com/hikoohq/hikoo";
+export const DEFAULT_OFFICIAL_RELEASES_URL = "https://github.com/hikoohq/hikoo/releases";
+
+const VALID_BUILD_TRUST_REASONS: ReadonlySet<DesktopBuildTrustReason> = new Set([
+  "official",
+  "unpackaged",
+  "ephemeral-key",
+  "missing-key",
+  "third-party-key",
+  "macos-signature-untrusted",
+]);
+
+export function normalizeBuildTrust(raw: unknown): DesktopBuildTrust | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.reason !== "string" || !VALID_BUILD_TRUST_REASONS.has(rec.reason as DesktopBuildTrustReason)) {
+    return null;
+  }
+  const repositoryUrl =
+    typeof rec.repositoryUrl === "string" && isSafeHttpsUrl(rec.repositoryUrl)
+      ? rec.repositoryUrl.trim()
+      : DEFAULT_OFFICIAL_REPO_URL;
+  const releasesUrl =
+    typeof rec.releasesUrl === "string" && isSafeHttpsUrl(rec.releasesUrl)
+      ? rec.releasesUrl.trim()
+      : DEFAULT_OFFICIAL_RELEASES_URL;
+  return {
+    reason: rec.reason as DesktopBuildTrustReason,
+    repositoryUrl,
+    releasesUrl,
+  };
+}
+
+export function isUnofficialBuildTrust(
+  trust: DesktopBuildTrust | null | undefined,
+): trust is DesktopBuildTrust {
+  return Boolean(trust && trust.reason !== "official");
+}
+
+export function isUnofficialBuildReminderEnabled(
+  prefs: (UiPreferences & { unofficialBuildReminder?: boolean }) | undefined,
+): boolean {
+  return prefs?.unofficialBuildReminder !== false;
+}
+
+export function buildUnofficialReminderPrefPatch(enabled: boolean): Partial<UiPreferences> {
+  return { unofficialBuildReminder: enabled } as Partial<UiPreferences>;
+}
+
+export function formatUnofficialBuildWarning(): string {
+  return tr(
+    "sky.update.unofficialWarning",
+    "你当前的版本不是官方版本，无法自动更新。请确认你的来源是否保障，避免出现配置信息被窃取的情况。",
+  );
+}
+
+export function isHotUpdateSignatureError(errorCode?: string): boolean {
+  return (
+    errorCode === "PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID" ||
+    errorCode === "PLUGIN_SIGNATURE_INVALID"
+  );
+}
+
+export function formatHotUpdateFailureCopy(errorCode?: string): string {
+  if (errorCode === "PLUGIN_HOT_UPDATE_MANIFEST_SIGNATURE_INVALID") {
+    return tr(
+      "sky.hotUpdate.manifestSignatureError",
+      "官方插件更新清单签名校验未通过，已中止热更新（非网络问题）。请确认客户端来源为官方版本后再试。",
+    );
+  }
+  if (errorCode === "PLUGIN_SIGNATURE_INVALID") {
+    return tr(
+      "sky.hotUpdate.packageSignatureError",
+      "官方插件安装包签名校验未通过，已拒绝安装（非网络问题）。请确认客户端与插件来源为官方版本。",
+    );
+  }
+  if (errorCode === "UNOFFICIAL_BUILD") {
+    return tr(
+      "sky.hotUpdate.unofficialBlocked",
+      "当前为非官方构建，不支持官方插件自动热更新。请前往官方仓库获取正式版本。",
+    );
+  }
+  return tr(
+    "sky.hotUpdate.checkError",
+    "检查官方插件热更新失败，请检查网络连接或代理设置后重试。",
+  );
+}
 
 export interface DesktopUpdateCheckError {
   error?: string;
@@ -177,6 +273,9 @@ export function formatHotUpdatePhaseCopy(item: PluginHotUpdateItemStatus): strin
   if (item.phase === "quarantined") {
     return tr("sky.hotUpdate.phaseQuarantined", "该版本此前启动自检异常，已自动隔离跳过，等待官方修复版。");
   }
+  if (isHotUpdateSignatureError(item.errorCode) || item.errorCode === "UNOFFICIAL_BUILD") {
+    return formatHotUpdateFailureCopy(item.errorCode);
+  }
   return tr("sky.hotUpdate.phaseError", "热更新校验或切换未完成，稍后将自动重试。");
 }
 
@@ -302,6 +401,9 @@ export function formatUpdateFailureReason(
   rawMessage?: string,
 ): string {
   const msg = typeof rawMessage === "string" ? rawMessage : "";
+  if (/UNOFFICIAL_BUILD/i.test(msg)) {
+    return formatUnofficialBuildWarning();
+  }
   if (kind === "check") {
     const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(msg);
     if (httpMatch) {
