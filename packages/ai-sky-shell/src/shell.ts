@@ -447,6 +447,7 @@ export async function launchSkyShell(
     `--hikoo-user-home=${userHome}`,
     `--hikoo-home=${hikooHome}`,
   ];
+  const initialAppVersion = (options.appVersion ?? app.getVersion?.())?.trim();
   const mainWindow = new BrowserWindow({
     title: options.entry.title,
     width: options.entry.width ?? (standalone ? 1080 : 1380),
@@ -467,6 +468,7 @@ export async function launchSkyShell(
           frame: initialPrefs.windowFrame === "borderless" ? "borderless" : "book",
           theme: isDark ? "night" : "day",
           density: initialPrefs.density === "comfortable" ? "comfortable" : "compact",
+          ...(initialAppVersion ? { appVersion: initialAppVersion } : {}),
         })}`] : []),
       ],
       contextIsolation: true,
