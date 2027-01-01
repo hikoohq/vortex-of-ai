@@ -609,7 +609,8 @@ export class SessionPlanner {
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
     const locate = async () => {
       const gatewayKey = currentRoute.mode === "gateway" && !input.nativeSessionId
-        ? gatewayProfileKey(recordId, input.record, entry?.kind === "gateway" ? entry.id : undefined) : undefined;
+        ? gatewayProfileKey(recordId, input.record, entry?.kind === "gateway" ? entry.id : undefined)
+        : entry?.kind === "gateway" ? configDigest(entry.id).slice(0, 20) : undefined;
       const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool, gatewayKey);
       releaseAccountSession = location.releaseAccountSession;
       if (!gateway && !pool) {
@@ -1190,6 +1191,7 @@ export class SessionPlanner {
         ...(effectiveModel && { effectiveModel }),
         ...(gatewayProtocol && { gatewayProtocol }),
         ...(!input.record && !input.nativeSessionId && route.mode === "gateway" && { recordProfile: true }),
+        ...(!input.record && input.nativeSessionId && selected?.entry.kind === "gateway" && { supplyProfile: true }),
         ...(selected && { boundSupplyEntry: selected.entry.id, bindingEpoch: selected.bindingEpoch, pinnedSupplyId: selected.pinnedSupplyId,
           pendingPinnedSupplyId: undefined, activeProviderId }),
         ...(permissionMode !== undefined && { permissionMode }),

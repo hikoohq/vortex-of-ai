@@ -493,6 +493,21 @@ test("gateway records with legacy supply keys or no key resume in place", async 
   }
 });
 
+test("a locked gateway attaches a native thread in its legacy supply directory and resumes there", async t => {
+  const f = await setupPool(t), entry = gw("gateway");
+  await f.provider("gateway");
+  await f.save([entry, f.native]);
+  await writeResource(f.home, "identity", "locked", { harness: "local", supply: { mode: "locked-whitelist", whitelist: [entry.id] } });
+  const dir = join(f.home, "runtime", "gateway-profiles", f.targetId, "locked", configDigest(entry.id).slice(0, 20));
+  await mkdir(dir, { recursive: true });
+  const attached = await f.call<Opened>("sessions.open", { identity: "locked", cwd: f.workspace, nativeSessionId: "old-thread" });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(attached.id);
+  const resumed = await f.call<Opened>("sessions.resume", { recordId: attached.recordId });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(resumed.id);
+});
+
 test("a genuine legacy fixed gateway still issues the original endpoint shape", async t => {
   const f = await setupPool(t, { evaluate: false });
   await f.provider("legacy", []);
