@@ -1230,7 +1230,9 @@ export class SessionPlanner {
     const member = input.member;
     const restoreCurrent = member && previousRecordId
       ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId) : undefined;
-    const rollbackOpen = selected && !input.record ? async () => {
+    // Amp issues its thread ID only on the first turn. A secretary can enter TUI before that.
+    const persistOpen = Boolean(selected || (input.secretaryId && !input.record && !input.nativeSessionId && record.targetId === "amp-cli"));
+    const rollbackOpen = persistOpen && !input.record ? async () => {
       if (input.handoff && nativeBound && restoreCurrent) await restoreCurrent();
       else await this.records.discardOpen(recordId, location);
     } : restoreCurrent;
@@ -1247,9 +1249,7 @@ export class SessionPlanner {
         if (providerId) supply!.activeProviderId = providerId;
       },
     };
-    // Amp issues its thread ID only on the first turn. A secretary can enter TUI before that.
-    const pendingAmp = input.secretaryId && !input.record && !input.nativeSessionId && record.targetId === "amp-cli";
-    const commitOpen = (selected || pendingAmp) && (async (check?: () => void) => {
+    const commitOpen = persistOpen && (async (check?: () => void) => {
       if (!nativeBound && !(input.workbench && input.record)) await save();
       if (selected?.finishAllocation) await selected.finishAllocation(check);
       else check?.();

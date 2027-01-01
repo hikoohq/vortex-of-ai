@@ -72,7 +72,7 @@ export interface TerminalServices extends EmbeddedTerminals {
   shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
 type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void>;
-  boundMeta?: TerminalTuiExitedEvent["meta"] };
+  boundMeta?: TerminalTuiExitedEvent["meta"]; ampInput?: "empty" | "typing" | "submitted" };
 
 export class TerminalService {
   private readonly leases = new Map<string, TerminalLease>();
@@ -122,10 +122,14 @@ export class TerminalService {
         const options = parseWithSchema(shape, p, "terminal.open");
         return { session: await this.track(() => this.openWorkbenchShell(options, c)) };
       },
-      "terminal.write": (p, c) => {
+      "terminal.write": async (p, c) => {
         const { terminalId, data, attachId: attachment } = parseWithSchema(terminalIdInput.extend({ data: z.string(), attachId }), p, "terminal.write");
         this.assertDataOwner(c, terminalId, attachment);
-        return pty.write(terminalId, data);
+        const lease = this.leases.get(terminalId);
+        await pty.write(terminalId, data);
+        if (lease?.ampInput === "empty" && (data.startsWith("\x1b[200~") || /^[^\x00-\x20\x7f]/u.test(data)))
+          lease.ampInput = "typing";
+        if (lease?.ampInput === "typing" && /[\r\n]$/.test(data)) lease.ampInput = "submitted";
       },
       "terminal.resize": (p, c) => {
         const { terminalId, cols, rows, attachId: attachment } = parseWithSchema(terminalIdInput.extend({ ...dimensions, attachId }), p, "terminal.resize");
@@ -360,6 +364,7 @@ export class TerminalService {
     let released: Promise<void> | undefined;
     const lease: TerminalLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
       .then(() => offInvalidated?.()).finally(() => stopDiscovery?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
+    if (discover && plan.targetId === "amp-cli") lease.ampInput = "empty";
     let earlyExit: TerminalExitEvent | undefined, committed = false;
     const complete = (event: TerminalExitEvent) => {
       // A short CLI can exit before commitOpen and installation of the final probe.
@@ -419,6 +424,8 @@ export class TerminalService {
     let release: (() => void) | undefined, stopped = false, dirty = false;
     const stop = () => { stopped = true; clearTimeout(timer); off(); };
     const probe = async (final = false) => {
+      // Another terminal in the same project can create a thread while this one is blank.
+      if (plan.targetId === "amp-cli" && this.leases.get(terminalId)?.ampInput !== "submitted") return;
       const id = await discover();
       if (!id || (!final && (stopped || pty.info(terminalId)?.status !== "running"))) return;
       const reserved = chase.reserveTui(plan.targetId, id);
