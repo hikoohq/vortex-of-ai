@@ -2754,12 +2754,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   });
 
   // QF-B09: Native Electron WebContentsView sits above mainWindow DOM; when a shell overlay
-  // (quota forecast card/popover or the Unified Update Center) opens over an embedded plugin page,
+  // (quota forecast card/popover, Unified Update Center, runtime switcher popover or top-bar
+  // utility "more" menu) opens over an embedded plugin page,
   // capture a crisp live backdrop image into the embedded host container and temporarily hide the
   // child WebContentsView so the entire overlay is unoccluded and clickable, then restore the live
   // view immediately on close.
   const [quotaOverlayOpen, setQuotaOverlayOpen] = useState(false);
-  const overlaySuspendsView = quotaOverlayOpen || updateCenterOpen;
+  const [runtimePopoverOpen, setRuntimePopoverOpen] = useState(false);
+  const [utilityMoreOpen, setUtilityMoreOpen] = useState(false);
+  const overlaySuspendsView = quotaOverlayOpen || updateCenterOpen || runtimePopoverOpen || utilityMoreOpen;
   overlaySuspendsViewRef.current = overlaySuspendsView;
   const quotaOverlaySeqRef = useRef(0);
   const quotaSuspendedViewRef = useRef(false);
@@ -2835,6 +2838,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setMobileDrawerOpen(false);
     setQuotaOverlayOpen(false);
     setUpdateCenterOpen(false);
+    setRuntimePopoverOpen(false);
     setServiceOffline(false);
     channelSeqRef.current.tools += 1;
     channelSeqRef.current.resources += 1;
@@ -2915,6 +2919,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             }}
             onRuntimeSwitched={handleRuntimeSwitched}
             onRuntimeStateChange={setRuntimeState}
+            onOpenChange={setRuntimePopoverOpen}
           />,
           slots.runtimeSlot,
         )}
@@ -2926,6 +2931,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             ariaLabel={tr("sky.chrome.moreMenuAria", "更多窗口操作")}
             align="end"
             items={narrowMoreItems}
+            onOpenChange={setUtilityMoreOpen}
           />,
           slots.utilityMoreSlot,
         )}

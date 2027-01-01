@@ -24,6 +24,7 @@ import {
   flushMicrotasks,
   getReactProps,
 } from "./test/feedback-ui-fixture.js";
+import type { FakeDocument } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { bookShell, withFakeDom } from "./test/book-shell-fixture.js";
 
 const pkgRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -703,6 +704,228 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
       if (prevCss === undefined) delete g.CSS; else g.CSS = prevCss;
       if (prevMO === undefined) delete g.MutationObserver; else g.MutationObserver = prevMO;
       i18n.set(prevLocale);
+    }
+  });
+});
+
+describe("ai-sky-shell top-bar runtime popover & utility menu suspend the native embedded view", () => {
+  function makeViews(viewOps: string[]): ShellViewsBridge {
+    return {
+      mount: async (opts) => { viewOps.push(`mount:${opts.id}`); return { id: opts.id, url: opts.url }; },
+      show: async (id) => { viewOps.push(`show:${id}`); },
+      hide: async (id) => { viewOps.push(`hide:${id}`); },
+      setBounds: async () => undefined,
+      capture: async (id) => {
+        viewOps.push(`capture:${id}`);
+        return { dataUrl: "data:image/png;base64,iVBORw0KGgo=", width: 1000, height: 680 };
+      },
+      dispose: async (id) => { viewOps.push(`dispose:${id}`); },
+    };
+  }
+
+  function makeBridge(prefsRef: { current: UiPreferences }, eventListeners: Map<string, Set<(payload: unknown) => void>>): UiBridge {
+    return {
+      platform: "darwin",
+      invoke: async <T,>(method: string): Promise<T> => {
+        if (method === "shell.listTools") {
+          return [
+            { id: "hikoo.as-ai-has-written", title: "Written", embeddedUrl: "http://127.0.0.1:4199/written/" },
+          ] as unknown as T;
+        }
+        if (method === "throne.plugins.inventory") {
+          return { officialKeyConfigured: true, platformTarget: "darwin-arm64", plugins: [], trustedPublishers: [] } as unknown as T;
+        }
+        if (method === "throne.call") return { resources: [] } as unknown as T;
+        if (method === "quota.list" || method === "harnessAccounts.list") return { items: [], accounts: [] } as unknown as T;
+        if (method === "shell.runtime.getState") {
+          const local = { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" } as const;
+          return {
+            activeTarget: local,
+            capabilities: {
+              container: "electron",
+              runtimeLocation: "local",
+              nativeFileDialog: true,
+              nativeDirectoryTarget: true,
+              nativeWindowControls: true,
+              nativePreviewView: true,
+              powerSaveBlocker: true,
+            },
+            boundNodes: [],
+            selectedNodeIds: ["local"],
+            selectedTargets: [local],
+            multiViewMode: "merged",
+          } as unknown as T;
+        }
+        return {} as T;
+      },
+      onEvent: (topic, listener) => {
+        const set = eventListeners.get(topic) ?? new Set();
+        set.add(listener);
+        eventListeners.set(topic, set);
+        return () => set.delete(listener);
+      },
+      getPreferences: async () => prefsRef.current,
+      setPreferences: async (patch) => {
+        prefsRef.current = { ...prefsRef.current, ...patch };
+        return prefsRef.current;
+      },
+      onPreferencesChange: () => () => undefined,
+      chooseDirectory: async () => null,
+      chooseFile: async () => null,
+      openExternal: async () => undefined,
+    };
+  }
+
+  async function mountShell() {
+    const { BookShellApp, SHELL_SLOTS } = await loadModule();
+    const viewOps: string[] = [];
+    const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+    const prefsRef = { current: { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "last", lastPageId: "written-usage" } as UiPreferences };
+    const bridge = makeBridge(prefsRef, eventListeners);
+    const views = makeViews(viewOps);
+    const g = globalThis as Record<string, unknown>;
+    const prevMutationObserver = g.MutationObserver;
+    g.MutationObserver = class FakeMutationObserver {
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    };
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const restoreGlobals = () => {
+      if (prevMutationObserver === undefined) delete g.MutationObserver;
+      else g.MutationObserver = prevMutationObserver;
+      i18n.set(prevLocale);
+    };
+    return { BookShellApp, SHELL_SLOTS, viewOps, eventListeners, bridge, views, restoreGlobals };
+  }
+
+  async function withShellDom(
+    setup: Awaited<ReturnType<typeof mountShell>>,
+    run: (ctx: { document: FakeDocument; click: (el: FakeElement) => Promise<void> }) => Promise<void>,
+  ) {
+    await withFakeDom(async ({ container, document }) => {
+      const dom = bookShell(document, setup.SHELL_SLOTS.map((s) => s.pageId));
+      const runtimeSlot = document.createElement("span");
+      runtimeSlot.id = "sky-runtime-slot";
+      dom.utilityBar.appendChild(runtimeSlot);
+      const moreSlot = document.createElement("span");
+      moreSlot.id = "sky-utility-more-slot";
+      dom.utilityBar.appendChild(moreSlot);
+      const root = createRoot(container as unknown as Element);
+      const click = async (el: FakeElement) => {
+        await act(async () => {
+          (getReactProps(el)?.onClick as (() => void) | undefined)?.();
+          await flushMicrotasks();
+          await flushMicrotasks();
+        });
+      };
+      try {
+        await act(async () => {
+          root.render(
+            createElement(UiBridgeProvider, {
+              bridge: setup.bridge,
+              scrollbars: "native",
+              children: createElement(PaperToastProvider, {
+                children: createElement(setup.BookShellApp, { views: setup.views }),
+              }),
+            }),
+          );
+          await flushMicrotasks();
+          await flushMicrotasks();
+          await flushMicrotasks();
+        });
+        await run({ document, click });
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  }
+
+  const backdropNodes = (document: FakeDocument) =>
+    document.body.findAll((el: FakeElement) => el.hasAttribute("data-quota-overlay-backdrop"));
+  const runtimePopovers = (document: FakeDocument) =>
+    document.body.findAll((el: FakeElement) => el.hasAttribute("data-runtime-popover"));
+
+  it("runtime popover open suspends the embedded WebContentsView; close and external runtime switch restore it", async () => {
+    const setup = await mountShell();
+    try {
+      await withShellDom(setup, async ({ document, click }) => {
+        const { viewOps, eventListeners } = setup;
+        const trigger = document.getElementById("btn-sky-runtime") as FakeElement | null;
+        assert.ok(trigger, "runtime switcher trigger #btn-sky-runtime must render on the embedded plugin page");
+        assert.ok(viewOps.some((op) => op.startsWith("show:")), `expected initial embedded view show, got ${viewOps.join(", ")}`);
+
+        // Opening the runtime popover must capture a backdrop and hide the native WebContentsView
+        const opsBeforeOpen = viewOps.length;
+        await click(trigger);
+        assert.equal(runtimePopovers(document).length, 1, "runtime popover must render");
+        const opsOnOpen = viewOps.slice(opsBeforeOpen);
+        assert.ok(opsOnOpen.some((op) => op.startsWith("capture:")), `expected views.capture on runtime popover open, got ${opsOnOpen.join(", ")}`);
+        assert.ok(opsOnOpen.some((op) => op.startsWith("hide:")), `expected views.hide on runtime popover open, got ${opsOnOpen.join(", ")}`);
+        assert.equal(opsOnOpen.some((op) => op.startsWith("show:")), false, "native view must stay hidden while runtime popover is open");
+        assert.equal(backdropNodes(document)[0]?.getAttribute("data-quota-overlay-backdrop"), "written-usage", "static backdrop must render inside the embedded host while runtime popover is open");
+
+        // Runtime switch while open (popover self-closes on host change) must restore the live view and clear the backdrop
+        const opsBeforeSwitch = viewOps.length;
+        await act(async () => {
+          for (const fn of eventListeners.get(SHELL_RUNTIME_CHANGED_EVENT) ?? []) {
+            const remote = { kind: "remote", hostId: "hk_host_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", hostAlias: "Node B", platform: "darwin", status: "connected" };
+            fn({
+              activeTarget: remote,
+              capabilities: { container: "electron", runtimeLocation: "remote", nativeFileDialog: false, nativeDirectoryTarget: false, nativeWindowControls: false, nativePreviewView: false, powerSaveBlocker: false },
+              boundNodes: [],
+              selectedNodeIds: [remote.hostId],
+              selectedTargets: [remote],
+              multiViewMode: "merged",
+            });
+          }
+          await flushMicrotasks();
+          await flushMicrotasks();
+        });
+        assert.equal(runtimePopovers(document).length, 0, "runtime popover must close after runtime switch");
+        assert.ok(viewOps.slice(opsBeforeSwitch).some((op) => op.startsWith("show:")), `expected views.show after runtime switch, got ${viewOps.slice(opsBeforeSwitch).join(", ")}`);
+        assert.equal(backdropNodes(document).length, 0, "static backdrop must be removed once the live view is restored after runtime switch");
+
+        // Reopen then toggle close -> restores the native view
+        await click(trigger);
+        assert.equal(runtimePopovers(document).length, 1, "runtime popover must reopen");
+        const opsBeforeClose = viewOps.length;
+        await click(trigger);
+        assert.equal(runtimePopovers(document).length, 0, "runtime popover must close on trigger toggle");
+        assert.ok(viewOps.slice(opsBeforeClose).some((op) => op.startsWith("show:")), `expected views.show on runtime popover close, got ${viewOps.slice(opsBeforeClose).join(", ")}`);
+        assert.equal(backdropNodes(document).length, 0, "static backdrop must be removed once the live view is restored on close");
+      });
+    } finally {
+      setup.restoreGlobals();
+    }
+  });
+
+  it("utility more menu (ActionMenu) suspends the embedded WebContentsView while open and restores on close", async () => {
+    const setup = await mountShell();
+    try {
+      await withShellDom(setup, async ({ document, click }) => {
+        const { viewOps } = setup;
+        const moreTrigger = document.body.findAll((el: FakeElement) => el.getAttribute("data-action-menu-trigger") === "true")[0] as FakeElement | undefined;
+        assert.ok(moreTrigger, "utility more menu trigger must render in #sky-utility-more-slot");
+        const opsBeforeOpen = viewOps.length;
+        await click(moreTrigger);
+        const opsOnOpen = viewOps.slice(opsBeforeOpen);
+        assert.ok(opsOnOpen.some((op) => op.startsWith("capture:")), `expected views.capture on more-menu open, got ${opsOnOpen.join(", ")}`);
+        assert.ok(opsOnOpen.some((op) => op.startsWith("hide:")), `expected views.hide on more-menu open, got ${opsOnOpen.join(", ")}`);
+        assert.equal(document.body.findAll((el: FakeElement) => el.getAttribute("role") === "menu").length, 1, "more menu must be open");
+        assert.equal(backdropNodes(document)[0]?.getAttribute("data-quota-overlay-backdrop"), "written-usage", "static backdrop must render inside the embedded host while more menu is open");
+
+        const opsBeforeClose = viewOps.length;
+        await click(moreTrigger);
+        assert.equal(document.body.findAll((el: FakeElement) => el.getAttribute("role") === "menu").length, 0, "more menu must close on trigger toggle");
+        assert.ok(viewOps.slice(opsBeforeClose).some((op) => op.startsWith("show:")), `expected views.show on more-menu close, got ${viewOps.slice(opsBeforeClose).join(", ")}`);
+        assert.equal(backdropNodes(document).length, 0, "static backdrop must be removed once the live view is restored after more-menu close");
+      });
+    } finally {
+      setup.restoreGlobals();
     }
   });
 });

@@ -32,6 +32,8 @@ export interface ActionMenuProps {
   disabled?: boolean;
   className?: string;
   buttonSize?: "small" | "medium";
+  /** Optional notification when the menu popover opens or closes (including unmount). */
+  onOpenChange?: (open: boolean) => void;
 }
 
 const MORE_ICON = (
@@ -68,12 +70,20 @@ export function ActionMenu({
   disabled = false,
   className = "",
   buttonSize = "small",
+  onOpenChange,
 }: ActionMenuProps) {
   const visibleItems = items.filter((item) => !item.hidden);
   const [open, setOpen] = useState(false);
   const menuId = useId();
   const focusTargetRef = useRef<"first" | "last" | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  useEffect(() => {
+    onOpenChangeRef.current?.(open);
+  }, [open]);
+  useEffect(() => () => onOpenChangeRef.current?.(false), []);
 
   const close = useCallback((restoreFocus: boolean) => {
     setOpen(false);

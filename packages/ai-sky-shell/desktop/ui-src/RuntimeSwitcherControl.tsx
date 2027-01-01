@@ -36,6 +36,8 @@ export interface RuntimeSwitcherControlProps {
   onOpenRemoteSettings: () => void;
   onRuntimeSwitched?: (state: ShellRuntimeChanged) => void;
   onRuntimeStateChange?: (state: ShellRuntimeState) => void;
+  /** Optional notification when the runtime popover opens or closes (including unmount). */
+  onOpenChange?: (open: boolean) => void;
 }
 
 export type PairingCodeMutualKind = "unknown" | "one-way" | "mutual";
@@ -233,6 +235,7 @@ export function RuntimeSwitcherControl({
   onOpenRemoteSettings,
   onRuntimeSwitched,
   onRuntimeStateChange,
+  onOpenChange,
 }: RuntimeSwitcherControlProps) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -242,6 +245,12 @@ export function RuntimeSwitcherControl({
   const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const [supported, setSupported] = useState(false);
   const [open, setOpen] = useState(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  useEffect(() => {
+    onOpenChangeRef.current?.(open);
+  }, [open]);
+  useEffect(() => () => onOpenChangeRef.current?.(false), []);
   const [switchingTarget, setSwitchingTarget] = useState<string | null>(null);
   const [selectionBusy, setSelectionBusy] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
@@ -362,6 +371,7 @@ export function RuntimeSwitcherControl({
         return next;
       });
       if (changedHost) {
+        setOpen(false);
         onRuntimeSwitched?.({
           activeTarget: payload.activeTarget,
           capabilities: payload.capabilities ?? capabilities,
