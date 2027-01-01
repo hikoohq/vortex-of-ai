@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { lstat, realpath, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { callerKey, DETAIL_CODES, supportsEmbeddedTerminal } from "@hikoo-core/ai-law-contracts";
+import { callerKey, DETAIL_CODES, nativeHarnessAccountId, supportsEmbeddedTerminal } from "@hikoo-core/ai-law-contracts";
 import type {
   HarnessAdapter, HarnessSessionOptions, HarnessTuiConnection, HarnessTuiPrepareOptions, OpenTuiResult,
   PluginManifest, TerminalOpenOptions,
@@ -241,6 +241,46 @@ test("TUI uses the new account profile and records a successor when the pool win
     assert.equal(record.harnessDir, poolAccountProfile(f.home, targetId, "pool", "next"));
     assert.equal(metadata.resolvedAccountId, "next");
     assert.equal(metadata.predecessorRecordId, original.recordId);
+  });
+
+for (const exit of ["kill", "natural", "unidentified"]) test("Amp first TUI turn on the original record: " + exit,
+  { skip: !supportsEmbeddedTerminal(process.platform) }, async t => {
+    const f = await setupSessions(t, undefined, undefined, "amp-cli");
+    await f.confirm();
+    const accountId = nativeHarnessAccountId(f.adapter.targetId);
+    if (exit !== "natural") await f.core("supplyPools.save", { targetId: f.adapter.targetId,
+      entries: [{ kind: "account", id: "acct:" + accountId, accountId, enabled: true }] });
+    const open = f.adapter.openSession.bind(f.adapter);
+    f.adapter.openSession = async options => options.nativeSessionId ? open(options) : ({ ...await open(options), nativeSessionId: null,
+      status: async () => ({ state: "idle", nativeSessionId: null }) });
+    const { id, recordId } = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.workspace,
+      secretaryId: "writer", hostMcp: [{ name: "hikoo-secretary" }] });
+    await f.call("harness.closeSession", { sessionId: id });
+    const terminalId = "short-amp", thread = exit === "unidentified" ? undefined : "T-first";
+    f.adapter.prepareTuiLaunch = async input => ({ ...basicLaunch,
+      ...(input.discoverNativeSession && { discoverNativeSession: async () => thread }) });
+    const exited = new Promise<TerminalOpenOptions["meta"]>(resolve =>
+      f.runtime.onEvent("terminal.tui.exited", event => resolve((event as TerminalOpenOptions).meta)));
+    let finish!: () => void;
+    t.mock.method(PtyManager.prototype, "open", async (options: TerminalOpenOptions, onExit: Parameters<PtyManager["open"]>[1]) => {
+      finish = () => onExit!({ terminalId, exitCode: 0, signal: null, exitedAt: new Date().toISOString() });
+      if (exit !== "kill") finish();
+      return { terminalId, meta: options.meta, status: "running" };
+    });
+    t.mock.method(PtyManager.prototype, "kill", async () => finish());
+    await f.core("sessions.openTui", { recordId, secretaryId: "writer" }, owner);
+    if (exit === "kill") {
+      const { meta } = await f.core<{ meta?: TerminalOpenOptions["meta"] }>("terminal.kill", { terminalId }, owner);
+      assert.deepEqual([meta?.recordId, meta?.nativeSessionId], [recordId, thread]);
+    }
+    const meta = await exited;
+    assert.deepEqual([meta?.recordId, meta?.nativeSessionId], [recordId, thread]);
+    assert.equal((await f.records.find(recordId, owner)).nativeSessionId, thread ?? "");
+    if (thread) {
+      const resumed = await f.call<{ id: string }>("sessions.resume", { recordId });
+      assert.equal(f.adapter.opened.at(-1)?.nativeSessionId, thread);
+      await f.call("harness.closeSession", { sessionId: resumed.id });
+    }
   });
 
 for (const thread of ["thread-b", undefined]) test("pinned TUI successor on immediate exit " + (thread ? "binds history" : "rolls back"),

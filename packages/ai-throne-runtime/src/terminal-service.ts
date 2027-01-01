@@ -349,7 +349,8 @@ export class TerminalService {
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
     const newThread = !live && plan.options.action === "new";
     const successor = newThread && !workbench && !!recordId && !!plan.recordId && plan.recordId !== recordId;
-    const prepared = await this.prepare(plan, live ? connection : null, (workbench && newThread) || successor);
+    const discover = newThread && Boolean(plan.bindNative);
+    const prepared = await this.prepare(plan, live ? connection : null, discover);
     const nativeSessionId = prepared.launch.meta?.nativeSessionId;
     const pane = { ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }) };
     const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, ...pane, workbench: true as const } : { inline: true }), ...member,
@@ -361,15 +362,15 @@ export class TerminalService {
       .then(() => offInvalidated?.()).finally(() => stopDiscovery?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
     let earlyExit: TerminalExitEvent | undefined, committed = false;
     const complete = (event: TerminalExitEvent) => {
-      // A very short CLI can exit before commitOpen finishes writing the successor.
-      if (successor && !committed) { earlyExit = event; return; }
+      // A short CLI can exit before commitOpen and installation of the final probe.
+      if (discover && !committed) { earlyExit = event; return; }
       const { terminalId, exitCode, signal } = event;
       this.releaseLease(terminalId, lease, async () => {
         if (workbench) return this.finishResume(plan);
         if (successor && !lease.boundMeta) await plan.rollbackOpen?.().catch(error =>
           defaultLogger("terminal").warn("Could not discard the unbound successor", { terminalId, message: String(error) }));
         if (caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
-          { terminalId, exitCode, signal, meta: successor ? lease.boundMeta ?? { ...meta, recordId: undefined } : meta }, owner);
+          { terminalId, exitCode, signal, meta: lease.boundMeta ?? (successor ? { ...meta, recordId: undefined } : meta) }, owner);
       });
     };
     try {
@@ -387,15 +388,15 @@ export class TerminalService {
       terminalId = session.terminalId;
       if (!lease.done) this.leases.set(terminalId, lease);
       if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
-      if (!live && nativeSessionId && (!recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
+      if (!live && nativeSessionId && (newThread || !recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
       if (!live) await plan.commitOpen?.(() => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       });
-      if (successor && nativeSessionId) lease.boundMeta = meta;
+      if (discover && nativeSessionId) lease.boundMeta = meta;
       if (!lease.done && prepared.discoverNativeSession && plan.bindNative)
-        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession, successor ? id => {
+        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession, id => {
           lease.boundMeta = { ...meta, nativeSessionId: id };
-        } : undefined);
+        });
       committed = true;
       if (earlyExit) complete(earlyExit);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);

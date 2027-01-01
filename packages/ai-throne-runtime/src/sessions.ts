@@ -1245,9 +1245,11 @@ export class SessionPlanner {
         if (providerId) supply!.activeProviderId = providerId;
       },
     };
-    const commitOpen = selected && (async (check?: () => void) => {
+    // Amp issues its thread ID only on the first turn. A secretary can enter TUI before that.
+    const pendingAmp = input.secretaryId && !input.record && !input.nativeSessionId && record.targetId === "amp-cli";
+    const commitOpen = (selected || pendingAmp) && (async (check?: () => void) => {
       if (!nativeBound && !(input.workbench && input.record)) await save();
-      if (selected.finishAllocation) await selected.finishAllocation(check);
+      if (selected?.finishAllocation) await selected.finishAllocation(check);
       else check?.();
       const active = this.active.get(recordId);
       if (active) active.pending = false;
@@ -1266,7 +1268,8 @@ export class SessionPlanner {
     return {
       targetId: record.targetId,
       recordId,
-      ...(supply && { supply, stageOpen, commitOpen }),
+      ...(supply && { supply, stageOpen }),
+      ...(commitOpen && { commitOpen }),
       warnings,
       usageAttribution: {
         workspaceId: member?.registration.id ?? input.profileMember?.workspaceId,
