@@ -41,6 +41,7 @@ interface LoadedRemoteModule {
   SingleNodeScopeBar: ComponentType<{
     runtimeState: ShellRuntimeState | null;
     className?: string;
+    onOpenChange?: (open: boolean) => void;
   }>;
   inspectPairingCodeMutualFlag: (rawInput: string) => "unknown" | "one-way" | "mutual";
   McpSecretsSection: ComponentType<{
@@ -1280,8 +1281,9 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
           });
           assert.equal(openedSettings, 1);
 
-          // SingleNodeScopeBar renders when 2+ nodes selected
+          // SingleNodeScopeBar renders when 2+ nodes selected and forwards its menu open state
           assert.ok(latestState);
+          const scopeChanges: boolean[] = [];
           await act(async () => {
             root.render(
               createElement(UiBridgeProvider, {
@@ -1290,7 +1292,10 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
                 children: createElement(
                   PaperToastProvider,
                   null,
-                  createElement(SingleNodeScopeBar, { runtimeState: latestState }),
+                  createElement(SingleNodeScopeBar, {
+                    runtimeState: latestState,
+                    onOpenChange: (open: boolean) => scopeChanges.push(open),
+                  }),
                 ),
               }),
             );
@@ -1300,6 +1305,20 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
           assert.ok(scopeBar);
           assert.match(scopeBar.textContent, /当前配置节点/);
           assert.match(scopeBar.textContent, /严格单机隔离/);
+          const scopeTrigger = scopeBar.findAll((el) => el.getAttribute("data-action-menu-trigger") === "true")[0]!;
+          assert.ok(scopeTrigger, "scope bar switch must render an ActionMenu trigger");
+          await act(async () => {
+            (getReactProps(scopeTrigger)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(6);
+          });
+          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "menu").length, 1);
+          assert.deepEqual(scopeChanges, [false, true]);
+          await act(async () => {
+            (getReactProps(scopeTrigger)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(6);
+          });
+          assert.equal(document.body.findAll((el) => el.getAttribute("role") === "menu").length, 0);
+          assert.deepEqual(scopeChanges, [false, true, false]);
         } finally {
           await act(async () => {
             root.unmount();

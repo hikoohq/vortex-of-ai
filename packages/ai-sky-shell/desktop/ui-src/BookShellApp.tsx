@@ -2762,7 +2762,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [quotaOverlayOpen, setQuotaOverlayOpen] = useState(false);
   const [runtimePopoverOpen, setRuntimePopoverOpen] = useState(false);
   const [utilityMoreOpen, setUtilityMoreOpen] = useState(false);
-  const overlaySuspendsView = quotaOverlayOpen || updateCenterOpen || runtimePopoverOpen || utilityMoreOpen;
+  const [scopeBarMenuOpen, setScopeBarMenuOpen] = useState(false);
+  const overlaySuspendsView = quotaOverlayOpen || updateCenterOpen || runtimePopoverOpen || utilityMoreOpen || scopeBarMenuOpen;
   overlaySuspendsViewRef.current = overlaySuspendsView;
   const quotaOverlaySeqRef = useRef(0);
   const quotaSuspendedViewRef = useRef(false);
@@ -3085,7 +3086,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           if (!staleSlot || (!showStale && !showScopeBar)) return null;
           return createPortal(
             <div key={`slot-top-${slot.pageId}-${viewId}`}>
-              {showScopeBar ? <SingleNodeScopeBar runtimeState={runtimeState} /> : null}
+              {showScopeBar ? <SingleNodeScopeBar runtimeState={runtimeState} onOpenChange={setScopeBarMenuOpen} /> : null}
               {showStale ? (
                 <div className="hikoo-embed-stale-bar" role="status">
                   <span>

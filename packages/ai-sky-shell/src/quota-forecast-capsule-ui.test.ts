@@ -928,4 +928,23 @@ describe("ai-sky-shell top-bar runtime popover & utility menu suspend the native
       setup.restoreGlobals();
     }
   });
+
+  it("runtime popover uses the compact narrow layout at <=540px so it stays inside the viewport", async () => {
+    const setup = await mountShell();
+    try {
+      await withShellDom(setup, async ({ document, click }) => {
+        const trigger = document.getElementById("btn-sky-runtime") as FakeElement | null;
+        assert.ok(trigger, "runtime switcher trigger #btn-sky-runtime must render");
+        (globalThis as unknown as { window: { innerWidth: number } }).window.innerWidth = 480;
+        await click(trigger);
+        const popover = runtimePopovers(document)[0] as FakeElement | undefined;
+        assert.ok(popover, "runtime popover must render");
+        // styles.css @media (max-width: 540px) pins the popover to `width: calc(100vw - 16px)` + `right: 8px`,
+        // so the inline position must mirror that compact layout (left: 8px) rather than desktop clamping.
+        assert.equal(popover.style.left, "8px");
+      });
+    } finally {
+      setup.restoreGlobals();
+    }
+  });
 });

@@ -85,6 +85,12 @@ export function ActionMenu({
   }, [open]);
   useEffect(() => () => onOpenChangeRef.current?.(false), []);
 
+  // All items can disappear while the menu is open (e.g. they become hidden); close so
+  // callers tracking the open state are notified instead of staying suspended.
+  useEffect(() => {
+    if (open && visibleItems.length === 0) setOpen(false);
+  }, [open, visibleItems.length]);
+
   const close = useCallback((restoreFocus: boolean) => {
     setOpen(false);
     focusTargetRef.current = null;

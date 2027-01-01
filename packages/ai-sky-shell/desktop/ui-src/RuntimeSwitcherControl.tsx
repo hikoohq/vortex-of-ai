@@ -131,6 +131,8 @@ function nodeStatusText(target?: RuntimeTargetSnapshot): { label: string; tone?:
 export interface SingleNodeScopeBarProps {
   runtimeState: ShellRuntimeState | null;
   className?: string;
+  /** Optional notification when the scope switch menu opens or closes (including unmount). */
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -138,7 +140,7 @@ export interface SingleNodeScopeBarProps {
  * (Settings, Credentials, Remote Access, Model Gateway, MCP/Skills, Identity/Harness)
  * whenever 2+ runtime nodes are selected simultaneously.
  */
-export function SingleNodeScopeBar({ runtimeState, className = "" }: SingleNodeScopeBarProps) {
+export function SingleNodeScopeBar({ runtimeState, className = "", onOpenChange }: SingleNodeScopeBarProps) {
   useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
@@ -219,6 +221,7 @@ export function SingleNodeScopeBar({ runtimeState, className = "" }: SingleNodeS
           align="end"
           disabled={busy}
           items={menuItems}
+          onOpenChange={onOpenChange}
           trigger={
             <span data-action="scope-bar-switch">
               {tr("sky.runtime.scopeBarSwitchBtn", "切换配置节点")} ▾
@@ -292,10 +295,16 @@ export function RuntimeSwitcherControl({
       if (!trigger || typeof trigger.getBoundingClientRect !== "function") return;
       const rect = trigger.getBoundingClientRect();
       const viewportW = typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 1280;
+      const top = Math.max(44, Math.round(rect.bottom + 6));
+      // Narrow layout mirrors `@media (max-width: 540px)` in styles.css:
+      // `width: calc(100vw - 16px)` pinned 8px from both sides.
+      if (viewportW <= 540) {
+        setPopoverPos({ top, left: 8 });
+        return;
+      }
       const popWidth = Math.min(400, Math.max(280, viewportW - 24));
       const desiredLeft = rect.left + rect.width / 2 - popWidth / 2;
       const clampedLeft = Math.max(12, Math.min(desiredLeft, viewportW - popWidth - 12));
-      const top = Math.max(44, Math.round(rect.bottom + 6));
       setPopoverPos({ top, left: Math.round(clampedLeft) });
     };
     updatePosition();

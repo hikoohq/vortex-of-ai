@@ -1,6 +1,9 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { act, useState } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import { withFakeDom, getReactProps } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { ActionMenu } from "./action-menu.js";
 import { DualTagStrip } from "./dual-tag-fields.js";
 import { FilterBar } from "./filter-bar.js";
@@ -93,6 +96,43 @@ describe("Narrow-list & mobile foundation primitives", () => {
     assert.match(visibleHtml, /data-action-menu-trigger="true"/);
     assert.match(visibleHtml, /aria-haspopup="menu"/);
     assert.match(visibleHtml, /sp-action-menu-trigger/);
+  });
+
+  it("ActionMenu reports open state changes and closes when all items become hidden", async () => {
+    await withFakeDom(async ({ container, document }) => {
+      const events: boolean[] = [];
+      let hideAll: (() => void) | null = null;
+      const visibleItem = { id: "copy", label: "复制", onSelect: () => {} };
+      const hiddenItem = { ...visibleItem, hidden: true };
+      function Harness() {
+        const [items, setItems] = useState([visibleItem]);
+        hideAll = () => setItems([hiddenItem]);
+        return <ActionMenu ariaLabel="更多操作" items={items} onOpenChange={(open) => events.push(open)} />;
+      }
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(<Harness />);
+        });
+        assert.deepEqual(events, [false], "ActionMenu reports closed on mount");
+        const trigger = document.body.findAll((el) => el.getAttribute("data-action-menu-trigger") === "true")[0];
+        assert.ok(trigger);
+        await act(async () => {
+          (getReactProps(trigger)?.onClick as (() => void) | undefined)?.();
+        });
+        assert.equal(document.body.findAll((el) => el.getAttribute("role") === "menu").length, 1);
+        assert.deepEqual(events, [false, true]);
+        await act(async () => {
+          hideAll?.();
+        });
+        assert.equal(document.body.findAll((el) => el.getAttribute("role") === "menu").length, 0);
+        assert.deepEqual(events, [false, true, false]);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
   });
 
   it("passes overflow='wrap' to quick PaperSegmented filters inside FilterBar", () => {

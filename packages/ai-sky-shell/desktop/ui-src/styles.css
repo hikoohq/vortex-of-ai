@@ -4337,3 +4337,29 @@ body {
     min-height: 44px;
   }
 }
+
+/* Narrow widths (<=639px): the compact mobile tier (<=768px) hides `.sky-utility-more-slot`
+   and the overflowable utility buttons, which shadowed the `@media (max-width: 639px)`
+   overflow-collapse rule. Re-enable the "more" slot here so collapsed actions stay reachable
+   and reserve room for it in the mobile title offset. */
+@media (max-width: 639px) {
+  :root[data-sp-viewport="mobile"] .sky-utility-more-slot {
+    display: inline-flex;
+  }
+
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace .sp-window-title,
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]):lang(en) .workspace .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"]:lang(en) .workspace .sp-window-title,
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime) .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime) .sp-window-title,
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"] .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-viewport="mobile"]:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-viewport="mobile"][data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-runtime):has(#catalog-return:not([hidden])) .sp-window-title {
+    right: 292px;
+    max-width: calc(100% - 302px);
+  }
+}
