@@ -491,8 +491,9 @@ export class OpenResources {
           ? normalizeModelFamilyBucket(model) : undefined;
         const observed = bucket ? await this.cachedQuota("harness", harness.id, bucket) ?? snapshot
           : snapshot ?? (native ? await this.cachedQuota("harness", harness.id) : null);
-        const buckets = model && (await this.resolveModelQuota(harness.targetId, model)).quotaBuckets;
-        return observed && buckets ? projectQuotaForModel(observed, buckets) : observed;
+        const modelId = model?.trim();
+        const buckets = modelId ? (await this.resolveModelQuota(harness.targetId, modelId)).quotaBuckets : undefined;
+        return observed ? projectQuotaForModel(observed, buckets) : observed;
       },
     });
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
@@ -1848,10 +1849,14 @@ export class OpenResources {
         return this.supplyPools.save(targetId, entries, policy);
       },
       "supplyPools.addEntryFromIdentity": async p => {
-        const { identityId, entry, expectedDocument } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entry: z.unknown(),
-          expectedDocument: z.record(z.string(), z.unknown()).optional() }), p, "supplyPools.addEntryFromIdentity");
+        const input = parseWithSchema(z.union([
+          poolInput.extend({ entry: z.unknown() }),
+          z.strictObject({ identityId: hikooIdSchema, entry: z.unknown(), expectedDocument: z.record(z.string(), z.unknown()).optional() }),
+        ]), p, "supplyPools.addEntryFromIdentity");
         await this.adaptersReady?.();
-        return this.supplyPools.addFromIdentity(identityId, parseSupplyEntry(entry, { enabled: false }), expectedDocument);
+        const entry = parseSupplyEntry(input.entry, { enabled: false });
+        if ("targetId" in input) return this.supplyPools.withEntries(input.targetId, [entry], () => this.supplyPools.get(input.targetId));
+        return this.supplyPools.addFromIdentity(input.identityId, entry, input.expectedDocument);
       },
       "supplyPools.resetIdentityOverrides": p => {
         const { identityId, entryId } = parseWithSchema(z.strictObject({ identityId: hikooIdSchema, entryId: z.string().refine(isSupplyEntryId).optional() }),
@@ -1936,7 +1941,8 @@ export class OpenResources {
         const { targetId, auto } = parseWithSchema(poolRefreshInput, p, "harnessAccounts.pool.refresh");
         return this.refreshPool(targetId, auto);
       },
-      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() => this.harnessAccounts.remove(p)),
+      "harnessAccounts.remove": p => this.supplyPools.identityWrites.run(() =>
+        this.harnessAccounts.remove(p, account => this.supplyPools.removeAccount(account))),
       "harnessAccounts.auth.status": (p) => this.harnessAccounts.status(p),
       "harnessAccounts.auth.start": (p) => this.harnessAccounts.start(p),
       "harnessAccounts.auth.cancel": (p) => this.harnessAccounts.cancel(p),

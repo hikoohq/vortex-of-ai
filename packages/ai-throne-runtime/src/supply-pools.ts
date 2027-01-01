@@ -138,7 +138,9 @@ export class SupplyPools {
   }
 
   private base(targetId: string, accounts: HarnessAccountRecord[], stored?: HarnessSupplyPoolDocument): HarnessSupplyPoolDocument {
-    if (stored) return stored;
+    // Older pools may still contain deleted managed accounts.
+    if (stored) return { ...stored, entries: stored.entries.filter(entry => entry.kind !== "account" ||
+      entry.id === nativeEntryId(targetId) || accounts.some(account => account.id === entry.accountId)) };
     const entries = accounts.filter(row => row.targetId === targetId && (row.isNative || row.id !== nativeHarnessAccountId(targetId)))
       .map(({ id, enabled }): SupplyPoolEntry => ({ id: `acct:${id}`, kind: "account", accountId: id, enabled: enabled !== false }));
     return this.withNative(poolDocument(targetId, entries, undefined));
@@ -229,6 +231,18 @@ export class SupplyPools {
       if (mode !== "follow-base" || overrides?.[id] !== "off") this.validateEntry(entry, targetId, inventory);
     }
     return toWrite;
+  }
+
+  async removeAccount({ targetId, id }: HarnessAccountRecord) {
+    if (id === nativeHarnessAccountId(targetId)) return;
+    await this.poolWrites.run(targetId, async () => {
+      const pool = await this.persisted(targetId);
+      if (!pool) return;
+      const entries = pool.entries.filter(entry => entry.id !== `acct:${id}`);
+      if (entries.length === pool.entries.length) return;
+      await this.write({ ...pool, entries });
+      this.options.changed({ kind: SUPPLY_POOLS_DIRECTORY, id: targetId });
+    });
   }
 
   async save(targetId: string, entries: unknown, policy: unknown): Promise<SupplyPoolsGetResult> {

@@ -18,7 +18,7 @@ import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import {
   buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore,
   partitionMarketConfirmations, resolveSecretaryIdentityConflictState, sameMarketPin,
-  type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
+  type MarketChange, type MarketFallbackPolicy, type MarketGateway, type MarketGroupTemplateSource, type MarketIdentityHintView,
   type MarketIdentitySelectionPlan, type MarketInstaller, type MarketInstallResult, type MarketLocalReadyIdentityOption,
   type MarketLocalReadyRouteOption, type MarketMergeChoice, type MarketMergeFieldItem, type MarketOptions,
   type MarketPackage, type MarketPin, type MarketPluginRelease, type MarketPreview, type MarketPreviewRequest,
@@ -379,37 +379,31 @@ interface UnifiedSeatRow {
   entries: Array<{ key: string; depMarketId?: string; name: string; role: "primary" | "fallback"; hint?: MarketIdentityHintView; upgradeDiff?: string; effectiveChoice?: MarketTemplateIdentityBindingChoice }>;
 }
 
-function routeDisplayName(route: MarketLocalReadyRouteOption, en: boolean): string {
+function routeDisplayName(route: Pick<MarketLocalReadyRouteOption, "harnessName" | "supply" | "gatewayName">, en: boolean): string {
   if (route.supply.mode === "gateway") return `${route.harnessName} · ${route.gatewayName ?? route.supply.gatewayId}`;
-  if (route.supply.mode === "account") return `${route.harnessName} · ${isNativeHarnessAccountId(route.supply.accountId) ? nativeHarnessAccountSlotLabel() : route.supply.accountId}`;
+  if (route.supply.mode === "account") return `${route.harnessName} · ${isNativeHarnessAccountId(route.supply.accountId) ? nativeHarnessAccountSlotLabel() : (en ? "Bound account" : "已绑定订阅号")}`;
   return en ? `${route.harnessName} (Native)` : `${route.harnessName}（原生）`;
 }
 
 function findRouteForChoice(routes: readonly MarketLocalReadyRouteOption[], choice: Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>): MarketLocalReadyRouteOption | undefined {
-  return routes.find((r) => {
-    if (r.harnessId !== choice.harnessId) return false;
-    const s = choice.supply;
-    if (!s) return r.supply.mode === "native";
-    if (s.mode !== r.supply.mode) return false;
-    if (s.mode === "gateway" && r.supply.mode === "gateway") return s.gatewayId === r.supply.gatewayId;
-    if (s.mode === "account" && r.supply.mode === "account") return s.accountId === r.supply.accountId;
-    return true;
-  });
+  const s = choice.supply ?? { mode: "native" as const };
+  return routes.find((r) => r.harnessId === choice.harnessId && r.supply.mode === s.mode
+    && (s.mode === "gateway" ? r.supply.mode === "gateway" && s.gatewayId === r.supply.gatewayId : s.mode === "account" ? r.supply.mode === "account" && s.accountId === r.supply.accountId : true));
 }
 
-function formatIdentityChoiceSummary(
-  choice: MarketTemplateIdentityBindingChoice,
-  ident: MarketIdentitySelectionPlan["identities"][number],
-  localById: ReadonlyMap<string, MarketLocalReadyIdentityOption>,
-  routes: readonly MarketLocalReadyRouteOption[],
-  hasFallback: boolean,
-  en: boolean,
-): { tone: "ok" | "working" | "waiting" | "idle"; label: string; note?: string } {
+export function formatMarketChoiceRouteLabel(choice: Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>, routes: readonly MarketLocalReadyRouteOption[], gatewaysById: ReadonlyMap<string, Pick<MarketGateway, "id" | "name">> | undefined, en: boolean): string {
+  const matched = findRouteForChoice(routes, choice);
+  if (matched) return routeDisplayName(matched, en);
+  const s = choice.supply ?? { mode: "native" as const };
+  return routeDisplayName({ harnessName: routes.find((r) => r.harnessId === choice.harnessId)?.harnessName ?? choice.harnessId, supply: s, gatewayName: s.mode === "gateway" ? gatewaysById?.get(s.gatewayId)?.name : undefined }, en);
+}
+
+function formatIdentityChoiceSummary(choice: MarketTemplateIdentityBindingChoice, ident: MarketIdentitySelectionPlan["identities"][number], localById: ReadonlyMap<string, MarketLocalReadyIdentityOption>, routes: readonly MarketLocalReadyRouteOption[], gatewaysById: ReadonlyMap<string, Pick<MarketGateway, "id" | "name">> | undefined, hasFallback: boolean, en: boolean): { tone: "ok" | "working" | "waiting" | "idle"; label: string; note?: string } {
   if (choice.mode === "omit") return { tone: "idle", label: en ? "Omitted" : "不拉取" };
   if (choice.mode === "use-existing") {
     const local = localById.get(choice.localId);
     const rank = ident.rankedLocalIdentities.find((r) => r.localId === choice.localId);
-    const localLabel = local?.name || choice.localId;
+    const localLabel = local?.name || (ident.lockedHistorical?.localId === choice.localId ? ident.name : undefined) || (en ? "Bound local identity" : "已绑定本机身份");
     let note: string | undefined;
     if (rank?.tier === "same-model-diff") {
       const rec = rank.recommendedEffort ?? ident.hint?.reasoningEffort ?? "-";
@@ -426,8 +420,7 @@ function formatIdentityChoiceSummary(
     return { tone: "ok", label: en ? `Reuse "${localLabel}"` : `复用「${localLabel}」`, note };
   }
   if (choice.mode === "new-bind") {
-    const route = findRouteForChoice(routes, choice);
-    const routeText = route ? routeDisplayName(route, en) : choice.harnessId;
+    const routeText = formatMarketChoiceRouteLabel(choice, routes, gatewaysById, en);
     const modelText = choice.modelChoice?.mode === "explicit" ? choice.modelChoice.model : undefined;
     const recEffort = ident.hint?.reasoningEffort;
     const effortNote = choice.reasoningEffortChoice && recEffort && choice.reasoningEffortChoice.toLowerCase() !== recEffort.toLowerCase()
@@ -442,8 +435,8 @@ function formatIdentityChoiceSummary(
   };
 }
 
-function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, onChange, interactive, previewReady = true, primaryIdentityConflict, en, resolveToolName, orgChartNode }: {
-  title: string; plan?: MarketIdentitySelectionPlan; staticSeats?: UnifiedSeatRow[]; seatExtras?: ReadonlyMap<string, SeatVisualExtra>;
+function SeatIdentitySection({ title, plan, gateways, staticSeats, seatExtras, options, onChange, interactive, previewReady = true, primaryIdentityConflict, en, resolveToolName, orgChartNode }: {
+  title: string; plan?: MarketIdentitySelectionPlan; gateways?: readonly MarketGateway[]; staticSeats?: UnifiedSeatRow[]; seatExtras?: ReadonlyMap<string, SeatVisualExtra>;
   options: MarketOptions; onChange: (next: MarketOptions) => void; interactive: boolean; previewReady?: boolean;
   primaryIdentityConflict?: MarketSecretaryIdentityConflictState | null; en: boolean;
   resolveToolName: (tool: { kind: string; id: string }) => string; orgChartNode?: ReactNode;
@@ -451,6 +444,7 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
   const [viewMode, setViewMode] = useState<"cards" | "chart">("cards");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const localById = useMemo(() => new Map((plan?.localReadyIdentities ?? []).map((item) => [item.localId, item])), [plan?.localReadyIdentities]);
+  const gatewaysById = useMemo(() => new Map((gateways ?? []).map((gw) => [gw.id, gw])), [gateways]);
   const identByDep = useMemo(() => new Map((plan?.identities ?? []).map((item) => [item.depMarketId, item])), [plan?.identities]);
   const resolveChoice = (depId: string, fallback: MarketTemplateIdentityBindingChoice) => options.identityBindings?.[depId] ?? fallback;
   const setBinding = (depId: string, choice: MarketTemplateIdentityBindingChoice) => onChange({ ...options, identityBindings: { ...options.identityBindings, [depId]: choice } });
@@ -498,8 +492,9 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
             ? (en ? `Same model${rank.sameEngine ? "" : " · diff engine"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · ${local.reasoningEffort} (rec ${rec})` : ""}`
               : `同模型${rank.sameEngine ? "" : " · 异引擎"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · 思考 ${local.reasoningEffort}（推荐 ${rec}）` : ""}`)
             : (en ? "Other ready" : "其他本机可用");
-      return { value: local.localId, label: local.name || local.localId, description: [tierLabel, local.harnessId, local.model, local.reasoningEffort].filter(Boolean).join(" · ") };
+      return { value: local.localId, label: local.name || local.localId, description: [tierLabel, local.harnessId, local.gatewayName, local.model, local.reasoningEffort].filter(Boolean).join(" · ") };
     });
+    if (activeChoice.mode === "use-existing" && !localById.has(activeChoice.localId)) localSelectOptions.unshift({ value: activeChoice.localId, label: ident.lockedHistorical?.localId === activeChoice.localId && ident.name ? `${ident.name}${en ? " (not ready)" : "（暂未就绪）"}` : (en ? "Current bound identity (not ready)" : "当前已绑定身份（暂未就绪）") });
 
     const selectedRoute = mode === "new-bind"
       ? findRouteForChoice(routes, activeChoice as Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>)
@@ -525,6 +520,9 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
       label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id,
       description: matchMarketModelScore(m.id, ident.hint?.model) > 0 ? (en ? "Recommended same model" : "模板推荐同款") : undefined,
     }));
+    if (currentModelId && !sortedModels.some((m) => m.id === currentModelId)) modelSelectOptions.unshift({ value: currentModelId, label: currentModelId });
+    const fallbackRouteLabel = newBindChoice && !selectedRoute ? formatMarketChoiceRouteLabel(newBindChoice, routes, gatewaysById, en) : "";
+    const isPreservedAccountRoute = Boolean(newBindChoice && !selectedRoute && newBindChoice.supply?.mode === "account");
     const activeModelObj = selectedRoute?.models.find((m) => m.id === currentModelId);
     const effectiveEfforts = activeModelObj ? activeModelObj.supportedEfforts : selectedRoute?.engineEfforts;
     const effortClamp = clampMarketReasoningEffort(ident.hint?.reasoningEffort, effectiveEfforts);
@@ -556,8 +554,8 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
         </div>
         {mode === "use-existing" && (
           <div className="market-binding-body">
-            {orderedLocal.length > 0 ? (
-              <PaperSelect size="small" block allowEmpty={false} searchable={orderedLocal.length >= 6} disabled={!interactive}
+            {localSelectOptions.length > 0 ? (
+              <PaperSelect size="small" block allowEmpty={false} searchable={localSelectOptions.length >= 6} disabled={!interactive}
                 label={en ? "Local identity" : "选择本机身份"} options={localSelectOptions}
                 values={activeChoice.mode === "use-existing" ? [activeChoice.localId] : []}
                 onChange={(vals) => { if (vals[0]) setBinding(ident.depMarketId, { mode: "use-existing", localId: vals[0] }); }} />
@@ -568,9 +566,11 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
           <div className="market-binding-body">
             {newBindChoice && routes.length > 0 ? (
               <>
-                <div className={selectedRoute ? "market-binding-grid" : undefined}>
+                <div className="market-binding-grid">
                   <PaperSelect size="small" block allowEmpty={false} disabled={!interactive} label={en ? "Engine / Gateway" : "引擎 / 网关路线"}
-                    placeholder={selectedRoute ? undefined : (en ? `Previous route "${newBindChoice.harnessId}" unavailable — pick another` : `原路线「${newBindChoice.harnessId}」当前不可用，请重选`)}
+                    placeholder={selectedRoute ? undefined : isPreservedAccountRoute
+                      ? (en ? `${fallbackRouteLabel} (preserved)` : `${fallbackRouteLabel}（当前保留）`)
+                      : (en ? `${fallbackRouteLabel} (unavailable)` : `${fallbackRouteLabel}（暂不可用）`)}
                     options={routeSelectOptions} values={selectedRoute ? [selectedRoute.routeKey] : []} onChange={pickRoute} />
                   {selectedRoute?.canOverrideModel && modelSelectOptions.length > 0 && (
                     <PaperSelect size="small" block allowEmpty={false} searchable={modelSelectOptions.length >= 8} disabled={!interactive}
@@ -585,7 +585,9 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
                 </div>
                 <p className="market-binding-hint">
                   {!selectedRoute
-                    ? (en ? `Previously bound route "${newBindChoice.harnessId}" is no longer ready; select an available route above.` : `原直绑路线「${newBindChoice.harnessId}」当前不可用，请在上方重选已就绪路线。`)
+                    ? isPreservedAccountRoute
+                      ? (en ? `Keeping account route "${fallbackRouteLabel}". Pick a route above to switch, or leave unchanged to preserve.` : `当前沿用订阅号路线「${fallbackRouteLabel}」；不改选将保留原绑定，在上方重选即可切换。`)
+                      : (en ? `Previously bound route "${fallbackRouteLabel}" is no longer ready; select an available route above.` : `原直绑路线「${fallbackRouteLabel}」当前不可用，请在上方重选已就绪路线。`)
                     : effectiveEfforts && effectiveEfforts.length === 0
                       ? (en ? "This model does not support reasoning effort; cleared automatically." : "所选模型不支持思考档位，已自动留空。")
                       : effortClamp.clamped && effortClamp.value && currentEffort.toLowerCase() === effortClamp.value.toLowerCase()
@@ -683,10 +685,10 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
                       const localLbl = conflict ? (localById.get(conflict.localId)?.name || conflict.localId) : "";
                       const upLbl = conflict ? (localById.get(conflict.upstreamId)?.name || conflict.upstreamId) : "";
                       const summary = conflict && !conflict.choice
-                        ? { tone: "waiting" as const, label: en ? "Decision required" : "待确认落点", note: localLbl && upLbl ? (en ? `Local "${localLbl}" vs selected "${upLbl}" — choose below` : `本机「${localLbl}」与所选「${upLbl}」不同，请在下方确认`) : (en ? "Confirm identity choice below" : "请在下方确认最终绑定身份") }
+                        ? { tone: "waiting" as const, label: en ? "Decision required" : "待确认落点", note: localLbl && upLbl ? (en ? `Local "${localLbl}" vs selected "${upLbl}" — choose above` : `本机「${localLbl}」与所选「${upLbl}」不同，请在上方确认`) : (en ? "Confirm identity choice above" : "请在上方确认最终绑定身份") }
                         : conflict?.choice === "keep-local" && localLbl
                           ? { tone: "ok" as const, label: en ? `Keep local "${localLbl}"` : `保留本机「${localLbl}」`, note: localById.get(conflict.localId)?.model }
-                          : ident && displayChoice && plan ? formatIdentityChoiceSummary(displayChoice, ident, localById, plan.localReadyRoutes, hasFallback, en) : null;
+                          : ident && displayChoice && plan ? formatIdentityChoiceSummary(displayChoice, ident, localById, plan.localReadyRoutes, gatewaysById, hasFallback, en) : null;
                       const roleTag = entry.role === "primary" ? (en ? "Primary" : "主") : (en ? `Backup ${idx}` : `替补 ${idx}`);
                       const diffTag = plan?.isUpgrade && entry.upgradeDiff && entry.upgradeDiff !== "unchanged"
                         ? entry.upgradeDiff === "new" ? { tone: "working", text: en ? "New" : "新版新增" }
@@ -943,7 +945,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
   const secIdentityConflict = useMemo(() => resolveSecretaryIdentityConflictState(preview, options), [preview, options]);
   const onlySecIdentityConflict = Boolean(secIdentityConflict && conflictEntries.length === 1 && conflictEntries[0].conflicts.length === 1);
-  const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
+  const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts" || u.fields.some((f) => f.kind === "conflict")));
   const hasMergeUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "three-way" || u.status === "conflicts" || u.fields.some((f) => f.kind !== "upstream")));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
   const { danglingChanges, unconfirmedDanglingChanges, unconfirmedSecurityReviews } = useMemo(() => partitionMarketConfirmations(preview?.reviews ?? [], preview?.changes ?? []), [preview?.reviews, preview?.changes]);
@@ -1233,7 +1235,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
       };
       return (
         <>
-          <SeatIdentitySection title={en ? "Roles & fallback chains" : "岗位与替补链配置"} plan={preview.seatIdentityPlan} staticSeats={staticSeats}
+          <SeatIdentitySection title={en ? "Roles & fallback chains" : "岗位与替补链配置"} plan={preview.seatIdentityPlan} gateways={preview.gateways} staticSeats={staticSeats}
             seatExtras={seatExtras} options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current} en={en} resolveToolName={resolveToolName}
             orgChartNode={<MarketOrgChartView group={{ name: target.name, leadMemberId: group.leadMemberId, patrol: group.patrol, idleWatch: group.idleWatch, orgChart: group.orgChart, members: resolvedMembers }} en={en} resolveIdentity={resolveOrgIdentity} />} />
           {hasElevatedSeatPerms && showSetupForm && !readOnly && (
@@ -1285,7 +1287,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
             <ProseDisclosure summary={en ? "Full MEMORY.md (initial memory)" : "展开完整 MEMORY.md（初始记忆）"} text={sec.memory} />
           </section>
           {(preview.seatIdentityPlan?.seats.length || staticSecEntries.length > 0) && (
-            <SeatIdentitySection title={en ? "Primary & fallback identity chain" : "主身份与替补链配置"} plan={preview.seatIdentityPlan}
+            <SeatIdentitySection title={en ? "Primary & fallback identity chain" : "主身份与替补链配置"} plan={preview.seatIdentityPlan} gateways={preview.gateways}
               staticSeats={staticSecEntries.length > 0 ? [{ seatKey: "secretary", seatName: displayName || target.name, fallbackPolicy: sec.fallback, entries: staticSecEntries }] : undefined}
               options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current}
               primaryIdentityConflict={secIdentityConflict} en={en} resolveToolName={resolveToolName} />

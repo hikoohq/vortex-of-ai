@@ -28,10 +28,12 @@ import {
 import { IdentityTreeRow, type IdentityTreeRowProps } from "./IdentityTreeRow.js";
 import {
   describeSupplyEntry,
+  extractUniqueLockedWhitelistModel,
   formatResolvedBindingSourceLabel,
   resolveEffectiveIdentitySupplyEntries,
   resolveSelectedCandidateFromDecision,
   resolveSupplyEntryQuotaSnapshot,
+  resolveUniqueLockedModel,
 } from "./supply-pool-model.js";
 import {
   buildIdentityInheritanceTree,
@@ -383,11 +385,16 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
           : selectedCand?.isNative || entry.id === `acct:native-${targetId}`
             ? "harness"
             : "account";
+      const lockedModelId =
+        (basePool ? resolveUniqueLockedModel(basePool, item.supply).lockedModelId : null) ??
+        (entry.kind === "gateway" ? entry.lockedModelId : null) ??
+        extractUniqueLockedWhitelistModel(item.supply);
       map.set(id, {
         sourceLabel,
         sourceKind,
         snapshot,
         fullSnapshot: snapshot?.fullSnapshot ?? null,
+        lockedModelId,
       });
     }
     return map;
@@ -437,8 +444,16 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     }
     const mode = getIdentitySupplyMode(item);
     if (mode === "gateway") {
-      const gatewayId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
-      const quotaId = typeof item.document.gateway === "string" ? item.document.gateway.trim() : "";
+      let gatewayId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
+      if (!gatewayId && item.supply?.mode === "locked-whitelist") {
+        const firstGw = item.supply.whitelist?.find((entryId) => entryId.startsWith("gw:"));
+        if (firstGw) {
+          const rest = firstGw.slice(3);
+          const sep = rest.indexOf(":");
+          gatewayId = sep >= 0 ? rest.slice(0, sep) : rest;
+        }
+      }
+      const quotaId = gatewayId.trim();
       return {
         gateway: gatewaysById.get(gatewayId),
         quota: quotaId ? (gatewayQuotasById?.get(quotaId) ?? null) : null,
@@ -475,6 +490,19 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     };
   };
 
+  const resolveEffectiveSupplyMode = useMemo(() => {
+    return (item: IdentityWorkbenchItem) => {
+      const id = item.ref.identity;
+      const resolved = id ? resolvedSupplyByIdentityId.get(id) : undefined;
+      if (resolved) {
+        if (resolved.sourceKind === "gateway") return "gateway" as const;
+        if (resolved.sourceKind === "account" || resolved.sourceKind === "pool") return "account" as const;
+        return "native" as const;
+      }
+      return getIdentitySupplyMode(item);
+    };
+  }, [resolvedSupplyByIdentityId]);
+
   const filterFields = useMemo<FilterField[]>(() => {
     void locale;
     let nativeCount = harnesses.length;
@@ -484,7 +512,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     let marketOriginCount = 0;
     let issueCount = harnesses.filter((h) => !h.available || !h.granted || h.approvalState === "changed").length;
     for (const item of derivedItems) {
-      const mode = getIdentitySupplyMode(item);
+      const mode = resolveEffectiveSupplyMode(item);
       if (mode === "account") accountCount += 1;
       else if (mode === "gateway") gatewayCount += 1;
       else nativeCount += 1;
@@ -522,18 +550,23 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
       });
     }
     return fields;
-  }, [allTags, derivedItems, harnesses, locale]);
+  }, [allTags, derivedItems, harnesses, locale, resolveEffectiveSupplyMode]);
 
   const treeGroups = useMemo(
     () =>
-      buildIdentityInheritanceTree(harnesses, identities, {
-        query: filter.query,
-        supply: filter.values.supply,
-        origin: filter.values.origin,
-        tags: filter.values.tags,
-        onlyIssues: Boolean(filter.values.health?.includes("issues")),
-      }),
-    [filter.query, filter.values.health, filter.values.origin, filter.values.supply, filter.values.tags, harnesses, identities],
+      buildIdentityInheritanceTree(
+        harnesses,
+        identities,
+        {
+          query: filter.query,
+          supply: filter.values.supply,
+          origin: filter.values.origin,
+          tags: filter.values.tags,
+          onlyIssues: Boolean(filter.values.health?.includes("issues")),
+        },
+        resolveEffectiveSupplyMode,
+      ),
+    [filter.query, filter.values.health, filter.values.origin, filter.values.supply, filter.values.tags, harnesses, identities, resolveEffectiveSupplyMode],
   );
 
   const toggleGroup = (harnessId: string) => {

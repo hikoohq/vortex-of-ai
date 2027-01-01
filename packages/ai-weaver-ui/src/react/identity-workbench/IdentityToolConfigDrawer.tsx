@@ -8,7 +8,7 @@ import type {
   InlineToolSkillDetail,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
-import { useUiBridge, useUiLocale } from "../bridge.js";
+import { useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
 import { AdvancedSection } from "../advanced-section.js";
 import { Button, ConfirmDialog, EmptyState, Notice, StatusBadge } from "../controls.js";
 import { UserTagEditor } from "../dual-tag-fields.js";
@@ -19,9 +19,9 @@ import { formatTargetDisplayLabel } from "../readable-label.js";
 import { Drawer } from "../surfaces.js";
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
 import {
+  adoptSkillConflictContent,
   buildCombinationSavePayload,
   buildMcpSavePayload,
-  buildSkillSavePayload,
   countMcpSecretMutations,
   createCombinationDrawerDraft,
   createMcpDrawerDraft,
@@ -37,10 +37,14 @@ import {
   isSkillDrawerDirty,
   ownBool,
   ownString,
+  parseSkillContentConflict,
+  prepareSkillSave,
+  resolveSkillExpectedContentRevision,
   resolveToolDisplayName,
   setOwnEntry,
   type CombinationDrawerDraft,
   type McpDrawerDraft,
+  type SkillContentConflictDetails,
   type SkillDrawerDraft,
 } from "./inline-tool-model.js";
 import { identityToolKindLabel, type IdentityToolSummary } from "./model.js";
@@ -60,7 +64,11 @@ export interface IdentityToolConfigDrawerProps {
 function isConflictError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const err = error as { code?: unknown; details?: { code?: unknown } };
-  return err.code === "CONFLICT" || err.details?.code === "COMBINATION_CONFLICT";
+  return (
+    err.code === "CONFLICT" ||
+    err.details?.code === "COMBINATION_CONFLICT" ||
+    err.details?.code === "SKILL_CONTENT_CONFLICT"
+  );
 }
 
 function EyeIcon({ visible }: { visible: boolean }) {
@@ -114,6 +122,7 @@ export function IdentityToolConfigDrawer({
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitConflict, setSubmitConflict] = useState(false);
+  const [skillConflict, setSkillConflict] = useState<SkillContentConflictDetails | null>(null);
   const [pendingAction, setPendingAction] = useState<"close" | "openHand" | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -123,7 +132,14 @@ export function IdentityToolConfigDrawer({
   const [showLocalSecret, setShowLocalSecret] = useState<Record<string, boolean>>(() => emptyOwnMap<boolean>());
 
   const reqSeqRef = useRef(0);
+  const draftEditSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const loadingRef = useRef(false);
+  const skillConflictRef = useRef<SkillContentConflictDetails | null>(null);
+  const refreshFailedRef = useRef(false);
+  const conflictCardRef = useRef<HTMLElement | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
   const triggerTargetRef = useRef<InlineToolGetInput | null>(null);
 
@@ -142,6 +158,7 @@ export function IdentityToolConfigDrawer({
     setSubmitAttempted(false);
     setSubmitError(null);
     setSubmitConflict(false);
+    setSkillConflict(null);
     setRefreshFailedName(null);
     setRetryingRefresh(false);
     setNavError(null);
@@ -254,12 +271,64 @@ export function IdentityToolConfigDrawer({
     return false;
   }, [comboDraft, detail, mcpDraft, refreshFailedName, skillDraft]);
 
+  dirtyRef.current = dirty;
+  savingRef.current = saving || retryingRefresh;
+  loadingRef.current = loading;
+  skillConflictRef.current = skillConflict;
+  refreshFailedRef.current = refreshFailedName !== null;
+
+  useEffect(() => {
+    if (skillConflict) {
+      conflictCardRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [skillConflict]);
+
+  useUiEvent<{ kind?: string; id?: string }>("opendata.changed", (payload) => {
+    if (
+      !bridge ||
+      !target ||
+      dirtyRef.current ||
+      savingRef.current ||
+      loadingRef.current ||
+      skillConflictRef.current !== null ||
+      refreshFailedRef.current
+    ) {
+      return;
+    }
+    if (payload?.kind && payload.kind !== target.kind) return;
+    if (payload?.id && payload.id !== target.id) return;
+    const seq = ++reqSeqRef.current;
+    const editSeq = draftEditSeqRef.current;
+    void bridge
+      .invoke<InlineToolDetail>("identities.tool.get", { kind: target.kind, id: target.id })
+      .then((res) => {
+        if (
+          !mountedRef.current ||
+          seq !== reqSeqRef.current ||
+          draftEditSeqRef.current !== editSeq ||
+          dirtyRef.current ||
+          savingRef.current ||
+          skillConflictRef.current !== null ||
+          refreshFailedRef.current
+        ) {
+          return;
+        }
+        setDetail(res);
+        if (res.kind === "skill") setSkillDraft(createSkillDrawerDraft(res));
+        else if (res.kind === "mcp") setMcpDraft(createMcpDrawerDraft(res));
+        else setComboDraft(createCombinationDrawerDraft(res));
+      })
+      .catch(() => undefined);
+  });
+
   const clientValidationError = useMemo((): string | null => {
     void locale;
     if (!detail || detail.readOnly) return null;
     if (detail.kind === "skill" && skillDraft) {
       if (!skillDraft.name.trim()) return tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。");
-      if (!skillDraft.content.trim()) return tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。");
+      if (isSkillContentChanged(skillDraft, detail) && !skillDraft.content.trim()) {
+        return tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。");
+      }
       return null;
     }
     if (detail.kind === "mcp" && mcpDraft) {
@@ -375,7 +444,26 @@ export function IdentityToolConfigDrawer({
     [onClose, onRefreshCatalog, toast],
   );
 
-  const handleSave = async () => {
+  const handleAdoptLatestSkillContent = useCallback(() => {
+    if (!detail || detail.kind !== "skill" || !skillDraft || !skillConflict) return;
+    draftEditSeqRef.current += 1;
+    const adopted = adoptSkillConflictContent(skillDraft, detail, skillConflict);
+    setDetail(adopted.detail);
+    setSkillDraft(adopted.draft);
+    setSkillConflict(null);
+    setSubmitError(null);
+    setSubmitConflict(false);
+    toast.push({
+      id: "inline-skill-adopted-latest",
+      tone: "info",
+      text: tr(
+        "shared.identity.toolDrawer.skillConflictAdoptedToast",
+        "已采用最新 SKILL.md 正文，其余名称、说明与标签修改已保留。",
+      ),
+    });
+  }, [detail, skillConflict, skillDraft, toast]);
+
+  const handleSave = async (overrideContentRevision?: string) => {
     if (!bridge || !detail || detail.readOnly || saving || retryingRefresh) return;
     setSubmitAttempted(true);
     setSubmitError(null);
@@ -383,7 +471,7 @@ export function IdentityToolConfigDrawer({
     setNavError(null);
 
     let payload:
-      | ReturnType<typeof buildSkillSavePayload>
+      | Extract<ReturnType<typeof prepareSkillSave>, { ok: true }>["payload"]
       | ReturnType<typeof buildMcpSavePayload>
       | ReturnType<typeof buildCombinationSavePayload>;
     let savedDisplayName = detail.name;
@@ -399,7 +487,17 @@ export function IdentityToolConfigDrawer({
         focusFormField(`${idPrefix}-skill-content`);
         return;
       }
-      payload = buildSkillSavePayload(skillDraft, detail);
+      const prepared = prepareSkillSave(skillDraft, detail, overrideContentRevision);
+      if (!prepared.ok) {
+        setSubmitError(
+          tr(
+            "shared.identity.toolDrawer.skillRevisionMissing",
+            "当前工具插件未返回正文版本号，为避免覆盖外部修改，暂不支持在此修改 SKILL.md 正文（名称、说明与标签仍可保存）。请更新「工具」插件或前往「工具」编辑正文。",
+          ),
+        );
+        return;
+      }
+      payload = prepared.payload;
       savedDisplayName = skillDraft.name.trim();
     } else if (detail.kind === "mcp") {
       if (!mcpDraft) return;
@@ -436,16 +534,24 @@ export function IdentityToolConfigDrawer({
     let saveSucceeded = false;
     try {
       await bridge.invoke<InlineToolSaveResult>("identities.tool.save", payload);
+      if (mountedRef.current) setSkillConflict(null);
       saveSucceeded = true;
     } catch (error) {
       if (!mountedRef.current) return;
-      const baseMsg = formatVortexError(error);
-      const partialNote =
-        detail.kind === "mcp" && attemptedSecretMutations > 0
-          ? ` ${tr("shared.identity.toolDrawer.partialSecretsWarning", "部分密钥变更可能已生效，请重新打开核对。")}`
-          : "";
-      setSubmitError(`${baseMsg}${partialNote}`);
-      setSubmitConflict(isConflictError(error));
+      const conflict = detail.kind === "skill" ? parseSkillContentConflict(error) : null;
+      if (conflict && conflict.id === detail.id) {
+        setSkillConflict(conflict);
+        setSubmitError(null);
+        setSubmitConflict(false);
+      } else {
+        const baseMsg = formatVortexError(error);
+        const partialNote =
+          detail.kind === "mcp" && attemptedSecretMutations > 0
+            ? ` ${tr("shared.identity.toolDrawer.partialSecretsWarning", "部分密钥变更可能已生效，请重新打开核对。")}`
+            : "";
+        setSubmitError(`${baseMsg}${partialNote}`);
+        setSubmitConflict(isConflictError(error));
+      }
     } finally {
       if (mountedRef.current) setSaving(false);
     }
@@ -929,6 +1035,13 @@ export function IdentityToolConfigDrawer({
   const renderSkillForm = (skillDetail: InlineToolSkillDetail, draft: SkillDrawerDraft) => {
     const readOnly = skillDetail.readOnly;
     const controlsDisabled = readOnly || saving;
+    const missingContentRevision =
+      !readOnly && !resolveSkillExpectedContentRevision(draft, skillConflict?.contentRevision);
+    const contentReadOnly = readOnly || missingContentRevision;
+    const patchSkillDraft = (updater: (prev: SkillDrawerDraft) => SkillDrawerDraft) => {
+      draftEditSeqRef.current += 1;
+      setSkillDraft((prev) => (prev ? updater(prev) : prev));
+    };
     return (
       <>
         {skillDetail.warnings.length > 0 && (
@@ -944,8 +1057,8 @@ export function IdentityToolConfigDrawer({
           description: draft.description,
           readOnly,
           disabled: controlsDisabled,
-          onNameChange: (name) => setSkillDraft((prev) => (prev ? { ...prev, name } : prev)),
-          onDescChange: (description) => setSkillDraft((prev) => (prev ? { ...prev, description } : prev)),
+          onNameChange: (name) => patchSkillDraft((prev) => ({ ...prev, name })),
+          onDescChange: (description) => patchSkillDraft((prev) => ({ ...prev, description })),
         })}
 
         {readOnly ? (
@@ -961,7 +1074,7 @@ export function IdentityToolConfigDrawer({
             suggestions={[...allToolTags]}
             presets={[]}
             hint={tr("shared.identity.toolDrawer.tagsHint", "仅本机生效，随「保存配置」一并落盘；导出不外泄。")}
-            onChange={(userTags) => setSkillDraft((prev) => (prev ? { ...prev, userTags } : prev))}
+            onChange={(userTags) => patchSkillDraft((prev) => ({ ...prev, userTags }))}
           />
         )}
 
@@ -973,12 +1086,57 @@ export function IdentityToolConfigDrawer({
           </Field>
         )}
 
+        {missingContentRevision && (
+          <Notice
+            tone="warn"
+            quiet
+            text={tr(
+              "shared.identity.toolDrawer.skillRevisionMissing",
+              "当前工具插件未返回正文版本号，为避免覆盖外部修改，暂不支持在此修改 SKILL.md 正文（名称、说明与标签仍可保存）。请更新「工具」插件或前往「工具」编辑正文。",
+            )}
+          />
+        )}
+
+        {skillConflict && !readOnly && (
+          <section
+            ref={conflictCardRef}
+            className="sp-idw-td-conflict-card"
+            role="alert"
+            data-skill-content-conflict="true"
+          >
+            <div className="sp-idw-td-conflict-head">
+              <span className="sp-idw-td-conflict-title">
+                {tr("shared.identity.toolDrawer.skillConflictTitle", "SKILL.md 正文已在别处更新")}
+              </span>
+              <Button
+                size="small"
+                variant="quiet"
+                disabled={saving}
+                data-action="adopt-latest-skill-content"
+                onClick={handleAdoptLatestSkillContent}
+              >
+                {tr("shared.identity.toolDrawer.adoptLatestContent", "采用最新正文")}
+              </Button>
+            </div>
+            <p className="sp-idw-td-conflict-desc">
+              {tr(
+                "shared.identity.toolDrawer.skillConflictDesc",
+                "你的本地编辑已完整保留。请核对下方最新正文并合并到编辑框后再点击「保存合并结果」，或直接采用最新正文。",
+              )}
+            </p>
+            <span className="sp-idw-td-conflict-label">
+              {tr("shared.identity.toolDrawer.skillConflictLatestLabel", "当前最新正文 (SKILL.md)")}
+            </span>
+            <pre className="sp-idw-td-conflict-pre sp-selectable">{skillConflict.content}</pre>
+          </section>
+        )}
+
         <Field
           label={tr("shared.identity.toolDrawer.fieldSkillContent", "技能正文 (SKILL.md)")}
           htmlFor={`${idPrefix}-skill-content`}
-          required={!readOnly}
+          required={!contentReadOnly}
           hint={
-            !readOnly
+            !contentReadOnly
               ? tr(
                   "shared.identity.toolDrawer.skillFrontmatterHint",
                   "名称与说明以上方输入框为准，保存时不会自动改写正文开头的 frontmatter 区块。",
@@ -986,7 +1144,7 @@ export function IdentityToolConfigDrawer({
               : undefined
           }
           error={
-            submitAttempted && !readOnly && isSkillContentChanged(draft, skillDetail) && !draft.content.trim()
+            submitAttempted && !contentReadOnly && isSkillContentChanged(draft, skillDetail) && !draft.content.trim()
               ? tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。")
               : undefined
           }
@@ -995,13 +1153,14 @@ export function IdentityToolConfigDrawer({
             id={`${idPrefix}-skill-content`}
             className="sp-textarea sp-mono sp-idw-td-skill-content"
             value={draft.content}
-            readOnly={readOnly}
+            readOnly={contentReadOnly}
             disabled={saving}
             spellCheck={false}
             placeholder={tr("shared.identity.toolDrawer.fieldSkillContentPh", "输入 SKILL.md 技能说明与指令…")}
             onChange={(e) => {
-              if (readOnly) return;
-              setSkillDraft((prev) => (prev ? { ...prev, content: e.target.value } : prev));
+              if (contentReadOnly) return;
+              const nextContent = e.target.value;
+              patchSkillDraft((prev) => ({ ...prev, content: nextContent }));
             }}
           />
         </Field>
@@ -1102,6 +1261,12 @@ export function IdentityToolConfigDrawer({
 
   const busy = saving || retryingRefresh;
   const activeSubmitError = submitError ?? (submitAttempted ? clientValidationError : null);
+  const resolvingSkillConflict = Boolean(
+    detail?.kind === "skill" &&
+      skillDraft &&
+      skillConflict &&
+      isSkillContentChanged(skillDraft, detail),
+  );
 
   const footer = (
     <div className="sp-idw-td-footer">
@@ -1145,9 +1310,11 @@ export function IdentityToolConfigDrawer({
               data-action="save-inline-tool"
               busy={saving}
               disabled={!dirty || busy}
-              onClick={() => void handleSave()}
+              onClick={() => void handleSave(resolvingSkillConflict ? skillConflict!.contentRevision : undefined)}
             >
-              {tr("shared.identity.toolDrawer.save", "保存配置")}
+              {resolvingSkillConflict
+                ? tr("shared.identity.toolDrawer.saveMerged", "保存合并结果")
+                : tr("shared.identity.toolDrawer.save", "保存配置")}
             </Button>
           </>
         ) : (

@@ -16,6 +16,7 @@ import {
   getReactProps,
   withFakeDom as withSharedFakeDom,
   type FakeDocument,
+  flushMicrotasks,
 } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import type { MacosPermissionsStatus } from "./macos-permissions.js";
 
@@ -68,22 +69,11 @@ interface FakeDomEnv {
   windowListenerCount: (type: string) => number;
 }
 
-async function withFakeDom<T>(fn: (env: FakeDomEnv) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    (document as unknown as { lang: string }).lang = "zh-CN";
-    return await fn({
-      document,
-      container,
-      dispatchWindowEvent: (type: string) => {
-        window.dispatchEvent({ type });
-      },
-      windowListenerCount: (type: string) => window.listeners.get(type)?.size ?? 0,
-    });
-  });
-}
-
-async function flushMicrotasks(rounds = 6): Promise<void> {
-  for (let i = 0; i < rounds; i++) await Promise.resolve();
+function withFakeDom<T>(fn: (env: FakeDomEnv) => Promise<T>) {
+  return withSharedFakeDom(({ document, window, container }) => fn({
+    document, container, dispatchWindowEvent: type => { window.dispatchEvent({ type }); },
+    windowListenerCount: type => window.listeners.get(type)?.size ?? 0,
+  }));
 }
 
 async function clickButton(btn: FakeElement): Promise<void> {

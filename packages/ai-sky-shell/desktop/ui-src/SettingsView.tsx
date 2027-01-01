@@ -55,10 +55,6 @@ import {
 } from "./types.js";
 import { MacosPermissionsRow } from "./MacosPermissionsRow.js";
 import {
-  ExternalMcpSettingsRow,
-  type ExternalMcpFocusRequest,
-} from "./ExternalMcpSettingsRow.js";
-import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
@@ -81,12 +77,7 @@ import {
   type PluginHotUpdateState,
 } from "./update-ui-helpers.js";
 
-export type { CredentialsFocusRequest, ExternalMcpFocusRequest };
-
-export function isExternalMcpFocusTab(tab?: string): boolean {
-  const clean = tab?.trim();
-  return clean === "externalMcp" || clean === "external-mcp";
-}
+export type { CredentialsFocusRequest };
 
 export interface SystemUpdatesFocusRequest {
   seq: number;
@@ -179,8 +170,6 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
   switch (tab.trim()) {
     case "general":
     case "chat":
-    case "externalMcp":
-    case "external-mcp":
       return "general";
     case "appearance":
     case "interaction":
@@ -258,7 +247,6 @@ export interface SettingsViewProps {
   onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
-  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
   systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
@@ -266,24 +254,19 @@ export interface SettingsViewProps {
 }
 
 function GeneralSettingsTab({
-  active,
   pathInstalled,
   onOpenPath,
   onOpenHarnessFallback,
   evaluationEnabled,
-  externalMcpFocusRequest,
 }: {
-  active: boolean;
   pathInstalled: boolean;
   onOpenPath: () => void;
   onOpenHarnessFallback: () => void;
   evaluationEnabled: boolean;
-  externalMcpFocusRequest?: ExternalMcpFocusRequest | null;
 }) {
   useUiLocale();
   const bridge = useUiBridge();
   const activeNodeIdRef = useActiveRuntimeNodeIdRef();
-  const capabilities = useShellCapabilities();
   const { preferences, setPreferences } = useUiPreferences();
   const wsDirDraft = useDefaultWorkspacesDirDraft();
   const isMac = useOperatorIsMac();
@@ -686,10 +669,6 @@ function GeneralSettingsTab({
         <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />
 
         <DefaultTerminalSettingRow />
-
-        {capabilities.nativeWindowControls ? (
-          <ExternalMcpSettingsRow active={active} focusRequest={externalMcpFocusRequest} />
-        ) : null}
 
         {!pathInstalled && (
           <div className="paper-settings-row" data-setting-row="harnessFallback">
@@ -2108,7 +2087,6 @@ export function SettingsView({
   onCredentialsChanged,
   harnessFocusRequest,
   credentialsFocusRequest,
-  externalMcpFocusRequest,
   systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
@@ -2127,12 +2105,10 @@ export function SettingsView({
       label: tr("sky.settings.tabGeneral", "常规与对话"),
       content: (
         <GeneralSettingsTab
-          active={active && effectiveActiveTab === "general"}
           pathInstalled={pathInstalled}
           onOpenPath={onOpenPath}
           onOpenHarnessFallback={() => onTabChange("harness")}
           evaluationEnabled={evaluationEnabled}
-          externalMcpFocusRequest={externalMcpFocusRequest}
         />
       ),
     },

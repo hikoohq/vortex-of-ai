@@ -357,11 +357,27 @@ export function isValidHttpUrl(raw: string): boolean {
   return validateInlineMcpHttpUrl(raw) === null;
 }
 
+export interface SkillContentConflictDetails {
+  readonly id: string;
+  readonly content: string;
+  readonly contentRevision: string;
+}
+
 export interface SkillDrawerDraft {
   name: string;
   description: string;
   content: string;
   userTags: string[];
+  /** Content revision captured when this draft's content was loaded or explicitly adopted; null if absent. */
+  baseContentRevision?: string | null;
+}
+
+function readSkillContentRevision(
+  detail: Pick<InlineToolSkillDetail, "contentRevision">,
+): string | undefined {
+  return typeof detail.contentRevision === "string" && detail.contentRevision.trim()
+    ? detail.contentRevision.trim()
+    : undefined;
 }
 
 export function createSkillDrawerDraft(detail: InlineToolSkillDetail): SkillDrawerDraft {
@@ -370,7 +386,21 @@ export function createSkillDrawerDraft(detail: InlineToolSkillDetail): SkillDraw
     description: detail.description ?? "",
     content: detail.content ?? "",
     userTags: [...(detail.userTags ?? [])],
+    baseContentRevision: readSkillContentRevision(detail) ?? null,
   };
+}
+
+export function resolveSkillExpectedContentRevision(
+  draft: Pick<SkillDrawerDraft, "baseContentRevision">,
+  overrideContentRevision?: string,
+): string | undefined {
+  if (typeof overrideContentRevision === "string" && overrideContentRevision.trim()) {
+    return overrideContentRevision.trim();
+  }
+  if (typeof draft.baseContentRevision === "string" && draft.baseContentRevision.trim()) {
+    return draft.baseContentRevision.trim();
+  }
+  return undefined;
 }
 
 export function areSkillTagsChanged(draft: Pick<SkillDrawerDraft, "userTags">, detail: Pick<InlineToolSkillDetail, "userTags">): boolean {
@@ -396,14 +426,83 @@ export function isSkillDrawerDirty(draft: SkillDrawerDraft, detail: InlineToolSk
 export function buildSkillSavePayload(
   draft: SkillDrawerDraft,
   detail: InlineToolSkillDetail,
+  overrideContentRevision?: string,
 ): Extract<InlineToolSaveInput, { kind: "skill" }> {
+  const contentChanged = isSkillContentChanged(draft, detail);
+  const expectedContentRevision = contentChanged
+    ? resolveSkillExpectedContentRevision(draft, overrideContentRevision)
+    : undefined;
   return {
     kind: "skill",
     id: detail.id,
     name: draft.name.trim(),
     description: draft.description.trim(),
-    ...(isSkillContentChanged(draft, detail) ? { content: draft.content } : {}),
+    ...(contentChanged ? { content: draft.content } : {}),
+    ...(expectedContentRevision ? { expectedContentRevision } : {}),
     ...(areSkillTagsChanged(draft, detail) ? { userTags: [...draft.userTags] } : {}),
+  };
+}
+
+export type SkillSavePreparation =
+  | { ok: true; payload: Extract<InlineToolSaveInput, { kind: "skill" }> }
+  | { ok: false; reason: "missing_content_revision" };
+
+/**
+ * Prepares a Skill save payload while refusing to unconditionally overwrite SKILL.md
+ * when content was edited without a known base or conflict-confirmed revision.
+ */
+export function prepareSkillSave(
+  draft: SkillDrawerDraft,
+  detail: InlineToolSkillDetail,
+  overrideContentRevision?: string,
+): SkillSavePreparation {
+  const payload = buildSkillSavePayload(draft, detail, overrideContentRevision);
+  if (payload.content !== undefined && !payload.expectedContentRevision) {
+    return { ok: false, reason: "missing_content_revision" };
+  }
+  return { ok: true, payload };
+}
+
+export function parseSkillContentConflict(error: unknown): SkillContentConflictDetails | null {
+  if (!error || typeof error !== "object") return null;
+  const rec = error as {
+    details?: Record<string, unknown>;
+    cause?: { details?: Record<string, unknown> };
+  };
+  const details = rec.details ?? rec.cause?.details;
+  if (
+    details &&
+    details.code === "SKILL_CONTENT_CONFLICT" &&
+    typeof details.id === "string" &&
+    typeof details.content === "string" &&
+    typeof details.contentRevision === "string" &&
+    details.contentRevision.trim().length > 0
+  ) {
+    return {
+      id: details.id,
+      content: details.content,
+      contentRevision: details.contentRevision.trim(),
+    };
+  }
+  return null;
+}
+
+export function adoptSkillConflictContent(
+  draft: SkillDrawerDraft,
+  detail: InlineToolSkillDetail,
+  conflict: SkillContentConflictDetails,
+): { draft: SkillDrawerDraft; detail: InlineToolSkillDetail } {
+  return {
+    draft: {
+      ...draft,
+      content: conflict.content,
+      baseContentRevision: conflict.contentRevision,
+    },
+    detail: {
+      ...detail,
+      content: conflict.content,
+      contentRevision: conflict.contentRevision,
+    },
   };
 }
 
@@ -457,17 +556,10 @@ export function countMcpSecretMutations(
   return clearSet.size + setCount;
 }
 
-export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
-  const hasSecretChange = countMcpSecretMutations(draft, detail) > 0;
-  if (
-    draft.name !== (detail.name ?? "") ||
-    draft.description !== (detail.description ?? "") ||
-    draft.transport !== detail.transport ||
-    hasSecretChange
-  ) {
+export function isMcpConnectionChanged(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
+  if (draft.transport !== detail.transport || countMcpSecretMutations(draft, detail) > 0) {
     return true;
   }
-
   if (draft.transport === "stdio") {
     return (
       draft.command !== (detail.command ?? "") ||
@@ -478,10 +570,48 @@ export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDet
   return draft.url !== (detail.url ?? "");
 }
 
+export function isMcpDrawerDirty(draft: McpDrawerDraft, detail: InlineToolMcpDetail): boolean {
+  return (
+    draft.name !== (detail.name ?? "") ||
+    draft.description !== (detail.description ?? "") ||
+    isMcpConnectionChanged(draft, detail)
+  );
+}
+
+export type McpMetadataOnlySavePayload = {
+  kind: "mcp";
+  id: string;
+  name: string;
+  description?: string;
+  userTags?: string[];
+  metadataOnly: true;
+  transport?: never;
+  command?: never;
+  args?: never;
+  cwd?: never;
+  url?: never;
+  secretValues?: never;
+  clearSecretKeys?: never;
+};
+
+export type McpSavePayload =
+  | McpMetadataOnlySavePayload
+  | Extract<InlineToolSaveInput, { kind: "mcp"; transport: "stdio" | "http" | "sse" }>;
+
 export function buildMcpSavePayload(
   draft: McpDrawerDraft,
   detail: InlineToolMcpDetail,
-): Extract<InlineToolSaveInput, { kind: "mcp" }> {
+): McpSavePayload {
+  if (!isMcpConnectionChanged(draft, detail)) {
+    return {
+      kind: "mcp",
+      id: detail.id,
+      name: draft.name.trim(),
+      description: draft.description.trim(),
+      metadataOnly: true,
+    };
+  }
+
   const activeKeySet = new Set(declaredMcpSecretKeys(detail, draft.transport));
   const clearSet = new Set(draft.clearSecretKeys.filter((k) => activeKeySet.has(k)));
   const secretValues = emptyOwnMap<string>();

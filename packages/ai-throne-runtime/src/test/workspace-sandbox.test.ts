@@ -16,7 +16,7 @@ import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSandbox,
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { isolatedProxyEnvironment, prepareHarnessEgress, seatbeltNetworkRules } from "../harness-egress.js";
 import { linuxSandboxNetwork, prepareLinuxSandbox } from "../harness-linux-sandbox.js";
-import { isLocalBrowserTool, isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
+import { isLocalBrowserTool, isPlaywrightMcpServer, playwrightBrowsersPath, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
 import type { NetworkService } from "../network-service.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { setTestEnv } from "./daemon-fixture.js";
@@ -1081,6 +1081,16 @@ test("local browser tools are recognized by skill IDs or stdio executable names"
   assert.ok(isLocalBrowserTool({ ...skill, targetId: "playwright-cli" }));
   assert.ok(isLocalBrowserTool({ ...skill, id: "Agent-Browser" }));
   assert.equal(isLocalBrowserTool({ ...skill, targetId: "playwright-helper" }), false);
+});
+
+test("Linux Playwright uses the host browser cache before the sandbox relocates HOME", t => {
+  const original = process.platform;
+  Object.defineProperty(process, "platform", { value: "linux" });
+  t.after(() => { Object.defineProperty(process, "platform", { value: original }); });
+  setTestEnv(t, "XDG_CACHE_HOME", "");
+  assert.equal(playwrightBrowsersPath(), join(homedir(), ".cache", "ms-playwright"));
+  process.env.XDG_CACHE_HOME = join(tmpdir(), "user cache");
+  assert.equal(playwrightBrowsersPath(), join(process.env.XDG_CACHE_HOME, "ms-playwright"));
 });
 
 test("Playwright stdio receives the Seatbelt contract with only PATH inherited", kernelOnly, async t => {

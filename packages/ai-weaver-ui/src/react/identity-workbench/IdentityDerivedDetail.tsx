@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  isLockedSupplyModelId,
   isNativeHarnessAccountId,
   normalizeQuotaBuckets,
   projectQuotaForModel,
@@ -39,6 +40,7 @@ import {
   type PageSaveValidationIssue,
 } from "../config-card.js";
 import { Button, ConfirmDialog, Notice, StatusBadge } from "../controls.js";
+import { formatVortexError } from "../errors.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { HelpTip } from "../help-tip.js";
@@ -98,11 +100,14 @@ import { IdentityToolPicker } from "./IdentityToolPicker.js";
 import { replaceMountedToolVariant } from "./inline-tool-model.js";
 import {
   describeSupplyEntry,
+  enableSupplyEntryInDraft,
+  extractUniqueLockedWhitelistModel,
   isNativeSupplyEntry,
   listGatewayLockableModels,
   resolveEffectiveIdentitySupplyEntries,
   resolveSelectedCandidateFromDecision,
   resolveUniqueLockedModel,
+  withPendingGatewayWhitelistEntries,
 } from "./supply-pool-model.js";
 import {
   describeIdentityIssue,
@@ -624,9 +629,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     () => draft.supply ?? { mode: "follow-base" },
     [draft.supply],
   );
+  const displayBaseSupplyPool = useMemo(
+    () =>
+      baseSupplyPool
+        ? withPendingGatewayWhitelistEntries(baseSupplyPool, effectiveSupplyConfig, gatewaysById)
+        : null,
+    [baseSupplyPool, effectiveSupplyConfig, gatewaysById],
+  );
   const lockedModelInfo = useMemo(
-    () => (useSupplyPoolUi ? resolveUniqueLockedModel(baseSupplyPool, effectiveSupplyConfig) : { lockedModelId: null, hasGatewayEntries: false, hasAccountEntries: false }),
-    [baseSupplyPool, effectiveSupplyConfig, useSupplyPoolUi],
+    () =>
+      useSupplyPoolUi
+        ? resolveUniqueLockedModel(displayBaseSupplyPool, effectiveSupplyConfig)
+        : { lockedModelId: null, hasGatewayEntries: false, hasAccountEntries: false },
+    [displayBaseSupplyPool, effectiveSupplyConfig, useSupplyPoolUi],
   );
   const supplyCandidatesById = useMemo<ReadonlyMap<string, SupplyPoolCandidate>>(
     () => new Map((supplyResolve?.candidates ?? []).map((candidate) => [candidate.entry.id, candidate])),
@@ -636,9 +651,41 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     () => (useSupplyPoolUi ? resolveSelectedCandidateFromDecision(supplyResolve) : null),
     [supplyResolve, useSupplyPoolUi],
   );
+  const isLegacyDirectSupply = Boolean(
+    !draft.supply &&
+      (draft.supplyMode === "gateway" || (draft.supplyMode === "account" && Boolean(draft.accountId.trim()))),
+  );
+  const activeSupplyEntry = useMemo(() => {
+    if (!useSupplyPoolUi || isLegacyDirectSupply || !matchedHarness) return null;
+    return (
+      resolvedSupplyCandidate?.entry ??
+      (displayBaseSupplyPool
+        ? resolveEffectiveIdentitySupplyEntries(displayBaseSupplyPool, effectiveSupplyConfig)[0]
+        : undefined) ??
+      null
+    );
+  }, [
+    displayBaseSupplyPool,
+    effectiveSupplyConfig,
+    isLegacyDirectSupply,
+    matchedHarness,
+    resolvedSupplyCandidate,
+    useSupplyPoolUi,
+  ]);
+  const effectiveSupplyMode: IdentitySupplyMode = activeSupplyEntry
+    ? activeSupplyEntry.kind === "gateway"
+      ? "gateway"
+      : matchedHarness && !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+        ? "account"
+        : "native"
+    : draft.supplyMode;
+  const activeLockedModelId =
+    lockedModelInfo.lockedModelId ??
+    (activeSupplyEntry?.kind === "gateway" ? activeSupplyEntry.lockedModelId : null) ??
+    extractUniqueLockedWhitelistModel(effectiveSupplyConfig);
 
   const effectiveModel =
-    lockedModelInfo.lockedModelId ||
+    activeLockedModelId ||
     draft.model.trim() ||
     gatewayDefaultModel ||
     inheritedBaseModel ||
@@ -768,7 +815,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const syncQuotaBuckets = useMemo(
     () =>
       resolveDraftQuotaBucketsSync({
-        supplyMode: draft.supplyMode,
+        supplyMode: effectiveSupplyMode,
         targetId: effectiveTargetId,
         effectiveModel,
         discoveredModels: modelEffort.discovered?.models,
@@ -776,8 +823,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         savedQuotaBuckets: selected?.quotaBuckets,
       }),
     [
-      draft.supplyMode,
       effectiveModel,
+      effectiveSupplyMode,
       effectiveTargetId,
       modelEffort.discovered?.models,
       savedModelMatches,
@@ -858,7 +905,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     ? resolvedRpcBuckets?.buckets
     : syncQuotaBuckets.buckets;
   const effectiveQuotaScopeBucket =
-    draft.supplyMode === "gateway"
+    effectiveSupplyMode === "gateway"
       ? undefined
       : (syncQuotaBuckets.needsRpc ? resolvedRpcBuckets?.scopeBucket : undefined) ??
         (savedModelMatches ? selected?.quotaScopeBucket : undefined);
@@ -1195,26 +1242,40 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     effectiveQuotaScopeBucket,
   );
   const effectiveQuotaScope: { scope: QuotaScopeKind; id: string } | null =
-    draft.supplyMode === "gateway"
-      ? draft.gateway.trim()
-        ? { scope: "gateway", id: draft.gateway.trim() }
-        : null
-      : draft.supplyMode === "account"
-        ? isAccountPoolMode
-          ? accountPoolView?.activeAccount
-            ? { scope: "account", id: accountPoolView.activeAccount.id }
+    activeSupplyEntry && matchedHarness
+      ? activeSupplyEntry.kind === "gateway"
+        ? { scope: "gateway", id: activeSupplyEntry.gatewayId }
+        : isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+          ? draft.harness
+            ? { scope: "harness", id: draft.harness }
             : null
-          : draft.accountId.trim()
-            ? { scope: "account", id: draft.accountId.trim() }
+          : { scope: "account", id: activeSupplyEntry.accountId }
+      : useSupplyPoolUi && !isLegacyDirectSupply && effectiveSupplyConfig.mode === "locked-whitelist"
+        ? null
+        : draft.supplyMode === "gateway"
+          ? draft.gateway.trim()
+            ? { scope: "gateway", id: draft.gateway.trim() }
             : null
-        : draft.harness
-          ? { scope: "harness", id: draft.harness }
-          : null;
+          : draft.supplyMode === "account"
+            ? isAccountPoolMode
+              ? accountPoolView?.activeAccount
+                ? { scope: "account", id: accountPoolView.activeAccount.id }
+                : null
+              : draft.accountId.trim()
+                ? { scope: "account", id: draft.accountId.trim() }
+                : null
+            : draft.harness
+              ? { scope: "harness", id: draft.harness }
+              : null;
+  const activeQuotaAccount =
+    effectiveQuotaScope?.scope === "account"
+      ? (accountsById.get(effectiveQuotaScope.id) ?? (isAccountPoolMode ? accountPoolView?.activeAccount : selectedAccount))
+      : undefined;
   const effectiveQuota: UnifiedQuotaSnapshot | null =
     effectiveQuotaScope?.scope === "gateway"
       ? (gatewayQuotasById?.get(effectiveQuotaScope.id) ?? null)
       : effectiveQuotaScope?.scope === "account"
-        ? ((isAccountPoolMode ? accountPoolView?.activeAccount?.quota : selectedAccount?.quota) ?? null)
+        ? (activeQuotaAccount?.quota ?? null)
         : effectiveQuotaScope?.scope === "harness"
           ? baseQuota
           : null;
@@ -1408,8 +1469,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const harnessTitle = matchedHarness
     ? matchedHarness.name
     : tr("shared.identity.pendingBase", "待选基类");
-  const detailRouteSummary =
-    draft.supplyMode === "gateway"
+  const detailRouteSummary = activeSupplyEntry && matchedHarness
+    ? activeSupplyEntry.kind === "gateway"
+      ? gatewaysById.get(activeSupplyEntry.gatewayId)?.name?.trim() || tr("shared.identity.supplyGatewayShort", "网关")
+      : !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)
+        ? describeSupplyEntry(activeSupplyEntry, { targetId: matchedHarness.targetId, accountsById, gatewaysById }).title
+        : ""
+    : draft.supplyMode === "gateway"
       ? selectedGateway?.name?.trim() || tr("shared.identity.supplyGatewayShort", "网关")
       : draft.supplyMode === "account"
         ? isAccountPoolMode
@@ -1420,29 +1486,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               ? nativeHarnessAccountSlotLabel()
               : tr("shared.identity.supplyAccountShort", "官方账号")
         : "";
-  const detailModelSummary = draft.model.trim() || inheritedBaseModel || "";
+  const detailModelSummary = activeLockedModelId || draft.model.trim() || inheritedBaseModel || "";
   const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
     .filter(Boolean)
     .join(" · ");
-  const isLegacyDirectSupply = Boolean(
-    !draft.supply &&
-      (draft.supplyMode === "gateway" || (draft.supplyMode === "account" && Boolean(draft.accountId.trim()))),
-  );
   const supplyProviderOverride = useMemo(() => {
     void locale;
-    if (!useSupplyPoolUi || isLegacyDirectSupply || !matchedHarness) return null;
-    const activeEntry =
-      resolvedSupplyCandidate?.entry ??
-      (baseSupplyPool ? resolveEffectiveIdentitySupplyEntries(baseSupplyPool, effectiveSupplyConfig)[0] : undefined);
-    if (!activeEntry) return null;
-    if (activeEntry.kind === "gateway") {
-      const gwName = gatewaysById.get(activeEntry.gatewayId)?.name?.trim() || activeEntry.gatewayId;
+    if (!activeSupplyEntry || !matchedHarness) return null;
+    if (activeSupplyEntry.kind === "gateway") {
+      const gwName = gatewaysById.get(activeSupplyEntry.gatewayId)?.name?.trim() || activeSupplyEntry.gatewayId;
       return {
         value: tr("shared.identity.specs.providerGateway", "网关 · {name}", { name: gwName }),
       };
     }
-    if (activeEntry.kind === "account" && !isNativeSupplyEntry(activeEntry, matchedHarness.targetId)) {
-      const meta = describeSupplyEntry(activeEntry, {
+    if (activeSupplyEntry.kind === "account" && !isNativeSupplyEntry(activeSupplyEntry, matchedHarness.targetId)) {
+      const meta = describeSupplyEntry(activeSupplyEntry, {
         targetId: matchedHarness.targetId,
         accountsById,
         gatewaysById,
@@ -1454,14 +1512,10 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     return null;
   }, [
     accountsById,
-    baseSupplyPool,
-    effectiveSupplyConfig,
+    activeSupplyEntry,
     gatewaysById,
-    isLegacyDirectSupply,
     locale,
     matchedHarness,
-    resolvedSupplyCandidate,
-    useSupplyPoolUi,
   ]);
   const coreSpecs = useMemo(() => {
     void locale;
@@ -1483,9 +1537,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       harnessDefaultModel: inheritedBaseModel,
       harnessDefaultEffort: inheritedBaseEffort,
       supplyProviderOverride,
+      lockedModelId: activeLockedModelId,
     });
   }, [
     accountPoolView,
+    activeLockedModelId,
     draft,
     effectiveCapability,
     harnessTitle,
@@ -1729,7 +1785,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }}
           showSourceBadge
           sourceKind={
-            effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+            effectiveQuotaScope.scope === "account" && activeQuotaAccount?.isNative === true
               ? "harness"
               : effectiveQuotaScope.scope
           }
@@ -1743,13 +1799,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     }
     const refreshing = busyKey === `quota:${effectiveQuotaScope.scope}:${effectiveQuotaScope.id}`;
     const displaySnap =
-      effectiveQuotaScope.scope === "account" && selectedAccount
-        ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs, effectiveQuotaBuckets)
+      effectiveQuotaScope.scope === "account" && activeQuotaAccount
+        ? accountQuotaToDisplaySnapshot(activeQuotaAccount, undefined, poolNowMs, effectiveQuotaBuckets)
         : quotaToDisplaySnapshot(effectiveQuota, poolNowMs, effectiveQuotaBuckets);
     const fullDisplaySnap =
-      effectiveQuotaScope.scope === "account" && selectedAccount
-        ? selectedAccount.quota
-          ? quotaToDisplaySnapshot(selectedAccount.quota, poolNowMs)
+      effectiveQuotaScope.scope === "account" && activeQuotaAccount
+        ? activeQuotaAccount.quota
+          ? quotaToDisplaySnapshot(activeQuotaAccount.quota, poolNowMs)
           : null
         : effectiveQuota
           ? quotaToDisplaySnapshot(effectiveQuota, poolNowMs)
@@ -1764,7 +1820,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         unsupportedReason={effectiveQuotaVisible ? undefined : "not-queried"}
         showSourceBadge
         sourceKind={
-          effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+          effectiveQuotaScope.scope === "account" && activeQuotaAccount?.isNative === true
             ? "harness"
             : effectiveQuotaScope.scope
         }
@@ -1781,6 +1837,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   }, [
     accountPoolView,
     accountsLoaded,
+    activeQuotaAccount,
     busyKey,
     canQueryEffectiveQuota,
     effectiveQuota,
@@ -2017,32 +2074,43 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   { gateway: missingModelGateway?.name ?? missingModelGatewayId },
                 )}
               />
-              {missingGatewayModels.length > 0 && (
+              {(missingGatewayModels.length > 0 || missingModelGateway?.entryKind !== "group") && (
                 <Field
                   label={tr("shared.supplyPool.pickLockedModel", "锁定单一模型")}
                   htmlFor={`${idPrefix}-missing-lock`}
                 >
                   <div className="sp-idw-inline-row">
-                    <Select
-                      id={`${idPrefix}-missing-lock`}
-                      ariaLabel={tr("shared.supplyPool.pickLockedModel", "锁定单一模型")}
-                      placeholder={tr("shared.supplyPool.pickLockedModelPh", "请选择要锁定的具体模型…")}
-                      options={missingGatewayModels.map((m) => ({ value: m, label: m }))}
-                      value={missingModelPick}
-                      onChange={setMissingModelPick}
-                    />
+                    {missingGatewayModels.length > 0 ? (
+                      <Select
+                        id={`${idPrefix}-missing-lock`}
+                        ariaLabel={tr("shared.supplyPool.pickLockedModel", "锁定单一模型")}
+                        placeholder={tr("shared.supplyPool.pickLockedModelPh", "请选择要锁定的具体模型…")}
+                        options={missingGatewayModels.map((m) => ({ value: m, label: m }))}
+                        value={missingModelPick}
+                        onChange={setMissingModelPick}
+                      />
+                    ) : (
+                      <input
+                        id={`${idPrefix}-missing-lock`}
+                        className="sp-input sp-input--mono"
+                        value={missingModelPick}
+                        placeholder={tr("shared.supplyPool.lockedModelManualPh", "输入要锁定的具体模型 ID（禁止 *）")}
+                        onChange={(event) => setMissingModelPick(event.target.value)}
+                      />
+                    )}
                     <Button
                       size="small"
                       variant="primary"
-                      disabled={!missingModelPick.trim()}
+                      disabled={!isLockedSupplyModelId(missingModelPick.trim())}
                       data-action="apply-missing-locked-model"
                       onClick={() => {
                         const model = missingModelPick.trim();
-                        if (!model || !missingModelGatewayId) return;
+                        if (!isLockedSupplyModelId(model) || !missingModelGatewayId) return;
                         onDraftChange((prev) => ({
                           ...prev,
                           gateway: "",
                           supplyMode: "native",
+                          ...(prev.model.trim() === "*" ? { model: "" } : {}),
                           supply: {
                             mode: "locked-whitelist",
                             whitelist: [`gw:${missingModelGatewayId}:${model}`],
@@ -2056,15 +2124,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 </Field>
               )}
             </div>
-          ) : useSupplyPoolUi && matchedHarness && baseSupplyPool ? (
+          ) : useSupplyPoolUi && matchedHarness && displayBaseSupplyPool ? (
             <IdentitySupplySection
-              creating={creating}
-              identityId={selected?.ref.identity}
-              expectedDocument={selected?.document}
               harness={matchedHarness}
               harnessQuota={baseQuota}
               capabilities={effectiveCapability}
-              basePool={baseSupplyPool}
+              basePool={displayBaseSupplyPool}
               supply={effectiveSupplyConfig}
               accounts={accounts}
               accountsById={accountsById}
@@ -2083,17 +2148,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   supplyMode: "native",
                 }))
               }
-              onEntryAddedFromIdentity={({ pool: nextPool, supply: nextSupply }) => {
+              onEntryAddedFromIdentity={({ pool: nextPool, entryId }) => {
                 setBaseSupplyPool(nextPool);
                 onDraftChange((prev) => ({
                   ...prev,
-                  supply: nextSupply,
+                  supply: enableSupplyEntryInDraft(prev.supply ?? { mode: "follow-base" }, entryId),
                   gateway: "",
                   accountId: "",
                   accountPool: false,
                   supplyMode: "native",
                 }));
-                void onRefreshCatalog();
               }}
               onRequestAddAccount={supportsAccounts ? () => setAddAccountOpen(true) : undefined}
               onJumpBase={() => onJumpBase(matchedHarness.id, "accounts")}
@@ -3099,48 +3163,48 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           targetName={matchedHarness.name}
           harnessId={matchedHarness.id}
           authMethods={effectiveCapability?.authMethods}
+          initialEnabled={useSupplyPoolUi ? false : undefined}
           onClose={() => setAddAccountOpen(false)}
           onCreated={() => onReloadAccounts()}
           onAuthenticated={(authed) => {
             onReloadAccounts();
             if (useSupplyPoolUi) {
-              if (!creating && selected?.ref.identity && bridge) {
+              const entryId = `acct:${authed.id}` as const;
+              const accountName = authed.label || authed.accountLabel || authed.id;
+              const applyDraft = () => {
+                onDraftChange((prev) => ({
+                  ...prev,
+                  supply: enableSupplyEntryInDraft(prev.supply ?? { mode: "follow-base" }, entryId),
+                  supplyMode: "native",
+                  gateway: "",
+                  accountId: "",
+                  accountPool: false,
+                }));
+                toast.push({
+                  tone: "ok",
+                  text: tr(
+                    "shared.supplyPool.entryAddedIdentity",
+                    "已将「{name}」加入基类池（默认关）并在当前身份开启，请点击底部「保存」生效。",
+                    { name: accountName },
+                  ),
+                });
+              };
+              if (bridge) {
                 void bridge
-                  .invoke<SupplyPoolsGetResult & { supply: IdentitySupplyConfig }>(
-                    "supplyPools.addEntryFromIdentity",
-                    {
-                      identityId: selected.ref.identity,
-                      entry: { kind: "account", accountId: authed.id },
-                      expectedDocument: selected.document,
-                    },
-                  )
+                  .invoke<SupplyPoolsGetResult>("supplyPools.addEntryFromIdentity", {
+                    targetId: matchedHarness.targetId,
+                    entry: { kind: "account", accountId: authed.id },
+                  })
                   .then((res) => {
                     if (res?.pool) setBaseSupplyPool(res.pool);
-                    if (res?.supply) {
-                      onDraftChange((prev) => ({
-                        ...prev,
-                        supply: res.supply,
-                        supplyMode: "native",
-                        gateway: "",
-                        accountId: "",
-                        accountPool: false,
-                      }));
-                    }
-                    void onRefreshCatalog();
+                    applyDraft();
                   })
-                  .catch(() => {
+                  .catch((error) => {
+                    toast.push({ tone: "error", text: formatVortexError(error) });
                     void loadSupplyPoolState();
                   });
               } else {
-                const entryId = `acct:${authed.id}` as const;
-                onDraftChange((prev) => {
-                  const base = prev.supply ?? { mode: "follow-base" as const };
-                  const nextSupply: IdentitySupplyConfig =
-                    base.mode === "follow-base"
-                      ? { ...base, overrides: { ...(base.overrides ?? {}), [entryId]: "on" } }
-                      : { ...base, whitelist: [...new Set([...(base.whitelist ?? []), entryId])] };
-                  return { ...prev, supply: nextSupply };
-                });
+                applyDraft();
                 void loadSupplyPoolState();
               }
               return;

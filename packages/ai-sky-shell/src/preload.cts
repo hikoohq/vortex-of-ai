@@ -24,10 +24,14 @@ const initialPrefsPrefix = "--hikoo-initial-prefs=";
 const initialPrefsArg = process.argv.find(argument => argument.startsWith(initialPrefsPrefix));
 if (initialPrefsArg) {
   try {
-    const { frame, theme, density } = JSON.parse(initialPrefsArg.slice(initialPrefsPrefix.length));
+    const { frame, theme, density, appVersion } = JSON.parse(initialPrefsArg.slice(initialPrefsPrefix.length));
     if ((frame === "book" || frame === "borderless") && (theme === "day" || theme === "night") &&
         (density === "compact" || density === "comfortable")) {
-      contextBridge.exposeInMainWorld("__hikooInitialPrefs", Object.freeze({ frame, theme, density }));
+      const version = typeof appVersion === "string" && appVersion.trim() ? appVersion.trim() : undefined;
+      contextBridge.exposeInMainWorld(
+        "__hikooInitialPrefs",
+        Object.freeze({ frame, theme, density, ...(version ? { appVersion: version } : {}) }),
+      );
     }
   } catch { /* The document's static defaults cover malformed startup preferences. */ }
 }

@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,22 +12,31 @@ import type {
 import { i18n } from "../i18n.js";
 import {
   buildIdentityFullDocument,
+  buildIdentityInheritanceTree,
   buildQuickLaunchRequest,
   createDraftFromIdentity,
+  describeIdentityOverrides,
+  getIdentitySupplyMode,
   isIdentityBasicDirty,
   normalizeWorkbenchItem,
+  resolveDerivedCoreSpecs,
   type IdentityGatewaySummary,
 } from "./identity-workbench/model.js";
 import { IdentityTreeRow } from "./identity-workbench/IdentityTreeRow.js";
 import {
   buildReverseOverridesSummary,
+  buildSupplyPoolAccountsSyncKey,
+  enableSupplyEntryInDraft,
+  extractUniqueLockedWhitelistModel,
   formatCompactSupplyQuotaLabel,
   formatThresholdDraftValue,
   listCompatibleManagedGateways,
   listGatewayLockableModels,
+  pruneStaleFollowBaseOffOverrides,
   resolveUniqueLockedModel,
   thresholdsToDraft,
   validateThresholdDraft,
+  withPendingGatewayWhitelistEntries,
 } from "./identity-workbench/supply-pool-model.js";
 import { quotaToDisplaySnapshot } from "./identity-workbench/account-pool-view.js";
 
@@ -281,5 +291,133 @@ describe("Supply Pool UI pure model & rendering invariants", () => {
     } finally {
       i18n.set(prev);
     }
+  });
+
+  it("F-04: display filter hides only deleted follow-base force-off accounts while keeping live and non-off refs", () => {
+    const knownAccounts = new Set(["acct:native-codex-cli", "acct:live"]);
+    assert.deepEqual(
+      pruneStaleFollowBaseOffOverrides(
+        {
+          mode: "follow-base",
+          overrides: { "acct:deleted-off": "off", "acct:live": "off" },
+          orderOverride: ["acct:native-codex-cli", "acct:deleted-off", "acct:dangling-no-off"],
+          entryThresholdsOverride: {
+            "acct:deleted-off": { softThresholdPercent: 20, hardThresholdPercent: 5 },
+            "acct:dangling-no-off": { softThresholdPercent: 30, hardThresholdPercent: 10 },
+          },
+        },
+        knownAccounts,
+      ),
+      {
+        mode: "follow-base",
+        overrides: { "acct:live": "off" },
+        orderOverride: ["acct:native-codex-cli", "acct:dangling-no-off"],
+        entryThresholdsOverride: { "acct:dangling-no-off": { softThresholdPercent: 30, hardThresholdPercent: 10 } },
+      },
+    );
+  });
+
+  it("F-06: projects pending locked-whitelist gateway model into displayed pool before save and ignores wildcard/unknown gateways", () => {
+    const pool: HarnessSupplyPoolDocument = {
+      specVersion: "1",
+      targetId: "codex-cli",
+      entries: [{ id: "acct:native-codex-cli", kind: "account", accountId: "native-codex-cli", enabled: true }],
+      policy: { strategy: "priority", softThresholdPercent: 0, hardThresholdPercent: 0 },
+    };
+    const gatewaysById = new Map<string, IdentityGatewaySummary>([
+      ["gw-multi", { id: "gw-multi", name: "Multi GW", entryKind: "provider", protocols: ["openai-responses"] }],
+    ]);
+    const supply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["gw:gw-multi:gpt-5"] };
+    const displayPool = withPendingGatewayWhitelistEntries(pool, supply, gatewaysById);
+    assert.equal(displayPool.entries.some((e) => e.id === "gw:gw-multi:gpt-5" && !e.enabled), true);
+    assert.equal(resolveUniqueLockedModel(displayPool, supply).lockedModelId, "gpt-5");
+
+    assert.equal(
+      withPendingGatewayWhitelistEntries(pool, { mode: "locked-whitelist", whitelist: ["gw:gw-multi:*", "gw:unknown:gpt-5"] }, gatewaysById),
+      pool,
+    );
+  });
+
+  it("F-05: enableSupplyEntryInDraft preserves unsaved force-off and overrides when adding a new source", () => {
+    const unsavedFollow: IdentitySupplyConfig = {
+      mode: "follow-base",
+      overrides: { "acct:native-codex-cli": "off" },
+      strategyOverride: "free-first",
+    };
+    assert.deepEqual(enableSupplyEntryInDraft(unsavedFollow, "gw:gw-go:kimi-k2.5"), {
+      mode: "follow-base",
+      overrides: { "acct:native-codex-cli": "off", "gw:gw-go:kimi-k2.5": "on" },
+      strategyOverride: "free-first",
+    });
+
+    const locked: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["acct:native-codex-cli"] };
+    assert.deepEqual(enableSupplyEntryInDraft(locked, "gw:gw-go:kimi-k2.5"), {
+      mode: "locked-whitelist",
+      whitelist: ["acct:native-codex-cli", "gw:gw-go:kimi-k2.5"],
+    });
+  });
+
+  it("H1/H2: classifies locked-whitelist gateway identities as gateway and surfaces locked model over inherited base model", () => {
+    const gwSupply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["gw:gw-f06:claude-opus-4-6"] };
+    const item = normalizeWorkbenchItem({
+      ref: { identity: "f06-id" },
+      id: "f06-id",
+      default: false,
+      name: "F06",
+      harnessId: "claude-main",
+      targetId: "claude-code",
+      model: "claude-sonnet-4-6",
+      supply: gwSupply,
+      userTags: [],
+      fromMarket: false,
+      marketCategories: [],
+      issues: [],
+      document: { specVersion: "1", harness: "claude-main", name: "F06", supply: gwSupply },
+    });
+    assert.equal(getIdentitySupplyMode(item), "gateway");
+    const groups = buildIdentityInheritanceTree(
+      [{ id: "claude-main", name: "Claude", targetId: "claude-code", entryPath: "/bin/claude", resolvedEntry: "/bin/claude", available: true, granted: true, defaultModel: "claude-sonnet-4-6", usedBy: [] }],
+      [item],
+      { query: "", supply: ["gateway"] },
+    );
+    assert.deepEqual(groups.flatMap((g) => g.children.map((c) => c.id)), ["f06-id"]);
+    const chips = describeIdentityOverrides(item, new Map(), new Map([["gw-f06", { id: "gw-f06", name: "F06 GW", entryKind: "provider" }]]));
+    assert.equal(chips.find((c) => c.key === "model")?.label, "claude-opus-4-6");
+    // Combo whitelist (account + locked gateway, regardless of order) extracts the unique locked gateway model without needing resolvedSupply.
+    const comboSupply: IdentitySupplyConfig = { mode: "locked-whitelist", whitelist: ["acct:w23-r2-private", "gw:gw-f06:claude-opus-4-6"] };
+    assert.equal(extractUniqueLockedWhitelistModel(comboSupply), "claude-opus-4-6");
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["gw:gw-f06:claude-opus-4-6", "acct:w23-r2-private"] }), "claude-opus-4-6");
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["acct:w23-r2-private"] }), null);
+    assert.equal(extractUniqueLockedWhitelistModel({ mode: "locked-whitelist", whitelist: ["gw:g1:claude-opus-4-6", "gw:g2:claude-sonnet-4-6"] }), null);
+    const comboItem = normalizeWorkbenchItem({ ...item, supply: comboSupply });
+    assert.equal(describeIdentityOverrides(comboItem, new Map(), new Map()).find((c) => c.key === "model")?.label, "claude-opus-4-6");
+    const specs = resolveDerivedCoreSpecs({
+      draft: createDraftFromIdentity("claude-main", item),
+      engineName: "Claude",
+      candidates: [],
+      harnessDefaultModel: "claude-sonnet-4-6",
+      lockedModelId: "claude-opus-4-6",
+    });
+    assert.equal(specs.find((s) => s.key === "model")?.value, "claude-opus-4-6");
+  });
+
+  it("D2-05: tracks enabled state in supply pool sync key and subscribes to HARNESS_ACCOUNTS_CHANGED_EVENT", () => {
+    const before = buildSupplyPoolAccountsSyncKey([
+      { id: "native-codex-cli", enabled: true },
+      { id: "acct-a", enabled: true },
+    ]);
+    const toggledOff = buildSupplyPoolAccountsSyncKey([
+      { id: "native-codex-cli", enabled: true },
+      { id: "acct-a", enabled: false },
+    ]);
+    const reordered = buildSupplyPoolAccountsSyncKey([
+      { id: "acct-a", enabled: true },
+      { id: "native-codex-cli", enabled: true },
+    ]);
+    assert.notEqual(before, toggledOff);
+    assert.notEqual(before, reordered);
+    const panelJs = readFileSync(new URL("./identity-workbench/HarnessSupplyPoolPanel.js", import.meta.url), "utf8");
+    assert.doesNotMatch(panelJs, /"harnessAccounts\.changed"/);
+    assert.match(panelJs, /HARNESS_ACCOUNTS_CHANGED_EVENT/);
   });
 });

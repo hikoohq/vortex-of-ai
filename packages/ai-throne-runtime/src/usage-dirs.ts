@@ -3,18 +3,18 @@ import { join } from "node:path";
 import type { HarnessReadUsageExtraDir } from "@hikoo-core/ai-law-contracts";
 import { harnessPath, readWorkspaceFile, workspacePaths, type Resource } from "@hikoo-core/ai-scroll-spec";
 import { hikooIdSchema } from "@hikoo-core/ai-tide-core";
-import { accountProfilesPath, cleanProfilesPath, existingQuotaProfile } from "./session-helpers.js";
+import { accountProfilesPath, cleanProfilesPath, existingQuotaProfile, isGatewayProfileKey } from "./session-helpers.js";
 
 async function directory(root: string, path: string) {
   if (!(await lstat(path).catch(() => undefined))?.isDirectory()) return;
   return existingQuotaProfile(root, path).catch(() => undefined);
 }
 
-async function children(root: string, path: string) {
+async function children(root: string, path: string, accept = (name: string) => hikooIdSchema.safeParse(name).success) {
   const safe = await directory(root, path);
   if (!safe) return [];
   const entries = await readdir(safe, { withFileTypes: true }).catch(() => []);
-  return entries.filter(entry => entry.isDirectory() && hikooIdSchema.safeParse(entry.name).success)
+  return entries.filter(entry => entry.isDirectory() && accept(entry.name))
     .map(entry => entry.name).sort();
 }
 
@@ -24,6 +24,10 @@ export async function usageDirectories(home: string, privateRoot: string, target
   const add = async (root: string, path: string, attribution: Omit<HarnessReadUsageExtraDir, "dir">) => {
     const dir = await directory(root, path);
     if (dir && !result.has(dir)) result.set(dir, { dir, ...attribution });
+  };
+  const addGateway = async (root: string, base: string, attribution: Omit<HarnessReadUsageExtraDir, "dir">) => {
+    await add(root, base, attribution);
+    for (const key of await children(root, base, isGatewayProfileKey)) await add(root, join(base, key), attribution);
   };
   const pool = join(privateRoot, "harness-accounts", targetId);
   const accountIds = await children(privateRoot, pool);
@@ -54,7 +58,7 @@ export async function usageDirectories(home: string, privateRoot: string, target
   }
   const gatewayProfiles = join(home, "runtime", "gateway-profiles", targetId);
   for (const identityId of await children(home, gatewayProfiles)) {
-    await add(home, join(gatewayProfiles, identityId), { sourceKind: "clean-profile", identityId });
+    await addGateway(home, join(gatewayProfiles, identityId), { sourceKind: "clean-profile", identityId });
   }
   for (const entry of resources) {
     if (entry.kind !== "workspace") continue;
@@ -68,7 +72,7 @@ export async function usageDirectories(home: string, privateRoot: string, target
       const base = harnessPath(root, memberId, targetId);
       const attribution = { sourceKind: "member-harness" as const, workspaceId, memberId };
       await add(root, base, attribution);
-      await add(root, join(base, "gateway"), attribution);
+      await addGateway(root, join(base, "gateway"), attribution);
     }
   }
   return [...result.values()];

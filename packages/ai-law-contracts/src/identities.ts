@@ -192,6 +192,7 @@ export interface InlineToolSkillDetail {
   digest: string;
   entryFile: string;
   content: string;
+  contentRevision?: string;
   userTags: string[];
   warnings: string[];
   harnessSource?: CoreIdentityToolSource;
@@ -247,6 +248,16 @@ export type InlineToolSaveInput =
     userTags?: string[];
   }
   | {
+    kind: "mcp";
+    id: string;
+    name: string;
+    description?: string;
+    userTags?: string[];
+    metadataOnly: true;
+    transport?: never;
+  }
+  | {
+    metadataOnly?: never;
     kind: "mcp";
     id: string;
     name: string;

@@ -9,10 +9,11 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { ExternalMcpStatusResult } from "@hikoo-core/ai-law-contracts";
+import { buildExternalMcpSnippets, type ExternalMcpStatusResult } from "@hikoo-core/ai-law-contracts";
 import { ThroneClient } from "../client.js";
+import { canCallCore } from "../core-policy.js";
 import { startThroneDaemon } from "../daemon.js";
-import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "../external-mcp-launcher.js";
+import { externalMcpLauncherPath, refreshExternalMcpLauncher } from "../external-mcp-launcher.js";
 import { hostCallTimeoutMs } from "../turn-rpc.js";
 import { packRelease, sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
@@ -44,9 +45,16 @@ test("the POSIX launcher keeps paths and arguments intact with a minimal PATH", 
   const { claudeDesktopJson, claudeCodeCommand } = buildExternalMcpSnippets(launcher);
   assert.deepEqual(JSON.parse(claudeDesktopJson), { mcpServers: { hikoo: { command: launcher } } });
   assert.equal(claudeCodeCommand, "claude mcp add --transport stdio --scope user hikoo -- '" + launcher.replace(/'/g, "'\\''") + "'");
+  const bound = buildExternalMcpSnippets(launcher, { secretaryId: "project-secretary", serverName: "hikoo-project" });
+  const secretaryArgs = ["--secretary", "project-secretary"];
+  assert.deepEqual(JSON.parse(bound.claudeDesktopJson), {
+    mcpServers: { "hikoo-project": { command: launcher, args: secretaryArgs } },
+  });
+  assert.equal(bound.claudeCodeCommand, claudeCodeCommand.replace("user hikoo ", "user hikoo-project ") + " --secretary project-secretary");
+  assert.equal(bound.codexToml, `[mcp_servers.hikoo-project]\ncommand = ${JSON.stringify(launcher)}\nargs = ${JSON.stringify(secretaryArgs)}`);
 });
 
-test("the Windows launcher escapes percent expansion and emits both client snippets", async t => {
+test("the Windows launcher escapes percent expansion and emits client snippets", async t => {
   const root = await temporaryDirectory(t, "mcp-cmd-");
   const home = join(root, "Hikoo %USERPROFILE% & Data");
   const privateHome = String.raw`C:\Hikoo %TEMP% ! Private`;
@@ -65,15 +73,20 @@ test("the Windows launcher escapes percent expansion and emits both client snipp
     "",
   ]);
   const launcher = String.raw`C:\Hikoo App Data\bin\hikoo-external-mcp.cmd`;
-  const snippets = buildExternalMcpSnippets(launcher, "win32");
+  const snippets = buildExternalMcpSnippets(launcher, { platform: "win32" });
   assert.deepEqual(JSON.parse(snippets.claudeDesktopJson), {
     mcpServers: { hikoo: { command: "cmd.exe", args: ["/c", launcher] } },
   });
   assert.equal(snippets.claudeCodeCommand, 'claude mcp add --transport stdio --scope user hikoo -- cmd /c "' + launcher + '"');
+  const bound = buildExternalMcpSnippets(launcher, { platform: "win32", secretaryId: "project-secretary" });
+  const args = ["/c", launcher, "--secretary", "project-secretary"];
+  assert.deepEqual(JSON.parse(bound.claudeDesktopJson), { mcpServers: { hikoo: { command: "cmd.exe", args } } });
+  assert.equal(bound.claudeCodeCommand, snippets.claudeCodeCommand + " --secretary project-secretary");
+  assert.equal(bound.codexToml, `[mcp_servers.hikoo]\ncommand = "cmd.exe"\nargs = ${JSON.stringify(args)}`);
 });
 
 test("the external MCP call timeout covers the longest tool wait", () => {
-  assert.equal(hostCallTimeoutMs("externalMcp.call", { tool: "wait_task" }), 330_000);
+  assert.equal(hostCallTimeoutMs("externalMcp.call", { tool: "wait_inbox" }), 330_000);
   assert.equal(hostCallTimeoutMs("externalMcp.cancel", {}), 120_000);
 });
 
@@ -165,15 +178,19 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   });
 
   await refreshExternalMcpLauncher(home);
-  const connectStdio = async (path: string) => {
-    const { hikoo } = JSON.parse(buildExternalMcpSnippets(path).claudeDesktopJson).mcpServers;
+  const connectStdio = async (path: string, secretaryId?: string) => {
+    const { hikoo } = JSON.parse(buildExternalMcpSnippets(path, { secretaryId }).claudeDesktopJson).mcpServers;
     const transport = new StdioClientTransport({ ...hikoo, env: process.platform === "win32" ? undefined : { PATH: "" } });
     await mcp.connect(transport, { timeout: 5_000 });
     return transport;
   };
   await connectStdio(launcher);
   assert.equal(mcp.getServerVersion()?.name, "hikoo-external-mcp");
+  assert.match(mcp.getInstructions() ?? "", /--secretary <id>[\s\S]+read_inbox[\s\S]+wait_inbox[\s\S]+reply_to_chief/);
   await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), /后台服务未运行/);
+  for (const args of [["--secretary"], ["--secretary=../bad"]]) {
+    await assert.rejects(promisify(execFile)(launcher, args), { stderr: /--secretary/ });
+  }
   await rm(launcher);
 
   const plugin = "hikoo.as-ai-has-written";
@@ -182,8 +199,9 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const officialKey = publicKey.export({ type: "spki", format: "pem" }).toString();
   const release = await packRelease(root, plugin, "1.0.0", privateKey, "groups", `async ({ host }) => {
-    const { failedPrecondition, notFound, notSupported, unavailable } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))});
+    const { forbidden, notFound, notSupported, unavailable } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))});
     const waiters = new Map();
+    let listing;
     const reply = value => ({content: [{type: "text", text: JSON.stringify(value)}]});
     const report = (stage, payload) => host.emitEvent(${JSON.stringify(eventTopic)}, { stage, payload });
     host.onEvent(${JSON.stringify(disconnectTopic)}, event => {
@@ -193,13 +211,17 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
       report("disconnected", event);
     });
     return { methods: {
-      "externalMcp.tools": () => ({ tools: [{name: "probe", inputSchema: {type: "object"}}] }),
-      "externalMcp.call": ({tool, arguments: args, requestId}, caller) => {
-        if (tool === "disabled") throw failedPrecondition("外部 MCP 接入未开启。", {code: "EXTERNAL_MCP_DISABLED"});
+      "externalMcp.connect": (binding) => report("connected", binding),
+      "externalMcp.tools": (binding) => {
+        listing = binding;
+        return { tools: [{name: "probe", inputSchema: {type: "object"}}] };
+      },
+      "externalMcp.call": ({tool, arguments: args, requestId, secretaryId, clientInfo}, caller) => {
+        if (tool === "pending") throw forbidden("请先确认外部秘书。", {code: "EXTERNAL_SECRETARY_PENDING_CONFIRM"});
         if (tool === "missing-thread") throw notFound("接力线程不存在。");
         if (tool === "unsupported-operation") throw notSupported("当前身份不支持此操作。");
         if (tool === "unavailable-workspace") throw unavailable("工作区暂时不可用。");
-        if (tool !== "wait") return reply({ args, caller, requestId });
+        if (tool !== "wait") return reply({ args, caller, requestId, secretaryId, clientInfo });
         return new Promise(resolve => {
           waiters.set(requestId, {connectionId: caller.connectionId, finish() {
             waiters.delete(requestId);
@@ -216,8 +238,8 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
         }
       },
       "fixture.active": () => [...waiters.keys()],
-      "fixture.tryEnable": () => host.callCapability("hikoo.core", "secretary.delegate",
-        {target: "host", method: "preferences.update", params: {externalMcpEnabled: true}}),
+      "fixture.listing": () => listing,
+      "fixture.status": () => host.callCapability("hikoo.core", "externalMcp.status", {}),
     } };
   }`, ["groups"]);
   const start = async () => {
@@ -232,8 +254,7 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   const status = () => host.call("vortex.core", "externalMcp.status", {}) as Promise<ExternalMcpStatusResult>;
   const statusLauncher = externalMcpLauncherPath(await realpath(home));
   assert.deepEqual(await status(), {
-    enabled: false, daemonReady: true, writtenPluginReady: false, launcherReady: true, launcherPath: statusLauncher,
-    ...buildExternalMcpSnippets(statusLauncher),
+    daemonReady: true, writtenPluginReady: false, launcherReady: true, launcherPath: statusLauncher, platform: process.platform,
   });
   await rm(launcher);
   await mkdir(launcher);
@@ -246,19 +267,24 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), /工作台未就绪/);
   await host.installPlugin(release);
   await mcp.close();
-  const transport = await connectStdio(statusLauncher);
+  const handshake = new EventEmitter();
+  host.onEvent((topic, payload) => {
+    if (topic === eventTopic && (payload as { stage: string }).stage === "connected") handshake.emit("connected", payload);
+  });
+  const connected = once(handshake, "connected", { signal: AbortSignal.timeout(5_000) });
+  const secretaryId = "project-secretary", clientInfo = { name: "wave-0-test", version: "1.0.0" };
+  const transport = await connectStdio(statusLauncher, secretaryId);
+  assert.deepEqual(await connected, [{ stage: "connected", payload: { secretaryId, clientInfo } }]);
   assert.equal((await mcp.listTools()).tools[0].inputSchema.type, "object");
+  assert.deepEqual(await host.call(plugin, "fixture.listing", {}), { secretaryId, clientInfo });
   assert.equal((await status()).writtenPluginReady, true);
-  await assert.rejects(host.call(plugin, "fixture.tryEnable", {}), { code: "FORBIDDEN" });
-  const pref = (enabled: boolean) => host.call("vortex.core", "secretary.delegate",
-    { target: "host", method: "preferences.update", params: { externalMcpEnabled: enabled } });
-  for (const enabled of [true, false]) {
-    await pref(enabled);
-    assert.equal((await status()).enabled, enabled);
-  }
-  await assert.rejects(mcp.callTool({ name: "disabled" }), error => {
-    assert.match(String(error), /外部 MCP 接入未开启/);
-    assert.deepEqual((error as { data?: unknown }).data, { vortexCode: "FAILED_PRECONDITION", code: "EXTERNAL_MCP_DISABLED" });
+  assert.deepEqual(await host.call(plugin, "fixture.status", {}), await status());
+  const ui = { callerId: plugin, callerKind: "ui", windowKind: "embedded" } as const;
+  const authority = { isOfficial: () => true, hasPrivilege: (_id: string, privilege: string) => privilege === "groups" };
+  assert.equal(canCallCore("externalMcp.status", ui, authority), true);
+  await assert.rejects(mcp.callTool({ name: "pending" }), error => {
+    assert.match(String(error), /请先确认外部秘书/);
+    assert.deepEqual((error as { data?: unknown }).data, { vortexCode: "FORBIDDEN", code: "EXTERNAL_SECRETARY_PENDING_CONFIRM" });
     return true;
   });
   for (const [name, code, message] of [
@@ -291,8 +317,10 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   await assert.rejects(cli.call("vortex.core", "externalMcp.status", {}), { code: "FORBIDDEN" });
   const probe = await mcp.callTool({ name: "probe", arguments: { text: "空格 & 'args'" } });
   assert.ok(Array.isArray(probe.content) && probe.content[0]?.type === "text");
-  const { args, caller, requestId } = JSON.parse(probe.content[0].text);
+  const { args, caller, requestId, secretaryId: boundId, clientInfo: boundClient } = JSON.parse(probe.content[0].text);
   assert.deepEqual(args, { text: "空格 & 'args'" });
+  assert.equal(boundId, secretaryId);
+  assert.deepEqual(boundClient, clientInfo);
   assert.equal(caller.callerId, "cli/external-mcp");
   assert.equal(caller.callerKind, "cli");
   assert.match(requestId, /^[a-f0-9-]{36}$/);

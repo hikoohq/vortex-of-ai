@@ -4,7 +4,7 @@ import {
   busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
   supportsOsWorkspaceWriteBoundary, TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
-  type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
+  type TerminalAppsResult, type TerminalExitEvent, type TerminalKillResult, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { probeWorkspaceSandbox, readCatalog } from "@hikoo-core/ai-scroll-spec";
@@ -71,7 +71,8 @@ export interface TerminalServices extends EmbeddedTerminals {
   publish(topic: "opendata.changed", payload: { kind: "session"; recordId?: string }, owner?: undefined): void;
   shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
-type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
+type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void>;
+  boundMeta?: TerminalTuiExitedEvent["meta"]; ampInput?: "empty" | "typing" | "submitted" };
 
 function remoteTerminalPeer(caller: RpcCallContext | undefined) {
   const peer = caller?.terminalPeer;
@@ -130,10 +131,14 @@ export class TerminalService {
         const options = parseWithSchema(shape, p, "terminal.open");
         return { session: await this.track(() => this.openWorkbenchShell(options, c)) };
       },
-      "terminal.write": (p, c) => {
+      "terminal.write": async (p, c) => {
         const { terminalId, data, attachId: attachment } = parseWithSchema(terminalIdInput.extend({ data: z.string(), attachId }), p, "terminal.write");
         this.assertDataOwner(c, terminalId, attachment);
-        return pty.write(terminalId, data);
+        const lease = this.leases.get(terminalId);
+        await pty.write(terminalId, data);
+        if (lease?.ampInput === "empty" && (data.startsWith("\x1b[200~") || /^[^\x00-\x20\x7f]/u.test(data)))
+          lease.ampInput = "typing";
+        if (lease?.ampInput === "typing" && /[\r\n]$/.test(data)) lease.ampInput = "submitted";
       },
       "terminal.resize": (p, c) => {
         const { terminalId, cols, rows, attachId: attachment } = parseWithSchema(terminalIdInput.extend({ ...dimensions, attachId }), p, "terminal.resize");
@@ -154,7 +159,7 @@ export class TerminalService {
         await pty.kill(terminalId, signal);
         try { await lease?.done; }
         finally { this.leases.delete(terminalId); }
-        return { killed: true };
+        return { killed: true, ...(lease?.boundMeta && { meta: lease.boundMeta }) } satisfies TerminalKillResult;
       },
       "terminal.list": (p, c) => {
         const { scope } = parseWithSchema(z.strictObject({ scope: z.literal("workbench").optional() }), p, "terminal.list");
@@ -360,7 +365,10 @@ export class TerminalService {
     };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
-    const prepared = await this.prepare(plan, live ? connection : null, workbench && !live && plan.options.action === "new");
+    const newThread = !live && plan.options.action === "new";
+    const successor = newThread && !workbench && !!recordId && !!plan.recordId && plan.recordId !== recordId;
+    const discover = newThread && Boolean(plan.bindNative);
+    const prepared = await this.prepare(plan, live ? connection : null, discover);
     const nativeSessionId = prepared.launch.meta?.nativeSessionId;
     const pane = { ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }) };
     const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, ...pane, workbench: true as const } : { inline: true }), ...member,
@@ -370,14 +378,23 @@ export class TerminalService {
     let released: Promise<void> | undefined;
     const lease: TerminalLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
       .then(() => offInvalidated?.()).finally(() => stopDiscovery?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
-    const complete = ({ terminalId, exitCode, signal }: TerminalExitEvent) => {
-      this.releaseLease(terminalId, lease, () => {
+    if (discover && plan.targetId === "amp-cli") lease.ampInput = "empty";
+    let earlyExit: TerminalExitEvent | undefined, committed = false;
+    const complete = (event: TerminalExitEvent) => {
+      // A short CLI can exit before commitOpen and installation of the final probe.
+      if (discover && !committed) { earlyExit = event; return; }
+      const { terminalId, exitCode, signal } = event;
+      this.releaseLease(terminalId, lease, async () => {
         if (workbench) return this.finishResume(plan);
+        if (successor && !lease.boundMeta) await plan.rollbackOpen?.().catch(error =>
+          defaultLogger("terminal").warn("Could not discard the unbound successor", { terminalId, message: String(error) }));
         if (caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
-          { terminalId, exitCode, signal, meta }, owner);
+          { terminalId, exitCode, signal, meta: lease.boundMeta ?? (successor ? { ...meta, recordId: undefined } : meta) }, owner);
       });
     };
     try {
+      if (successor && !nativeSessionId && !prepared.discoverNativeSession)
+        throw failedPrecondition("The adapter cannot identify the new terminal session after a supply switch.");
       if (!live && nativeSessionId) releaseNative = chase.reserveTui(plan.targetId, nativeSessionId);
       let invalidated: string | undefined;
       offInvalidated = plan.onInvalidated?.(reason => {
@@ -390,12 +407,17 @@ export class TerminalService {
       terminalId = session.terminalId;
       if (!lease.done) this.leases.set(terminalId, lease);
       if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
-      if (!live && nativeSessionId && (!recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
+      if (!live && nativeSessionId && (newThread || !recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
       if (!live) await plan.commitOpen?.(() => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       });
+      if (discover && nativeSessionId) lease.boundMeta = meta;
       if (!lease.done && prepared.discoverNativeSession && plan.bindNative)
-        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession);
+        stopDiscovery = this.watchNativeSession(terminalId, plan, prepared.discoverNativeSession, id => {
+          lease.boundMeta = { ...meta, nativeSessionId: id };
+        });
+      committed = true;
+      if (earlyExit) complete(earlyExit);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);
       return { session, mode: prepared.mode, nativeSessionId: nativeSessionId ?? null,
         ...(plan.warnings?.length && { warnings: plan.warnings }) };
@@ -410,30 +432,32 @@ export class TerminalService {
     }
   }
 
-  private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>) {
+  private watchNativeSession(terminalId: string, plan: SessionPlan, discover: () => Promise<string | undefined>, bound?: (id: string) => void) {
     const { pty, chase } = this.services;
     let timer: ReturnType<typeof setTimeout> | undefined, pending: Promise<void> | undefined;
     let release: (() => void) | undefined, stopped = false, dirty = false;
     const stop = () => { stopped = true; clearTimeout(timer); off(); };
-    const probe = async () => {
+    const probe = async (final = false) => {
+      // Another terminal in the same project can create a thread while this one is blank.
+      if (plan.targetId === "amp-cli" && this.leases.get(terminalId)?.ampInput !== "submitted") return;
       const id = await discover();
-      if (!id || stopped || pty.info(terminalId)?.status !== "running") return;
+      if (!id || (!final && (stopped || pty.info(terminalId)?.status !== "running"))) return;
       const reserved = chase.reserveTui(plan.targetId, id);
       try { await plan.bindNative!(id); }
       catch (error) { reserved(); throw error; }
       release = reserved;
       stop();
-      pty.bindNativeSession(terminalId, id);
+      bound?.(id);
+      if (!final) pty.bindNativeSession(terminalId, id);
     };
+    const warn = (error: unknown) => defaultLogger("terminal").warn("Could not bind terminal session", { terminalId, message: String(error) });
     // Coalesce activity transitions. A quiet terminal with no thread holds no outstanding RPC.
     const schedule = (retry = false) => {
       if (stopped || timer) return;
       if (pending) { dirty = true; return; }
       timer = setTimeout(() => {
         timer = undefined;
-        pending = probe().catch(error => {
-          defaultLogger("terminal").warn("Could not bind workbench session", { terminalId, message: String(error) });
-        }).finally(() => {
+        pending = probe().catch(warn).finally(() => {
           pending = undefined;
           if (dirty) { dirty = false; schedule(); }
           else if (!retry) schedule(true); // The rollout can be flushed after the output.
@@ -445,7 +469,12 @@ export class TerminalService {
       if (event.terminalId === terminalId && event.activity !== "exited") schedule();
     });
     schedule();
-    return async () => { stop(); await pending; release?.(); };
+    return async () => {
+      stop();
+      await pending;
+      if (bound && !release) await probe(true).catch(warn);
+      release?.();
+    };
   }
 
   private async finishResume(plan: SessionPlan) {
@@ -491,6 +520,15 @@ export class TerminalService {
       const app = resolveTerminalApp(await this.discoverApps(), terminalApp);
       const plan = retryRecordId ? await this.planner.plan(target, caller, "workbenchResume", lease?.releasePlan)
         : await this.planner.plan(target, workbenchCaller, "workbenchOpen");
+      if (terminalId) {
+        cleanup = plan.release;
+        if (plan.options.action !== "resume" || plan.recordId !== retryRecordId || plan.options.nativeSessionId !== originalNativeId)
+          throw failedPrecondition("The original terminal session could not be resumed.");
+        // Finish removing the old profile mounts before the adapter can install new ones.
+        await pty.stop(terminalId);
+        await lease?.done;
+        cleanup = undefined; // prepare takes ownership of plan.release, including on failure.
+      }
       const prepared = await this.prepare(plan);
       rollback = plan.rollbackOpen;
       const recordId = plan.recordId!, nativeSessionId = prepared.launch.meta?.nativeSessionId ?? null;
@@ -505,14 +543,9 @@ export class TerminalService {
       const check = () => {
         if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       };
-      if (terminalId && (plan.options.action !== "resume" || recordId !== retryRecordId || nativeSessionId !== originalNativeId))
+      if (terminalId && nativeSessionId !== originalNativeId)
         throw failedPrecondition("The original terminal session could not be resumed.");
       const launched = await openExternalTui(this.privateRoot, app, prepared.launch, async () => {
-        check();
-        if (terminalId) {
-          await pty.stop(terminalId);
-          await lease?.done;
-        }
         check();
         if (nativeSessionId) release = chase.reserveTui(plan.targetId, nativeSessionId);
       });

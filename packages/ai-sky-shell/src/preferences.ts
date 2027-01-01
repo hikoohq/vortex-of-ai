@@ -73,6 +73,8 @@ export class PreferencesStore {
       if (saved !== undefined) {
         this.savedFile = true;
         this.confirmed = this.current = sanitizeUiPreferences(saved, this.current);
+        // Discard the old desktop opt-in. The host wire format only retains a disabled placeholder.
+        if (saved?.externalMcpEnabled === true) delete this.current.externalMcpEnabled;
       }
     }
     this.loaded = true;

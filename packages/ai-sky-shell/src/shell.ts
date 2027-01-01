@@ -506,6 +506,7 @@ export async function launchSkyShell(
       `--hikoo-node-id=${target?.hostId ?? "local"}`,
     ];
   };
+  const initialAppVersion = (options.appVersion ?? app.getVersion?.())?.trim();
   const mainWindow = new BrowserWindow({
     title: options.entry.title,
     width: options.entry.width ?? (standalone ? 1080 : 1380),
@@ -526,6 +527,7 @@ export async function launchSkyShell(
           frame: initialPrefs.windowFrame === "borderless" ? "borderless" : "book",
           theme: isDark ? "night" : "day",
           density: initialPrefs.density === "comfortable" ? "comfortable" : "compact",
+          ...(initialAppVersion ? { appVersion: initialAppVersion } : {}),
         })}`] : []),
       ],
       contextIsolation: true,
@@ -807,7 +809,10 @@ export async function launchSkyShell(
     const replaceDocument = () => {
       const bound = pages.get(context.webContentsId);
       if (bound) pages.set(context.webContentsId, { ...bound, documentId: randomUUID(), secretaryNotifyReady: false });
-      else if (contents === mainWindow.webContents) hostDocument = randomUUID();
+      else if (contents === mainWindow.webContents) {
+        hostDocument = randomUUID();
+        views.hideAll();
+      }
       release();
     };
     contents.once("destroyed", release);
@@ -1507,6 +1512,9 @@ export async function launchSkyShell(
     const action = method.slice("throne.plugins.".length);
     const changesPages = PLUGIN_CHANGE_ACTIONS.has(action);
     const id = action === "install" ? (params.signature as { pluginId?: unknown } | undefined)?.pluginId : params.id;
+    if (action === "setEnabled" && params.enabled === false && isValidPluginId(id) && checkShellUiIdle(id).reasons.includes("dirty-view")) {
+      throw failedPrecondition("Save or discard unsaved edits before disabling the plugin.", { pluginId: id, reason: "dirty-view" });
+    }
     if (action === "rollback" && isValidPluginId(id)) {
       const { idle, reasons } = checkShellUiIdle(id);
       params = { ...params, uiIdle: idle, uiBlockReasons: reasons };
@@ -2399,12 +2407,9 @@ export async function launchSkyShell(
       async (event: Electron.IpcMainInvokeEvent, patch: Partial<UiPreferences>): Promise<ShellInvokeEnvelope<UiPreferences>> => {
         try {
           resolveSenderContext(event.sender);
-          if (patch) {
-            const externalMcp = Object.hasOwn(patch, "externalMcpEnabled");
-            if (externalMcp || Object.hasOwn(patch, "showCommunityExecutablePlugins") || Object.hasOwn(patch, "marketInstallPing"))
-              requireHostSender(event);
-            if (externalMcp && standalone) throw forbidden("外部客户端 MCP 接入只能在 Hikoo 主窗口中修改。");
-          }
+          if (patch && (Object.hasOwn(patch, "externalMcpEnabled") ||
+              Object.hasOwn(patch, "showCommunityExecutablePlugins") || Object.hasOwn(patch, "marketInstallPing")))
+            requireHostSender(event);
           return { ok: true, result: await activePreferences().update(patch ?? {}) };
         } catch (error) {
           return { ok: false, error: toEnvelopeError(error) };
@@ -2569,6 +2574,7 @@ export async function launchSkyShell(
     emitEvent(topic, payload, owner, terminalWebContentsId);
   });
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
+  const mainWebContentsId = mainWindow.webContents.id;
   const cleanup = () => {
     flushRuntimeReset();
     if (marketMutationRefreshTimer) {
@@ -2578,7 +2584,7 @@ export async function launchSkyShell(
     if (standalone && pluginId) {
       standaloneReloadSeq += 1;
       flushStandalonePendingHealthCancelled();
-      options.reportStandaloneUiActivity?.(mainWindow.webContents.id, null);
+      options.reportStandaloneUiActivity?.(mainWebContentsId, null);
     }
     unsubscribeExtraActivity?.();
     unsubscribeHotUpdates?.();

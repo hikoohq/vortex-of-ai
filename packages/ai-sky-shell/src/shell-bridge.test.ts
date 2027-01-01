@@ -245,6 +245,20 @@ async function fixture(t: TestContext, {
   return { root, electron, throne, bridge, asWindow, mount, accessibilityPrompts, openedUrls, popupMenus, copiedLinks, createdViews };
 }
 
+test("reloading the host document hides the previous bookmark without discarding it", async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const host = f.asWindow(shell.window);
+  await f.mount(shell, official);
+  const view = f.createdViews.at(-1)!;
+  host.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+  assert.equal(view.visible, true);
+  host.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  assert.equal(view.visible, false);
+  assert.ok(host.contentView.children.includes(view));
+});
+
 test("the main process forwards quick switch from other bookmarks and leaves focused Written input alone", async t => {
   const f = await fixture(t);
   const launch = (target: Parameters<typeof launchSkyShell>[0]["entry"]) =>
@@ -322,6 +336,23 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.deepEqual(await host.getPreferences(), before);
   const saved = await host.setPreferencesEnvelope!({ defaultWorkspacesDir: join(f.root, "workspaces") });
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
+});
+
+test("closing a destroyed standalone tool allows the first reopen", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"), electron: f.electron, throne: f.throne, argv: ["--background"] });
+  assert.ok(desktop);
+  const tool = await desktop.openTool(official), window = f.asWindow(tool.window);
+  window.webContents.once("destroyed", () => {
+    window.isDestroyed = () => true;
+    Object.defineProperty(window, "webContents", { get() { throw new TypeError("Object has been destroyed"); } });
+  });
+  await tool.close();
+  const reopened = await desktop.openTool(official);
+  assert.notEqual(reopened.window, tool.window);
+  await reopened.close();
 });
 
 test("registered standalone Path reads references without host navigation", async t => {
@@ -1691,6 +1722,24 @@ test("both inventory routes use the in-memory locale before preferences have bee
   await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
   await written.invoke("market.plugin.inventory", { expectedType: "channel", locale: "zh-CN" });
   assert.deepEqual(inventory.mock.calls.map(call => call.arguments), [["en"], ["en"]]);
+});
+
+test("Market cannot disable a tool with unsaved standalone edits until the draft is clean", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  let dirty = true;
+  const setPluginEnabled = t.mock.fn(async () => true), closeTool = t.mock.fn(() => {});
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: Object.assign(f.throne, { setPluginEnabled }),
+    userDataDir: f.root, staticRootDir: join(f.root, "ui"), closeTool,
+    getExtraPluginUiActivity: id => dirty && id === official ? { idle: false, reasons: ["dirty-view"] } : { idle: true, reasons: [] } });
+  t.after(() => shell.close());
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  const disable = () => market.invoke("throne.plugins.setEnabled", { id: official, enabled: false });
+  await assert.rejects(disable(), { code: "FAILED_PRECONDITION", details: { pluginId: official, reason: "dirty-view" } });
+  assert.deepEqual([setPluginEnabled.mock.callCount(), closeTool.mock.callCount()], [0, 0]);
+  assert.ok(!f.asWindow(shell.window).webContents.sent.some(([, topic]) => topic === "shell.plugins.changed"));
+  dirty = false;
+  await disable();
+  assert.deepEqual([setPluginEnabled.mock.callCount(), closeTool.mock.callCount()], [1, 1]);
 });
 
 test("the Market center manages plugins in its visible view and scoped uninstall validates inventory", async t => {

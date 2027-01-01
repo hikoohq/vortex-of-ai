@@ -580,6 +580,21 @@ test("W4-15 a tar.gz install selects and verifies the matching Linux artifact", 
   assert.deepEqual(requests, ["tar.gz", "/Hikoo-installer.tar.gz", "tar.gz", "/Hikoo-installer.tar.gz"]);
 });
 
+test("only verified Linux AppImages are owner-executable", { skip: process.platform === "win32" }, async t => {
+  const bytes = Buffer.from("installer");
+  const options = await localUpdates(t, (url, _req, res) => {
+    const format = url.searchParams.get("format");
+    res.end(format ? JSON.stringify({ ...fixtureRelease(url.origin, "0.1.7", bytes), format,
+      download_url: `${url.origin}/Hikoo.${format}` }) : bytes);
+  }, true);
+  for (const linuxInstallFormat of ["tar.gz", "appimage"] as const) {
+    const service = new DesktopUpdateService({ ...options, platform: "linux", linuxInstallFormat });
+    await service.checkForUpdates();
+    const { downloadedPath } = await service.downloadVerifiedUpdate();
+    assert.equal((await stat(downloadedPath!)).mode & 0o777, linuxInstallFormat === "appimage" ? 0o700 : 0o600);
+  }
+});
+
 test("W4-15 a deb-only response keeps release notes and rejects download for a tar.gz install", async t => {
   const requests: string[] = [];
   const options = await localUpdates(t, (url, _req, res) => {

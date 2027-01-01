@@ -1292,6 +1292,34 @@ test("sessions and locations accept an executable CLI with a slow version probe 
   assert.equal(adapter.opened.length, 1);
 });
 
+test("offline gateway history uses only this member's keyed or legacy profile", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  await f.confirm();
+  const { adapter, call, workspace } = f;
+  t.mock.method(adapter, "resolveLocation", async ({ harnessDir, isolatedConfig }: HarnessLocationOptions) =>
+    ({ nativeDir: adapter.nativeDir, environment: { configDir: isolatedConfig ? harnessDir! : adapter.nativeDir } }));
+  const { id, recordId } = await call<Opened>("sessions.openMember", locator, host);
+  await call("harness.closeSession", { sessionId: id }, host);
+  const index = (await readSessionIndex(workspace, locator.memberId))!, record = index.records[0];
+  record["x-vortex"] = { ...record["x-vortex"], route: { mode: "gateway", gatewayId: "proxy" } };
+  t.mock.method(adapter, "readHistory", async ({ environment }: Parameters<typeof adapter.readHistory>[0]) => ({
+    messages: [JSON.parse(await readFile(join(environment!.configDir!, "message.json"), "utf8"))], truncated: false,
+  }));
+  const read = async (dir: string) => {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "message.json"), JSON.stringify({ id: "first", role: "user", parts: [{ type: "text", text: dir }] }));
+    record.harnessDir = dir;
+    await writeSessionIndex(workspace, locator.memberId, index);
+    return call<SessionsHistoryResult>("sessions.history", { ...locator, recordId }, archive);
+  };
+  const gateway = join(harnessPath(workspace, locator.memberId, adapter.targetId), "gateway");
+  for (const dir of [join(gateway, "0123456789abcdefabcd"), gateway]) {
+    const { source, messages } = await read(dir);
+    assert.deepEqual([source, messages[0].parts], ["offline", [{ type: "text", text: dir }]]);
+  }
+  await assert.rejects(read(join(harnessPath(workspace, "peer", adapter.targetId), "gateway")), { details: { code: "LOCATION_REMOVED" } });
+});
+
 test("native offline history and archive honor the original isolated profile after a settings change", async t => {
   const f = await setupSessions(t, undefined, undefined, "codex-cli");
   await f.confirm();

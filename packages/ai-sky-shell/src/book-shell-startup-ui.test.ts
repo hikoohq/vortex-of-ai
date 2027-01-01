@@ -17,8 +17,8 @@ import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/r
 import {
   FakeElement,
   flushMicrotasks,
-  withFakeDom,
 } from "./test/feedback-ui-fixture.js";
+import { bookShell, withFakeDom } from "./test/book-shell-fixture.js";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -119,184 +119,9 @@ function loadModule(): Promise<LoadedBookShellModule> {
   })());
 }
 
-function installBookShellDom(
-  document: FakeElement["ownerDocument"],
-  slotPageIds: readonly string[],
-): {
-  tabsByPage: Map<string, FakeElement>;
-  panelsByPage: Map<string, FakeElement>;
-  clickCatalogReturn: () => void;
-  cleanup: () => void;
-} {
+function startupShell(document: FakeElement["ownerDocument"], pages: readonly string[]) {
   assert.ok(document);
-  const g = globalThis as Record<string, unknown>;
-  const prevCss = g.CSS;
-  g.CSS = { escape: (val: string) => val, supports: () => false };
-
-  const makeEl = (tag: string, id?: string, className?: string): FakeElement => {
-    const el = document.createElement(tag);
-    if (id) el.setAttribute("id", id);
-    if (className) el.className = className;
-    return el;
-  };
-
-  const workspace = makeEl("div", "workspace");
-  const workArea = makeEl("div", "work-area", "work-area");
-  const capabilityRail = makeEl("nav", "capability-rail");
-  const capabilityTabs = makeEl("div", "capability-tabs");
-  const capabilityRailFooter = makeEl("div", "capability-rail-footer");
-  const capabilityPanels = makeEl("div", "capability-panels");
-  const catalogReturn = makeEl("button", "catalog-return");
-  const catalogPanel = makeEl("section", "panel-catalog");
-  const catalogContent = makeEl("div", "catalog-content");
-  catalogPanel.appendChild(catalogContent);
-  workArea.appendChild(catalogPanel);
-  workArea.appendChild(capabilityPanels);
-  capabilityRail.appendChild(capabilityTabs);
-  capabilityRail.appendChild(capabilityRailFooter);
-  workspace.appendChild(workArea);
-  workspace.appendChild(capabilityRail);
-  workspace.appendChild(catalogReturn);
-  document.body.appendChild(workspace);
-
-  const tabsByPage = new Map<string, FakeElement>();
-  const panelsByPage = new Map<string, FakeElement>();
-  const embeddedHosts = new Map<string, FakeElement>();
-  const embeddedStaleSlots = new Map<string, FakeElement>();
-
-  const populateNavSlots = () => {
-    for (const id of slotPageIds) {
-      if (!tabsByPage.has(id)) {
-        const btn = makeEl("button", `tab-${id}`);
-        btn.setAttribute("data-page", id);
-        btn.setAttribute("data-page-id", id);
-        btn.dataset.page = id;
-        btn.dataset.pageId = id;
-        btn.setAttribute("role", "tab");
-        btn.setAttribute("aria-controls", `panel-${id}`);
-        btn.setAttribute("aria-selected", "false");
-        capabilityTabs.appendChild(btn);
-        tabsByPage.set(id, btn);
-      }
-      if (!panelsByPage.has(id)) {
-        const panel = makeEl("section", `panel-${id}`, "capability-page");
-        if (id === "cli-workbench") {
-          panel.appendChild(makeEl("div", "cli-workbench-content"));
-        } else if (id === "evaluation") {
-          panel.appendChild(makeEl("div", "evaluation-coming-soon-content"));
-        } else if (id === "feedback") {
-          panel.appendChild(makeEl("div", "feedback-content"));
-        } else if (id === "settings") {
-          panel.appendChild(makeEl("div", "settings-content"));
-        } else {
-          const stale = makeEl("div", undefined, "hikoo-embed-stale-slot");
-          stale.setAttribute("data-embedded-stale", id);
-          const host = makeEl("div", undefined, "book-embedded-page-body");
-          host.setAttribute("data-embedded-host", id);
-          panel.appendChild(stale);
-          panel.appendChild(host);
-          embeddedStaleSlots.set(id, stale);
-          embeddedHosts.set(id, host);
-        }
-        capabilityPanels.appendChild(panel);
-        panelsByPage.set(id, panel);
-      }
-    }
-  };
-
-  Object.defineProperty(capabilityTabs, "innerHTML", {
-    get: () => "",
-    set: () => {
-      populateNavSlots();
-    },
-    configurable: true,
-  });
-  Object.defineProperty(capabilityPanels, "innerHTML", {
-    get: () => "",
-    set: () => {
-      populateNavSlots();
-    },
-    configurable: true,
-  });
-
-  const patchElementHelpers = (el: FakeElement) => {
-    const anyEl = el as unknown as Record<string, unknown>;
-    if (typeof anyEl.append !== "function") {
-      anyEl.append = (...nodes: FakeElement[]) => {
-        for (const n of nodes) el.appendChild(n);
-      };
-    }
-  };
-
-  const origCreate = document.createElement.bind(document);
-  document.createElement = ((tag: string) => {
-    const el = origCreate(tag);
-    patchElementHelpers(el);
-    return el;
-  }) as typeof document.createElement;
-  patchElementHelpers(document.documentElement);
-  patchElementHelpers(document.body);
-  for (const el of document.body.findAll(() => true)) patchElementHelpers(el);
-
-  const querySelectorAllImpl = (root: FakeElement, selector: string): FakeElement[] => {
-    const hostMatch = selector.match(/^\[data-embedded-host="([^"]+)"\]$/);
-    if (hostMatch) {
-      const hit = embeddedHosts.get(hostMatch[1]!);
-      return hit ? [hit] : [];
-    }
-    const staleMatch = selector.match(/^\[data-embedded-stale="([^"]+)"\]$/);
-    if (staleMatch) {
-      const hit = embeddedStaleSlots.get(staleMatch[1]!);
-      return hit ? [hit] : [];
-    }
-    if (selector === ".work-area") return [workArea];
-    if (selector === ".sky-bookmark-dot") {
-      return root.findAll((el) => el.classList.contains("sky-bookmark-dot"));
-    }
-    if (selector === ".page-turn-stage") {
-      return root.findAll((el) => el.classList.contains("page-turn-stage"));
-    }
-    if (selector === '[aria-selected="true"]') {
-      return root.findAll((el) => el.getAttribute("aria-selected") === "true");
-    }
-    if (selector.startsWith("#")) {
-      const id = selector.slice(1).split(/\s+/)[0]!;
-      return root.findAll((el) => el.getAttribute("id") === id);
-    }
-    return [];
-  };
-
-  const patchQuery = (el: FakeElement) => {
-    el.querySelectorAll = (selector: string) => querySelectorAllImpl(el, selector);
-    el.querySelector = (selector: string) => querySelectorAllImpl(el, selector)[0] ?? null;
-  };
-  patchQuery(workspace);
-  patchQuery(workArea);
-  patchQuery(capabilityTabs);
-  populateNavSlots();
-  for (const btn of tabsByPage.values()) {
-    patchElementHelpers(btn);
-    patchQuery(btn);
-  }
-
-  Object.assign(document, {
-    title: "",
-    getElementById: (id: string) => document.body.findAll((el) => el.getAttribute("id") === id)[0] ?? null,
-    querySelectorAll: (selector: string) => querySelectorAllImpl(document.body, selector),
-    querySelector: (selector: string) => querySelectorAllImpl(document.body, selector)[0] ?? null,
-  });
-
-  return {
-    tabsByPage,
-    panelsByPage,
-    clickCatalogReturn: () => {
-      catalogReturn.dispatchEvent({ type: "click" });
-    },
-    cleanup: () => {
-      if (prevCss === undefined) delete g.CSS;
-      else g.CSS = prevCss;
-    },
-  };
+  return bookShell(document, pages);
 }
 
 function makeViewsBridge() {
@@ -490,7 +315,7 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installBookShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = startupShell(document, SHELL_SLOTS.map((s) => s.pageId));
         const views = makeViewsBridge();
         const toolsDeferred = createDeferred<unknown[]>();
         const prefsDeferred = createDeferred<UiPreferences>();
@@ -582,7 +407,6 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
           await act(async () => {
             root.unmount();
           });
-          dom.cleanup();
         }
       });
     } finally {
@@ -596,7 +420,7 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installBookShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = startupShell(document, SHELL_SLOTS.map((s) => s.pageId));
         const views = makeViewsBridge();
         const toolsDeferred = createDeferred<unknown[]>();
         const prefsDeferred = createDeferred<UiPreferences>();
@@ -688,7 +512,6 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
           await act(async () => {
             root.unmount();
           });
-          dom.cleanup();
         }
       });
     } finally {
@@ -702,7 +525,7 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installBookShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = startupShell(document, SHELL_SLOTS.map((s) => s.pageId));
         const listeners = new Map<string, Set<(payload: unknown) => void>>();
         const emit = (topic: string, payload?: unknown) => {
           for (const fn of listeners.get(topic) ?? []) fn(payload);
@@ -920,7 +743,6 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
           await act(async () => {
             root.unmount();
           });
-          dom.cleanup();
         }
       });
     } finally {

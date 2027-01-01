@@ -136,20 +136,6 @@ function patchWave0El(el: SharedFakeElement): FakeElement {
   rec.offsetWidth = 200;
   rec.offsetHeight = 160;
   rec.getBoundingClientRect = () => ({ ...rec.rect });
-  rec.append = (...items: Array<FakeNode | string>) => {
-    for (const item of items) {
-      if (typeof item === "string") {
-        if (rec.ownerDocument) rec.appendChild(rec.ownerDocument.createTextNode(item));
-      } else {
-        rec.appendChild(item);
-      }
-    }
-  };
-  const origSetAttr = rec.setAttribute.bind(rec);
-  rec.setAttribute = (k: string, v: string) => {
-    origSetAttr(k, v);
-    if (k === "tabindex") rec.tabIndex = Number(v);
-  };
   return rec;
 }
 
@@ -165,14 +151,8 @@ async function clickButton(btn: SharedFakeElement): Promise<void> {
 
 async function withFakeDom(fn: (ctx: { document: FakeDocument; container: FakeElement }) => Promise<void>) {
   await withSharedFakeDom(async ({ document: sharedDoc, window: win, container: sharedContainer }) => {
-    const origCreate = sharedDoc.createElement.bind(sharedDoc);
-    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
-    const doc = sharedDoc as unknown as FakeDocument;
-    doc.createElement = (tag: string) => patchWave0El(origCreate(tag));
-    doc.createElementNS = (ns: string, tag: string) => patchWave0El(origCreateNS(ns, tag));
-    patchWave0El(sharedDoc.documentElement).clientWidth = 1280;
-    patchWave0El(sharedDoc.body);
-    const container = patchWave0El(sharedContainer);
+    const doc = sharedDoc as unknown as FakeDocument, container = sharedContainer as unknown as FakeElement;
+    doc.documentElement.clientWidth = 1280;
     win.getComputedStyle = (el: FakeElement) => ({
       overflowY: el.style.overflowY ?? "visible",
       overflowX: el.style.overflowX ?? "visible",
@@ -180,7 +160,7 @@ async function withFakeDom(fn: (ctx: { document: FakeDocument; container: FakeEl
       getPropertyValue: () => "",
     });
     await fn({ document: doc, container });
-  });
+  }, { setupElement: patchWave0El });
 }
 
 describe("Wave 0 shared UI regressions", () => {

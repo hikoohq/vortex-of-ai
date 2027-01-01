@@ -23,8 +23,8 @@ import {
   FakeElement,
   flushMicrotasks,
   getReactProps,
-  withFakeDom,
 } from "./test/feedback-ui-fixture.js";
+import { bookShell, withFakeDom } from "./test/book-shell-fixture.js";
 
 const pkgRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const uiSrcDir = join(pkgRoot, "desktop", "ui-src");
@@ -91,96 +91,6 @@ function loadModule(): Promise<LoadedShellModule> {
     mod.registerSkyI18n();
     return mod;
   })());
-}
-
-function installShellDom(document: any, slotPageIds: readonly string[]) {
-  const origCreate = document.createElement.bind(document);
-  const patchEl = (el: FakeElement) => {
-    const anyEl = el as unknown as Record<string, unknown>;
-    if (typeof anyEl.append !== "function") {
-      anyEl.append = (...nodes: FakeElement[]) => {
-        for (const n of nodes) el.appendChild(n);
-      };
-    }
-    return el;
-  };
-  document.createElement = (tag: string) => patchEl(origCreate(tag));
-  patchEl(document.documentElement);
-  patchEl(document.body);
-
-  const makeEl = (tag: string, id?: string, className?: string): FakeElement => {
-    const el = document.createElement(tag);
-    if (id) el.setAttribute("id", id);
-    if (className) el.className = className;
-    return el;
-  };
-
-  const workspace = makeEl("div", "workspace", "workspace");
-  const utilityBar = makeEl("div", "sky-utility-bar", "sky-utility-bar");
-  const quotaSlot = makeEl("span", "sky-quota-forecast-slot", "sky-quota-forecast-slot");
-  const catalogReturn = makeEl("button", "catalog-return", "catalog-return");
-  catalogReturn.setAttribute("hidden", "");
-  utilityBar.appendChild(quotaSlot);
-  utilityBar.appendChild(catalogReturn);
-
-  const stage = makeEl("div", "sky-content-stage", "sky-content-stage");
-  const workArea = makeEl("main", "work-area", "work-area");
-  const catalogPanel = makeEl("section", "panel-catalog");
-  catalogPanel.appendChild(makeEl("div", "catalog-content"));
-  const capabilityPanels = makeEl("div", "capability-panels");
-  workArea.appendChild(catalogPanel);
-  workArea.appendChild(capabilityPanels);
-  stage.appendChild(workArea);
-
-  const capabilityRail = makeEl("nav", "capability-rail");
-  const capabilityTabs = makeEl("div", "capability-tabs");
-  const capabilityRailFooter = makeEl("div", "capability-rail-footer");
-  capabilityRail.appendChild(capabilityTabs);
-  capabilityRail.appendChild(capabilityRailFooter);
-
-  workspace.appendChild(utilityBar);
-  workspace.appendChild(stage);
-  workspace.appendChild(capabilityRail);
-  document.body.appendChild(workspace);
-
-  for (const id of slotPageIds) {
-    const btn = makeEl("button", `tab-${id}`);
-    btn.setAttribute("data-page", id);
-    btn.setAttribute("data-page-id", id);
-    capabilityTabs.appendChild(btn);
-    const panel = makeEl("section", `panel-${id}`, "capability-page");
-    if (id === "settings") panel.appendChild(makeEl("div", "settings-content"));
-    else if (id === "feedback") panel.appendChild(makeEl("div", "feedback-content"));
-    else if (id === "evaluation") panel.appendChild(makeEl("div", "evaluation-coming-soon-content"));
-    else {
-      const host = makeEl("div", undefined, "book-embedded-page-body");
-      host.setAttribute("data-embedded-host", id);
-      panel.appendChild(host);
-    }
-    capabilityPanels.appendChild(panel);
-  }
-
-  const queryAll = (root: FakeElement, selector: string): FakeElement[] => {
-    if (selector === ".work-area") return [workArea];
-    const hostMatch = /^\[data-embedded-host="([^"]+)"\]$/.exec(selector);
-    if (hostMatch) return root.findAll((el) => el.getAttribute("data-embedded-host") === hostMatch[1]);
-    const staleMatch = /^\[data-embedded-stale="([^"]+)"\]$/.exec(selector);
-    if (staleMatch) return root.findAll((el) => el.getAttribute("data-embedded-stale") === staleMatch[1]);
-    if (selector.startsWith("#")) {
-      const id = selector.slice(1).split(/\s+/)[0]!;
-      return root.findAll((el) => el.getAttribute("id") === id);
-    }
-    return [];
-  };
-
-  Object.assign(document, {
-    title: "",
-    getElementById: (id: string) => document.body.findAll((el: FakeElement) => el.getAttribute("id") === id)[0] ?? null,
-    querySelector: (selector: string) => queryAll(document.body, selector)[0] ?? null,
-    querySelectorAll: (selector: string) => queryAll(document.body, selector),
-  });
-
-  return { utilityBar, quotaSlot, catalogReturn };
 }
 
 describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield & preference sync", () => {
@@ -284,9 +194,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     };
 
     const g = globalThis as Record<string, unknown>;
-    const prevCss = g.CSS;
     const prevMutationObserver = g.MutationObserver;
-    g.CSS = { escape: (s: string) => s, supports: () => false };
     g.MutationObserver = class FakeMutationObserver {
       observe() {}
       disconnect() {}
@@ -294,7 +202,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     };
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = bookShell(document, SHELL_SLOTS.map((s) => s.pageId));
         let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN" };
         const prefListeners = new Set<(p: UiPreferences) => void>();
         const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -453,8 +361,6 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
         }
       });
     } finally {
-      if (prevCss === undefined) delete g.CSS;
-      else g.CSS = prevCss;
       if (prevMutationObserver === undefined) delete g.MutationObserver;
       else g.MutationObserver = prevMutationObserver;
       i18n.set(prevLocale);
@@ -493,9 +399,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     };
 
     const g = globalThis as Record<string, unknown>;
-    const prevCss = g.CSS;
     const prevMutationObserver = g.MutationObserver;
-    g.CSS = { escape: (s: string) => s, supports: () => false };
     g.MutationObserver = class FakeMutationObserver {
       observe() {}
       disconnect() {}
@@ -524,7 +428,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
 
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = bookShell(document, SHELL_SLOTS.map((s) => s.pageId));
         let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "last", lastPageId: "written-usage" };
         const prefListeners = new Set<(p: UiPreferences) => void>();
         const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -665,8 +569,6 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
         }
       });
     } finally {
-      if (prevCss === undefined) delete g.CSS;
-      else g.CSS = prevCss;
       if (prevMutationObserver === undefined) delete g.MutationObserver;
       else g.MutationObserver = prevMutationObserver;
       i18n.set(prevLocale);
@@ -678,14 +580,13 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     const prevLocale = i18n.get();
     i18n.set("en");
     const g = globalThis as Record<string, unknown>;
-    const [prevCss, prevMO] = [g.CSS, g.MutationObserver];
-    g.CSS = { escape: (s: string) => s, supports: () => false };
+    const prevMO = g.MutationObserver;
     g.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
     const d = new Date(); d.setDate(d.getDate() + 1);
     const tomorrow = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = bookShell(document, SHELL_SLOTS.map((s) => s.pageId));
         const listeners = new Map<string, Set<(p: unknown) => void>>();
         let accountList: Array<Record<string, unknown>> = [], accCalls = 0;
         const bridge: UiBridge = {
@@ -722,7 +623,6 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
         } finally { await act(async () => { root.unmount(); }); }
       });
     } finally {
-      if (prevCss === undefined) delete g.CSS; else g.CSS = prevCss;
       if (prevMO === undefined) delete g.MutationObserver; else g.MutationObserver = prevMO;
       i18n.set(prevLocale);
     }
@@ -740,7 +640,7 @@ describe("ai-sky-shell top-bar QuotaForecastCapsule placement, responsive yield 
     g.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
     try {
       await withFakeDom(async ({ container, document }) => {
-        const dom = installShellDom(document, SHELL_SLOTS.map((s) => s.pageId));
+        const dom = bookShell(document, SHELL_SLOTS.map((s) => s.pageId));
         const listeners = new Map<string, Set<(p: unknown) => void>>();
         let activeHostId = "local";
         const gwSnapA: UnifiedQuotaSnapshot = {

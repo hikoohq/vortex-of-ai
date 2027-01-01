@@ -57,7 +57,7 @@ import {
   type TerminalOpenedEvent,
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { checkId, directories, groupLaneBranch, inspectWorkspacePath, legacyPermissionIdentity, object, readCatalog, readExternalMcpEnabled, readSessionIndex,
+import { checkId, directories, groupLaneBranch, inspectWorkspacePath, legacyPermissionIdentity, object, readCatalog, readSessionIndex,
   resolveEffectivePermissionMode, resolveMemberExecutionScope, string as nonEmptyString,
   workspaceTransferPath, type Group, type GroupMember, type WorkspaceAssetDirSpec, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, configureWindowsJobHelper, ensureMacLoginShellPath, isExecutableFile,
@@ -72,7 +72,7 @@ import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
 import { isCoreMethod, isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
 import { OpenResources } from "./resources.js";
-import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
+import { externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
 import { MemberKeys, type MemberBinding } from "./member-keys.js";
 import { PluginInstaller, type PluginSwitchRequest, type ReleaseSignature } from "./installer.js";
@@ -1305,15 +1305,13 @@ export async function startThroneDaemon(
       });
     }
     runtime.registerModule(openResources.plugin(sessionHistory, async (): Promise<ExternalMcpStatusResult> => {
-      const [enabled, launcherReady] = await Promise.all([readExternalMcpEnabled(paths.home), refreshExternalMcp()]);
-      const launcherPath = externalMcpLauncherPath(paths.home);
+      const launcherReady = await refreshExternalMcp();
       return {
-        enabled,
         daemonReady: true,
         writtenPluginReady: authority.isOfficial(WRITTEN_PLUGIN_ID) && runtime.getPluginStatus(WRITTEN_PLUGIN_ID)?.state === "running",
         launcherReady,
-        launcherPath,
-        ...buildExternalMcpSnippets(launcherPath),
+        launcherPath: externalMcpLauncherPath(paths.home),
+        platform: process.platform,
       };
     }, remote, activity, { pool: remotePool, capabilities: remoteCapabilities, invoke: invokeRemoteTeam }));
     runtime.registerModule(

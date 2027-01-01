@@ -64,12 +64,20 @@ export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes
   return Math.min(100, Math.max(0, Math.round((downloadedBytes / totalBytes) * 100)));
 }
 
+export function formatAppVersionTag(version?: string | null): string {
+  if (typeof version !== "string") return "";
+  const cleaned = version.trim().replace(/^v+/i, "").trim();
+  if (!cleaned || /^(?:undefined|null)$/i.test(cleaned)) return "";
+  return `v${cleaned}`;
+}
+
 export function useSkyChrome({
   activePageId,
   activePageRef,
   tools,
   toolsRef,
   locale,
+  appVersion,
   resolvedTheme,
   windowFrame,
   windowFrameRef,
@@ -91,6 +99,7 @@ export function useSkyChrome({
   tools: readonly ToolEntry[];
   toolsRef: { current: readonly ToolEntry[] };
   locale: string;
+  appVersion?: string;
   resolvedTheme: "day" | "night";
   windowFrame: "book" | "borderless";
   windowFrameRef: { current: "book" | "borderless" };
@@ -134,8 +143,15 @@ export function useSkyChrome({
     const themeLabel = document.getElementById("sky-theme-label");
     const themeUse = document.querySelector("#sky-theme-icon use");
 
-    document.title = tr("sky.chrome.documentTitle", "如AI所书 · As AI Has Written");
-    if (appEl) appEl.textContent = tr("sky.chrome.appLabel", "HIKOO · 如AI所书");
+    const versionTag = formatAppVersionTag(appVersion);
+    document.title = versionTag
+      ? tr("sky.chrome.documentTitleWithVersion", "Hikoo {version} · 如AI所书", { version: versionTag })
+      : tr("sky.chrome.documentTitle", "如AI所书 · As AI Has Written");
+    if (appEl) {
+      appEl.textContent = versionTag
+        ? tr("sky.chrome.appLabelWithVersion", "HIKOO {version} · 如AI所书", { version: versionTag })
+        : tr("sky.chrome.appLabel", "HIKOO · 如AI所书");
+    }
     if (railEl) railEl.setAttribute("aria-label", tr("sky.chrome.railAria", "书签目录"));
     if (termDockEl) termDockEl.setAttribute("aria-label", tr("sky.chrome.terminalDockAria", "内嵌终端面板"));
     if (pageEl) {
@@ -555,7 +571,7 @@ export function useSkyChrome({
       themeBtn.title = themeTip;
       themeBtn.setAttribute("aria-label", themeTip);
     }
-  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, updateCenterOpen, serviceOffline, nativeWindowControls]);
+  }, [activePageId, tools, locale, appVersion, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, updateCenterOpen, serviceOffline, nativeWindowControls]);
 
   useEffect(() => {
     const popoutBtn = document.getElementById("btn-popout-tool");

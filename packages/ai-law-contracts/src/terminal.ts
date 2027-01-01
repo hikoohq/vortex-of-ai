@@ -184,6 +184,12 @@ export interface OpenTuiResult {
   nativeSessionId: string | null;
 }
 
+export interface TerminalKillResult {
+  killed: true;
+  /** Present only after the successor's native thread has been bound. */
+  meta?: TerminalSessionMeta;
+}
+
 export interface TerminalAttachInput {
   terminalId: string;
 }

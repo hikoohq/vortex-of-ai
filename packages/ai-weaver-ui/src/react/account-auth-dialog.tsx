@@ -366,6 +366,8 @@ export interface AccountAuthDialogProps {
   harnessId?: string;
   /** Ordered selectable managed login methods (first is recommended); omit for single-method engines. */
   authMethods?: readonly HarnessAuthFlowKind[];
+  /** Initial base-pool participation state when creating a new managed account (defaults to true). */
+  initialEnabled?: boolean;
   /** Existing account for re-login; omit to create a new managed account and sign in. */
   account?:
     | (Pick<HarnessAccountSummary, "id" | "label" | "accountLabel" | "lastAuthState"> & {
@@ -385,6 +387,7 @@ export function AccountAuthDialog({
   targetName,
   harnessId,
   authMethods,
+  initialEnabled,
   account,
   onClose,
   onCreated,
@@ -801,6 +804,7 @@ export function AccountAuthDialog({
       const created = await bridge.invoke<HarnessAccountRecord>("harnessAccounts.create", {
         targetId,
         label: trimmed,
+        ...(initialEnabled !== undefined ? { enabled: initialEnabled } : {}),
       });
       if (!mountedRef.current) return;
       onCreated?.(created);

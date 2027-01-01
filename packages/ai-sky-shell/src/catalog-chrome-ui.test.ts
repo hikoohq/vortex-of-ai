@@ -1,5 +1,8 @@
 import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -196,9 +199,11 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
         function ChromeHarness({
           locale,
           windowFrame,
+          appVersion,
         }: {
           locale: "zh-CN" | "en";
           windowFrame: "book" | "borderless";
+          appVersion?: string;
         }) {
           useSkyChrome({
             activePageId: "settings",
@@ -206,6 +211,7 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
             tools: [],
             toolsRef: { current: [] },
             locale,
+            appVersion,
             resolvedTheme: "night",
             windowFrame,
             windowFrameRef: { current: windowFrame },
@@ -225,20 +231,37 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           assert.equal(frameLabel.textContent, "无边框");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "false");
           assert.equal(frameBtn.classList.contains("is-active"), false);
+          assert.equal(appEl.textContent, "HIKOO · 如AI所书");
+          assert.equal((document as unknown as { title: string }).title, "如AI所书 · As AI Has Written");
 
           await act(async () => {
-            root.render(createElement(ChromeHarness, { locale: "zh-CN", windowFrame: "borderless" }));
+            root.render(createElement(ChromeHarness, { locale: "zh-CN", windowFrame: "borderless", appVersion: "0.1.12" }));
           });
           assert.equal(frameLabel.textContent, "无边框 · 已开");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
           assert.equal(frameBtn.classList.contains("is-active"), true);
+          assert.equal(appEl.textContent, "HIKOO v0.1.12 · 如AI所书");
+          assert.equal((document as unknown as { title: string }).title, "Hikoo v0.1.12 · 如AI所书");
+
+          // Leading "v" does not duplicate to "vv", and invalid/missing values fall back cleanly.
+          await act(async () => {
+            root.render(createElement(ChromeHarness, { locale: "zh-CN", windowFrame: "borderless", appVersion: "v0.1.12" }));
+          });
+          assert.equal(appEl.textContent, "HIKOO v0.1.12 · 如AI所书");
+          await act(async () => {
+            root.render(createElement(ChromeHarness, { locale: "zh-CN", windowFrame: "borderless", appVersion: "undefined" }));
+          });
+          assert.equal(appEl.textContent, "HIKOO · 如AI所书");
+          assert.equal((document as unknown as { title: string }).title, "如AI所书 · As AI Has Written");
 
           i18n.set("en");
           await act(async () => {
-            root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "book" }));
+            root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "book", appVersion: "0.1.12" }));
           });
           assert.equal(frameLabel.textContent, "Borderless");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "false");
+          assert.equal(appEl.textContent, "HIKOO v0.1.12 · AS AI HAS WRITTEN");
+          assert.equal((document as unknown as { title: string }).title, "Hikoo v0.1.12 · As AI Has Written");
 
           await act(async () => {
             root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "borderless" }));
@@ -246,6 +269,8 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           assert.equal(frameLabel.textContent, "Borderless · On");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
           assert.equal(frameBtn.classList.contains("is-active"), true);
+          assert.equal(appEl.textContent, "HIKOO · AS AI HAS WRITTEN");
+          assert.equal((document as unknown as { title: string }).title, "As AI Has Written · Hikoo");
           assert.doesNotMatch((document as unknown as { title: string }).title, /[\u4e00-\u9fff]/);
           assert.doesNotMatch(appEl.textContent, /[\u4e00-\u9fff]/);
           assert.doesNotMatch(pageEl.textContent, /[\u4e00-\u9fff]/);
@@ -258,6 +283,14 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           await act(async () => { root.unmount(); });
         }
       });
+
+      const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), "../desktop/ui-src/styles.css");
+      const css = readFileSync(stylesPath, "utf8");
+      assert.match(
+        css,
+        /@media\s*\(min-width:\s*55\.01rem\)\s*and\s*\(max-width:\s*64rem\)\s*\{[\s\S]*?\.sky-utility-btn\s*>\s*span:not\(\.sky-utility-btn-badge\)\s*\{\s*display:\s*none;\s*\}[\s\S]*?:is\(:lang\(en\),\s*\*\)\s+\.workspace:has\(#btn-sky-update:not\(\[hidden\]\)\):has\(#catalog-return:not\(\[hidden\]\)\)\s+\.sp-window-title/s,
+        "U1: 881-1024px transition must collapse utility button labels and override EN specificity so #window-app-label + version stay visible",
+      );
     } finally {
       i18n.set(prevLocale);
     }

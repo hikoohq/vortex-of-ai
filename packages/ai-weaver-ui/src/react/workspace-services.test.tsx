@@ -13,12 +13,7 @@ import {
   type WorkspaceServiceSnapshot,
   type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { FakeElement, flushMicrotasks, reactProps, domFixture } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import {
@@ -41,46 +36,6 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(__dirname, "..", "..");
-
-function patchWorkspaceServiceEl(el: FakeElement): FakeElement {
-  Object.defineProperty(el, "name", {
-    get: () => el.attributes.get("name") ?? "",
-    set: (val: string) => { el.attributes.set("name", String(val ?? "")); },
-    configurable: true,
-  });
-  (el as unknown as { select: () => void }).select = () => {};
-  const origQsa = el.querySelectorAll.bind(el);
-  el.querySelectorAll = (selector: string): FakeElement[] => {
-    if (selector.includes("data-drawer-autofocus")) {
-      return el.findAll((node) => node.hasAttribute("data-drawer-autofocus") && !node.disabled);
-    }
-    return origQsa(selector);
-  };
-  el.dispatchEvent = <E extends { type: string }>(event: E): boolean => {
-    const enriched = {
-      bubbles: true,
-      cancelable: true,
-      defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() {},
-      ...event,
-      target: (event as Record<string, unknown>).target ?? el,
-      currentTarget: el,
-    };
-    for (const listener of el.listeners.get(enriched.type) ?? []) listener(enriched);
-    if (enriched.bubbles && el.parentNode instanceof FakeElement) {
-      el.parentNode.dispatchEvent(enriched);
-    } else if (enriched.bubbles && el.ownerDocument) {
-      el.ownerDocument.dispatchEvent(enriched);
-    }
-    return !enriched.defaultPrevented;
-  };
-  return el;
-}
-
-function reactProps(el: FakeElement): Record<string, unknown> {
-  return getReactProps(el) ?? {};
-}
 
 function setReactInputValue(el: FakeElement, value: string): void {
   el.value = value;
@@ -108,29 +63,7 @@ function clickElement(el: FakeElement): void {
   el.dispatchEvent({ type: "click", target: el, button: 0 } as { type: string });
 }
 
-async function flushMicrotasks(rounds = 6): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
-  }
-}
-
-async function withFakeDom<T>(
-  fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>,
-): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    window.open = () => null;
-    const origCreate = document.createElement.bind(document);
-    const origCreateNS = document.createElementNS.bind(document);
-    document.createElement = (tag: string) => patchWorkspaceServiceEl(origCreate(tag));
-    document.createElementNS = (ns: string, tag: string) => patchWorkspaceServiceEl(origCreateNS(ns, tag));
-    patchWorkspaceServiceEl(document.documentElement);
-    patchWorkspaceServiceEl(document.body);
-    patchWorkspaceServiceEl(container);
-    document.querySelectorAll = (selector: string) => document.documentElement.querySelectorAll(selector);
-    document.querySelector = (selector: string) => document.documentElement.querySelector(selector);
-    return await fn({ document, container });
-  });
-}
+const withFakeDom = domFixture({ window: { open: () => null } });
 
 function createTestBridge(
   invokeImpl: (method: string, params?: Record<string, unknown>) => Promise<unknown>,

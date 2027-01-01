@@ -12,8 +12,9 @@ import {
 import {
   FakeElement,
   getReactProps as reactProps,
-  withFakeDom as withSharedFakeDom,
   type FakeDocument,
+  flushMicrotasks,
+  domFixture,
 } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
@@ -48,22 +49,9 @@ function withLocale<T>(locale: string, fn: () => T): T {
   try { return fn(); } finally { i18n.set(prev); }
 }
 
-async function flushMicrotasks(rounds = 6): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-}
-
 const PREFS: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", theme: "day", density: "compact", sound: false };
 
-function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    const raf = (cb: (time: number) => void) => { cb(Date.now()); return 1 as unknown as ReturnType<typeof setTimeout>; };
-    window.requestAnimationFrame = raf;
-    window.cancelAnimationFrame = () => {};
-    (globalThis as Record<string, unknown>).requestAnimationFrame = raf;
-    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
-    return await fn({ document: document as FakeDocument, container: container as FakeElement });
-  });
-}
+const withFakeDom = domFixture({ syncRaf: true });
 
 function makeBridge(invoke: (method: string, params?: Record<string, unknown>) => Promise<unknown>, calls: Array<[string, Record<string, unknown> | undefined]>, prefs: UiPreferences = PREFS): UiBridge {
   return {

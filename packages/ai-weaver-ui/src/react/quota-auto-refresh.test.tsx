@@ -9,12 +9,7 @@ import {
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument as SharedFakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { FakeElement, flushMicrotasks, reactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider, useUiPreferences } from "./bridge.js";
 import {
@@ -102,18 +97,6 @@ class FakeClock {
   }
 }
 
-async function flushMicrotasks(rounds = 6): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
-  }
-}
-
-type FakeDocument = SharedFakeDocument & { hidden: boolean };
-
-function reactProps(el: FakeElement): Record<string, unknown> {
-  return getReactProps(el) ?? {};
-}
-
 function toggleCheckbox(el: FakeElement, nextChecked: boolean): void {
   el.checked = nextChecked;
   const props = reactProps(el);
@@ -122,14 +105,6 @@ function toggleCheckbox(el: FakeElement, nextChecked: boolean): void {
     return;
   }
   el.dispatchEvent({ type: "change", target: el } as { type: string });
-}
-
-async function withFakeDom(fn: (ctx: { doc: FakeDocument; container: FakeElement }) => Promise<void>): Promise<void> {
-  await withSharedFakeDom(async ({ doc: sharedDoc, container }) => {
-    const doc = sharedDoc as FakeDocument;
-    doc.hidden = false;
-    await fn({ doc, container });
-  });
 }
 
 describe("auto-refresh scheduler helpers", () => {

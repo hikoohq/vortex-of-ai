@@ -19,6 +19,7 @@ import { IdentityToolConfigDrawer } from "./identity-workbench/IdentityToolConfi
 import { IdentityToolPicker } from "./identity-workbench/IdentityToolPicker.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
+  adoptSkillConflictContent,
   buildCombinationSavePayload,
   buildMcpSavePayload,
   buildMountedToolRows,
@@ -38,6 +39,8 @@ import {
   isValidHttpUrl,
   ownString,
   parseArgsLines,
+  parseSkillContentConflict,
+  prepareSkillSave,
   replaceMountedToolVariant,
   resolveToolDisplayName,
   setOwnEntry,
@@ -436,6 +439,49 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     assert.equal(isValidHttpUrl("ftp://example.com"), false);
   });
 
+  it("M-17: sends metadataOnly payload when only MCP name/description changes and keeps full payload when connection or cwd changes", () => {
+    const mcpDetail: InlineToolMcpDetail = {
+      kind: "mcp",
+      id: "fs-mcp",
+      name: "Files MCP",
+      description: "Read workspace",
+      targetId: "fs-mcp",
+      digest: "d-fs",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "fs-server"],
+      cwd: "/dir-a",
+      env: [{ key: "API_TOKEN", secret: true, configured: true }],
+      headers: [],
+      userTags: [],
+      readOnly: false,
+    };
+    const draft = createMcpDrawerDraft(mcpDetail);
+
+    // Primary fault capture: rename-only must not write back stale cwd/command/args/transport
+    const renamePayload = buildMcpSavePayload({ ...draft, name: "Files MCP v2" }, mcpDetail);
+    assert.deepEqual(renamePayload, {
+      kind: "mcp",
+      id: "fs-mcp",
+      name: "Files MCP v2",
+      description: "Read workspace",
+      metadataOnly: true,
+    });
+    assert.equal("cwd" in renamePayload, false);
+    assert.equal("transport" in renamePayload, false);
+
+    // Boundary 1: explicitly clearing cwd keeps full connection contract with cwd undefined
+    const clearCwdPayload = buildMcpSavePayload({ ...draft, cwd: "" }, mcpDetail);
+    assert.equal("metadataOnly" in clearCwdPayload, false);
+    assert.equal(clearCwdPayload.transport, "stdio");
+    assert.equal(clearCwdPayload.cwd, undefined);
+
+    // Boundary 2: mutating a secret without touching cwd keeps full connection contract
+    const secretPayload = buildMcpSavePayload({ ...draft, clearSecretKeys: ["API_TOKEN"] }, mcpDetail);
+    assert.equal("metadataOnly" in secretPayload, false);
+    assert.deepEqual(secretPayload.clearSecretKeys, ["API_TOKEN"]);
+  });
+
   it("UX-05: classifies all 5 inline MCP HTTP URL error states with bilingual messages and preserves valid URLs", (t) => {
     const prev = i18n.get();
     t.after(() => i18n.set(prev));
@@ -817,5 +863,96 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
       formatVortexError({ code: "CONFLICT", details: { code: "COMBINATION_CONFLICT" } }),
       /Reload the latest version/,
     );
+    assert.match(
+      formatVortexError({ code: "CONFLICT", details: { code: "SKILL_CONTENT_CONFLICT" } }),
+      /updated elsewhere/i,
+    );
+  });
+
+  it("W25-D5-01: guards Skill content saves with initial contentRevision, refuses missing-revision overwrites, and resolves SKILL_CONTENT_CONFLICT", () => {
+    const initialDetail: InlineToolSkillDetail = {
+      kind: "skill",
+      id: "shared-skill",
+      name: "共享技能",
+      description: "原始说明",
+      targetId: "shared-skill",
+      digest: "d1",
+      entryFile: "SKILL.md",
+      content: "---\nname: Shared\n---\nV1",
+      contentRevision: "rev-v1",
+      userTags: ["协作"],
+      warnings: [],
+      readOnly: false,
+    };
+    const draft = createSkillDrawerDraft(initialDetail);
+    const refreshedDetail: InlineToolSkillDetail = {
+      ...initialDetail,
+      content: "---\nname: Shared\n---\nV2",
+      contentRevision: "rev-v2",
+    };
+
+    // Primary fault capture: content edit carries initial read revision, never a later refreshed revision
+    const editedPrepared = prepareSkillSave(
+      { ...draft, content: "---\nname: Shared\n---\nV1-local" },
+      refreshedDetail,
+    );
+    assert.equal(editedPrepared.ok, true);
+    if (editedPrepared.ok) {
+      assert.equal(editedPrepared.payload.content, "---\nname: Shared\n---\nV1-local");
+      assert.equal(editedPrepared.payload.expectedContentRevision, "rev-v1");
+    }
+
+    // Metadata-only save omits both content and expectedContentRevision
+    const metaOnly = prepareSkillSave({ ...draft, name: "共享技能 v2" }, initialDetail);
+    assert.equal(metaOnly.ok, true);
+    if (metaOnly.ok) {
+      assert.equal("content" in metaOnly.payload, false);
+      assert.equal("expectedContentRevision" in metaOnly.payload, false);
+    }
+
+    // Boundary 1: missing contentRevision blocks content overwrite, while metadata-only still succeeds
+    const legacyDetail: InlineToolSkillDetail = { ...initialDetail, contentRevision: undefined };
+    const legacyDraft = createSkillDrawerDraft(legacyDetail);
+    assert.deepEqual(
+      prepareSkillSave({ ...legacyDraft, content: "---\nname: Shared\n---\nForce?" }, legacyDetail),
+      { ok: false, reason: "missing_content_revision" },
+    );
+    const legacyMetaOnly = prepareSkillSave({ ...legacyDraft, name: "仅改名称" }, legacyDetail);
+    assert.equal(legacyMetaOnly.ok, true);
+
+    // Boundary 2: SKILL_CONTENT_CONFLICT parses flat details + 1-layer cause (not .data or deep nesting)
+    const conflictErr = {
+      code: "CONFLICT",
+      details: {
+        code: "SKILL_CONTENT_CONFLICT",
+        id: "shared-skill",
+        content: "---\nname: Shared\n---\nV2-from-hand",
+        contentRevision: "rev-v2",
+      },
+    };
+    const conflict = parseSkillContentConflict(conflictErr);
+    assert.deepEqual(conflict, {
+      id: "shared-skill",
+      content: "---\nname: Shared\n---\nV2-from-hand",
+      contentRevision: "rev-v2",
+    });
+    assert.deepEqual(parseSkillContentConflict({ cause: conflictErr }), conflict);
+    assert.equal(parseSkillContentConflict({ data: conflictErr }), null);
+    assert.equal(parseSkillContentConflict({ cause: { cause: conflictErr } }), null);
+
+    const mergedPrepared = prepareSkillSave(
+      { ...draft, name: "已改名称", content: "---\nname: Shared\n---\nV1+V2" },
+      initialDetail,
+      conflict!.contentRevision,
+    );
+    assert.equal(mergedPrepared.ok, true);
+    if (mergedPrepared.ok) {
+      assert.equal(mergedPrepared.payload.expectedContentRevision, "rev-v2");
+    }
+    const adopted = adoptSkillConflictContent({ ...draft, name: "已改名称", content: "V1-local" }, initialDetail, conflict!);
+    assert.equal(adopted.draft.name, "已改名称");
+    assert.equal(adopted.draft.content, "---\nname: Shared\n---\nV2-from-hand");
+    assert.equal(adopted.draft.baseContentRevision, "rev-v2");
+    assert.equal(adopted.detail.contentRevision, "rev-v2");
   });
 });

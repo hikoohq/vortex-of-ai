@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
@@ -9,9 +9,10 @@ import {
   type HarnessSendOptions, type HarnessSessionOptions, type QuotaGetResult, type SupplyActiveBinding, type SupplyPoolResolveResult,
   type SupplyPoolsGetResult, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
-import { readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
+import { configDigest, readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
   type SessionRecord } from "@hikoo-core/ai-scroll-spec";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
+import { reserveGatewayProfile } from "@hikoo-core/ai-tide-core/adapter";
 import { CatalogCache } from "../catalog-cache.js";
 import { SessionRecords } from "../session-records.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
@@ -26,8 +27,8 @@ const gw = (gatewayId: string, lockedModelId = "model-a") => ({ kind: "gateway",
 
 type Opened = { id: string; recordId: string; nativeSessionId: string; activeBinding: SupplyActiveBinding };
 
-async function setupPool(t: TestContext, { evaluate = true } = {}) {
-  const f = await setupSessions(t, { pluginId });
+async function setupPool(t: TestContext, { evaluate = true, target }: { evaluate?: boolean; target?: string } = {}) {
+  const f = await setupSessions(t, { pluginId }, undefined, target);
   // Reuse real files and workspace layout with a desktop adapter boundary to avoid nested Seatbelt.
   Object.assign(f.adapter, { kind: "desktop" });
   f.adapter.capabilities.supportedModelProtocols = ["openai-responses"];
@@ -88,6 +89,75 @@ async function setupPool(t: TestContext, { evaluate = true } = {}) {
 }
 
 const managedEntry = (accountId: string) => ({ kind: "account", accountId, id: `acct:${accountId}`, enabled: true });
+
+test("an Amp record without a first turn resumes only for its owner and binds on send", async t => {
+  const f = await setupPool(t, { target: "amp-cli" });
+  await f.save([{ ...f.native, enabled: true }]);
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => ({ ...await open(options), nativeSessionId: null,
+    status: async () => ({ state: "idle", nativeSessionId: null }) });
+  const first = await f.open(), recordId = first.recordId;
+  await f.close(first.id);
+  assert.equal((await f.records.find(recordId, owner)).nativeSessionId, "");
+  await assert.rejects(f.call("sessions.resume", { recordId }, { ...owner, callerId: "other.plugin" }), { code: "NOT_FOUND" });
+  const resumed = await f.call<Opened>("sessions.resume", { recordId });
+  assert.deepEqual([resumed.recordId, f.adapter.opened.at(-1)?.action], [recordId, "new"]);
+  await f.send(resumed.id);
+  assert.ok((await f.records.find(recordId, owner)).nativeSessionId);
+  await f.close(resumed.id);
+});
+
+test("a new subscription for a derived identity stays out of the unsaved base pool selection", async t => {
+  const f = await setupPool(t), entry = managedEntry("private"), base = { specVersion: "1", harness: "local" };
+  await f.core("harnessAccounts.update", { accountId: f.native.accountId, enabled: false });
+  await writeResource(f.home, "identity", "owner", { ...base, supply: { mode: "follow-base" } });
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Private", enabled: false });
+  await f.core("harnessAccounts.auth.status", { accountId: entry.accountId, refresh: true });
+  await f.core("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry });
+  for (const ref of [{ harness: "local" }, { identity: "owner" }])
+    assert.equal((await f.resolve("human", { ref })).selectedEntry, undefined);
+  await f.core("identities.save", { id: "owner", document: { ...base, supply: { mode: "follow-base", overrides: { [entry.id]: "on" } } } });
+  assert.equal((await f.call<Opened>("sessions.open", { identity: "owner", cwd: f.workspace })).activeBinding.entryId, entry.id);
+});
+
+test("deleting a forced-off account no longer prevents a rename", async t => {
+  const f = await setupPool(t), entry = managedEntry("retired");
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Retired" });
+  const supply = { mode: "follow-base", overrides: { [entry.id]: "off", [f.native.id]: "on" },
+    orderOverride: [entry.id, f.native.id], entryThresholdsOverride: { [entry.id]: enabled } };
+  const document = { specVersion: "1", harness: "local", supply };
+  await f.core("identities.save", { id: "owner", create: true, document });
+  await f.core("harnessAccounts.remove", { accountId: entry.accountId });
+  await f.core("identities.save", { id: "owner", document: { ...document, name: "Renamed" } });
+  const saved = (await readResource(f.home, "identity", "owner")).document;
+  assert.equal(saved.name, "Renamed");
+  assert.deepEqual(saved.supply, { mode: "follow-base", overrides: { [f.native.id]: "on" }, orderOverride: [f.native.id] });
+  await assert.rejects(f.core("identities.save", { id: "owner", document: { ...document,
+    supply: { mode: "follow-base", overrides: { [entry.id]: "on" } } } }), { code: "INVALID_ARGUMENT" });
+});
+
+test("locking one model repairs a legacy multi-model gateway without a base entry", async t => {
+  const f = await setupPool(t);
+  await f.provider("multi", ["model-a", "model-b"]);
+  await writeResource(f.home, "identity", "old", { harness: "local", gateway: "multi" });
+  const save = (model: string) => f.core("identities.save", { id: "old", document: { specVersion: "1", harness: "local",
+    supply: { mode: "locked-whitelist", whitelist: [gw("multi", model).id] } } });
+  await assert.rejects(save("wrong"), { code: "FAILED_PRECONDITION",
+    details: { code: "GATEWAY_LOCKED_MODEL_REQUIRED", entryId: "gw:multi:wrong", targetId: f.targetId } });
+  await save("model-b");
+  const entry = gw("multi", "model-b");
+  assert.equal((await f.resolve("human", { ref: { identity: "old" } })).selectedEntry?.id, entry.id);
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.at(-1), { ...entry, enabled: false });
+
+  const account = managedEntry("private"), locked = gw("multi", "model-a");
+  await writeResource(f.home, "identity", "mixed", { harness: "local", gateway: "multi" });
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Private", enabled: false });
+  await f.core("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry: account });
+  const supply = { mode: "locked-whitelist", whitelist: [locked.id, account.id] };
+  await f.core("identities.save", { id: "mixed", document: { specVersion: "1", harness: "local", supply } });
+  assert.deepEqual((await readResource(f.home, "identity", "mixed")).document.supply, supply);
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.at(-1), { ...locked, enabled: false });
+});
 
 test("M01 pure supply save materializes a legacy gateway absent from the base pool", async t => {
   const f = await setupPool(t);
@@ -169,6 +239,24 @@ test("M02 a real turn 429 preserves the quota deadline and the same session reco
   assert.equal(f.issues.length, 1);
   assert.ok((await f.records.find(session.recordId, owner))["x-vortex"]?.lastTurnAtMs);
   await f.close(session.id);
+});
+
+test("Spark exhaustion does not block an unspecified model with shared Codex quota", async t => {
+  const f = await setupPool(t), account = managedEntry("codex");
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Codex" });
+  let usedPercent = 20;
+  Object.assign(f.adapter, { resolveModelQuotaBuckets: () => ["spark"],
+    readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({ state: "exhausted", source: "adapter-query",
+      checkedAt: new Date().toISOString(), windows: [{ key: "5h", usedPercent }, { key: "5h", bucket: "spark", usedPercent: 100 }] }) });
+  const refresh = () => f.core("quota.refresh", { scope: "account", scopeId: account.accountId });
+  await refresh();
+  await f.save([account, f.native]);
+  assert.equal((await f.resolve("human")).selectedEntry?.id, account.id);
+  await writeResource(f.home, "identity", "spark", { harness: "local", model: "gpt-5.3-codex-spark", supply: { mode: "follow-base" } });
+  assert.ok((await f.resolve("human", { ref: { identity: "spark" } })).poolBlocked);
+  usedPercent = 100;
+  await refresh();
+  assert.ok((await f.resolve("human")).poolBlocked);
 });
 
 test("M03 persisted mixed account windows unblock at the last enforced deadline", async t => {
@@ -258,6 +346,34 @@ test("M05 a same-ID legacy managed login cannot hide native or open its desktop 
   await f.call("harness.closeSession", { sessionId: managed.id }, host);
 });
 
+test("removing a disabled managed account leaves the saved base pool editable", async t => {
+  const f = await setupPool(t), account = managedEntry("retired");
+  await f.core("harnessAccounts.create", { id: account.accountId, targetId: f.targetId, label: "Retired" });
+  await f.save([{ ...account, enabled: false }, f.native]);
+  await f.core("harnessAccounts.remove", { accountId: account.accountId });
+  const saved = JSON.parse(await readFile(f.poolPath, "utf8"));
+  assert.deepEqual(saved.entries, [f.native]);
+  await writeFile(f.poolPath, JSON.stringify({ ...saved, entries: [...saved.entries, account] }));
+  const { pool } = await f.core<SupplyPoolsGetResult>("supplyPools.get", { targetId: f.targetId });
+  assert.deepEqual(pool.entries, [f.native]);
+  await f.save(pool.entries.map(row => ({ ...row, enabled: true })));
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries.map((r: { id: string }) => r.id), [f.native.id]);
+  await assert.rejects(f.save([managedEntry("unknown")]),
+    { details: { code: "ACCOUNT_NOT_FOUND", entryId: "acct:unknown", targetId: f.targetId } });
+});
+
+test("a new base session uses the previewed primary account before the pool is saved", async t => {
+  const f = await setupPool(t), entry = managedEntry("preferred");
+  await f.core("harnessAccounts.create", { id: entry.accountId, targetId: f.targetId, label: "Preferred" });
+  await f.core("harnessAccounts.auth.status", { accountId: entry.accountId, refresh: true });
+  await f.core("harnessAccounts.setPrimary", { accountId: entry.accountId });
+  assert.equal((await f.resolve("human")).selectedEntry?.id, entry.id);
+  const opened = await f.open();
+  assert.equal((await f.records.find(opened.recordId, owner))["x-vortex"]?.resolvedAccountId, entry.accountId);
+  await f.close(opened.id);
+  await assert.rejects(stat(f.poolPath), { code: "ENOENT" });
+});
+
 test("M06 migrated whitelist and force-on bindings protect a managed account from deletion", async t => {
   const f = await setupPool(t);
   const account = managedEntry("protected-account");
@@ -328,6 +444,68 @@ test("M09 S03 new-engine gateway planning rejects lack of evaluation and ambiguo
   }
   await assert.rejects(open("single"), /evaluat/i);
   assert.equal(f.issues.length, 0);
+});
+
+for (const [name, target] of [["MiniMax", "minimax-code-cli"], ["Kimi", "kimi-cli"]])
+test(`${name} gateway handoff isolates the successor and resumes its original profile`, async t => {
+  const f = await setupPool(t, { target });
+  await f.provider("gateway");
+  await f.save([gw("gateway"), f.native]);
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => {
+    const dir = options.environment!.configDir!, release = await reserveGatewayProfile(dir);
+    const session = await open(options);
+    await writeFile(join(dir, "config"), session.nativeSessionId!);
+    return { ...session, close: async () => { await session.close(); await unlink(join(dir, "config")); release(); } };
+  };
+  const first = await f.open();
+  const next = await f.open({ handoff: { previousRecordId: first.recordId, prompt: "Continue" } });
+  const dir = (await f.records.find(next.recordId, owner)).harnessDir;
+  const saved = (await f.records.find(next.recordId, owner))["x-vortex"];
+  assert.deepEqual([saved?.recordProfile, saved?.supplyProfile], [true, undefined]);
+  assert.notEqual(dir, (await f.records.find(first.recordId, owner)).harnessDir);
+  await f.close(first.id);
+  assert.equal(await readFile(join(dir, "config"), "utf8"), next.nativeSessionId);
+  await assert.rejects(reserveGatewayProfile(dir), { details: { code: "GATEWAY_PROFILE_IN_USE" } });
+  await f.close(next.id);
+  const resumed = await f.call<Opened>("sessions.resume", { recordId: next.recordId });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(resumed.id);
+});
+
+test("gateway records with legacy supply keys or no key resume in place", async t => {
+  const f = await setupPool(t), entry = gw("gateway");
+  await f.provider("gateway");
+  await f.save([entry, f.native]);
+  await writeResource(f.home, "identity", "old", { harness: "local", supply: { mode: "follow-base" } });
+  const session = await f.call<Opened>("sessions.open", { identity: "old", cwd: f.workspace });
+  await f.close(session.id);
+  const record = await f.records.find(session.recordId, owner);
+  delete record["x-vortex"]!.recordProfile;
+  for (const key of [configDigest(entry.id).slice(0, 20), ""]) {
+    record["x-vortex"]!.supplyProfile = key ? true : undefined;
+    record.harnessDir = join(f.home, "runtime", "gateway-profiles", f.targetId, "old", key);
+    await mkdir(record.harnessDir, { recursive: true });
+    await f.records.save(record, owner, f.workspace);
+    const resumed = await f.call<Opened>("sessions.resume", { recordId: record.id });
+    assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, record.harnessDir);
+    await f.close(resumed.id);
+  }
+});
+
+test("a locked gateway attaches a native thread in its legacy supply directory and resumes there", async t => {
+  const f = await setupPool(t), entry = gw("gateway");
+  await f.provider("gateway");
+  await f.save([entry, f.native]);
+  await writeResource(f.home, "identity", "locked", { harness: "local", supply: { mode: "locked-whitelist", whitelist: [entry.id] } });
+  const dir = join(f.home, "runtime", "gateway-profiles", f.targetId, "locked", configDigest(entry.id).slice(0, 20));
+  await mkdir(dir, { recursive: true });
+  const attached = await f.call<Opened>("sessions.open", { identity: "locked", cwd: f.workspace, nativeSessionId: "old-thread" });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(attached.id);
+  const resumed = await f.call<Opened>("sessions.resume", { recordId: attached.recordId });
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
+  await f.close(resumed.id);
 });
 
 test("a genuine legacy fixed gateway still issues the original endpoint shape", async t => {
@@ -529,6 +707,23 @@ test("read-time migration retains old native and single-model gateway bindings a
     entry.id === gw("single").id && entry.enabled === false));
   await f.close(resumed.id);
   await f.close(nativeOpen.id);
+});
+
+test("adding a draft source writes only that disabled entry and leaves the identity editable", async t => {
+  const f = await setupPool(t), entry = gw("chosen");
+  await f.provider("chosen");
+  await f.provider("legacy");
+  await writeResource(f.home, "identity", "old", { harness: "local", gateway: "legacy" });
+  await writeResource(f.home, "identity", "edited", { harness: "local", supply: { mode: "follow-base" } });
+  const expectedDocument = (await readResource(f.home, "identity", "edited")).document;
+  await f.save([f.native]);
+  await assert.rejects(f.core("supplyPools.addEntryFromIdentity", { identityId: "edited", targetId: f.targetId, entry }), { code: "INVALID_ARGUMENT" });
+  const result = await f.core<SupplyPoolsGetResult>("supplyPools.addEntryFromIdentity", { targetId: f.targetId, entry });
+  assert.ok(result.pool.entries.some(row => row.id === entry.id));
+  assert.deepEqual(JSON.parse(await readFile(f.poolPath, "utf8")).entries, [f.native, { ...entry, enabled: false }]);
+  const supply = { mode: "follow-base", overrides: { [f.native.id]: "off", [entry.id]: "on" } };
+  await f.core("identities.save", { id: "edited", expectedDocument, document: { ...expectedDocument, supply } });
+  assert.deepEqual((await readResource(f.home, "identity", "edited")).document.supply, supply);
 });
 
 test("second document conflict restores the prior pool and an idempotent retry commits a disabled entry once", async t => {

@@ -77,7 +77,9 @@ export const playwrightProxyEnvKey = "PLAYWRIGHT_MCP_PROXY_SERVER";
 export const workspaceSandboxEnvKeys = [
   "MAC_CHROMIUM_TMPDIR", "AGENT_BROWSER_SOCKET_DIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,
 ];
-export const playwrightBrowsersPath = () => join(homedir(), "Library", "Caches", "ms-playwright");
+export const playwrightBrowsersPath = () => process.platform === "linux"
+  ? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "ms-playwright")
+  : join(homedir(), "Library", "Caches", "ms-playwright");
 
 export function isPlaywrightMcpServer(server: HarnessMcpServer): server is Extract<HarnessMcpServer, { transport: "stdio" }> {
   const executable = /(?:^|[@/\\_-])(?:playwright\/mcp|playwright-mcp|mcp-server-playwright)(?:@|$|[/\\])/i;

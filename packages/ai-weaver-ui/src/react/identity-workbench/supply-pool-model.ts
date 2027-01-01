@@ -320,6 +320,10 @@ export function buildReverseOverridesSummary(
   const identities: ReverseOverrideIdentityRecord[] = [];
   const entryById = new Map<string, SupplyPoolEntry>(pool.entries.map((entry) => [entry.id, entry]));
   const nativeId = nativeSupplyEntryId(pool.targetId);
+  const knownAccountEntryIds = new Set<string>([
+    nativeId,
+    ...[...context.accountsById.keys()].map((id) => `acct:${id}`),
+  ]);
 
   const pushEntry = (entryId: string, record: ReverseOverrideEntryRecord) => {
     const list = byEntryId.get(entryId) ?? [];
@@ -333,7 +337,7 @@ export function buildReverseOverridesSummary(
   };
 
   for (const ov of overrides) {
-    const { supply } = ov;
+    const supply = pruneStaleFollowBaseOffOverrides(ov.supply, knownAccountEntryIds);
     const tags: ReverseOverrideIdentityRecord["tags"] = [];
     const whitelist = supply.whitelist ?? [];
     const isLegacyNativeLock =
@@ -413,6 +417,104 @@ export function buildReverseOverridesSummary(
     byEntryId,
     identities,
   };
+}
+
+/**
+ * Display-only filter aligned with backend `identities-service` save cleanup: hides deleted
+ * managed-account `"off"` overrides (absent from the accounts table) and their linked order /
+ * entry-threshold keys, while preserving `"on"`, non-`off` references, gateways, and whitelists.
+ */
+export function pruneStaleFollowBaseOffOverrides(
+  supply: IdentitySupplyConfig,
+  knownAccountEntryIds: ReadonlySet<string>,
+): IdentitySupplyConfig {
+  if (supply.mode !== "follow-base" || !supply.overrides) return cleanIdentitySupplyConfig(supply);
+  const staleOffIds = new Set(
+    Object.entries(supply.overrides)
+      .filter(([id, value]) => value === "off" && id.startsWith("acct:") && !knownAccountEntryIds.has(id))
+      .map(([id]) => id),
+  );
+  if (staleOffIds.size === 0) return cleanIdentitySupplyConfig(supply);
+
+  return cleanIdentitySupplyConfig({
+    ...supply,
+    overrides: Object.fromEntries(Object.entries(supply.overrides).filter(([id]) => !staleOffIds.has(id))),
+    orderOverride: supply.orderOverride?.filter((id) => !staleOffIds.has(id)),
+    entryThresholdsOverride: supply.entryThresholdsOverride
+      ? Object.fromEntries(Object.entries(supply.entryThresholdsOverride).filter(([id]) => !staleOffIds.has(id)))
+      : undefined,
+  });
+}
+
+/**
+ * Synchronously extracts the unique locked gateway model from a `locked-whitelist` supply config
+ * (ignoring `acct:` entries; returns `null` when zero or multiple distinct gateway models exist).
+ */
+export function extractUniqueLockedWhitelistModel(supply?: IdentitySupplyConfig | null): string | null {
+  if (supply?.mode !== "locked-whitelist" || !supply.whitelist?.length) return null;
+  const models = new Set<string>();
+  for (const id of supply.whitelist) {
+    if (!id.startsWith("gw:")) continue;
+    const rest = id.slice(3);
+    const sep = rest.indexOf(":");
+    const modelId = sep > 0 ? rest.slice(sep + 1) : "";
+    if (!isLockedSupplyModelId(modelId)) return null;
+    models.add(modelId);
+  }
+  return models.size === 1 ? [...models][0]! : null;
+}
+
+/**
+ * Projects pending locked-whitelist gateway entries (e.g. a legacy multi-model gateway identity
+ * that just picked a concrete locked model before saving) into the displayed base pool view.
+ */
+export function withPendingGatewayWhitelistEntries(
+  pool: HarnessSupplyPoolDocument,
+  supply: IdentitySupplyConfig | undefined,
+  gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>,
+): HarnessSupplyPoolDocument {
+  if (supply?.mode !== "locked-whitelist" || !supply.whitelist?.length) return pool;
+  const existing = new Set<string>(pool.entries.map((entry) => entry.id));
+  const additions: SupplyPoolEntry[] = [];
+  for (const id of supply.whitelist) {
+    if (existing.has(id) || !id.startsWith("gw:")) continue;
+    const rest = id.slice(3);
+    const sep = rest.indexOf(":");
+    if (sep <= 0) continue;
+    const gatewayId = rest.slice(0, sep);
+    const lockedModelId = rest.slice(sep + 1);
+    if (!gatewaysById.has(gatewayId) || !isLockedSupplyModelId(lockedModelId)) continue;
+    const entryId: `gw:${string}:${string}` = `gw:${gatewayId}:${lockedModelId}`;
+    existing.add(entryId);
+    additions.push({
+      id: entryId,
+      kind: "gateway",
+      gatewayId,
+      lockedModelId,
+      enabled: false,
+    });
+  }
+  return additions.length > 0 ? { ...pool, entries: [...pool.entries, ...additions] } : pool;
+}
+
+/**
+ * Enables a newly added supply entry on an identity draft while preserving all unsaved
+ * mode, override, order, strategy, and threshold edits.
+ */
+export function enableSupplyEntryInDraft(
+  supply: IdentitySupplyConfig,
+  entryId: SupplyPoolEntry["id"],
+): IdentitySupplyConfig {
+  if (supply.mode === "locked-whitelist") {
+    return cleanIdentitySupplyConfig({
+      ...supply,
+      whitelist: [...new Set([...(supply.whitelist ?? []), entryId])],
+    });
+  }
+  return cleanIdentitySupplyConfig({
+    ...supply,
+    overrides: { ...(supply.overrides ?? {}), [entryId]: "on" },
+  });
 }
 
 /** Normalizes an `IdentitySupplyConfig` to sparse minimal form for persistence & equality checks. */
@@ -506,6 +608,12 @@ export function resolveUniqueLockedModel(
       ? [...models][0]!
       : null;
   return { lockedModelId, hasGatewayEntries, hasAccountEntries };
+}
+
+export function buildSupplyPoolAccountsSyncKey(
+  accounts: ReadonlyArray<Pick<HarnessAccountSummary, "id" | "enabled">>,
+): string {
+  return accounts.map((acc) => `${acc.id}:${acc.enabled === false ? "0" : "1"}`).join("\0");
 }
 
 export function reorderSupplyEntries(

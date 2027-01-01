@@ -26,7 +26,9 @@ import {
   describeSupplyEntry,
   formatSupplyStrategyLabel,
   formatThresholdsSummaryChip,
+  nativeSupplyEntryId,
   orderSupplyPoolEntries,
+  pruneStaleFollowBaseOffOverrides,
   resolveEffectiveIdentitySupplyEntries,
   resolveSupplyEntryQuotaSnapshot,
   thresholdsToDraft,
@@ -36,9 +38,6 @@ import {
 import { SupplySourceAddDialog, type AddSupplyEntryInput } from "./SupplySourceAddDialog.js";
 
 export interface IdentitySupplySectionProps {
-  creating: boolean;
-  identityId?: string;
-  expectedDocument?: Record<string, unknown>;
   harness: HarnessEntry;
   harnessQuota?: UnifiedQuotaSnapshot | null;
   capabilities?: EffectiveHarnessCapabilities;
@@ -52,7 +51,7 @@ export interface IdentitySupplySectionProps {
   candidatesById?: ReadonlyMap<string, SupplyPoolCandidate>;
   saving?: boolean;
   onChangeSupply: (next: IdentitySupplyConfig) => void;
-  onEntryAddedFromIdentity: (result: { pool: HarnessSupplyPoolDocument; supply: IdentitySupplyConfig }) => void;
+  onEntryAddedFromIdentity: (result: { pool: HarnessSupplyPoolDocument; entryId: SupplyPoolEntry["id"] }) => void;
   onRequestAddAccount?: () => void;
   onJumpBase?: () => void;
   onThresholdErrorChange?: (error: string | null) => void;
@@ -61,9 +60,6 @@ export interface IdentitySupplySectionProps {
 type TriState = "inherit" | "on" | "off";
 
 export function IdentitySupplySection({
-  creating,
-  identityId,
-  expectedDocument,
   harness,
   harnessQuota,
   capabilities,
@@ -181,6 +177,11 @@ export function IdentitySupplySection({
     ];
   }, [basePool.policy.strategy, locale]);
 
+  const knownAccountEntryIds = useMemo(
+    () => new Set<string>([nativeSupplyEntryId(harness.targetId), ...accounts.map((acc) => `acct:${acc.id}`)]),
+    [accounts, harness.targetId],
+  );
+
   const commitSupply = (next: IdentitySupplyConfig) => {
     const cleaned = cleanIdentitySupplyConfig(next);
     setSyncedKey(
@@ -282,40 +283,18 @@ export function IdentitySupplySection({
     });
     setAdding(true);
     try {
-      if (!creating && identityId) {
-        const res = await bridge.invoke<SupplyPoolsGetResult & { supply: IdentitySupplyConfig }>(
-          "supplyPools.addEntryFromIdentity",
-          {
-            identityId,
-            entry: input,
-            ...(expectedDocument ? { expectedDocument } : {}),
-          },
-        );
-        if (res?.pool && res?.supply) {
-          onEntryAddedFromIdentity({ pool: res.pool, supply: res.supply });
-        }
-      } else {
-        // Unsaved create draft: ensure base pool gets disabled entry first, then enable in draft supply.
-        let nextPool = basePool;
-        if (!basePool.entries.some((row) => row.id === entryObj.id)) {
-          const saved = await bridge.invoke<SupplyPoolsGetResult>("supplyPools.save", {
-            targetId: harness.targetId,
-            entries: [...basePool.entries, entryObj],
-            policy: basePool.policy,
-          });
-          if (saved?.pool) nextPool = saved.pool;
-        }
-        const nextSupply: IdentitySupplyConfig =
-          supply.mode === "follow-base"
-            ? { ...supply, overrides: { ...(supply.overrides ?? {}), [entryObj.id]: "on" } }
-            : { ...supply, whitelist: [...new Set([...(supply.whitelist ?? []), entryObj.id])] };
-        onEntryAddedFromIdentity({ pool: nextPool, supply: cleanIdentitySupplyConfig(nextSupply) });
-      }
+      const res = await bridge.invoke<SupplyPoolsGetResult>("supplyPools.addEntryFromIdentity", {
+        targetId: harness.targetId,
+        entry: input,
+      });
+      onEntryAddedFromIdentity({ pool: res?.pool ?? basePool, entryId: entryObj.id });
       toast.push({
         tone: "ok",
-        text: tr("shared.supplyPool.entryAddedIdentity", "已新增「{name}」（基类默认关，仅当前身份开启）。", {
-          name: meta.title,
-        }),
+        text: tr(
+          "shared.supplyPool.entryAddedIdentity",
+          "已将「{name}」加入基类池（默认关）并在当前身份开启，请点击底部「保存」生效。",
+          { name: meta.title },
+        ),
       });
       setAddOpen(false);
     } catch (error) {
@@ -325,28 +304,33 @@ export function IdentitySupplySection({
     }
   };
 
+  const visibleSupply = useMemo(
+    () => pruneStaleFollowBaseOffOverrides(supply, knownAccountEntryIds),
+    [knownAccountEntryIds, supply],
+  );
+
   const hasAnyOverride = Boolean(
-    supply.mode === "locked-whitelist" ||
-      (supply.overrides && Object.keys(supply.overrides).length > 0) ||
-      (supply.orderOverride && supply.orderOverride.length > 0) ||
-      supply.strategyOverride !== undefined ||
-      supply.thresholdsOverride !== undefined ||
-      (supply.entryThresholdsOverride && Object.keys(supply.entryThresholdsOverride).length > 0),
+    visibleSupply.mode === "locked-whitelist" ||
+      (visibleSupply.overrides && Object.keys(visibleSupply.overrides).length > 0) ||
+      (visibleSupply.orderOverride && visibleSupply.orderOverride.length > 0) ||
+      visibleSupply.strategyOverride !== undefined ||
+      visibleSupply.thresholdsOverride !== undefined ||
+      (visibleSupply.entryThresholdsOverride && Object.keys(visibleSupply.entryThresholdsOverride).length > 0),
   );
 
   const advSummaryItems = useMemo<AdvancedSummaryItem[]>(() => {
     void locale;
     const out: AdvancedSummaryItem[] = [];
-    if (supply.orderOverride && supply.orderOverride.length > 0) {
+    if (visibleSupply.orderOverride && visibleSupply.orderOverride.length > 0) {
       out.push({ key: "order", label: tr("shared.supplyPool.summaryOrderOverride", "自定义顺序") });
     }
-    if (supply.strategyOverride) {
+    if (visibleSupply.strategyOverride) {
       out.push({ key: "strategy", label: tr("shared.supplyPool.summaryStrategyOverride", "策略覆写") });
     }
-    if (supply.thresholdsOverride) {
-      out.push({ key: "th", label: formatThresholdsSummaryChip(supply.thresholdsOverride) });
+    if (visibleSupply.thresholdsOverride) {
+      out.push({ key: "th", label: formatThresholdsSummaryChip(visibleSupply.thresholdsOverride) });
     }
-    const entryCount = Object.keys(supply.entryThresholdsOverride ?? {}).length;
+    const entryCount = Object.keys(visibleSupply.entryThresholdsOverride ?? {}).length;
     if (entryCount > 0) {
       out.push({
         key: "entry-th",
@@ -354,7 +338,7 @@ export function IdentitySupplySection({
       });
     }
     return out;
-  }, [locale, supply.entryThresholdsOverride, supply.orderOverride, supply.strategyOverride, supply.thresholdsOverride]);
+  }, [locale, visibleSupply.entryThresholdsOverride, visibleSupply.orderOverride, visibleSupply.strategyOverride, visibleSupply.thresholdsOverride]);
 
   const whitelistedSet = useMemo(() => new Set(supply.whitelist ?? []), [supply.whitelist]);
 

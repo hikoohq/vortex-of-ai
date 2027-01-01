@@ -3,11 +3,7 @@ import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  FakeNode,
-  withFakeDom as withSharedFakeDom,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import {
@@ -19,43 +15,6 @@ import {
   classifyIdentityReferencesOutcome,
   resolveRemoveIdentityDeleteGate,
 } from "./identity-workbench/IdentityWorkbenchDrawers.js";
-
-function patchBubblingEl(el: FakeElement): FakeElement {
-  el.dispatchEvent = <E extends { type: string }>(event: E): boolean => {
-    const ev = {
-      target: el,
-      currentTarget: el,
-      bubbles: true,
-      cancelable: true,
-      defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() {},
-      ...event,
-    };
-    let cur: FakeNode | null = el;
-    while (cur) {
-      const set = cur.listeners.get(ev.type);
-      if (set) for (const fn of [...set]) fn(ev);
-      if (!ev.bubbles) break;
-      cur = cur.parentNode;
-    }
-    return !ev.defaultPrevented;
-  };
-  return el;
-}
-
-async function withFakeDom(run: (ctx: { container: FakeElement }) => Promise<void>) {
-  await withSharedFakeDom(async ({ doc, container }) => {
-    const origCreate = doc.createElement.bind(doc);
-    const origCreateNS = doc.createElementNS.bind(doc);
-    doc.createElement = (tag: string) => patchBubblingEl(origCreate(tag));
-    doc.createElementNS = (ns: string, tag: string) => patchBubblingEl(origCreateNS(ns, tag));
-    patchBubblingEl(doc.documentElement);
-    patchBubblingEl(doc.body);
-    patchBubblingEl(container);
-    await run({ container });
-  });
-}
 
 function makeBridge(handler: (method: string, params?: Record<string, unknown>) => Promise<unknown>): UiBridge {
   const prefs: UiPreferences = {

@@ -401,7 +401,36 @@ export function identityMethods({ home, authority, chase, accounts, supplyPools,
     const selected = identity.supply ?? (projection.projectedEntry ? projection.supply : undefined) ??
       (newIdentity ? { mode: "follow-base" as const } : undefined);
     if (!selected) return;
-    const entries = await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, projection.projectedEntry, current?.accountId);
+    // Removing a managed account leaves harmless force-off references in saved identities.
+    if (selected.mode === "follow-base" && selected.overrides) {
+      const off = Object.entries(selected.overrides).filter(([id, value]) => id.startsWith("acct:") && value === "off" &&
+        current?.supply?.overrides?.[id] === "off" && id !== `acct:${nativeHarnessAccountId(harness.targetId)}`);
+      if (off.length) {
+        const known = new Set((await accounts.records()).map(row => `acct:${row.id}`));
+        for (const [id] of off) if (!known.has(id)) {
+          delete selected.overrides[id];
+          delete selected.entryThresholdsOverride?.[id];
+          selected.orderOverride = selected.orderOverride?.filter(entry => entry !== id);
+        }
+        if (!Object.keys(selected.overrides).length) delete selected.overrides;
+        if (!Object.keys(selected.entryThresholdsOverride ?? {}).length) delete selected.entryThresholdsOverride;
+        if (!selected.orderOverride?.length) delete selected.orderOverride;
+      }
+    }
+    let additional = projection.projectedEntry;
+    if (current?.gateway && !current.supply && selected.mode === "locked-whitelist") {
+      const prefix = `gw:${current.gateway}:`;
+      let pending = selected.whitelist?.filter(id => id.startsWith(prefix)) ?? [];
+      if (pending.length > 1) {
+        const { pool } = await supplyPools.get(harness.targetId);
+        pending = pending.filter(id => !pool.entries.some(entry => entry.id === id));
+      }
+      if (pending.length === 1) {
+        const model = pending[0].slice(prefix.length);
+        additional = projectIdentitySupply({ ...current, model }, harness.targetId, gateways).projectedEntry;
+      }
+    }
+    const entries = await supplyPools.validateIdentity({ ...identity, supply: selected }, harness.targetId, additional, current?.accountId);
     document.supply = selected;
     for (const field of ["gateway", "accountId", "accountPool"]) document[field] = undefined;
     return { targetId: harness.targetId, entries, expected: current?.document };

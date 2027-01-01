@@ -57,6 +57,12 @@ type SelectedSupply = {
 const poolHistoryLimit = 20;
 const poolHistoryPrefix = "以下是上一账号的近期对话，仅用于续接。\n";
 
+function gatewayProfileKey(recordId: string, record?: SessionRecord, supplyId?: string) {
+  if (!record || record["x-vortex"]?.recordProfile === true)
+    return configDigest(["record", recordId]).slice(0, 20);
+  if (supplyId && record["x-vortex"]?.supplyProfile === true) return configDigest(supplyId).slice(0, 20);
+}
+
 function continuationFromHistory(history?: HarnessHistoryResult, full = false): string | undefined {
   const lines: string[] = [];
   const prefix = full ? "以下是上一会话的完整对话，仅用于续接。\n" : poolHistoryPrefix;
@@ -338,7 +344,11 @@ export class SessionPlanner {
     let stored = await supplyPools.persisted(targetId);
     const saved = input.record?.["x-vortex"];
     if (!stored && !identity?.supply && !input.pinnedSupplyId && !saved?.boundSupplyEntry &&
-        !saved?.pinnedSupplyId && saved?.pendingPinnedSupplyId === undefined && !turn) return;
+        !saved?.pinnedSupplyId && saved?.pendingPinnedSupplyId === undefined && !turn) {
+      // New base launches use the same implicit account order as supplyPools.resolve.
+      if (identity || input.record || input.nativeSessionId || !adapter.capabilities.identityLogin ||
+          !(await this.services.accounts.records()).some(account => account.targetId === targetId && !account.isNative)) return;
+    }
     const savedEntry = input.record && (supplyEntryFromSession(input.record) ??
       projectIdentitySupply(identity, targetId, resources.filter((row): row is Gateway => row.kind === "gateway")).projectedEntry?.id);
     const pending = turn ? turn.binding.pendingPinnedSupplyId : saved?.pendingPinnedSupplyId;
@@ -462,7 +472,7 @@ export class SessionPlanner {
       const old = parseSessionRoute(saved["x-vortex"]?.route);
       if (old?.mode === "account-pool") selected!.continuation = await this.poolContinuation(input, targetAdapter, await targetAdapter.probe(destination.entry), saved);
       else if (old && saved.nativeSessionId && targetAdapter.readHistory) {
-        const gatewayKey = old.mode === "gateway" && saved["x-vortex"]?.supplyProfile === true ? configDigest(savedEntry).slice(0, 20) : undefined;
+        const gatewayKey = old.mode === "gateway" ? gatewayProfileKey(saved.id, saved, savedEntry) : undefined;
         const prior = await sessionLocation(this.services, input, destination, old, resolved.identity?.id, undefined, gatewayKey);
         try {
           const read = (options?: Parameters<NonNullable<HarnessSession["history"]>>[0]) => targetAdapter.readHistory!({
@@ -598,8 +608,9 @@ export class SessionPlanner {
     };
     const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
     const locate = async () => {
-      const gatewayKey = entry?.kind === "gateway" && (!input.record || input.record["x-vortex"]?.supplyProfile === true)
-        ? configDigest(entry.id).slice(0, 20) : undefined;
+      const gatewayKey = currentRoute.mode === "gateway" && !input.nativeSessionId
+        ? gatewayProfileKey(recordId, input.record, entry?.kind === "gateway" ? entry.id : undefined)
+        : entry?.kind === "gateway" ? configDigest(entry.id).slice(0, 20) : undefined;
       const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool, gatewayKey);
       releaseAccountSession = location.releaseAccountSession;
       if (!gateway && !pool) {
@@ -1058,7 +1069,7 @@ export class SessionPlanner {
     if (mode === "openMember" && !member) throw invalidArgument("A workspace and member are required.");
     const record = mode === "resume" ? await this.records.find(string(params.recordId, "recordId"), caller,
       member?.registration.id, member?.member.id) : undefined;
-    if (record) {
+    if (record?.nativeSessionId) {
       const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
       if (caller.callerKind !== "host" && owner !== callerKey(caller)) throw forbidden("Session record belongs to another caller.");
     }
@@ -1180,8 +1191,10 @@ export class SessionPlanner {
         extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
         ...(effectiveModel && { effectiveModel }),
         ...(gatewayProtocol && { gatewayProtocol }),
+        ...(!input.record && !input.nativeSessionId && route.mode === "gateway" && { recordProfile: true }),
+        ...(!input.record && input.nativeSessionId && selected?.entry.kind === "gateway" && { supplyProfile: true }),
         ...(selected && { boundSupplyEntry: selected.entry.id, bindingEpoch: selected.bindingEpoch, pinnedSupplyId: selected.pinnedSupplyId,
-          pendingPinnedSupplyId: undefined, activeProviderId, ...(selected.entry.kind === "gateway" && !input.record && { supplyProfile: true }) }),
+          pendingPinnedSupplyId: undefined, activeProviderId }),
         ...(permissionMode !== undefined && { permissionMode }),
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),
@@ -1218,7 +1231,9 @@ export class SessionPlanner {
     const member = input.member;
     const restoreCurrent = member && previousRecordId
       ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId) : undefined;
-    const rollbackOpen = selected && !input.record ? async () => {
+    // Amp issues its thread ID only on the first turn. A secretary can enter TUI before that.
+    const persistOpen = Boolean(selected || (input.secretaryId && !input.record && !input.nativeSessionId && record.targetId === "amp-cli"));
+    const rollbackOpen = persistOpen && !input.record ? async () => {
       if (input.handoff && nativeBound && restoreCurrent) await restoreCurrent();
       else await this.records.discardOpen(recordId, location);
     } : restoreCurrent;
@@ -1235,9 +1250,9 @@ export class SessionPlanner {
         if (providerId) supply!.activeProviderId = providerId;
       },
     };
-    const commitOpen = selected && (async (check?: () => void) => {
+    const commitOpen = persistOpen && (async (check?: () => void) => {
       if (!nativeBound && !(input.workbench && input.record)) await save();
-      if (selected.finishAllocation) await selected.finishAllocation(check);
+      if (selected?.finishAllocation) await selected.finishAllocation(check);
       else check?.();
       const active = this.active.get(recordId);
       if (active) active.pending = false;
@@ -1256,7 +1271,8 @@ export class SessionPlanner {
     return {
       targetId: record.targetId,
       recordId,
-      ...(supply && { supply, stageOpen, commitOpen }),
+      ...(supply && { supply, stageOpen }),
+      ...(commitOpen && { commitOpen }),
       warnings,
       usageAttribution: {
         workspaceId: member?.registration.id ?? input.profileMember?.workspaceId,
@@ -1291,7 +1307,7 @@ export class SessionPlanner {
         ...(requestModel ? { model: requestModel } : {}),
         ...(modelEndpoint && { modelEndpoint: endpointModel && requestModel !== endpointModel.id
           ? { ...modelEndpoint, selectedModelId: endpointModel.id } : modelEndpoint }),
-        environment: egress.environment,
+        environment: record["x-vortex"]?.recordProfile === true ? egress.environment : { ...egress.environment, sharedProfile: true },
         entryPath: egress.entryPath,
         cwd: input.cwd,
         ...(input.assessmentWorkspace && { assessmentWorkspace: true }),
