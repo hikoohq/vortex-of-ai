@@ -1306,7 +1306,7 @@ export class SessionPlanner {
         ...(requestModel ? { model: requestModel } : {}),
         ...(modelEndpoint && { modelEndpoint: endpointModel && requestModel !== endpointModel.id
           ? { ...modelEndpoint, selectedModelId: endpointModel.id } : modelEndpoint }),
-        environment: egress.environment,
+        environment: record["x-vortex"]?.recordProfile === true ? egress.environment : { ...egress.environment, sharedProfile: true },
         entryPath: egress.entryPath,
         cwd: input.cwd,
         ...(input.assessmentWorkspace && { assessmentWorkspace: true }),

@@ -176,6 +176,8 @@ export type HarnessMcpServer =
     };
 
 export interface HarnessEnvironmentSpec {
+  /** Other sessions may use this profile. Do not install per-session instructions at fixed paths. */
+  sharedProfile?: boolean;
   accountDir?: string;
   /** Paths relative to accountDir that the sandboxed harness may rewrite in place (shared credentials). */
   accountWritableFiles?: readonly string[];
