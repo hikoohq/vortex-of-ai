@@ -313,6 +313,23 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
 });
 
+test("closing a destroyed standalone tool allows the first reopen", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"), electron: f.electron, throne: f.throne, argv: ["--background"] });
+  assert.ok(desktop);
+  const tool = await desktop.openTool(official), window = f.asWindow(tool.window);
+  window.webContents.once("destroyed", () => {
+    window.isDestroyed = () => true;
+    Object.defineProperty(window, "webContents", { get() { throw new TypeError("Object has been destroyed"); } });
+  });
+  await tool.close();
+  const reopened = await desktop.openTool(official);
+  assert.notEqual(reopened.window, tool.window);
+  await reopened.close();
+});
+
 test("registered standalone Path reads references without host navigation", async t => {
   const f = await fixture(t);
   f.throne.call = async (_, method) => method === "groups.list"

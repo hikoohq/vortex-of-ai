@@ -2376,6 +2376,7 @@ export async function launchSkyShell(
       emitEvent(topic, payload, owner, terminalWebContentsId);
   });
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
+  const mainWebContentsId = mainWindow.webContents.id;
   const cleanup = () => {
     if (marketMutationRefreshTimer) {
       clearTimeout(marketMutationRefreshTimer);
@@ -2384,7 +2385,7 @@ export async function launchSkyShell(
     if (standalone && pluginId) {
       standaloneReloadSeq += 1;
       flushStandalonePendingHealthCancelled();
-      options.reportStandaloneUiActivity?.(mainWindow.webContents.id, null);
+      options.reportStandaloneUiActivity?.(mainWebContentsId, null);
     }
     unsubscribeExtraActivity?.();
     updatePoller?.dispose();
