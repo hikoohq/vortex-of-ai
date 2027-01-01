@@ -3,12 +3,7 @@ import { describe, it } from "node:test";
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { AdapterCapabilitySummary, HarnessesListModelsResult, UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { getReactProps, flushMicrotasks, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { UiBridgeProvider } from "./bridge.js";
 import {
   ContextWindowOverrideField,
@@ -39,43 +34,6 @@ function deferred<T>(): Deferred<T> {
     reject = rej;
   });
   return { promise, resolve, reject };
-}
-
-function patchDrawerAutofocus(el: FakeElement): FakeElement {
-  Object.defineProperty(el, "name", {
-    get: () => el.attributes.get("name") ?? "",
-    set: (val: string) => { el.attributes.set("name", String(val ?? "")); },
-    configurable: true,
-  });
-  const origQsa = el.querySelectorAll.bind(el);
-  el.querySelectorAll = (selector: string): FakeElement[] => {
-    if (selector.includes("data-drawer-autofocus")) {
-      return el.findAll((node) => node.hasAttribute("data-drawer-autofocus") && !node.disabled);
-    }
-    return origQsa(selector);
-  };
-  return el;
-}
-
-async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, container }) => {
-    const origCreate = document.createElement.bind(document);
-    const origCreateNS = document.createElementNS.bind(document);
-    document.createElement = (tag: string) => patchDrawerAutofocus(origCreate(tag));
-    document.createElementNS = (ns: string, tag: string) => patchDrawerAutofocus(origCreateNS(ns, tag));
-    patchDrawerAutofocus(document.documentElement);
-    patchDrawerAutofocus(document.body);
-    patchDrawerAutofocus(container);
-    document.querySelectorAll = (selector: string) => document.documentElement.querySelectorAll(selector);
-    document.querySelector = (selector: string) => document.documentElement.querySelector(selector);
-    return await fn({ document, container });
-  });
-}
-
-async function flushMicrotasks(rounds = 4): Promise<void> {
-  for (let i = 0; i < rounds; i++) {
-    await Promise.resolve();
-  }
 }
 
 function makeCapability(overrides: AdapterCapabilitySummary): AdapterCapabilitySummary {
@@ -150,17 +108,17 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         // Open dialog -> deriveCatalog once, harnesses.listModels once
         await act(async () => {
           root.render(<Host open={true} tick={3} />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         // Re-render parent multiple times with the same open selection -> still only ONE probe
         await act(async () => {
           root.render(<Host open={true} tick={4} />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         await act(async () => {
           root.render(<Host open={true} tick={5} />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         const catalogCalls = calls.filter((c) => c.method === "core.identities.deriveCatalog");
@@ -222,7 +180,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               />
             </PaperToastProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         const modelCalls = calls.filter((c) => c.method === "harnesses.listModels");
@@ -311,7 +269,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             models: [{ id: "model-only-on-a", label: "Account A Model" }],
             source: "cli",
           });
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(snap().loading, false);
         assert.deepEqual(snap().candidates.map((c) => c.id), ["model-only-on-a"]);
@@ -341,7 +299,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             models: [{ id: "model-only-on-b", label: "Account B Model" }],
             source: "cli",
           });
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(snap().loading, false);
         assert.deepEqual(snap().candidates.map((c) => c.id), ["model-only-on-b"]);
@@ -364,7 +322,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             models: [{ id: "stale-claude-model" }],
             source: "cli",
           });
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(snap().loading, true);
         assert.deepEqual(snap().candidates.map((c) => c.id), [], "stale late response from previous harness must be ignored");
@@ -374,7 +332,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             models: [{ id: "gemini-2.5-pro" }],
             source: "cli",
           });
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(snap().loading, false);
         assert.deepEqual(snap().candidates.map((c) => c.id), ["gemini-2.5-pro"]);
@@ -415,7 +373,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         // 1. Degraded response is not cached -> remounting retries discovery.
         await act(async () => {
           root.render(<View harnessId="agy" />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(calls, 1);
         assert.deepEqual(latest, { ids: [], loading: false });
@@ -426,7 +384,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         });
         await act(async () => {
           root.render(<View harnessId="agy" />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(calls, 2);
         assert.deepEqual(latest, { ids: ["cached-model"], loading: false });
@@ -437,7 +395,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         });
         await act(async () => {
           root.render(<View harnessId="agy" />);
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(calls, 2);
         assert.deepEqual(latest, { ids: ["cached-model"], loading: false });
@@ -514,7 +472,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               <QuickDeriveIdentityDialog open={true} onClose={() => {}} onCreated={() => {}} />
             </UiBridgeProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(modelCalls.length, 1);
 
@@ -528,7 +486,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               <QuickDeriveIdentityDialog open={true} onClose={() => {}} onCreated={() => {}} />
             </UiBridgeProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(modelCalls.length, 1, "remounted QuickDeriveIdentityDialog must hit bridge cache");
 
@@ -539,7 +497,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               <SiblingHookView />
             </UiBridgeProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(modelCalls.length, 1, "sibling hook must share bridge cache with QuickDeriveIdentityDialog");
         assert.deepEqual(siblingIds, ["claude-sonnet-4-6"]);
@@ -773,7 +731,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               />
             </PaperToastProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         const ctxInput = document.body
@@ -811,7 +769,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(submitBtn, "expected submit button");
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(derivePayloads.length, 0, "invalid contextWindowTokens must block derive submission");
         assert.equal(
@@ -838,7 +796,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         );
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(derivePayloads.length, 1);
         assert.equal(derivePayloads[0]?.contextWindowTokens, 1_000_000);
@@ -850,7 +808,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(forkTabBtn, "expected fork existing identity mode tab");
         await act(async () => {
           (getReactProps(forkTabBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         const forkCtxInput = document.body
           .findAll((el) => el.tagName === "INPUT")
@@ -1061,7 +1019,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
               />
             </PaperToastProvider>,
           );
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         // 1. Switch to fork mode -> picks first source (claude-pool-src with accountPool: true)
@@ -1071,7 +1029,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(forkTabBtn, "expected fork identity tab button");
         await act(async () => {
           (getReactProps(forkTabBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         // Account pool mode is selected and model placeholder accurately states source model (U10)
@@ -1115,7 +1073,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(submitBtn);
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         assert.equal(derivePayloads.length, 1);
@@ -1129,14 +1087,14 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(nativeBtn, "expected native supply button");
         await act(async () => {
           (getReactProps(nativeBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.match(getModelTriggerText(), /留空继承基类默认（claude-sonnet-4-6）/);
         assert.doesNotMatch(getModelTriggerText(), /claude-opus-4-6/);
 
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(derivePayloads.length, 2);
         assert.deepEqual(derivePayloads[1]?.route, { mode: "native" });
@@ -1148,7 +1106,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(sourceTrigger, "expected source identity dropdown trigger");
         await act(async () => {
           (getReactProps(sourceTrigger)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         const brokenOpt = document.body
           .findAll((el) => el.getAttribute("role") === "option")
@@ -1156,14 +1114,14 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(brokenOpt, "expected Broken Pool option");
         await act(async () => {
           (getReactProps(brokenOpt)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
 
         const unsupportedMatches = document.body.textContent.match(/当前引擎不支持托管官方账号/g) ?? [];
         assert.equal(unsupportedMatches.length, 1, "M1: unsupported account error must appear once, not duplicated");
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(derivePayloads.length, 2, "must block submit instead of silently submitting native route");
         const footerAlert = document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error"))[0];
@@ -1177,7 +1135,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(brokenTrigger);
         await act(async () => {
           (getReactProps(brokenTrigger)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         const offlineOpt = document.body
           .findAll((el) => el.getAttribute("role") === "option")
@@ -1185,7 +1143,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.ok(offlineOpt);
         await act(async () => {
           (getReactProps(offlineOpt)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         assert.equal(
           document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error")).length,
@@ -1200,7 +1158,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         };
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();
-          await flushMicrotasks();
+          await flushMicrotasks(4);
         });
         const rpcAlert = document.body.findAll((el) => el.classList.contains("sp-qderive-submit-error"))[0];
         assert.ok(rpcAlert, "U08: RPC error must render in dialog footer above buttons");

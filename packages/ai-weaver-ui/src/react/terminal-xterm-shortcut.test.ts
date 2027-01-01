@@ -1,5 +1,6 @@
+import { registerModuleAliases } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import * as assert from "node:assert/strict";
-import { register } from "node:module";
+
 import { describe, it } from "node:test";
 import type { QuickSwitchShortcut } from "@hikoo-core/ai-law-contracts";
 import { isMacShortcutPlatform } from "../terminal/cli-workbench-model.js";
@@ -33,16 +34,7 @@ describe("createXtermInstance quick-switch shortcut interception", () => {
       "@xterm/addon-fit": `data:text/javascript;base64,${Buffer.from(fitStub).toString("base64")}`,
       "@xterm/addon-web-links": `data:text/javascript;base64,${Buffer.from(linksStub).toString("base64")}`,
     };
-    const loaderSource = `
-      const resolvedMap = ${JSON.stringify(resolvedMap)};
-      export async function resolve(specifier, context, nextResolve) {
-        if (Object.prototype.hasOwnProperty.call(resolvedMap, specifier)) {
-          return { url: resolvedMap[specifier], shortCircuit: true };
-        }
-        return nextResolve(specifier, context);
-      }
-    `;
-    register(`data:text/javascript;base64,${Buffer.from(loaderSource).toString("base64")}`);
+    registerModuleAliases(resolvedMap);
 
     const { createXtermInstance } = await import("../terminal/xterm-instance.js");
     let currentPref: QuickSwitchShortcut | undefined = "default";

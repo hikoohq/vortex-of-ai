@@ -1,7 +1,7 @@
 export class FakeEventTarget {
   listeners: Map<string, Set<(event: unknown) => void>>;
-  addEventListener(type: string, fn: (event: unknown) => void): void;
-  removeEventListener(type: string, fn: (event: unknown) => void): void;
+  addEventListener(type: string, fn: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
+  removeEventListener(type: string, fn: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
   dispatchEvent<T extends { type: string }>(event: T): boolean;
 }
 
@@ -15,6 +15,14 @@ export class FakeNode extends FakeEventTarget {
   childNodes: FakeNode[];
   readonly firstChild: FakeNode | null;
   readonly lastChild: FakeNode | null;
+  readonly lastElementChild: FakeElement | null;
+  data: string;
+  appendData(value: string): void;
+  append(...items: (FakeNode | string)[]): void;
+  replaceChild<T extends FakeNode>(next: FakeNode, old: T): T;
+  cloneNode(deep?: boolean): FakeNode;
+  isEqualNode(other: FakeNode | null): boolean;
+  html(): string;
   readonly previousSibling: FakeNode | null;
   readonly nextSibling: FakeNode | null;
   readonly isConnected: boolean;
@@ -27,8 +35,13 @@ export class FakeNode extends FakeEventTarget {
   replaceChildren(...children: (FakeNode | string)[]): void;
   contains(node: FakeNode | null): boolean;
   findAll(predicate: (el: FakeElement) => boolean): FakeElement[];
+  find(predicate: (el: FakeElement) => boolean): FakeElement | null;
   querySelector(selector: string): FakeElement | null;
   querySelectorAll(selector: string): FakeElement[];
+}
+
+export class FakeText extends FakeNode {
+  constructor(text: string, doc: FakeDocument | null);
 }
 
 export class FakeElement extends FakeNode {
@@ -52,6 +65,14 @@ export class FakeElement extends FakeNode {
     toggle(name: string, force?: boolean): boolean;
   };
   value: string;
+  defaultValue: string;
+  placeholder: string;
+  selectionStart: number;
+  selectionEnd: number;
+  setSelectionRange(start: number, end: number): void;
+  select(): void;
+  click(): void;
+  setAttributeNS(ns: string | null, name: string, value: string): void;
   type: string;
   name: string;
   src: string;
@@ -77,6 +98,7 @@ export class FakeElement extends FakeNode {
   blur(): void;
   scrollIntoView(): void;
   scrollTo(): void;
+  getClientRects(): ReturnType<FakeElement["getBoundingClientRect"]>[];
   getBoundingClientRect(): { top: number; left: number; right: number; bottom: number; width: number; height: number };
 }
 
@@ -88,6 +110,8 @@ export class FakeDocument extends FakeNode {
   activeElement: FakeElement | null;
   defaultView: Record<string, unknown> | null;
   visibilityState: string;
+  hidden: boolean;
+  focusedLog: { id: string; name: string; tag: string }[];
   createElement(tag: string): FakeElement;
   createElementNS(ns: string, tag: string): FakeElement;
   createTextNode(text: string): FakeNode;
@@ -114,9 +138,36 @@ export interface FakeDom {
     cancelAnimationFrame(id: ReturnType<typeof setTimeout>): void;
   };
   container: FakeElement;
+  focusedLog: FakeDocument["focusedLog"];
   restore(): void;
 }
 
-export function installFakeDom(): FakeDom;
-export function withFakeDom<T>(fn: (env: FakeDom) => T | Promise<T>): Promise<T>;
+export interface FakeDomOptions {
+  setupElement?: (el: FakeElement) => void;
+  syncRaf?: boolean;
+  reducedMotion?: boolean;
+  globals?: Record<string, unknown>;
+  window?: Record<string, unknown>;
+}
+export function installFakeDom(options?: FakeDomOptions): FakeDom;
+export function withFakeDom<T>(fn: (env: FakeDom) => T | Promise<T>, options?: FakeDomOptions): Promise<T>;
+export function domFixture(options: FakeDomOptions): <T>(fn: (env: FakeDom) => T | Promise<T>) => Promise<T>;
+export interface AnimateCall {
+  el: FakeElement;
+  keyframes: Keyframe[];
+  options: KeyframeAnimationOptions;
+  resolve: () => void;
+  cancelled: boolean;
+}
+export function recordAnimations(el: FakeElement, calls: AnimateCall[]): void;
 export function getReactProps(el: FakeElement): Record<string, unknown> | undefined;
+export function reactProps(el: FakeElement): Record<string, unknown>;
+export function triggerReactProp(el: FakeElement, prop: string, event?: Record<string, unknown>): unknown;
+export function flushMicrotasks(rounds?: number, waitMs?: number): Promise<void>;
+export function registerModuleAliases(aliases: Record<string, string>): void;
+export function ensureUnifiedReact(from: string, aliases?: Record<string, string>): void;
+export class FakeMessageChannel {
+  port1: { onmessage: ((ev: { data: unknown }) => void) | null };
+  port2: { postMessage: (data: unknown) => void };
+}
+export function trackMessageChannels(t: { after(fn: () => void): void }): void;

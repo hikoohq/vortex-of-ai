@@ -4,12 +4,7 @@ import { act, useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps as reactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { getReactProps as reactProps, domFixture } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
@@ -40,16 +35,7 @@ const DEFAULT_PREFS: UiPreferences = {
   sound: false,
 };
 
-async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    const raf = (cb: (time: number) => void) => { cb(Date.now()); return 1 as unknown as ReturnType<typeof setTimeout>; };
-    window.requestAnimationFrame = raf;
-    window.cancelAnimationFrame = () => {};
-    (globalThis as Record<string, unknown>).requestAnimationFrame = raf;
-    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
-    return await fn({ document, container });
-  });
-}
+const withFakeDom = domFixture({ syncRaf: true });
 
 function createMockBridge(handler: (method: string, params?: Record<string, unknown>) => Promise<unknown>) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];

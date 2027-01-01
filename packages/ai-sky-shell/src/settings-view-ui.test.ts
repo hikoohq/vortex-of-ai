@@ -22,8 +22,9 @@ import { i18n, sound, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { formatVortexError, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 import {
   FakeElement,
-  getReactProps as sharedGetReactProps,
-  withFakeDom as withSharedFakeDom,
+  flushMicrotasks,
+  domFixture,
+  reactProps as getReactProps,
 } from "@hikoo-core/ai-weaver-ui/testing/dom";
 
 type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
@@ -122,28 +123,7 @@ function patchSettingsElement(el: FakeElement): FakeElement {
   return el;
 }
 
-async function withFakeDom<T>(fn: (env: { container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    (document as unknown as { lang: string }).lang = "zh-CN";
-    window.location = { hash: "#embedded" };
-    const origCreate = document.createElement.bind(document);
-    const origCreateNS = document.createElementNS.bind(document);
-    document.createElement = (tag: string) => patchSettingsElement(origCreate(tag));
-    document.createElementNS = (ns: string, tag: string) => patchSettingsElement(origCreateNS(ns, tag));
-    patchSettingsElement(document.documentElement);
-    patchSettingsElement(document.body);
-    patchSettingsElement(container);
-    return await fn({ container });
-  });
-}
-
-async function flushMicrotasks(rounds = 8): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-}
-
-function getReactProps(el: FakeElement): Record<string, unknown> {
-  return sharedGetReactProps(el) ?? {};
-}
+const withFakeDom = domFixture({ setupElement: patchSettingsElement, window: { location: { hash: "#embedded" } } });
 
 function extractCssRulesByPrefix(css: string, prefixes: readonly string[]): string {
   const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -455,7 +435,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                 }),
               }),
             );
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
 
           const tabButtons = container.findAll((el) => el.getAttribute("role") === "tab");
@@ -511,7 +491,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                 }),
               }),
             );
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
           const enabledGeneralRows = container
             .findAll((el) => el.getAttribute("role") === "tabpanel")[0]!
@@ -572,7 +552,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                 }),
               }),
             );
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
 
           assert.equal(calls.some((c) => c.method === "shell.backgroundServices.list"), true);
@@ -1090,7 +1070,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                 children: createElement(EvaluationComingSoon, {}),
               }),
             );
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
           assert.ok(container.textContent.includes(zh.badge));
           assert.ok(container.textContent.includes("~/.hikoo/evaluation/"));
@@ -1193,7 +1173,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
               }),
             }),
           );
-          await flushMicrotasks();
+          await flushMicrotasks(8);
         });
       };
 
@@ -1212,7 +1192,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           const onChange = getReactProps(checkbox).onChange as ((ev: unknown) => void) | undefined;
           assert.equal(typeof onChange, "function");
           onChange!({ target: checkbox, currentTarget: checkbox });
-          await flushMicrotasks();
+          await flushMicrotasks(8);
         });
         assert.deepEqual(patches, [{ quotaAutoRefresh: false }]);
 
@@ -1326,7 +1306,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
               input.value = val;
               const onChange = getReactProps(input).onChange as (ev: unknown) => void;
               onChange({ target: input, currentTarget: input });
-              await flushMicrotasks();
+              await flushMicrotasks(8);
             });
           };
 
@@ -1341,7 +1321,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             assert.ok(saveBtn && !saveBtn.disabled);
             await act(async () => {
               (getReactProps(saveBtn).onClick as () => void)();
-              await flushMicrotasks();
+              await flushMicrotasks(8);
             });
           }
           assert.equal(calls.some((c) => c.method === "network.routing.save"), false);
@@ -1430,7 +1410,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.ok(interruptRadio, "expected interrupt radio in busySendMode");
           await act(async () => {
             (getReactProps(interruptRadio).onChange as () => void)();
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
           assert.equal(patches.some((p) => p.busySendMode === "interrupt"), true);
 

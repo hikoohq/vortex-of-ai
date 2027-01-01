@@ -8,7 +8,7 @@ import {
   type HarnessMessage,
   type HarnessMessagePart,
 } from "@hikoo-core/ai-law-contracts";
-import { FakeElement, FakeNode, getReactProps, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { FakeElement, FakeNode, withFakeDom, FakeText as MiniText, reactProps } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import {
   applyTurnEventToLiveTurn,
@@ -348,7 +348,7 @@ describe("Wave A part-level & liveTurn tool folding", () => {
       { type: "tool", callId: "t1", name: "Read", status: "completed", input: "a.ts", output: "ok" },
       { type: "tool", callId: "t2", name: "Edit", status: "completed", input: "a.ts", output: "ok" },
     ];
-    await withMiniDom(async ({ container, root, reactProps }) => {
+    await withTranscriptRoot(async ({ container, root, reactProps }) => {
       // 1) Mount as liveTurn -> collapsed by default
       await act(async () => {
         root.render(
@@ -413,7 +413,7 @@ describe("Wave A part-level & liveTurn tool folding", () => {
         { type: "tool", callId: "t3", name: "Bash", status: "running" },
       ] as HarnessMessagePart[],
     };
-    await withMiniDom(async ({ container, root }) => {
+    await withTranscriptRoot(async ({ container, root }) => {
       const render = () =>
         act(async () => {
           root.render(
@@ -421,7 +421,7 @@ describe("Wave A part-level & liveTurn tool folding", () => {
           );
         });
       const groupTitle = () => {
-        const text = (node: MiniNode): string => (node instanceof MiniText ? node.nodeValue : node.childNodes.map(text).join("") || (node as unknown as { textContent?: string }).textContent || "");
+        const text = (node: FakeNode): string => (node instanceof MiniText ? node.nodeValue : node.childNodes.map(text).join("") || (node as unknown as { textContent?: string }).textContent || "");
         return text(container.findAll((el) => el.className === "spt-tool-group-title")[0]!);
       };
       await render();
@@ -443,12 +443,7 @@ describe("Wave A part-level & liveTurn tool folding", () => {
   });
 });
 
-type MiniNode = FakeNode;
-const MiniText = {
-  [Symbol.hasInstance]: (v: unknown) => v instanceof FakeNode && v.nodeType === 3,
-} as unknown as abstract new (...args: never[]) => FakeNode & { readonly __miniText: true };
-
-async function withMiniDom(
+async function withTranscriptRoot(
   fn: (ctx: {
     container: FakeElement;
     root: ReturnType<typeof createRoot>;
@@ -456,7 +451,6 @@ async function withMiniDom(
   }) => Promise<void>,
 ): Promise<void> {
   await withFakeDom(async ({ container }) => {
-    const reactProps = (el: FakeElement) => getReactProps(el) ?? {};
     const root = createRoot(container as unknown as Element);
     try {
       await fn({ container, root, reactProps });
@@ -672,7 +666,7 @@ describe("Wave C2 Module 7 desktop approval-stall notice lifecycle and recovery 
       interruptCalls += 1;
     };
 
-    await withMiniDom(async ({ container, root, reactProps }) => {
+    await withTranscriptRoot(async ({ container, root, reactProps }) => {
       await act(async () => {
         root.render(
           createElement(SessionTranscriptView, {

@@ -9,8 +9,9 @@ import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
 import {
   FakeDocument,
   FakeElement,
-  getReactProps,
   withFakeDom as withSharedFakeDom,
+  flushMicrotasks,
+  reactProps,
 } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
@@ -48,26 +49,6 @@ function patchSaveBarEl(el: FakeElement): FakeElement {
     }
     return origQsa(selector);
   };
-  el.dispatchEvent = <E extends { type: string }>(event: E): boolean => {
-    const enriched = {
-      bubbles: true,
-      cancelable: true,
-      defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() {},
-      stopImmediatePropagation() {},
-      ...event,
-      target: (event as Record<string, unknown>).target ?? el,
-      currentTarget: el,
-    };
-    for (const listener of [...(el.listeners.get(enriched.type) ?? [])]) listener(enriched);
-    if (enriched.bubbles && el.parentNode instanceof FakeElement) {
-      el.parentNode.dispatchEvent(enriched);
-    } else if (enriched.bubbles && el.ownerDocument) {
-      el.ownerDocument.dispatchEvent(enriched);
-    }
-    return !enriched.defaultPrevented;
-  };
   return el;
 }
 
@@ -75,13 +56,6 @@ async function withFakeDom<T>(
   run: (env: { document: FakeDocument; container: FakeElement; outside: FakeElement }) => Promise<T>,
 ): Promise<T> {
   return withSharedFakeDom(async ({ document: doc, container }) => {
-    const origCreate = doc.createElement.bind(doc);
-    const origCreateNS = doc.createElementNS.bind(doc);
-    doc.createElement = (tag: string) => patchSaveBarEl(origCreate(tag));
-    doc.createElementNS = (ns: string, tag: string) => patchSaveBarEl(origCreateNS(ns, tag));
-    patchSaveBarEl(doc.documentElement);
-    patchSaveBarEl(doc.body);
-    patchSaveBarEl(container);
     const outside = doc.createElement("div");
     doc.body.appendChild(outside);
     try {
@@ -89,11 +63,7 @@ async function withFakeDom<T>(
     } finally {
       dialogStack.destroy();
     }
-  });
-}
-
-function reactProps(el: FakeElement): Record<string, unknown> {
-  return getReactProps(el) ?? {};
+  }, { setupElement: patchSaveBarEl });
 }
 
 function clickElement(el: FakeElement): void {
@@ -106,12 +76,6 @@ function clickElement(el: FakeElement): void {
       preventDefault() {},
       stopPropagation() {},
     });
-  }
-}
-
-async function flushMicrotasks(turns = 4): Promise<void> {
-  for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
   }
 }
 
@@ -349,7 +313,7 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
                 </SurfaceScopeProvider>
               </UiBridgeProvider>,
             );
-            await flushMicrotasks();
+            await flushMicrotasks(4);
           });
         };
 

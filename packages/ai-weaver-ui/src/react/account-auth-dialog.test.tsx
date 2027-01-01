@@ -11,12 +11,7 @@ import {
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { FakeElement, getReactProps, flushMicrotasks, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { AccountAuthDialog } from "./account-auth-dialog.js";
 import { Button } from "./controls.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
@@ -58,17 +53,6 @@ import {
   type IdentityWorkbenchItem,
 } from "./identity-workbench/model.js";
 
-function patchDrawerAutofocus(el: FakeElement): FakeElement {
-  const origQsa = el.querySelectorAll.bind(el);
-  el.querySelectorAll = (selector: string): FakeElement[] => {
-    if (selector.includes("data-drawer-autofocus")) {
-      return el.findAll((node) => node.hasAttribute("data-drawer-autofocus") && !node.disabled);
-    }
-    return origQsa(selector);
-  };
-  return el;
-}
-
 async function clickButton(btn: FakeElement): Promise<void> {
   const props = getReactProps(btn);
   const onClick = props?.onClick as ((event: { preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
@@ -76,21 +60,6 @@ async function clickButton(btn: FakeElement): Promise<void> {
   await act(async () => {
     onClick({ preventDefault: () => {}, stopPropagation: () => {} });
     await Promise.resolve();
-  });
-}
-
-async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, container }) => {
-    const origCreate = document.createElement.bind(document);
-    const origCreateNS = document.createElementNS.bind(document);
-    document.createElement = (tag: string) => patchDrawerAutofocus(origCreate(tag));
-    document.createElementNS = (ns: string, tag: string) => patchDrawerAutofocus(origCreateNS(ns, tag));
-    patchDrawerAutofocus(document.documentElement);
-    patchDrawerAutofocus(document.body);
-    patchDrawerAutofocus(container);
-    document.querySelectorAll = (selector: string) => document.documentElement.querySelectorAll(selector);
-    document.querySelector = (selector: string) => document.documentElement.querySelector(selector);
-    return await fn({ document, container });
   });
 }
 
@@ -2849,9 +2818,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         },
       };
 
-      const flushMicrotasks = async (rounds = 8) => {
-        for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-      };
       const root = createRoot(container as unknown as Element);
 
       // 1. DefaultTerminalSettingRow disables cli-workbench, defaults check to auto on Windows, and allows Windows Terminal
@@ -2862,7 +2828,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const radios = document.body.findAll((el) => {
         if (el.tagName !== "INPUT") return false;
         const props = getReactProps(el);
@@ -2902,7 +2868,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.match(document.body.textContent, /Terminal\.app/);
 
       // 2. IdentityQuickLaunchDialog auto-routes to sessions.openTuiExternal when degraded
@@ -2921,7 +2887,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.match(document.body.textContent, /无法启用内置终端/);
       assert.match(document.body.textContent, /系统级目录写锁定/);
       assert.match(document.body.textContent, /绕过代理|直接联网/);
@@ -2931,7 +2897,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       )[0];
       assert.ok(submitBtn && !submitBtn.disabled, "quick launch submit should be enabled with external terminal");
       await clickButton(submitBtn);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(invoked.some((c) => c.method === "sessions.openTui"), false);
       const extCall = invoked.find((c) => c.method === "sessions.openTuiExternal");
       assert.ok(extCall, "expected sessions.openTuiExternal call");
@@ -3014,7 +2980,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.match(document.body.textContent, /外部终端模式/);
       assert.match(document.body.textContent, /Windows Terminal/);
       const cardBtn = document.body.findAll(
@@ -3022,7 +2988,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       )[0];
       assert.ok(cardBtn && !cardBtn.disabled, "expected launchable identity card");
       await clickButton(cardBtn);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(invoked.some((c) => c.method === "sessions.openTui"), false);
       const wbExtCall = invoked.find((c) => c.method === "sessions.openTuiExternal");
       assert.ok(wbExtCall, "clicking identity card on Windows must invoke sessions.openTuiExternal");
@@ -3127,7 +3093,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const enabledRadios = document.body.findAll((el) => {
         if (el.tagName !== "INPUT") return false;
         const props = getReactProps(el);
@@ -3149,7 +3115,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.doesNotMatch(document.body.textContent, /外部终端模式/);
       assert.match(document.body.textContent, /系统级目录写锁定/);
       assert.doesNotMatch(document.body.textContent, /ConPTY|Job Object|直连 Socket|\bhelper\b/i);
@@ -3158,7 +3124,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       )[0];
       assert.ok(enabledCardBtn && !enabledCardBtn.disabled, "expected launchable card on ConPTY-capable Windows");
       await clickButton(enabledCardBtn);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const openTuiCall = enabledInvoked.find((c) => c.method === "sessions.openTui");
       assert.ok(openTuiCall, "clicking identity card on ConPTY-capable Windows must invoke sessions.openTui");
       assert.equal(openTuiCall.params?.cwd, "C:\\Users\\demo\\repo");
@@ -3176,13 +3142,13 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const degradeCardBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
       )[0];
       assert.ok(degradeCardBtn);
       await clickButton(degradeCardBtn);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.match(document.body.textContent, /外部终端模式/, "runtime TERMINAL_PLATFORM_UNSUPPORTED must degrade CliWorkbench to external mode");
 
       // BULL-09 (1): IdentityQuickLaunchDialog Debug Shell degrades on TERMINAL_PLATFORM_UNSUPPORTED
@@ -3218,7 +3184,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const findShellBtn = () =>
         document.body.findAll(
           (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "open-shell-debug",
@@ -3226,7 +3192,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const shellBtn1 = findShellBtn();
       assert.ok(shellBtn1 && !shellBtn1.disabled, "expected shell debug button");
       await clickButton(shellBtn1);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(shellCalls.length, 1);
       assert.equal(shellCalls[0]?.mode, "embedded");
       assert.equal(shellCalls[0]?.surface, "workbench");
@@ -3234,7 +3200,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const shellBtn2 = findShellBtn();
       assert.ok(shellBtn2 && !shellBtn2.disabled);
       await clickButton(shellBtn2);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(shellCalls.length, 2);
       assert.equal(shellCalls[1]?.mode, "external");
       assert.equal(shellCalls[1]?.surface, undefined);
@@ -3285,7 +3251,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           </UiBridgeProvider>,
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const findRelaunchBtn = () =>
         document.body.findAll(
           (el) => el.tagName === "BUTTON" && /重新启动|在外部终端重启/.test(el.textContent),
@@ -3293,7 +3259,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const relaunchBtn1 = findRelaunchBtn();
       assert.ok(relaunchBtn1, "expected exited capsule relaunch button");
       await clickButton(relaunchBtn1);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(relaunchCalls.length, 1);
       assert.equal(relaunchCalls[0]?.method, "sessions.openTui");
       // Second click must route to sessions.openTuiExternal preserving harness, cwd, and workspaceIsolation
@@ -3301,7 +3267,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.ok(relaunchBtn2, "expected degraded relaunch button");
       assert.match(relaunchBtn2.textContent, /外部终端重启/);
       await clickButton(relaunchBtn2);
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       assert.equal(relaunchCalls.length, 2);
       assert.equal(relaunchCalls[1]?.method, "sessions.openTuiExternal");
       assert.equal(relaunchCalls[1]?.params?.harness, "claude");
@@ -3478,9 +3444,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         ({ CliWorkbench } = (await import(pathToFileURL(tmpCliBundle).href)) as { CliWorkbench: typeof CliWorkbench });
 
         await withFakeDom(async ({ document, container }) => {
-          const flushMicrotasks = async (rounds = 8) => {
-            for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-          };
           let catalogItems: Array<Record<string, unknown>> = [
             {
               ref: { harness: "codex-main" },
@@ -3531,7 +3494,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               </UiBridgeProvider>,
             );
           });
-          await act(async () => { await flushMicrotasks(); });
+          await act(async () => { await flushMicrotasks(8); });
 
           const mixedCards = document.body.findAll(
             (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
@@ -3560,7 +3523,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               </UiBridgeProvider>,
             );
           });
-          await act(async () => { await flushMicrotasks(); });
+          await act(async () => { await flushMicrotasks(8); });
 
           assert.equal(
             document.body.findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card")).length,
@@ -3606,7 +3569,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               </UiBridgeProvider>,
             );
           });
-          await act(async () => { await flushMicrotasks(); });
+          await act(async () => { await flushMicrotasks(8); });
 
           const kimiCards = document.body.findAll(
             (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
@@ -3626,9 +3589,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
 
     it("R3A/R3B/R3C renders persistent 4 core specs, single-layer remaining quota with reset 5h, and removes conflicting supply pills", async () => {
       await withFakeDom(async ({ document, container }) => {
-        const flushMicrotasks = async (rounds = 8) => {
-          for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-        };
         const pastIso = new Date(Date.now() - 60_000).toISOString();
         const futureIso = new Date(Date.now() + 2 * 3_600_000).toISOString();
         const harness: HarnessEntry = {
@@ -3747,7 +3707,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
             </UiBridgeProvider>,
           );
         });
-        await act(async () => { await flushMicrotasks(); });
+        await act(async () => { await flushMicrotasks(8); });
 
         const derivedSpecKeys = document.body
           .findAll((el) => Boolean(el.getAttribute("data-spec-key")))
@@ -3816,7 +3776,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
             </UiBridgeProvider>,
           );
         });
-        await act(async () => { await flushMicrotasks(); });
+        await act(async () => { await flushMicrotasks(8); });
         assert.equal(
           document.body.findAll((el) => el.getAttribute("data-quota-scope") === "harness").length,
           0,
@@ -3868,7 +3828,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
             </UiBridgeProvider>,
           );
         });
-        await act(async () => { await flushMicrotasks(); });
+        await act(async () => { await flushMicrotasks(8); });
 
         assert.deepEqual(
           document.body.findAll((el) => Boolean(el.getAttribute("data-spec-key"))).map((el) => el.getAttribute("data-spec-key")),

@@ -10,12 +10,7 @@ import {
   type UiBridge,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { getReactProps, flushMicrotasks, withFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { PaperToastProvider } from "./paper-toast.js";
@@ -37,17 +32,6 @@ function createDeferred<T>(): Deferred<T> {
     reject = rej;
   });
   return { promise, resolve, reject };
-}
-
-async function flushMicrotasks(rounds = 8): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-}
-
-async function withFakeDom<T>(fn: (env: { container: FakeElement; document: FakeDocument }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ container, document }) => {
-    (document as unknown as { lang: string }).lang = "zh-CN";
-    return await fn({ container, document });
-  });
 }
 
 function makeFixtureCatalog(): IdentityCatalogResponse {
@@ -198,7 +182,7 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
                 }),
               }),
             );
-            await flushMicrotasks();
+            await flushMicrotasks(8);
           });
 
           // Must call host loadCatalog once and 0 direct bridge core.identities.catalog calls.

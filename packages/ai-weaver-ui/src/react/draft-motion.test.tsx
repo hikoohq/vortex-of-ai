@@ -6,6 +6,8 @@ import {
   FakeElement as SharedFakeElement,
   withFakeDom as withSharedFakeDom,
   type FakeDocument as SharedFakeDocument,
+  recordAnimations,
+  type AnimateCall,
 } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import {
   DraftFlipGhost,
@@ -16,13 +18,6 @@ import {
   type DraftFlipMotionController,
   type FlipRect,
 } from "./draft-motion.js";
-
-interface AnimateCall {
-  keyframes: Keyframe[];
-  options: KeyframeAnimationOptions;
-  resolve: () => void;
-  cancelled: boolean;
-}
 
 type FakeElement = Omit<SharedFakeElement, "findAll"> & {
   rect: FlipRect;
@@ -37,27 +32,6 @@ type FakeDocument = Omit<SharedFakeDocument, "createElement" | "createElementNS"
   createElementNS(ns: string, tag: string): FakeElement;
 };
 
-function patchMotionEl(el: SharedFakeElement, onAnimate?: (el: FakeElement) => void): FakeElement {
-  const rec = el as FakeElement;
-  rec.rect = { left: 0, top: 0, width: 200, height: 60 };
-  rec.getBoundingClientRect = () => {
-    const { left, top, width, height } = rec.rect;
-    return { left, top, width, height, right: left + width, bottom: top + height };
-  };
-  for (const attr of ["hidden", "inert"] as const) {
-    Object.defineProperty(rec, attr, {
-      get: () => rec.attributes.has(attr),
-      set: (val: boolean) => {
-        if (val) rec.attributes.set(attr, "");
-        else rec.attributes.delete(attr);
-      },
-      configurable: true,
-    });
-  }
-  onAnimate?.(rec);
-  return rec;
-}
-
 async function withFakeDom<T>(
   fn: (env: {
     document: FakeDocument;
@@ -67,44 +41,20 @@ async function withFakeDom<T>(
     enableAnimate: (enabled: boolean) => void;
   }) => Promise<T>,
 ): Promise<T> {
-  return withSharedFakeDom(async ({ document: sharedDoc, window: win, container: sharedContainer }) => {
-    let matchMediaReduced = false;
-    let animateEnabled = true;
-    const animateCalls: AnimateCall[] = [];
-    const attachAnimate = (el: FakeElement) => {
-      if (!animateEnabled) return;
-      el.animate = (keyframes, options) => {
-        let resolve!: () => void;
-        const finished = new Promise<void>((res) => { resolve = res; });
-        const call: AnimateCall = { keyframes, options, resolve, cancelled: false };
-        animateCalls.push(call);
-        return {
-          finished,
-          cancel: () => { call.cancelled = true; },
-        };
-      };
-    };
-    win.matchMedia = (query: string) => ({
-      matches: query.includes("prefers-reduced-motion: reduce") ? matchMediaReduced : false,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    });
-    const origCreate = sharedDoc.createElement.bind(sharedDoc);
-    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
-    const doc = sharedDoc as FakeDocument;
-    doc.createElement = (tag: string) => patchMotionEl(origCreate(tag), attachAnimate);
-    doc.createElementNS = (ns: string, tag: string) => patchMotionEl(origCreateNS(ns, tag));
-    patchMotionEl(sharedDoc.documentElement);
-    patchMotionEl(sharedDoc.body);
-    const container = patchMotionEl(sharedContainer, attachAnimate);
-    return await fn({
-      document: doc,
-      container,
-      setMatchMediaReduced: (v) => { matchMediaReduced = v; },
-      animateCalls,
-      enableAnimate: (v) => { animateEnabled = v; },
-    });
-  });
+  let reduced = false, enabled = true;
+  const animateCalls: AnimateCall[] = [];
+  function setupElement(node: SharedFakeElement) {
+    const el = node as FakeElement;
+    el.rect = { left: 0, top: 0, width: 200, height: 60 };
+    el.getBoundingClientRect = () => ({ ...el.rect, right: el.rect.left + el.rect.width, bottom: el.rect.top + el.rect.height });
+    if (enabled) recordAnimations(node, animateCalls);
+  }
+  return withSharedFakeDom(({ document, container }) => fn({
+    document: document as FakeDocument, container: container as FakeElement, animateCalls,
+    setMatchMediaReduced: value => { reduced = value; }, enableAnimate: value => { enabled = value; },
+  }), { setupElement, window: { matchMedia: (query: string) => ({
+    matches: reduced && query.includes("prefers-reduced-motion: reduce"), addEventListener() {}, removeEventListener() {},
+  }) } });
 }
 
 describe("draft-motion shared primitives & FLIP controller", () => {

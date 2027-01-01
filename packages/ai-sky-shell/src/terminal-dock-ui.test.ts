@@ -14,12 +14,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
-import {
-  FakeElement,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { getReactProps, flushMicrotasks, domFixture } from "@hikoo-core/ai-weaver-ui/testing/dom";
 
 interface LoadedDockModule {
   TerminalDock: ComponentType<{
@@ -121,16 +116,7 @@ function loadDockModule(): Promise<LoadedDockModule> {
   return loadedPromise;
 }
 
-async function withFakeDom<T>(fn: (ctx: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    window.matchMedia = () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} });
-    return await fn({ document, container });
-  });
-}
-
-async function flushMicrotasks(rounds = 8): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-}
+const withFakeDom = domFixture({ reducedMotion: true });
 
 describe("TerminalDock Windows honest degradation", () => {
   it("never calls terminal.open on Windows and opens external terminal in one click", async () => {
@@ -180,7 +166,7 @@ describe("TerminalDock Windows honest degradation", () => {
           }),
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
 
       assert.equal(coreMethods.some((c) => c.method === "terminal.open"), false);
       assert.match(document.body.textContent, /当前环境无法启用内置终端/);
@@ -199,7 +185,7 @@ describe("TerminalDock Windows honest degradation", () => {
       assert.ok(onClick);
       await act(async () => {
         onClick();
-        await flushMicrotasks();
+        await flushMicrotasks(8);
       });
       const extCall = coreMethods.find((c) => c.method === "terminal.openExternal");
       assert.deepEqual(extCall, { method: "terminal.openExternal", params: { cwd: "C:\\Users\\demo" } });
@@ -224,7 +210,7 @@ describe("TerminalDock Windows honest degradation", () => {
           }),
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const noHomeBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "dock-open-external",
       )[0];
@@ -233,7 +219,7 @@ describe("TerminalDock Windows honest degradation", () => {
       assert.ok(noHomeClick);
       await act(async () => {
         noHomeClick();
-        await flushMicrotasks();
+        await flushMicrotasks(8);
       });
       assert.deepEqual(coreMethods.find((c) => c.method === "terminal.openExternal"), {
         method: "terminal.openExternal",
@@ -253,7 +239,7 @@ describe("TerminalDock Windows honest degradation", () => {
           }),
         );
       });
-      await act(async () => { await flushMicrotasks(); });
+      await act(async () => { await flushMicrotasks(8); });
       const disabledBtn = document.body.findAll(
         (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "dock-open-external",
       )[0];

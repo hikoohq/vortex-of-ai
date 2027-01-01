@@ -48,20 +48,13 @@ async function withFakeDom<T>(
       addEventListener() {},
       removeEventListener() {},
     });
-    const origCreate = sharedDoc.createElement.bind(sharedDoc);
-    const origCreateNS = sharedDoc.createElementNS.bind(sharedDoc);
-    const doc = sharedDoc as FakeDocument;
-    doc.createElement = (tag: string) => patchTrackedEl(origCreate(tag));
-    doc.createElementNS = (ns: string, tag: string) => patchTrackedEl(origCreateNS(ns, tag));
-    patchTrackedEl(sharedDoc.documentElement);
-    patchTrackedEl(sharedDoc.body);
-    const container = patchTrackedEl(sharedContainer);
+    const doc = sharedDoc as FakeDocument, container = sharedContainer as FakeElement;
     return await fn({
       document: doc,
       container,
       setReducedMotion: (v: boolean) => { reducedMotion = v; },
     });
-  });
+  }, { setupElement: patchTrackedEl });
 }
 
 describe("Field reserveMessageSlot", () => {

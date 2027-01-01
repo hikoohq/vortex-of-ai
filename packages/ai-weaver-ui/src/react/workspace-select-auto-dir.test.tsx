@@ -12,13 +12,7 @@ import {
   type UiPreferences,
   type WorkspaceInspectTargetsResult,
 } from "@hikoo-core/ai-law-contracts";
-import {
-  FakeElement,
-  FakeNode,
-  getReactProps,
-  withFakeDom as withSharedFakeDom,
-  type FakeDocument,
-} from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { FakeElement, FakeNode, flushMicrotasks, reactProps, domFixture } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { PaperToastProvider } from "./paper-toast.js";
@@ -30,38 +24,6 @@ import {
   type WorkspaceQuickCreateInput,
   type WorkspaceSelectHandle,
 } from "./workspace-select.js";
-
-function patchAutoDirEl(el: FakeElement): FakeElement {
-  Object.defineProperty(el, "placeholder", {
-    get: () => el.getAttribute("placeholder") ?? "",
-    set: (val: string) => { el.setAttribute("placeholder", String(val ?? "")); },
-    configurable: true,
-  });
-  el.dispatchEvent = <E extends { type: string }>(event: E): boolean => {
-    const enriched = {
-      bubbles: true,
-      cancelable: true,
-      defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() {},
-      ...event,
-      target: (event as Record<string, unknown>).target ?? el,
-      currentTarget: el,
-    };
-    for (const listener of el.listeners.get(enriched.type) ?? []) listener(enriched);
-    if (enriched.bubbles && el.parentNode instanceof FakeElement) {
-      el.parentNode.dispatchEvent(enriched);
-    } else if (enriched.bubbles && el.ownerDocument) {
-      el.ownerDocument.dispatchEvent(enriched);
-    }
-    return !enriched.defaultPrevented;
-  };
-  return el;
-}
-
-function reactProps(el: FakeElement): Record<string, unknown> {
-  return getReactProps(el) ?? {};
-}
 
 function setReactInputValue(el: FakeElement, value: string): void {
   el.value = value;
@@ -133,29 +95,7 @@ function pressKey(el: FakeElement, key: string, extra: { isComposing?: boolean; 
   }
 }
 
-async function flushMicrotasks(rounds = 6): Promise<void> {
-  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
-}
-
-async function withFakeDom<T>(
-  fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>,
-): Promise<T> {
-  return withSharedFakeDom(async ({ document, window, container }) => {
-    const origCreate = document.createElement.bind(document);
-    const origCreateNS = document.createElementNS.bind(document);
-    document.createElement = (tag: string) => patchAutoDirEl(origCreate(tag));
-    document.createElementNS = (ns: string, tag: string) => patchAutoDirEl(origCreateNS(ns, tag));
-    patchAutoDirEl(document.documentElement);
-    patchAutoDirEl(document.body);
-    patchAutoDirEl(container);
-    const syncRaf = (cb: (time: number) => void) => { cb(0); return 1 as unknown as ReturnType<typeof setTimeout>; };
-    window.requestAnimationFrame = syncRaf;
-    window.cancelAnimationFrame = () => {};
-    (globalThis as Record<string, unknown>).requestAnimationFrame = syncRaf;
-    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
-    return await fn({ document, container });
-  });
-}
+const withFakeDom = domFixture({ syncRaf: true });
 
 function makeBridge(options: {
   homeDir?: string;

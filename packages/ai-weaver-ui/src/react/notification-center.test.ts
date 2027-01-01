@@ -10,7 +10,7 @@ import {
   type NotificationCenterSnapshot,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
-import { FakeElement, getReactProps, installFakeDom } from "@hikoo-core/ai-weaver-ui/testing/dom";
+import { installFakeDom, reactProps, flushMicrotasks as flush } from "@hikoo-core/ai-weaver-ui/testing/dom";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
@@ -229,18 +229,8 @@ test("V18-33: resolveNotificationCopy resolves managed account labels and never 
   assert.doesNotMatch(`${deletedEn.title} ${deletedEn.body}`, new RegExp(uuid, "i"));
 });
 
-function setupMiniDom() {
-  const { doc, window: win, container, restore } = installFakeDom();
-  win.getSelection = () => ({ toString: () => "" });
-  const reactProps = (el: FakeElement) => getReactProps(el) ?? {};
-  const flush = async (n = 6) => {
-    for (let i = 0; i < n; i++) await Promise.resolve();
-  };
-  return { doc, container, reactProps, flush, restore };
-}
-
 test("NotificationCenterPanel ignores stale notifications.list responses after newer events and shows retryable initial load error", async () => {
-  const { container, reactProps, flush, restore } = setupMiniDom();
+  const { container, restore } = installFakeDom({ window: { getSelection: () => ({ toString: () => "" }) } });
 
   i18n.set("zh-CN");
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -333,7 +323,7 @@ test("NotificationCenterPanel ignores stale notifications.list responses after n
 });
 
 test("NotificationCenterPanel card body click & keyboard open primary navigate target, mark read, and guard dismiss/restart cards", async () => {
-  const { container, reactProps, flush, restore } = setupMiniDom();
+  const { container, restore } = installFakeDom({ window: { getSelection: () => ({ toString: () => "" }) } });
 
   i18n.set("zh-CN");
   const navCalls: unknown[] = [];
@@ -508,7 +498,7 @@ test("NotificationCenterPanel card body click & keyboard open primary navigate t
 });
 
 test("V18-33: NotificationCenterPanel renders managed account label from harnessAccounts.list instead of raw UUID", async () => {
-  const { container, restore } = setupMiniDom();
+  const { container, restore } = installFakeDom({ window: { getSelection: () => ({ toString: () => "" }) } });
 
   const managedUuid = "8f11b40e-90b5-4a7d-9b81-2f4c1a03f9b2";
   const deletedUuid = "11111111-2222-4333-8444-555555555555";
@@ -690,7 +680,7 @@ test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M
 });
 
 test("W6-15: 1st Escape cancels restart confirmation before outer overlay closes, 2nd closes overlay, and hiding clears confirm", async () => {
-  const { doc, container, reactProps, flush, restore } = setupMiniDom();
+  const { doc, container, restore } = installFakeDom({ window: { getSelection: () => ({ toString: () => "" }) } });
   const docKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
   const winKeyHandlers: Array<(e: KeyboardEvent) => void> = [];
   (doc as unknown as Record<string, unknown>).addEventListener = (t: string, fn: (e: KeyboardEvent) => void) => { if (t === "keydown") docKeyHandlers.push(fn); };
