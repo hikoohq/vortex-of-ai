@@ -114,7 +114,9 @@ export const SKY_MESSAGES: MessageBundle = {
 
   // Chrome & shell frame
   "sky.chrome.documentTitle": { "zh-CN": "如AI所书 · As AI Has Written", en: "As AI Has Written · Hikoo" },
+  "sky.chrome.documentTitleWithVersion": { "zh-CN": "Hikoo {version} · 如AI所书", en: "Hikoo {version} · As AI Has Written" },
   "sky.chrome.appLabel": { "zh-CN": "HIKOO · 如AI所书", en: "HIKOO · AS AI HAS WRITTEN" },
+  "sky.chrome.appLabelWithVersion": { "zh-CN": "HIKOO {version} · 如AI所书", en: "HIKOO {version} · AS AI HAS WRITTEN" },
   "sky.chrome.railAria": { "zh-CN": "书签目录", en: "Bookmarks" },
   "sky.chrome.terminalDockAria": { "zh-CN": "内嵌终端面板", en: "Embedded terminal panel" },
   "sky.chrome.moreMenuAria": { "zh-CN": "更多窗口操作", en: "More window controls" },

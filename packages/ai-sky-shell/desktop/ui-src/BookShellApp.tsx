@@ -473,6 +473,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | undefined>(() => {
+    const raw =
+      typeof window !== "undefined"
+        ? (window as { __hikooInitialPrefs?: { appVersion?: unknown } }).__hikooInitialPrefs?.appVersion
+        : undefined;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  });
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -848,6 +855,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const syncUpdateNotification = useCallback(
     (next: ShellUpdateEventPayload) => {
+      const reportedVersion = normalizeUpdateVersion(next.currentVersion);
+      if (reportedVersion) {
+        setAppVersion((prev) => (prev === reportedVersion ? prev : reportedVersion));
+      }
       if (!bridge) return;
       const dedupKey = "system:APP_UPDATE_AVAILABLE:hikoo";
       const nextChannel = typeof next.channel === "string" && next.channel.trim() ? next.channel.trim() : undefined;
@@ -1327,6 +1338,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     tools,
     toolsRef,
     locale,
+    appVersion,
     resolvedTheme,
     windowFrame,
     windowFrameRef,
