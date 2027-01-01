@@ -965,14 +965,69 @@ body {
   :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 32.5rem);
   }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 34.5rem);
+  }
   :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 39rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 41rem);
   }
   :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
     max-width: calc(100% - 34.5rem);
   }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 36.5rem);
+  }
   :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - 41rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 43rem);
+  }
+}
+
+/* U1: 881-1024px desktop transition uses icon-only utility buttons so #window-app-label + version never clip or vanish. */
+@media (min-width: 55.01rem) and (max-width: 64rem) {
+  .sky-utility-bar { gap: 6px; }
+  .sky-utility-btn > span:not(.sky-utility-btn-badge) { display: none; }
+  .sky-utility-btn { padding: 0 8px; }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 208px);
+  }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace:has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 296px);
+  }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 340px);
+  }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 360px);
+  }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 440px);
+  }
+  :root:not([data-sp-frame="borderless"]):is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) + 2 * var(--frame-edge) - 478px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace .sp-window-title {
+    max-width: calc(100% - 216px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace:has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 304px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 348px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 368px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 448px);
+  }
+  :root[data-sp-frame="borderless"]:is(:lang(en), *) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 486px);
   }
 }
 

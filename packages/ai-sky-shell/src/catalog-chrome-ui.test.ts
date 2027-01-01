@@ -1,5 +1,8 @@
 import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -280,6 +283,14 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           await act(async () => { root.unmount(); });
         }
       });
+
+      const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), "../desktop/ui-src/styles.css");
+      const css = readFileSync(stylesPath, "utf8");
+      assert.match(
+        css,
+        /@media\s*\(min-width:\s*55\.01rem\)\s*and\s*\(max-width:\s*64rem\)\s*\{[\s\S]*?\.sky-utility-btn\s*>\s*span:not\(\.sky-utility-btn-badge\)\s*\{\s*display:\s*none;\s*\}[\s\S]*?:is\(:lang\(en\),\s*\*\)\s+\.workspace:has\(#btn-sky-update:not\(\[hidden\]\)\):has\(#catalog-return:not\(\[hidden\]\)\)\s+\.sp-window-title/s,
+        "U1: 881-1024px transition must collapse utility button labels and override EN specificity so #window-app-label + version stay visible",
+      );
     } finally {
       i18n.set(prevLocale);
     }
