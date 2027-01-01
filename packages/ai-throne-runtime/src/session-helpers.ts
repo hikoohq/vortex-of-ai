@@ -244,6 +244,10 @@ export function savedPoolAccountId(record: SessionRecord): string {
   return id(object(record["x-vortex"] ?? {}, "record configuration").resolvedAccountId, "resolvedAccountId");
 }
 
+export function isGatewayProfileKey(name: string): boolean {
+  return /^[0-9a-f]{20}$/.test(name);
+}
+
 export async function existingQuotaProfile(root: string, dir: string): Promise<string | undefined> {
   if (!isPathWithin(root, dir)) return;
   const actual = await existingLocation(root, dir).catch(() => undefined);

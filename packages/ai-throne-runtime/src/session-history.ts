@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import {
   DETAIL_CODES, callerKey, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, notSupported, timeoutError,
   type HarnessArchiveSessionResult, type HarnessHistoryResult, type NativeSessionCandidates, type RpcCallContext, type SessionRecordSummary,
@@ -12,7 +12,7 @@ import { checkNativeSessionId, limitHistory } from "@hikoo-core/ai-tide-core/ada
 import { existingLocation, memberWorkspace, SessionRecords, type IndexedSessionRecord } from "./session-records.js";
 import type { SessionDestination } from "./sessions.js";
 import { existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
-import { accountProfilesPath, cleanProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
+import { accountProfilesPath, cleanProfilesPath, existingQuotaProfile, isGatewayProfileKey, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
   poolAccountProfile, poolAccountProfileKey, savedPoolAccountId } from "./session-helpers.js";
 import type { SecretVault } from "./vault.js";
 import { readCommunityHistory } from "./community-history.js";
@@ -201,10 +201,19 @@ export class SessionHistory {
     const gatewayRoot = join(this.home, "runtime", "gateway-profiles");
     const cleanRoot = cleanProfilesPath(this.home);
     const clean = route.mode === "native" && !row?.workspace && harnessDir === join(cleanRoot, harness.targetId, harness.id);
+    if (row?.workspace) {
+      const { root, memberId } = row.workspace;
+      const base = harnessPath(root, memberId, harness.targetId), gateway = join(base, "gateway");
+      const key = basename(harnessDir ?? "");
+      const expected = route.mode === "gateway"
+        ? harnessDir === gateway || (isGatewayProfileKey(key) && harnessDir === join(gateway, key))
+        : harnessDir === base;
+      if (!harnessDir || !expected || !await existingQuotaProfile(root, harnessDir))
+        throw failedPrecondition("The original session location was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
+    }
     if (harnessDir && (row?.workspace || clean || isPathWithin(gatewayRoot, harnessDir))) {
-      await existingLocation(row?.workspace?.root ?? (clean ? cleanRoot : gatewayRoot), harnessDir);
-      const isolatedConfig = !row?.workspace || (route.mode === "native" && saved?.isolatedNative === true) ||
-        harnessDir === join(harnessPath(row.workspace.root, row.workspace.memberId, harness.targetId), "gateway");
+      if (!row?.workspace) await existingLocation(clean ? cleanRoot : gatewayRoot, harnessDir);
+      const isolatedConfig = !row?.workspace || route.mode === "gateway" || (route.mode === "native" && saved?.isolatedNative === true);
       const { environment } = await adapter.resolveLocation({ installation, harnessDir, isolatedConfig });
       return { adapter, entryPath: entry, environment };
     }
