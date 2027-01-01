@@ -240,6 +240,15 @@ test("M6 projects saved gateway estimates as unpriced and preserves measured nat
   assert.deepEqual(await readFile(file), persisted);
 });
 
+test("gateway usage scans only a single level of record keys and counts each log once", async t => {
+  const f = await codex(t), ts = new Date(Date.now() - 60_000);
+  const base = join(f.home, "runtime", "gateway-profiles", f.adapter.targetId, identityId);
+  for (const key of ["1234567890abcdefabcd", "tmp"])
+    await writeLog(join(base, key), key, ts, 10);
+  const [scan] = await f.call<HarnessUsageReadResult[]>("harness.readUsage", {}, host);
+  assert.deepEqual(scan.scannedFiles.flatMap(file => file.records).map(row => [row.identityId, row.gatewayRouted]), [[identityId, true]]);
+});
+
 test("U08 scans a standalone gateway identity profile without session or runtime records", async t => {
   const f = await codex(t), ts = new Date(Date.now() - 60_000);
   await writeLog(join(f.home, "runtime", "gateway-profiles", f.adapter.targetId, identityId), "identity-session", ts, 10);

@@ -9,7 +9,7 @@ import {
   type HarnessSendOptions, type HarnessSessionOptions, type QuotaGetResult, type SupplyActiveBinding, type SupplyPoolResolveResult,
   type SupplyPoolsGetResult, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
-import { readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
+import { configDigest, readGroup, readResource, readSessionIndex, supplyEntryFromSession, validateGateway, writeGroup, writeResource,
   type SessionRecord } from "@hikoo-core/ai-scroll-spec";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
 import { reserveGatewayProfile } from "@hikoo-core/ai-tide-core/adapter";
@@ -446,8 +446,9 @@ test("M09 S03 new-engine gateway planning rejects lack of evaluation and ambiguo
   assert.equal(f.issues.length, 0);
 });
 
-test("MiniMax gateway handoff isolates the successor and resumes its original profile", async t => {
-  const f = await setupPool(t, { target: "minimax-code-cli" });
+for (const [name, target] of [["MiniMax", "minimax-code-cli"], ["Kimi", "kimi-cli"]])
+test(`${name} gateway handoff isolates the successor and resumes its original profile`, async t => {
+  const f = await setupPool(t, { target });
   await f.provider("gateway");
   await f.save([gw("gateway"), f.native]);
   const open = f.adapter.openSession.bind(f.adapter);
@@ -460,6 +461,8 @@ test("MiniMax gateway handoff isolates the successor and resumes its original pr
   const first = await f.open();
   const next = await f.open({ handoff: { previousRecordId: first.recordId, prompt: "Continue" } });
   const dir = (await f.records.find(next.recordId, owner)).harnessDir;
+  const saved = (await f.records.find(next.recordId, owner))["x-vortex"];
+  assert.deepEqual([saved?.recordProfile, saved?.supplyProfile], [true, undefined]);
   assert.notEqual(dir, (await f.records.find(first.recordId, owner)).harnessDir);
   await f.close(first.id);
   assert.equal(await readFile(join(dir, "config"), "utf8"), next.nativeSessionId);
@@ -468,6 +471,26 @@ test("MiniMax gateway handoff isolates the successor and resumes its original pr
   const resumed = await f.call<Opened>("sessions.resume", { recordId: next.recordId });
   assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, dir);
   await f.close(resumed.id);
+});
+
+test("gateway records with legacy supply keys or no key resume in place", async t => {
+  const f = await setupPool(t), entry = gw("gateway");
+  await f.provider("gateway");
+  await f.save([entry, f.native]);
+  await writeResource(f.home, "identity", "old", { harness: "local", supply: { mode: "follow-base" } });
+  const session = await f.call<Opened>("sessions.open", { identity: "old", cwd: f.workspace });
+  await f.close(session.id);
+  const record = await f.records.find(session.recordId, owner);
+  delete record["x-vortex"]!.recordProfile;
+  for (const key of [configDigest(entry.id).slice(0, 20), ""]) {
+    record["x-vortex"]!.supplyProfile = key ? true : undefined;
+    record.harnessDir = join(f.home, "runtime", "gateway-profiles", f.targetId, "old", key);
+    await mkdir(record.harnessDir, { recursive: true });
+    await f.records.save(record, owner, f.workspace);
+    const resumed = await f.call<Opened>("sessions.resume", { recordId: record.id });
+    assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, record.harnessDir);
+    await f.close(resumed.id);
+  }
 });
 
 test("a genuine legacy fixed gateway still issues the original endpoint shape", async t => {
